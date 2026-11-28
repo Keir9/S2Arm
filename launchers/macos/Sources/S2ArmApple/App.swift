@@ -86,7 +86,14 @@ struct S2ArmAppleApp: App {
     //   展开着的子菜单会被关掉；窗口里的视图和更新菜单各自观察自己要的部分
     @State private var model = S2ArmLauncherModel(client: JobClient(environment: AppSetup.environment()))
 
-    init() { BackendText.preload() }
+    init() {
+        // ApplePersistenceIgnoreState 注册进缺省值域（同命令行参数 -ApplePersistenceIgnoreState YES）：0.6.11 候选验收，open -g 后台起、
+        //   --control 不激活时，没有它 WindowGroup 不建主窗口（窗口数 0），控制口挂在窗口出现后的 startup() 上一直不起来；带上就 2 秒出 control.json。
+        //   现场没有任何保存过的窗口状态（defaults 与 Saved Application State 都空），为什么这个键能让窗口建出来没查清——只按实测读数用它。
+        //   只加 restorationBehavior(.disabled) / defaultLaunchBehavior(.presented) 不顶用。要早于 NSApplication 启动（App.init）；命令行与用户设置仍可盖过
+        UserDefaults.standard.register(defaults: ["ApplePersistenceIgnoreState": true])
+        BackendText.preload()
+    }
 
     var body: some Scene {
         WindowGroup(Brand.name, id: "launcher") {
