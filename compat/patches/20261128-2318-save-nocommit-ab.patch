@@ -1,0 +1,30 @@
+diff --git a/src/Ryujinx.HLE/FileSystem/S2ASaveCommit.cs b/src/Ryujinx.HLE/FileSystem/S2ASaveCommit.cs
+index 2b47291f27ca7a2dd088bff26fe2d3e49f279b21..c769906577ab6b9d88ec795573115f2cd4df49bc 100644
+--- a/src/Ryujinx.HLE/FileSystem/S2ASaveCommit.cs
++++ b/src/Ryujinx.HLE/FileSystem/S2ASaveCommit.cs
+@@ -426,8 +426,25 @@ namespace Ryujinx.HLE.FileSystem
+ 
+         // Swap the working directory in as the committed version, extra data with it; before the swap any failure leaves the committed version as
+         // it was, after the swap the commit stands (see the token above)
++        // 对照局只读起点（11-28：真机对照局的固定输入会走动，游戏自动存档把固定起点改掉，下一局从别处开始、A/B 白跑）：
++        //   环境变量 S2A_SAVE_NO_COMMIT=1 时提交只报成功、不把工作目录换成已提交版本——本局里游戏读写的仍是工作目录（看到的是自己刚写的），
++        //   已提交版本 <save>/0 一个字节不动，下次挂载照旧从它克隆。只走调试入口（安卓：调试构建 + debug.s2a.debug_env=1 的 s2arm.debug_env；
++        //   苹果 / 宿主：进程环境），玩家包里设不上。每次提交现读（提交不频繁），进程里第一次生效记一行黄。
++        private static int _noCommitSaid;
++        internal static bool NoCommit => Environment.GetEnvironmentVariable("S2A_SAVE_NO_COMMIT") == "1";
++
+         private Result CommitLocked()
+         {
++            if (NoCommit)
++            {
++                if (Interlocked.Exchange(ref _noCommitSaid, 1) == 0)
++                {
++                    Logger.Warning?.Print(LogClass.ServiceFs, $"【黄】存档事务：S2A_SAVE_NO_COMMIT=1（对照局只读起点），{_dir} 的提交不落到已提交版本，本局写的只留在工作目录");
++                }
++
++                return Result.Success;
++            }
++
+             if (Volatile.Read(ref _openWritable) > 0)
+             {
+                 Logger.Error?.Print(LogClass.ServiceFs, $"【红】存档提交被拒：还开着 {Volatile.Read(ref _openWritable)} 个写模式文件（{OpenWritableList()}）");

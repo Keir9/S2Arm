@@ -455,6 +455,11 @@ Java_org_s2arm_android_NativeBridge_createGame(JNIEnv *, jclass) {
     try {
         s2a_android_input_reset();
         s2a_android_session_period_reset();   // 本局最短周期从这一局重新记
+        {   // 对照局只读起点（11-28，compat S2ASaveCommit.cs NoCommit）：调试入口开着（调试构建 + debug.s2a.debug_env=1）且 debug.s2a.save_no_commit=1 时，
+            //   设 S2A_SAVE_NO_COMMIT=1——存档提交不落到已提交版本，固定输入走动后的自动存档改不了起点。对照局从游戏库卡片起局、带不了 intent 参数，所以读属性
+            char v[PROP_VALUE_MAX] = {0};
+            if (s2a_debug_entries_open() && __system_property_get("debug.s2a.save_no_commit", v) == 1 && v[0] == '1') ::setenv("S2A_SAVE_NO_COMMIT", "1", 1);
+        }
         g_game_host = new AndroidHost(nullptr, true);
         return reinterpret_cast<jlong>(g_game_host);
     } catch (const std::exception &error) {

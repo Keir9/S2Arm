@@ -711,3 +711,4 @@
 20261127-1257-libpack-ssbo-window-mask.patch
 20261127-0829-shader-branch-elim-phi-conflict.patch
 20261128-0710-raw-gmem-maxwell.patch
+20261128-2318-save-nocommit-ab.patch

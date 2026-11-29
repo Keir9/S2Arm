@@ -69,6 +69,24 @@ namespace S2A.Services.Tests
                     "False / OLD / False / False / NEW / E0 ‖ True / NEW / E1", $"{s1} ‖ {s2}");
             }
 
+            // 对照局只读起点（11-28）：S2A_SAVE_NO_COMMIT=1 时提交报成功、已提交仍是 OLD、ExtraData0 仍是 E0、工作目录仍是 NEW（本局读得到自己写的）、不留 .s2a_new；
+            //   去掉变量再提交一次照常：已提交 NEW、ExtraData0 = E1。变量被忽略（提交照换）→ 第一段读到 NEW / E1 判红
+            {
+                Ryujinx.HLE.FileSystem.S2AHostFileSystem.Transaction = real;
+                string d = NewSave("nocommit");
+                var tx = Open(d);
+                Environment.SetEnvironmentVariable("S2A_SAVE_NO_COMMIT", "1");
+                bool ok1 = tx.Commit().IsSuccess();
+                string s1 = $"{ok1} / {Txt(Path.Combine(d, "0", "a.bin"))} / {Txt(Path.Combine(d, "ExtraData0"))} / {Txt(Path.Combine(d, "1", "a.bin"))} / {Directory.Exists(Path.Combine(d, ".s2a_new"))}";
+                Environment.SetEnvironmentVariable("S2A_SAVE_NO_COMMIT", null);
+                bool ok2 = tx.Commit().IsSuccess();
+                string s2 = $"{ok2} / {Txt(Path.Combine(d, "0", "a.bin"))} / {Txt(Path.Combine(d, "ExtraData0"))}";
+                tx.Dispose();
+                Ryujinx.HLE.FileSystem.S2AHostFileSystem.Transaction = fault;
+                Row("对照局只读起点：提交 / 已提交 / ExtraData0 / 工作目录 / .s2a_new 在 ‖ 去掉变量再提交：提交 / 已提交 / ExtraData0",
+                    "True / OLD / E0 / NEW / False ‖ True / NEW / E1", $"{s1} ‖ {s2}");
+            }
+
             // P1-19 回滚：开着写模式文件时拒绝（WriteModeFileNotClosed），工作目录不动；关掉后回滚成功、工作目录回到 OLD、ExtraData1 回到 E0；
             //   换出的旧工作树里放一个不可删（chflags uchg）的文件让删除失败，回滚仍算成功。旧代码：开着也换、附加数据不回、删除失败报回滚失败 → 判红
             {
