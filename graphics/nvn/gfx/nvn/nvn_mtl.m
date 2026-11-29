@@ -12514,6 +12514,17 @@ static void pso_pb_note(const pso_key *k, uint32_t pb) {
         g_pso_pbst[i][1][0] = k->blend[i].eq_a; g_pso_pbst[i][1][1] = k->blend[i].src_a; g_pso_pbst[i][1][2] = k->blend[i].dst_a;
     }
 }
+// The targets the pipeline for key k blends in the fragment shader, decided as pso_desc builds it (main0 specialized with the switches, fixed blending off), noted for this draw's slot 27
+//   and taken out of the NaN clearing before Metal's blender. Every path that fetches a render pipeline for a draw calls it (pso_get_vs_ptr, mtk_pso): slot 27 is bound from what was
+//   noted last, so a path that skipped it drew with the previous draw's states — 11-28 0400486024DEC000: the task / mesh draws of the ground blended with a bit-map-only slot 27
+//   (factors read as 0) or another draw's factors, ground missing in large hard-edged black patches. off: the draw takes another fragment function (pso_desc does not specialize it)
+static void pso_pb_pick(const pso_key *k, NvShader *fs, int merged, int off) {
+    uint32_t pb = off ? 0 : pso_pb_eff(k, fs, merged, 0);   // every draw comes here: the fallback is counted where a pipeline is built (pso_desc)
+    if (pb && !fs_pb_fn(fs, k->at, k->msoff, pso_fout_need(k, fs, 0), pb)) pb = 0;   // the same specialization pso_desc takes (cached): a failure leaves both on Metal's blender
+    if (pb) { static int once; if (!once++) MLOG("programmable blending (#674): fragment shader %s blends targets %#x in the shader (first pipeline)", fs->key, pb); }
+    g_pso_color_round &= (uint16_t)~(pb << 8);   // blended in the shader: no NaN clearing before Metal's blender
+    pso_pb_note(k, pb);
+}
 static void enc_r_slot27(id e, uint16_t mask, uint8_t pb, const uint32_t st[8][2][4]) {
     if (!pb) { enc_r_half_mask(e, mask); return; }
     s2a_pblend_t b = {0}; b.mask = mask; memcpy(b.k, S.blend_color, sizeof b.k); memcpy(b.f, st, sizeof b.f);
@@ -12539,11 +12550,7 @@ static void *pso_get_vs_ptr(NvProg *pr, NvShader *vs) {   // borrowed: g_pso hol
     }
     id<MTLFunction> ms_fn = ms_fs_override(fs); if (ms_fn) k.fsfn = (__bridge void *)ms_fn;   // DM_NVN_MAGSCAN phases 2 / 3
     g_pso_color_round = ms_fn ? 0 : pso_color_round_mask(&k, fs, g_pso_lmap != NULL);
-    { uint32_t pb = ms_fn || g_pso_fsfn ? 0 : pso_pb_eff(&k, fs, g_pso_lmap != NULL, 0);   // every draw comes here: the fallback is counted where a pipeline is built (pso_desc)
-      if (pb && !fs_pb_fn(fs, k.at, k.msoff, pso_fout_need(&k, fs, 0), pb)) pb = 0;   // the same specialization pso_desc takes (cached): a failure leaves both on Metal's blender
-      if (pb) { static int once; if (!once++) MLOG("programmable blending (#674): fragment shader %s blends targets %#x in the shader (first pipeline)", fs->key, pb); }
-      g_pso_color_round &= (uint16_t)~(pb << 8);   // blended in the shader: no NaN clearing before Metal's blender
-      pso_pb_note(&k, pb); }
+    pso_pb_pick(&k, fs, g_pso_lmap != NULL, ms_fn || g_pso_fsfn);
     // 诊断（DM_NVN_SKIP_SAFE_AT=<n>，帧回放里用）：第 n 个建管线的帧（从 1 数，回放第 n 遍）每笔 skip_safe 判可跳的都当「管线还没编好」跳掉，
     //   验证首遇跳过只丢一帧——下一遍画面应与全不跳逐像素一致
     { static long at = -2, f0 = -1; if (at == -2) { const char *e = getenv("DM_NVN_SKIP_SAFE_AT"); at = e && *e ? atol(e) : -1; }

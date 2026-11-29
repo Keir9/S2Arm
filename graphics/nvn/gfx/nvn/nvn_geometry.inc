@@ -1278,6 +1278,7 @@ static id<MTLRenderPipelineState> mtk_pso(NvProg *raster) {
     if (merged) { memcpy(k->lmap, g_pso_lmap, 8); k->fsfn = (__bridge void *)g_pso_fsfn; }   // as pso_get_vs keys a merged pass's pipeline
     if (g_pso_fc && !merged && !g_pso_fsfn && fs && !pso_fout_need(k, fs, 0)) k->fc = (uint8_t)g_pso_fc;
     g_pso_color_round = pso_color_round_mask(k, fs, merged);
+    pso_pb_pick(k, fs, merged, g_pso_fsfn != nil);   // #674: mtk_desc takes pso_desc's fragment function, specialized the same way; slot 27 must carry this draw's states
     mk.ts = (__bridge void *)ts; mk.emu = g_mtk.emu ? 1 : 0;   // #770: the host ran the stages, an ordinary pipeline of its vertex function draws them
     // #674: a fragment shader the game pairs at run time with a mesh shader that does not write a user(locn) it reads (Metal refuses the pipeline). Mesh shaders carry no user_out in
     //   their json, so the miss is known from the refusal: then the padded mesh variant for every location the fragment reads is asked for (vp_ask, dm_shader_vpad → dm_mesh_pad_src:
