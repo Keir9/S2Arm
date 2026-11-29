@@ -1038,6 +1038,7 @@
   "library.stale.failed": "No se pudo actualizar la biblioteca. Esta es la lista de la última vez: {0}",
   "library.stale.loading": "Se muestra la lista de la última vez. Actualizando…",
   "library.stale.retry": "Reintentar",
+  "library.stale.chooseFolder": "Elegir otra carpeta",
   "library.playtime.minutes": "{0} min de juego",
   "library.playtime.hours": "{0} h de juego",
   "library.playtime.today": "hoy",

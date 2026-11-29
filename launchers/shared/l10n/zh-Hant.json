@@ -1103,6 +1103,7 @@
   "library.stale.failed": "沒能重新整理遊戲庫，顯示的是上次的列表：{0}",
   "library.stale.loading": "顯示的是上次的列表，正在重新整理…",
   "library.stale.retry": "重試",
+  "library.stale.chooseFolder": "換一個資料夾",
   "library.playtime.minutes": "玩了 {0} 分鐘",
   "library.playtime.hours": "玩了 {0} 小時",
   "library.playtime.today": "今天",

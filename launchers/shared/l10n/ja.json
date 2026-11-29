@@ -1038,6 +1038,7 @@
   "library.stale.failed": "ライブラリを更新できませんでした。前回のリストを表示しています:{0}",
   "library.stale.loading": "前回のリストを表示しています。更新中…",
   "library.stale.retry": "再試行",
+  "library.stale.chooseFolder": "別のフォルダを選ぶ",
   "library.playtime.minutes": "{0} 分プレイ",
   "library.playtime.hours": "{0} 時間プレイ",
   "library.playtime.today": "今日",

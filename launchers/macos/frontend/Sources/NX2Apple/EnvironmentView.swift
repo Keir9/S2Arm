@@ -423,12 +423,7 @@ struct EnvironmentView: View {
     }
 
     private func chooseLibrary() {
-        let panel = NSOpenPanel()
-        panel.title = loc.t("s2arm.library.choosePanel")
-        panel.prompt = loc.t("s2arm.library.choosePrompt")
-        panel.canChooseFiles = false; panel.canChooseDirectories = true; panel.canCreateDirectories = true
-        panel.allowsMultipleSelection = false
-        guard LauncherWindowPresenter.current.runPanel(panel) == .OK, let url = panel.url else { return }
+        guard let url = LibraryPanel.choose(loc) else { return }
         // 有游戏、选的是空文件夹才问；已有游戏库或含旧产物的文件夹由作业层直接打开 / 认领
         let contents = (try? FileManager.default.contentsOfDirectory(atPath: url.path)) ?? []
         // 系统自动生成的文件不算数：同作业层 layout.OS_JUNK / OS_JUNK_PREFIX（三端一份，tests/os_junk_sync_test.sh 核一致）
@@ -458,5 +453,18 @@ struct EnvironmentView: View {
                     .controllerButtonStyle(LauncherSecondaryButtonStyle()).disabled(model.busy || model.checking)
             }
         }
+    }
+}
+
+/// 选游戏库的目录面板：设置里「选择游戏库」和游戏库离线横幅上的「换一个文件夹」共用这一个
+enum LibraryPanel {
+    @MainActor static func choose(_ loc: Localizer) -> URL? {
+        let panel = NSOpenPanel()
+        panel.title = loc.t("s2arm.library.choosePanel")
+        panel.prompt = loc.t("s2arm.library.choosePrompt")
+        panel.canChooseFiles = false; panel.canChooseDirectories = true; panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+        guard LauncherWindowPresenter.current.runPanel(panel) == .OK else { return nil }
+        return panel.url
     }
 }

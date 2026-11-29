@@ -2029,6 +2029,7 @@
       {"id": "library.stale.failed", "zh-Hans": "没能刷新游戏库，显示的是上次的列表：{0}", "en": "Showing the previous list because the library could not be refreshed: {0}"},
       {"id": "library.stale.loading", "zh-Hans": "显示的是上次的列表，正在刷新…", "en": "Refreshing the library while showing the previous list…"},
       {"id": "library.stale.retry", "zh-Hans": "重试", "en": "Retry"},
+      {"id": "library.stale.chooseFolder", "zh-Hans": "换一个文件夹", "en": "Choose Another Folder"},
       {"id": "library.playtime.minutes", "zh-Hans": "玩了 {0} 分钟", "en": "Played {0} min"},
       {"id": "library.playtime.hours", "zh-Hans": "玩了 {0} 小时", "en": "Played {0} h"},
       {"id": "library.playtime.today", "zh-Hans": "今天", "en": "today"},

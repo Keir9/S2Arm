@@ -176,6 +176,8 @@ public final class S2ArmLauncherModel: ObservableObject {
     /// 游戏库读回来过（成功或失败）：之前库是空的只说明还没读完，不能显示「还没有游戏」。
     @Published private(set) var libraryLoaded = false
     @Published private(set) var libraryError: String?
+    /// 游戏库离线（文件夹不在 / 盘没接）：上次的列表逐款置灰，横幅上给「重试」和「换一个文件夹」
+    @Published private(set) var libraryOffline = false
     /// 库页上的列表是上次读到的快照（启动时先显示的，或这次刷新没成）：库页要标明，并在刷新失败时给重试（审计 P1-148）。
     @Published private(set) var showingSnapshot = false
     /// 刷新没成、库页仍显示上次的列表：这时的失败原因（没能刷新提示用；第一次就没读成、列表是空的走欢迎页的报错）。
@@ -679,6 +681,7 @@ public final class S2ArmLauncherModel: ObservableObject {
             guard let self else { return }
             self.loading = false
             self.libraryLoaded = true
+            self.libraryOffline = false
             switch result {
             case .success(let games):
                 self.games = games; self.libraryError = nil; self.showingSnapshot = false
@@ -698,6 +701,7 @@ public final class S2ArmLauncherModel: ObservableObject {
                 } else if error.code == LibraryProvider.libraryOfflineCode {
                     // 游戏库离线（盘没接 / 文件夹被挪走，11-28 维护者：离线置灰、不消失）：不换库、不清选中，显示上次的列表、逐款标「未连接」
                     //   （出包 / 开始 / 搬移都不可点），顶上横幅说清找不到哪个文件夹；文件夹回来后自动重读恢复
+                    self.libraryOffline = true
                     if let known = self.provider.library.lastKnownGames(), !known.isEmpty { self.games = known }
                     if self.selectedID == nil || !self.games.contains(where: { $0.id == self.selectedID }) { self.selectedID = self.games.first?.id }
                     self.showingSnapshot = !self.games.isEmpty
@@ -777,6 +781,7 @@ public final class S2ArmLauncherModel: ObservableObject {
 
     func changeLibrary(to url: URL, move: Bool = false, accept: Set<String> = []) {
         guard !busy else { return }
+        libraryBackWatch?.cancel(); libraryBackWatch = nil   // 换了库：不再等旧库回来
         showEnvironment = false
         failAction(nil, game: nil)
         start(.setupLibrary, game: nil, name: url.lastPathComponent) { [weak self] sink in

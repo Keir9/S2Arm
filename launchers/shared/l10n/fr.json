@@ -1038,6 +1038,7 @@
   "library.stale.failed": "Impossible d'actualiser la Bibliothèque. Voici la liste de la dernière session : {0}",
   "library.stale.loading": "Affichage de la dernière liste. Actualisation en cours…",
   "library.stale.retry": "Réessayer",
+  "library.stale.chooseFolder": "Choisir un autre dossier",
   "library.playtime.minutes": "{0} min de jeu",
   "library.playtime.hours": "{0} h de jeu",
   "library.playtime.today": "aujourd’hui",

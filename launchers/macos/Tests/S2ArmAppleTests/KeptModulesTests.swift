@@ -110,6 +110,41 @@ import S2ArmAppleAdapter
         XCTAssertEqual(model.selectedID, "0100B")
     }
 
+    func testOfflineLibraryChooseAnotherFolderLoadsTheNewOne() async throws {
+        // 11-28 维护者定：离线横幅「换一个文件夹」直接走选库（同设置里「选择游戏库」）：选了新库就照常读新库，旧库的列表不再显示，也不再等旧库回来
+        _ = NSApplication.shared
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("s2arm-gone-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root.appendingPathComponent("Jobs"), withIntermediateDirectories: true)
+        try Data().write(to: root.appendingPathComponent("Jobs/main.py"))
+        let library = root.appendingPathComponent("lib"), other = root.appendingPathComponent("other")
+        for d in [library, other] { try FileManager.default.createDirectory(at: d, withIntermediateDirectories: true) }
+        try Data(#"{"id":"fixture"}"#.utf8).write(to: library.appendingPathComponent(".s2arm-library.json"))
+        let runner = KeptRunner()
+        runner.catalog = ["games": [["id": "0100A", "name": "Alpha", "ready": true, "missing": []] as [String: Any]]]
+        let model = S2ArmLauncherModel(client: JobClient(environment: JobEnvironment(
+            privateRoot: root, resources: root, library: library.path, libraryId: "fixture"), runner: runner))
+        model.refresh()
+        for _ in 0..<300 where !model.libraryLoaded || model.loading { try? await Task.sleep(for: .milliseconds(10)) }
+        try FileManager.default.removeItem(at: library)   // 旧库没了（被删）
+        runner.catalogFails = true
+        model.refresh()
+        for _ in 0..<300 where model.loading || !model.libraryOffline { try? await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(model.libraryOffline, "离线：横幅上出「换一个文件夹」")
+        XCTAssertEqual(model.games.map(\.location.state), ["offline"])
+        // 点「换一个文件夹」选了 other（选库面板交出的就是这个文件夹）
+        runner.catalogFails = false
+        runner.catalog = ["games": [["id": "0200C", "name": "Gamma", "ready": true, "missing": []] as [String: Any]]]
+        model.changeLibrary(to: other)
+        for _ in 0..<1000 where model.provider.client.environment.library != other.path || model.loading || model.games.map(\.id) != ["0200C"] {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(model.provider.client.environment.library, other.path, "换成了新库")
+        XCTAssertEqual(model.games.map(\.id), ["0200C"], "照常读新库，旧库的列表不再显示")
+        XCTAssertEqual(model.games.map(\.location.state), ["none"])
+        XCTAssertFalse(model.libraryOffline); XCTAssertNil(model.libraryError)
+    }
+
     // 11-17：游戏库文件夹里是另一个游戏库（作业层 library_id_mismatch）：不当「没有游戏库」忘掉，弹换库确认，确认对象就是这个文件夹、
     //   码照传（标题按码取「这里是另一个游戏库」），上次的列表留着；玩家点「仍然继续」才重走选库
     func testOtherLibraryInPlaceAsksToUseIt() async throws {
