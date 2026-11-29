@@ -715,7 +715,7 @@ int main(void) {
         {
             NvShader *fpb = [NvShader new]; fpb->stage = 1; strlcpy(fpb->key, "eeeeeeeeeeeeeeee_b", sizeof fpb->key); fpb->ventry = @"main0";
             NSError *e = nil; id<MTLLibrary> l = [g_dev newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;\nconstant bool s2a_pb0_c [[function_constant(110)]];\n"
-                                                  "fragment float4 main0() { return s2a_pb0_c ? float4(0.5) : float4(1); }\n" options:nil error:&e]; REQUIRE(l);
+                                                  "constant bool pb0 = is_function_constant_defined(s2a_pb0_c) && s2a_pb0_c;\nfragment float4 main0() { return pb0 ? float4(0.5) : float4(1); }\n" options:nil error:&e]; REQUIRE(l);
             fpb->fn = [l newFunctionWithName:@"main0"]; fpb->plib = l; REQUIRE(fpb->fn); REQUIRE(sh_fn_constants(fpb, l, @"main0", nil, 1, @"eeeeeeeeeeeeeeee_b"));
             NvProg *mpb = [NvProg new]; mpb->sh[1] = fpb; mpb->sh[4] = md;
             NvProg *mplain = [NvProg new]; mplain->sh[1] = fs; mplain->sh[4] = md;
