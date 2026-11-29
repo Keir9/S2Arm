@@ -120,29 +120,39 @@ class EngineHealTests(JobCase):
         self.assertEqual((c3.engine / ".installed.json").stat().st_ino, stamp)   # 不反复重解
         self.assertEqual(embedded.artifact(c3, "S2ArmGame.app"), c3.engine / "Binaries/S2ArmGame.app")
 
-    def test_engine_install_never_recreates_a_moved_library(self):
+    def test_engine_install_never_recreates_a_vanished_library(self):
         """11-29 新候选「游戏库离线」验收：预检作业起时库还在，算出 <库>/hosts/engine.noindex；几秒后库被挪走，解引擎时 mkdir(parents=True)
-        把整个库根连同 hosts/ 建回原处，启动器看到「库文件夹在」、不进离线。期望（手写）：库挪走后原路径一直不存在，
-        引擎副本改装进私有目录 engines.noindex/<号>，作业照常拿到引擎；挪走的库原样不动"""
+        把整个库根连同 hosts/ 建回原处，启动器看到「库文件夹在」、不进离线。期望（手写）：算完位置、建目录之前库被挪走 / 改名 / 删掉，
+        原路径一直不存在，引擎副本改装进私有目录 engines.noindex/<号>，作业照常拿到引擎；挪走的库里不多出 hosts/engine.noindex"""
+        import shutil
         from unittest.mock import patch
+        from core import make_dirs
         L = self.c.library
-        stale = L / "hosts" / "engine.noindex"   # 库还在时算出的位置
-        moved = L.with_name(L.name + ".moved")
         real = embedded.engines_root
-        calls = []
-        def root(c):
-            calls.append(1)
-            if len(calls) == 1:
-                os.rename(L, moved)   # 作业算完位置、动手建目录之前，库被挪走
-                return stale
-            return real(c)
-        c = self.context()
-        with patch.object(embedded, "engines_root", side_effect=root):
-            embedded.install(c)
-        self.assertFalse(L.exists())
-        self.assertEqual(c.engine, c.private / "engines.noindex" / ("e" * 64))
-        self.assertTrue((c.engine / ".installed.json").is_file())
-        self.assertFalse((moved / "hosts" / "engine.noindex").exists())
+        for how in ("moved", "renamed", "deleted"):
+            with self.subTest(how):
+                away = L.parent / "elsewhere" / L.name if how == "moved" else L.with_name(L.name + " 改名")
+                calls = []
+                def root(c):
+                    calls.append(1)
+                    if len(calls) == 1:   # 作业算完位置、动手建目录之前，库消失
+                        if how == "deleted":
+                            shutil.rmtree(L)
+                        else:
+                            away.parent.mkdir(exist_ok=True); os.rename(L, away)
+                        return L / "hosts" / "engine.noindex"
+                    return real(c)
+                c = self.context()
+                with patch.object(embedded, "engines_root", side_effect=root):
+                    embedded.install(c)
+                self.assertFalse(L.exists())
+                self.assertEqual(c.engine, c.private / "engines.noindex" / ("e" * 64))
+                self.assertTrue((c.engine / ".installed.json").is_file())
+                if how != "deleted":
+                    self.assertFalse((away / "hosts" / "engine.noindex").exists())
+                    os.rename(away, L)   # 放回去，下一种接着用
+                else:
+                    make_dirs(L, create_root=True)
 
 
 class SharedHostHealTests(JobCase):

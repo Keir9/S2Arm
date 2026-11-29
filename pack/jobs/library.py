@@ -26,7 +26,7 @@ import zlib
 import uuid
 import zipfile
 from errors import explain
-from core import Failure, atomic, contained, digest, prune_jobs, read, resolve_path, task_of_log
+from core import Failure, atomic, contained, digest, prune_jobs, read, resolve_path, task_of_log, make_dirs
 import toolchain
 import winproc
 import filelock
@@ -546,7 +546,7 @@ def source_path(c, package):
 def stage_sources(c, packages, stage):
     """出包要的原件目录：每个原件软链进来（按内容哈希命名，去重整合版一个 xci 列两次的情况），不复制——原件在外接 exFAT 盘上也不用整份拷。
     解包目录用目录名后缀"""
-    stage.mkdir(parents=True, exist_ok=True)
+    make_dirs(stage)
     for p in {p["sha256"]: p for p in packages}.values():
         source = source_path(c, p)
         if source.is_dir():
@@ -887,7 +887,7 @@ def move_library(c, source):
         raise Failure("新位置不能在原来的游戏库里面，也不能包含它。", code="library_move_failed")
     with store_meta_quiet(c, source), _source_locked(c, source):
         pairs = _move_pairs(c, source)
-        c.library.mkdir(parents=True, exist_ok=True)
+        make_dirs(c.library, create_root=True)   # 搬库：新位置由玩家选定，这里就是要把它建出来
         cross = [(a, b) for a, b in pairs if not _same_volume(a, c.library)]
         cluster = volume_cluster(c.library)
         need = sum(_size_on(a, cluster) for a, _ in cross)   # 按新位置的簇算实际占用（#1112：exFAT 大簇上小文件多，实际要原始大小的好几倍）
@@ -904,7 +904,7 @@ def move_library(c, source):
             for n, (a, b) in enumerate(cross):
                 c.check()
                 target = stage / str(n)
-                target.parent.mkdir(parents=True, exist_ok=True)
+                make_dirs(target.parent)
                 if a.is_dir() and not _is_link(a):
                     try:
                         copy_tree_links(a, target, check=c.check)
@@ -923,7 +923,7 @@ def move_library(c, source):
             c.begin("把游戏库放到新位置")
             staged = {a: stage / str(n) for n, (a, _) in enumerate(cross)}
             for a, b in pairs:
-                b.parent.mkdir(parents=True, exist_ok=True)
+                make_dirs(b.parent)
                 _rename_library_path(c, staged.get(a, a), b)
                 done.append((a, b))
             for root in (c.library, _work_root_of(c, c.library)):
@@ -1052,7 +1052,7 @@ def _setup(c):
     #   这个库确认过（标识里 cloudAccepted）就不再问——启动时连已保存的库也走 setup，否则每次打开都问一遍
     if not c.r.get("acceptCloud") and not libloc.cloud_accepted(str(c.library)):
         require_local(c.library)
-    c.library.mkdir(parents=True, exist_ok=True)
+    make_dirs(c.library, create_root=True)   # 建库 / 连上库：玩家选的文件夹，这里就是要把它建出来
     marker = c.library / ".s2arm-library.json"
     if marker.exists():
         info = read(marker)
@@ -1127,7 +1127,7 @@ def keys(c):
     c.begin("导入玩家密钥")
     source = Path(c.r["path"])
     count = validate_keys(source)
-    c.keys.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    make_dirs(c.keys.parent, mode=0o700)
     temporary = c.keys.with_name(c.task + ".candidate")
     try:
         with os.fdopen(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as f:
@@ -1692,7 +1692,7 @@ def wait_writable(c, path, poll=5.0):
     框没点，写就停在系统调用里不动（手测推包挂了 33 分钟）；框被拒，后面第一个写库盘的阶段才失败（玩家只见「拷字体失败」）。
     建目录、写一个探针文件再删；等的时候界面说清在等什么；系统拒绝报 permission_denied 并说去哪里打开，其余错误交给 errors.explain 归类"""
     def probe():
-        path.mkdir(parents=True, exist_ok=True)
+        make_dirs(path)
         f = path / f".s2a-write-probe.{os.getpid()}"
         try: f.write_bytes(b"s2a")
         finally: f.unlink(missing_ok=True)
@@ -2104,7 +2104,7 @@ def customize(c):
             if c.r["coverPath"]:
                 data = _custom_cover_bytes(c.r["coverPath"])
                 cover = f"cover.custom.{hashlib.sha256(data).hexdigest()[:8]}.jpg"   # 换文件名：两端按路径缓存封面，同名会显示旧图
-        folder.mkdir(parents=True, exist_ok=True)
+        make_dirs(folder)
         if data is not None:
             temporary = folder / (cover + ".partial")
             temporary.write_bytes(data)
@@ -2202,7 +2202,7 @@ def catalog(c):
     marker = c.logs / ".jobs-pruned"
     if startup and time.time() - _mtime(marker) > 86400:   # 只在启动那次判（剃刀 H14），仍一天最多一次
         prune_jobs(c.private, jobs=c.jobpath.parent)
-        marker.parent.mkdir(parents=True, exist_ok=True)   # catalog 是只读探测、不落自己的记录（剃刀 H4）：日志目录不一定已被本作业建出来
+        make_dirs(marker.parent)   # catalog 是只读探测、不落自己的记录（剃刀 H4）：日志目录不一定已被本作业建出来
         marker.touch()
     # 数据目录在 exFAT 等非 APFS 盘上搬过时，每条记录旁有一份 ._<名>.json 附属文件（非 UTF-8 元数据）：按 os_junk 跳过；
     #   单条记录读不出只记一行、跳过这一条，不拖垮整个游戏库刷新（#1010，同 #911 设备记录）
@@ -2259,7 +2259,7 @@ def scratch_root(c, gid):
     玩家把游戏库设到别的盘、更新几款时系统盘照样被写满（D-NDV5）。目录建好再返回（tempfile 要它在）"""
     d = direct_cache_dir(c, gid)
     out = d.parent / ".work-tmp" if d.name == "direct-cache" else c.work_root / "tmp"
-    out.mkdir(parents=True, exist_ok=True)
+    make_dirs(out)
     return out
 
 
@@ -2584,14 +2584,14 @@ def save_container_kit(c, gid, root, dest=None):
         return None
     import programs as progs   # 本函数下面另有局部变量 programs（产物根的 programs/ 目录）
     out = Path(dest) if dest else progs.cache(c, gid)
-    out.mkdir(parents=True, exist_ok=True)
+    make_dirs(out)
     name = "container-kit" if dest else CONTAINER_KIT
     kit, temporary = out / name, out / (name + ".partial")
     managed = c.library if dest else c.work_root
     if temporary.exists():
         _rm(c, managed, temporary)
     def copy_files(source, dest):
-        dest.mkdir(parents=True, exist_ok=True)
+        make_dirs(dest)
         for p in source.iterdir():
             # 产物根顶层的资源镜像（RESOURCE_IMAGES：RomFS 直出的 romfs.std、资源包、原件）是游戏资源，不是程序件：不跳过就整份进程序缓存和常驻配方
             #   （11-16 Windows 端到端实测：romfs.std 让小款配方 315 MB，组装容器本来也不读它）。不用白名单：程序件有约 30 种、读写方各不相同，漏一项升级就坏
@@ -2648,7 +2648,7 @@ def _keep_stage_logs(c, gid):
         for log in sorted(p for p in root.glob("*.log") if not layout.os_junk(p.name)):
             if count >= 64 or not log.is_file() or log.stat().st_size > 8 << 20:
                 continue
-            dest.mkdir(parents=True, exist_ok=True)
+            make_dirs(dest)
             shutil.copyfile(log, dest / log.name)
             count += 1
 
@@ -2880,7 +2880,7 @@ def _to_trash(c, root, item, gid):
     n = 1
     while os.path.lexists(dest):   # 同一毫秒挪两个同名的（widen/ 与 widen/auto/ 下同名的缓存目录）
         dest, n = dest.with_name(f"{gid}-{int(time.time() * 1000)}-{n}-{item.name}"), n + 1
-    dest.parent.mkdir(parents=True, exist_ok=True)
+    make_dirs(dest.parent)
     try:
         os.rename(item, dest)
     except FileNotFoundError:
@@ -3434,7 +3434,7 @@ def diagnostics(c):
         c.begin("导出脱敏诊断")
 
         step = "在所选位置建临时文件"
-        destination.parent.mkdir(parents=True, exist_ok=True)   # #917：命令行给的路径上一级还不存在（玩家指定的就是要放那里）：建好再写，不报错不回落桌面
+        make_dirs(destination.parent)   # #917：命令行给的路径上一级还不存在（玩家指定的就是要放那里）：建好再写，不报错不回落桌面
         fd, name = tempfile.mkstemp(prefix="." + destination.name + ".", suffix=".partial", dir=destination.parent)
         temporary = Path(name)
         with os.fdopen(fd, "w+b") as output:

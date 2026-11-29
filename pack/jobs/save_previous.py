@@ -9,6 +9,7 @@ saveRestorePrevious  起局前（stopped：游戏没在跑、没收尾的存档�
 存档护栏：compat S2ASaveCommit 拦下一次提交时在 <存档>/.s2a_guard 留记号、之后正常提交删掉（GUARD_MARK，同服务层 SaveTransfer.GuardMark）。
 两样只用来决定问不问，不拦、不自动覆盖。
 """
+from core import make_dirs
 import ctypes
 import errno
 import json
@@ -84,7 +85,7 @@ def note_launch(c, gid, early_crash):
         if not early_crash:
             p.unlink(missing_ok=True)
             return
-        p.parent.mkdir(parents=True, exist_ok=True)
+        make_dirs(p.parent)
         tmp = p.with_suffix(".partial")
         tmp.write_text(json.dumps({"earlyCrash": True, "at": time.time()}), encoding="utf-8")
         os.replace(tmp, p)

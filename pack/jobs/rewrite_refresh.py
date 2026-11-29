@@ -31,7 +31,7 @@ import tempfile
 from pathlib import Path
 
 import layout
-from core import Failure
+from core import Failure, make_dirs
 
 MODULE = re.compile(r"(main|sdk|subsdk[0-9])")
 SGRADE_TABLES = ("cpatch.tsv", "cpatch_rows.tsv", "cpatch_excluded.tsv")   # 随包表（runtime/src/cpatch.c 读 cpatch.tsv）+ 改写用的补丁行表：一起换，kit 里的配方才与产物一致（按配方现建 kit 要用它，11-16）；另有 cheat-src.*（金手指原文随包）
@@ -171,7 +171,7 @@ def _save_normalized_exefs(c, game, source, work):
     from library import engine_tool
     import sgrade
     dump = engine_tool(c, "ns2_dump")
-    Path(work).mkdir(parents=True, exist_ok=True)
+    make_dirs(Path(work))
     scratch = Path(tempfile.mkdtemp(prefix="sgrade-exefs-", dir=work))
     try:
         normalized = scratch / "normalized"
@@ -227,7 +227,7 @@ def _original_nup_exefs(c, game, packages, work):
             chosen = base if selected_update else None
         if chosen is None or chosen.exefs == nup.NO_DIR or container.child(chosen.exefs, b"main") is None:
             return None
-        Path(work).mkdir(parents=True, exist_ok=True)
+        make_dirs(Path(work))
         scratch = Path(tempfile.mkdtemp(prefix="sgrade-nup-", dir=work))
         try:
             extracted = scratch / "exefs"

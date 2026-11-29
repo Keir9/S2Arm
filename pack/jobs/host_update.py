@@ -24,7 +24,7 @@ from pathlib import Path
 
 import layout
 import xlate_affected   # 翻译器修复的受影响键清单（原因 xlateFix）
-from core import Failure, contained, digest, read
+from core import Failure, contained, digest, read, make_dirs
 
 def _host_abi():
     """宿主读产物的约定号：从 runtime/include/s2a_host_abi.h 机械读（与宿主编进去的是同一个数，不两处各写一份）"""
@@ -506,7 +506,7 @@ def install_host(c, app, sha=None):
     if not _same_files(Path(app), dest / APP):   # 已有的一份被外部改过（#304 同类：Info.plist 大小变了）也重放，不只看可执行文件在不在
         temporary = dest.with_name(sha + ".partial")
         shutil.rmtree(temporary, ignore_errors=True)
-        temporary.mkdir(parents=True)
+        make_dirs(temporary, exist_ok=False)
         try:
             clone_tree(c, Path(app), temporary / APP)
             if dest.exists():

@@ -12,7 +12,9 @@ SDK = "A226048605D3597F90CB1067D141CD36647B90CD"
 
 
 class Ctx:
-    def __init__(self, root): self.private = root / "priv"; self.library = root / "lib"; self.work_root = root / "work"   # 游戏库：玩家导入的 mod 在 <库>/<款>/mods（fetch 带上 mod 代码补丁）
+    def __init__(self, root):   # 游戏库：玩家导入的 mod 在 <库>/<款>/mods（fetch 带上 mod 代码补丁）
+        self.private = root / "priv"; self.library = root / "lib"; self.work_root = root / "work"
+        self.library.mkdir(parents=True, exist_ok=True)   # 库根要在（core.make_dirs 不替作业把不在的库根建出来）
 
 
 def nso(path, bid_hex):
@@ -254,7 +256,7 @@ class PatchesTests(unittest.TestCase):
     def test_match_for_the_pack_page(self):
         # 出包页 S 级优化（11-13）：解过包（知道构建号）= 这个版本命中几条各类；只命中游戏的按上游路径里的版本号列各支持哪几类
         import cheats
-        self.c.library = self.t / "lib"; self.c.library.mkdir()
+        self.c.library = self.t / "lib"; self.c.library.mkdir(exist_ok=True)
         (self.c.library / "catalog.json").write_text(json.dumps({"games": [{"id": GID, "packages": []}]}))
         self.c.r = {"gameId": GID}
         self.bundles[f"g/{GID}"].append(it(b"v13", "pchtxt", "fps", "1.3.0.pchtxt", [GID], ["AAAABBBBCCCCDDDD"], path=f"G/[{GID}]/1.3.0/60fps.pchtxt"))

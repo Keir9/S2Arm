@@ -14,6 +14,7 @@ package.py 本机全量构建（开发树），缺工具链时它报真原因。
 adb：Android SDK 里有就用它，没有就从 Google 官方地址下载 platform-tools 放进 ~/.s2arm/android/platform-tools（只下一次；同目录还有出包签名钥，tools/shared_paths.tsv 登记）。
 """
 from __future__ import annotations
+from core import make_dirs
 import os
 from pathlib import Path
 import shutil
@@ -81,7 +82,7 @@ def fetch_adb(c=None):
         return adb
     system = {"darwin": "darwin", "win32": "windows"}.get(sys.platform, "linux")
     root = toolchain_dir()
-    root.mkdir(parents=True, exist_ok=True)
+    make_dirs(root)
     with filelock.held(root / "platform-tools.lock", wait_s=300):
         own = root / "platform-tools" / ADB_EXE
         if own.is_file():

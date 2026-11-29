@@ -12,6 +12,7 @@
 - 直连库阶段：refresh.sh 的直连临时版本（<款>@dl-*.tmp）出现即进「直连着色器库」（DirectWatcher）。
 """
 from __future__ import annotations
+from core import make_dirs
 import json
 import os
 from pathlib import Path
@@ -137,7 +138,7 @@ def record(c, size_gb, **extra):
     now = time.monotonic()
     sec = {m: (t[1] - t[0]) if isinstance(t, tuple) else now - t for m, t in getattr(c, "milestone_t", {}).items()}
     p = history_path(c)
-    p.parent.mkdir(parents=True, exist_ok=True)
+    make_dirs(p.parent)
     with p.open("a") as f:
         f.write(json.dumps(dict(at=time.time(), kind=getattr(c, "milestone_kind", "build"), size_gb=round(size_gb, 2), seconds={m: round(s, 1) for m, s in sec.items()},
                                 reused=sorted(getattr(c, "milestone_reused", ()) or ()), **extra)) + "\n")

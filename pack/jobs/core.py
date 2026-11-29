@@ -262,7 +262,7 @@ def write_rewrite_digest(source, target):
                     gaps.append(line)
             elif len(other) < REWRITE_DIGEST_LINES:
                 other.append(line)
-    target.parent.mkdir(parents=True, exist_ok=True)
+    make_dirs(target.parent)
     with open(target, "w", encoding="utf-8", newline="\n") as f:
         f.write(f"改写缺口共 {total} 条，按类别：\n")  # 非玩家句
         f.writelines(f"{n}\t{k}\n" for k, n in sorted(counts.items(), key=lambda kv: -kv[1])[:60])
@@ -270,9 +270,59 @@ def write_rewrite_digest(source, target):
         f.write("\n--- 前若干条缺口 ---\n"); f.writelines(l + "\n" for l in gaps)  # 非玩家句
 
 
+# ---- 往游戏库里建目录（11-29 新候选「游戏库离线」验收）----
+# 游戏库（各存放位置的根）可能在作业中途被挪走 / 改名 / 删掉 / 拔盘。原先作业层 156 处 mkdir(parents=True) 里落在库里的，
+#   会把整个库根连同上级目录建回原处（解引擎时建出一份 8005 个文件的「游戏库」），启动器看到「库文件夹在」，不进离线。
+#   作业层建目录一律走 make_dirs（tests/jobs_mkdir_scan_test.sh 拦裸 mkdir(parents=True) / os.makedirs）：
+#   落在某个存放位置根下 → 根必须在，从根往下逐级建、不带 parents，根不在报 library_offline；不在任何位置根下（私有目录、系统临时目录、
+#   玩家选的导出位置）→ 照常带 parents 建。有意新建库根的（建库、加存放位置）传 create_root=True
+_LIBRARY_ROOTS = []   # 本进程（一个作业）要守的位置根：Context 建好时登记默认位置，layout.load_index 读到的其余位置随后补进来
+
+
+def guard_library_root(root, private=None):
+    """登记一个位置根：之后 make_dirs 不在它不存在时把它建回来。落在私有目录里的（没选库时的 unconfigured 占位）不守"""
+    root = Path(os.path.abspath(Path(root).expanduser()))
+    if private is not None and root.is_relative_to(Path(os.path.abspath(private))):
+        return
+    if root not in _LIBRARY_ROOTS:
+        _LIBRARY_ROOTS.append(root)
+
+
+def library_offline(root):
+    """位置根不在时的报错：在外接盘上且那块盘没挂着 → 说插盘；否则说游戏库没连上（两句都是既有的玩家句）"""
+    parts = Path(root).parts
+    if len(parts) > 2 and parts[1] == "Volumes" and not Path("/", "Volumes", parts[2]).exists():
+        return Failure(f"游戏库所在的磁盘「{parts[2]}」没连上：插上这块盘后再试一次。", code="library_offline")
+    return Failure("游戏库未连接或标识不符，请重新选择游戏库。", code="library_offline")
+
+
+def make_dirs(path, *, exist_ok=True, mode=0o777, create_root=False):
+    """建目录 path（同 path.mkdir(parents=True, exist_ok=…, mode=…)），但不把不在的游戏库根建回来（见上）。返回 path"""
+    path = Path(path)
+    here = Path(os.path.abspath(path.expanduser()))
+    root = None if create_root else next((r for r in _LIBRARY_ROOTS if here == r or here.is_relative_to(r)), None)
+    if root is None:
+        path.mkdir(parents=True, exist_ok=exist_ok, mode=mode)
+        return path
+    if not root.is_dir():
+        raise library_offline(root)
+    cur = root
+    rel = here.relative_to(root).parts
+    for i, part in enumerate(rel):
+        cur = cur / part
+        last = i == len(rel) - 1
+        try:
+            cur.mkdir(mode=mode, exist_ok=exist_ok or not last)
+        except FileNotFoundError:   # 逐级建到一半，位置根没了
+            raise library_offline(root) from None
+    if not rel and not exist_ok:
+        raise FileExistsError(errno.EEXIST, "File exists", str(path))
+    return path
+
+
 def atomic(path, value):
     path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
+    make_dirs(path.parent)
     tmp = path.with_name(path.name + "." + uuid.uuid4().hex + ".tmp")
     try:
         with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666), "w", encoding="utf-8") as f:   # 一律 UTF-8（#514：不靠 UTF-8 模式）；权限用系统缺省（11-16 不再自设）
@@ -478,7 +528,7 @@ def digest(path, progress=None):
 def clone(source, destination, progress=None):
     """→ True = 真克隆（APFS 共享块，不另占盘）；False = 退成了普通复制（跨卷 EXDEV、非 APFS、Windows）"""
     source, destination = Path(source), Path(destination)
-    destination.parent.mkdir(parents=True, exist_ok=True)
+    make_dirs(destination.parent)
     # macOS clonefile is an optimization, never part of the data format.
     import ctypes
     copied = False
@@ -626,11 +676,12 @@ class Context:
             raise Failure("无效的任务标识。")
         self.operation = request["operation"]
         self.private = Path(request["privateRoot"]).expanduser().resolve()
-        self.private.mkdir(parents=True, exist_ok=True)   # 系统缺省权限（~/Library、%LOCALAPPDATA% 本来就只归当前用户；11-16 不再自设）
+        make_dirs(self.private)   # 系统缺省权限（~/Library、%LOCALAPPDATA% 本来就只归当前用户；11-16 不再自设）
         self.engine = Path(request.get("engineDir") or ".").expanduser().resolve()
         self.library = resolve_library_path(request.get("library") or self.private / "unconfigured")
         import layout
         self.library = layout.relocate_default(self.private, self.library)   # 旧默认库（私有目录里的）已搬到 ~/S2Arm：照新位置用（游戏库结构 P3）
+        guard_library_root(self.library, self.private)   # make_dirs 不把作业中途消失的默认位置建回来；其余存放位置由 layout.load_index 补登记
         self.logs = logs_root(self.private)   # 本任务的日志与任务记录（logs/jobs/）：固定在私有目录（剃刀 H6）
         self.keys = self.private / "keys/prod.keys"
         self.t0 = time.monotonic()
@@ -1042,7 +1093,7 @@ class Context:
         self.save_rewrite_digest(failure)
         if self.last_log is None:
             self.last_log = self.logs / (self.task + "-failure.log")
-            self.last_log.parent.mkdir(parents=True, exist_ok=True)
+            make_dirs(self.last_log.parent)
             self.last_log.write_text(self.redact(failure) + "\n" + (self.redact(failure.internal) + "\n" if getattr(failure, "internal", "") else ""))
         records = self.job["diagnostics"]
         previous = records[-1] if records else None
@@ -1083,7 +1134,7 @@ class Context:
             if k.startswith(("S2A_", "NXGAL_", "DM_", "DMSH", "GAL_", "PSO_", "PYTHON")):
                 env.pop(k)
         cache = self.work_root / "cache"
-        cache.mkdir(parents=True, exist_ok=True)
+        make_dirs(cache)
         env.pop("DEVELOPER_DIR", None)
         # GUI 不接受继承的通用 J；抽取与直连分别由 cores.sh 的阶段预算决定。
         env.pop("J", None)
@@ -1134,7 +1185,7 @@ class Context:
             try:
                 import layout
                 tmp = layout.job_tmp(self, gid, self.task)
-                tmp.mkdir(parents=True, exist_ok=True)
+                make_dirs(tmp)
                 env["S2A_JOB_TMP"] = str(tmp)
             except (Failure, OSError):
                 pass
@@ -1256,7 +1307,7 @@ class Context:
         self.check()
         args = list(map(str, args))
         self.last_log = Path(log or self.logs / (self.task + ".log"))
-        self.last_log.parent.mkdir(parents=True, exist_ok=True)
+        make_dirs(self.last_log.parent)
         # Stage timeout (J10): a tool that hangs would otherwise hold the job (and the frontend's progress bar) until the user gives up. The
         # default comes from the request so the launcher and the CLI agree; 0 or absent means no timer, as before.
         limit = timeout if timeout is not None else self.r.get("stageTimeoutSeconds")
@@ -1741,7 +1792,7 @@ def trace(c, text):
     """作业过程记一行进本任务日志 <任务>-decisions.log（同 install.note，进诊断包）：等锁、各款改写、组容器的起止（11-17 #1450）"""
     line = time.strftime("%H:%M:%S ") + text
     try:
-        c.logs.mkdir(parents=True, exist_ok=True)
+        make_dirs(c.logs)
         with open(c.logs / f"{c.task}-decisions.log", "a", encoding="utf-8") as f:
             f.write(line + "\n")
     except (OSError, AttributeError, TypeError):

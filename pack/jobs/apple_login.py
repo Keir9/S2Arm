@@ -20,7 +20,7 @@
 import json, os, re, subprocess, threading, time
 from pathlib import Path
 
-from core import Failure
+from core import Failure, make_dirs
 
 PASSWORD_ENV = "S2A_APPLE_PASSWORD"
 CODE_WAIT = 600            # 等玩家填验证码的上限（秒）
@@ -87,7 +87,7 @@ def _cool_after(c, code):
         f.unlink(missing_ok=True)
         return
     n = _cool_read(c)[1] + 1
-    f.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    make_dirs(f.parent, mode=0o700)
     f.write_text(json.dumps(dict(until=time.time() + min(COOL_BASE * 2 ** (n - 1), COOL_MAX), n=n)), encoding="utf-8")
 
 
@@ -137,7 +137,7 @@ def login(c):
     _cool_wait(c)
     c.check()   # 等冷却时取消了：照作业取消收尾，不连苹果
     c.begin(SAY_SIGN_IN, 1, 1, key="appleLogin")
-    _code_file(c).parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    make_dirs(_code_file(c).parent, mode=0o700)
     proc = subprocess.Popen([exe, "account", "login", "-u", account], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                             env=W.impactor.plume_env(), text=True, encoding="utf-8", errors="replace")
     lines = []

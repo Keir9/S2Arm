@@ -16,7 +16,7 @@ import subprocess
 import tempfile
 import time
 from pathlib import Path
-from core import Failure
+from core import Failure, make_dirs
 
 PREFIXES = ("io.s2arm.", "io.s2arm-exp.", "local.s2arm.", "s2arm.")
 # 只拉这些（相对 App 数据目录；Documents/logs = os.c 每局一份的往局日志 host-<起局时刻>.log）；存档（bis/user/save）、资源包、密钥都不碰
@@ -184,7 +184,7 @@ def pull(c):
         raise Failure("没找到已连接的 iPhone / iPad：用数据线连上并解锁，在手机上点「信任这台电脑」，再试一次。")
     stamp = time.strftime("%m%d-%H%M%S")
     parent = c.private / "diagnostics"
-    parent.mkdir(parents=True, exist_ok=True)
+    make_dirs(parent)
     root = Path(tempfile.mkdtemp(prefix=stamp + "-", dir=parent))
     pulled, sources = [], []
     c.begin("找 S2Arm 打的游戏 App", 2, 3)
@@ -220,7 +220,7 @@ def pull(c):
             #   不列整个 games/ 目录：devicectl 列目录是递归的，资源包十万个文件
             for gid in game_ids(c):
                 target = dest / "games" / gid / "unpack.log"
-                target.parent.mkdir(parents=True, exist_ok=True)
+                make_dirs(target.parent)
                 rc, _, _ = devicectl(c, "device", "copy", "from", "--device", dev, "--domain-type", "appDataContainer",
                                      "--domain-identifier", bid, "--source", f"{docs}/games/{gid}/unpack.log", "--destination", str(target), timeout=120)
                 if rc == 0 and target.is_file():

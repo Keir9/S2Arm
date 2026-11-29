@@ -8,6 +8,7 @@
 任何一步出错都只记日志、返回原样（推送照常进行）。只认 IMG 形态与旧文件形态资源包里按文件放的 shaders/direct/pso_manifest.tsv"""
 from __future__ import annotations
 
+from core import make_dirs
 import hashlib
 import json
 import os
@@ -35,7 +36,7 @@ def update_pack_file(pack: Path, rel: str, data: bytes) -> bool:
     if hit is None:
         return False
     dst = Path(pack) / rel
-    dst.parent.mkdir(parents=True, exist_ok=True)
+    make_dirs(dst.parent)
     tmp = dst.with_name(dst.name + ".tmp")
     tmp.write_bytes(data); os.replace(tmp, dst)
     lines[hit] = f"{rel}\t{len(data)}\t{sha}\n"

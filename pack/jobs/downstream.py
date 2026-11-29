@@ -26,7 +26,7 @@ import time
 import urllib.request
 import zipfile
 
-from core import Failure, atomic, contained, read
+from core import Failure, atomic, contained, read, make_dirs
 
 REGISTRY = Path(__file__).resolve().parents[1] / "downstream" / "schemes.json"   # 源码树里作业代码就在 pack/jobs 下时的位置（单测 / 开发）
 
@@ -210,7 +210,7 @@ def fetch_bundle(c, scheme, progress=None):
     ok = root / ".ok"
     if ok.is_file() and ok.read_text().strip() == b["sha256"]:
         return root
-    root.mkdir(parents=True, exist_ok=True)
+    make_dirs(root)
     z = root.parent / (b["sha256"][:16] + ".zip")
     # 维护者 11-17（玩家判断不了的我们替他判）：核不上不装坏的那份，自动重下一遍；重下还不对才报。
     #   SHA 不对：每个地址最多下两遍；内容（提交号 / shell.zip / src/）和登记的不一致：删掉这份、整件再下一遍
@@ -309,7 +309,7 @@ def _downstream_input(c, extraction, work):
     if view.exists() or view.is_symlink():
         import layout
         layout.remove_tree(view)
-    view.mkdir(parents=True)
+    make_dirs(view, exist_ok=False)
     def link(a, b):   # 硬链接（同卷不另占盘；Windows 普通用户建不了软链、硬链接可以），建不了退成复制
         try:
             os.link(a, b)
@@ -327,11 +327,11 @@ def _downstream_input(c, extraction, work):
     total, done = sum(size for _, size in files.values()), 0
     c.emit("message", "正在把游戏资源镜像展开成下游工具要的逐文件目录")  # 非玩家句
     for d in rom.dirs():
-        (contained(romfs, romfs / d) if d else romfs).mkdir(parents=True, exist_ok=True)
+        make_dirs(contained(romfs, romfs / d) if d else romfs)
     for rel, (_, size) in files.items():
         c.check()
         dst = contained(romfs, romfs / rel)
-        dst.parent.mkdir(parents=True, exist_ok=True)
+        make_dirs(dst.parent)
         with rom.open(rel) as src, open(dst, "wb") as out:
             shutil.copyfileobj(src, out, 1 << 22)
         done += size
@@ -348,7 +348,7 @@ def work_dir(out, scheme):
     if (work.exists() or work.is_symlink()) and not (mark.is_file() and mark.read_text().strip() == sha):
         import layout
         layout.remove_tree(work)
-    work.mkdir(parents=True, exist_ok=True)
+    make_dirs(work)
     mark.write_text(sha)
     return work
 
@@ -369,7 +369,7 @@ def build_ios(c, game, scheme):
     gid = game["id"].upper()
     out = out_dir(c, gid, scheme)
     logs = c.private / "logs" / c.task
-    logs.mkdir(parents=True, exist_ok=True)
+    make_dirs(logs)
     fetch = BundleFetch(c, scheme).start()
     ms.plan(c, sum(p.get("size", 0) for p in {p["sha256"]: p for p in _selected(game)}.values()) / 1e9, "ipa_downstream")
     extraction = ensure_extract(c, game, _selected(game), c.env(), logs)   # 进「解包」里程碑；包件同时在后台下
@@ -555,7 +555,7 @@ def _link_tree(src, dst):
         if not f.is_file():
             continue
         to = Path(dst) / f.relative_to(src)
-        to.parent.mkdir(parents=True, exist_ok=True)
+        make_dirs(to.parent)
         to.unlink(missing_ok=True)
         try:
             os.link(f, to)
@@ -589,9 +589,9 @@ def export_ios(c, game, scheme):
         print(f"export_ios: {data} 不在或是空的", file=sys.stderr)
         raise Failure(f"{scheme['name']} 的资源包不完整：重新导出 iPhone 包。", code="package_failed")
     folder, _, _ = inst.app_meta(c, gid)
-    folder = Path(folder); folder.mkdir(parents=True, exist_ok=True)
+    folder = Path(folder); make_dirs(folder)
     log = c.private / "logs" / (c.task + "-export.log")
-    log.parent.mkdir(parents=True, exist_ok=True)
+    make_dirs(log.parent)
     c.begin("写进 App 要申请的权限", 1, 3)
     stage = Path(tempfile.mkdtemp(prefix="s2a-ds-export-", dir=c.private))
     try:
@@ -669,7 +669,7 @@ def install_ios_win(c, game, scheme):
     udid = inst.win_udid(c, W)
     bid = bundle_id(scheme, team)
     log = c.private / "logs" / (c.task + "-install.log")
-    log.parent.mkdir(parents=True, exist_ok=True)
+    make_dirs(log.parent)
     stage = Path(tempfile.mkdtemp(prefix="s2a-ds-install-", dir=c.private))
     try:
         try:

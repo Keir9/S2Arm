@@ -28,7 +28,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from core import Failure, atomic, contained, read
+from core import Failure, atomic, contained, read, make_dirs
 from errors import device_of, on_device, recovery
 import devcert
 import layout
@@ -197,7 +197,7 @@ def signing_project(c):
     """没有团队的玩家用的引导项目：放在私有目录，玩家在 Xcode 选 Personal Team、连手机运行一次，Xcode 就会生成证书和描述文件。"""
     root = c.private / "signing-helper"
     project = root / "S2ArmSigning.xcodeproj"
-    project.mkdir(parents=True, exist_ok=True)
+    make_dirs(project)
     bundle = "io.s2arm.signing.h" + hashlib.sha256(str(c.private).encode()).hexdigest()[:10]   # 免费账号的包名要全局唯一：按这台机的数据目录算，重开不变
     (project / "project.pbxproj").write_text(SIGNING_PBXPROJ.replace("@BUNDLE@", bundle), encoding="utf-8")
     (root / "App.swift").write_text(SIGNING_APP, encoding="utf-8")
@@ -543,7 +543,7 @@ def _write_link_report(c, link):
             problem = problem.replace(f"「{name}」", "「<设备名>」")  # 非玩家句
     lines.append(f"结论: stage={link['stage']} {problem}")  # 非玩家句
     target = c.logs / f"{c.task}-device.log"
-    target.parent.mkdir(parents=True, exist_ok=True)
+    make_dirs(target.parent)
     target.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
@@ -846,7 +846,7 @@ def pull_seen(c, ident, bid, gid, tag, docs="Documents"):
                 return False
             if not new.startswith(old):
                 dest = dest.with_name(f"{dest.stem}-{time.strftime('%Y%m%d%H%M%S')}.tsv")
-        dest.parent.mkdir(parents=True, exist_ok=True)
+        make_dirs(dest.parent)
         shutil.copyfile(got, dest)
         return True
 
@@ -926,7 +926,7 @@ def keep_nros(c, gid, names, fetch):
             if hashlib.sha256(got.read_bytes()).hexdigest() != name[:64]:
                 note(c, f"收回 {gid} 留下的 NRO {name}：内容摘要与文件名不符，丢掉")  # 非玩家句
                 continue
-            dest.parent.mkdir(parents=True, exist_ok=True)
+            make_dirs(dest.parent)
             part = dest.with_name(f"{dest.name}.{os.getpid()}.partial")   # 临时文件 + 改名：补件（rewrite_refresh.add_kept_nros）同时在读也读不到半个
             shutil.copyfile(got, part); os.replace(part, dest); new += 1
     if new:
@@ -960,7 +960,7 @@ def note(c, text):
     """装机原则（11-11：玩家主动点了装机就别替他拒——认得出的风险让他确认，认不出的直接装）：拿不准、照样继续的判断只记进本任务的日志 <任务号>-decisions.log，界面不拦"""
     line = time.strftime("%H:%M:%S ") + text
     try:
-        c.logs.mkdir(parents=True, exist_ok=True)
+        make_dirs(c.logs)
         with open(c.logs / f"{c.task}-decisions.log", "a", encoding="utf-8") as f:
             f.write(line + "\n")
     except (OSError, AttributeError, TypeError):
@@ -1550,7 +1550,7 @@ def export_s2arm(c, gid, *, folder=None, sign=True, step=0, total=3):
     data = programs._compress(buf.getvalue(), checksum=True)   # 带内容校验（与 iOS 导入侧对定）；核数只在 programs 里取（tools/pool_size_lint.py 白名单）
     own = folder is None
     folder = s2arm_dir(c) if own else Path(folder)
-    folder.mkdir(parents=True, exist_ok=True)   # 玩家删了文件夹也照样重建；不设特殊权限
+    make_dirs(folder)   # 玩家删了文件夹也照样重建；不设特殊权限
     out = folder / s2arm_name(c, gid)
     tmp = folder / f".{out.name}.{os.getpid()}.partial"
     tmp.write_bytes(data)
@@ -1620,7 +1620,7 @@ def _write_shell_ipa(c, before_write=None):
         if before_write:
             before_write()
         folder = s2arm_dir(c)
-        folder.mkdir(parents=True, exist_ok=True)   # 玩家删了文件夹也照样重建
+        make_dirs(folder)   # 玩家删了文件夹也照样重建
         out = folder / "S2Arm.ipa"
         tmp = folder / f".S2Arm.ipa.{os.getpid()}.partial"
         if not (c.r.get("widget") is False and ipa_strip_widget(ipa, tmp)):
@@ -1757,7 +1757,7 @@ def set_aside_profiles(c, picked):
     moved = []
     for p in sorted(paths):
         try:
-            sd.mkdir(parents=True, exist_ok=True)
+            make_dirs(sd)
             shutil.move(p, sd / Path(p).name)
             moved.append(p)
         except OSError as e:
@@ -2452,7 +2452,7 @@ def mac_plume(c):
 def plume_home(c):
     """Mac 的 plumesign 数据目录（账号存档 + keys/<团队>/key.pem）定在私有目录 plumesign/：作业进程内有效（impactor.data_base / plume_env 都认它）"""
     home = Path(c.private) / "plumesign"
-    home.mkdir(mode=0o700, parents=True, exist_ok=True)
+    make_dirs(home, mode=0o700)
     os.environ[win_install_mod(c).impactor.PLUME_HOME_ENV] = str(home)
 
 

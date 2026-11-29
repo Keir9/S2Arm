@@ -11,7 +11,7 @@ import threading
 import time
 import subprocess
 import sys
-from core import Failure, atomic, digest, read, tree_hash
+from core import Failure, atomic, digest, read, tree_hash, make_dirs
 
 
 def default_app_dirs():
@@ -218,7 +218,7 @@ def prepare(c):
         return {"reader": str(reader(c))}
     c.begin("编译 S2Arm 内容读取工具", 1, 1)
     folder = c.private / "tools" / reader_key(c)
-    folder.mkdir(parents=True, exist_ok=True)
+    make_dirs(folder)
     # NativeAOT 单文件（同发版件 Binaries/Reader 的形态，-r 按本机架构）：读取器在玩家机 / 源码树都是自包含可执行文件，作业环境不再需要 .NET 运行时
     rid = "osx-arm64" if platform.machine() == "arm64" else "osx-x64"
     c.run(
@@ -276,7 +276,7 @@ def preflight(c):
         return preflight_windows(c)
     checks = []
     c.last_log = c.logs / (c.task + "-preflight.log")
-    c.last_log.parent.mkdir(parents=True, exist_ok=True)
+    make_dirs(c.last_log.parent)
     c.last_log.touch()
     def add(cid, name, ok, message, scopes=("prepare",), action=None, code=None, group=None):
         # cid：稳定的英文检查项 id（剃刀 M11：前端原先按中文 name 分组判状态，这里一改名四行工具全显示「等待」）；name 只给人看
@@ -641,7 +641,7 @@ def install_dotnet(c):
     # 一键安装 .NET 10 SDK 到 ~/.dotnet：微软官方安装脚本（https://dot.net/v1/dotnet-install.sh），只当数据下载、用 bash 执行官方脚本，不要管理员密码
     c.begin("下载 .NET 安装脚本", 1, 2)
     script = c.private / "cache" / "dotnet-install.sh"
-    script.parent.mkdir(parents=True, exist_ok=True)
+    make_dirs(script.parent)
     c.run(["curl", "-fsSL", "--max-time", "120", "-o", script, "https://dot.net/v1/dotnet-install.sh"])
     c.begin("下载并安装 .NET 10 SDK（约 300 MB）", 2, 2)
     # 官方脚本下载时不出进度（10-24 #152 Intel 机 172 KB/s 下 23 分钟零输出，看着像卡死）：先 --dry-run 取包地址和大小，

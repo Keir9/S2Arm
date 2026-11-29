@@ -17,7 +17,7 @@ import uuid
 import community
 import host_update
 import layout
-from core import Cancelled, Failure, atomic, clone, contained, digest, read, resolve_path, tree_hash
+from core import Cancelled, Failure, atomic, clone, contained, digest, read, resolve_path, tree_hash, make_dirs
 from library import effective_input, input_identity, require_game, selected_packages, source_path, stage_sources, validate_input
 import milestones as ms
 import toolchain
@@ -209,7 +209,7 @@ def runtime_env(c, game, runtime, input_ok=True):
     cache = contained(layout.root_of(c, game["id"]), layout.path(c, game["id"], "shader-cache"))
     docs = contained(c.library, c.library / "temp" / game["id"])
     for p in (save, cache, docs):
-        p.mkdir(parents=True, exist_ok=True)
+        make_dirs(p)
     # S2A_SAVE_DIR is a test/import seed that clears saves at boot; launch() sets it
     # only for a save the player just imported, never for normal play. Persist the Ryujinx data root instead.
     # 游玩时间（runtime/src/playtime.c）写进这款的游戏文件夹：S2A_DOCS 在 temp/（总览里算可清的临时件），清了不能把累计时长一起清掉
@@ -347,7 +347,7 @@ def keep_runtime_nros(c, game_id, source):
             dest = layout.nro_kept(c, game_id, create=True) / f.name
             if dest.is_file() and dest.stat().st_size == len(data):
                 continue
-            dest.parent.mkdir(parents=True, exist_ok=True)
+            make_dirs(dest.parent)
             tmp = dest.with_name(dest.name + ".tmp"); tmp.write_bytes(data); os.replace(tmp, dest); new += 1
         except OSError as error:
             print(f"[s2a] 收运行时留下的 NRO {f.name[:8]}… 失败：{error}", file=sys.stderr)
@@ -429,7 +429,7 @@ def launch(c):
         env.update(community.launch_env(c, game["id"], existing=env))   # 宽屏 / 60 帧宿主开关（社区资源面板，10-27）：关掉的才设，下次启动生效
         # 宿主菜单栏「切换游戏」（macos/front_mac.m）：收尾前在这里留标记，结果带 returnToLibrary，启动器回到游戏库。先删上一局残留
         marker = c.private / "runtime-return" / (c.task + ".flag")
-        marker.parent.mkdir(parents=True, exist_ok=True)
+        make_dirs(marker.parent)
         marker.unlink(missing_ok=True)
         env["S2A_RETURN_MARKER"] = str(marker)
         back = False
@@ -513,7 +513,7 @@ def write_host_icon(c, app, log):
     script = c.engine / "launchers/macos/make_icns.sh"
     if not script.is_file() or not (c.engine / "launchers/macos/Branding/AppIcon-1024.png").is_file():
         return False
-    (app / "Contents/Resources").mkdir(parents=True, exist_ok=True)
+    make_dirs(app / "Contents/Resources")
     c.run(["bash", str(script), str(app / "Contents/Resources" / HOST_ICON)], log)
     return True
 
@@ -537,7 +537,7 @@ def compile_host(c, fingerprint, env, log_root):
         return app
     # Create the real output directory before aliasing it.  A symlink to a
     # not-yet-existing directory makes make's mkdir -p fail with ENOENT.
-    (host_root / "build").mkdir(parents=True, exist_ok=True)
+    make_dirs(host_root / "build")
     # Cache roots also reach the linker through services/*.sh.  Keep their
     # real directories present, then expose stable no-space aliases so paths
     # under this repository's spaced parent are not split by make/shell.
@@ -552,7 +552,7 @@ def compile_host(c, fingerprint, env, log_root):
                 continue
         path = Path(raw)
         try:
-            path.mkdir(parents=True, exist_ok=True)
+            make_dirs(path)
         except OSError as error:
             raise Failure(f"无法准备构建缓存目录：{path}") from error
         env[key] = str(nospace(path))
@@ -570,7 +570,7 @@ def compile_host(c, fingerprint, env, log_root):
     binary = host_root / "build/s2arm-host"
     if not binary.is_file():
         raise Failure("S2Arm Mac 宿主未生成。")
-    executable.parent.mkdir(parents=True, exist_ok=True)
+    make_dirs(executable.parent)
     shutil.copy2(binary, executable)
     # 地址窗口护栏（宿主弱链接 @executable_path/libs2a_vaguard.dylib，macOS 27 上没有它窗口会被 malloc 占走、起不了局；issue #100 D01）
     guard = host_root / "build" / VAGUARD
@@ -646,7 +646,7 @@ def clone_tree(c, source, destination, *, materialize_romfs=False):
         raise Failure("准备产物缺少 RomFS 游戏资源目录。")
     # 空目录也要建：拷出的目录与源一模一样（RomFS 里的空目录、宿主包结构；10-23 走查起因是当年快照 .git 的空 refs 目录）
     for d in (p for p in entries if p.is_dir() and not p.is_symlink()):
-        (destination / d.relative_to(source)).mkdir(parents=True, exist_ok=True)
+        make_dirs(destination / d.relative_to(source))
     files = [p for p in entries if p.is_file()]
     total = sum(p.stat().st_size for p in files)
     done, cloned = 0, True
@@ -659,7 +659,7 @@ def clone_tree(c, source, destination, *, materialize_romfs=False):
         shutil.copymode(p, dst)
         done += p.stat().st_size
     if romfs is not None:
-        (destination / "romfs").mkdir(parents=True, exist_ok=True)
+        make_dirs(destination / "romfs")
         cloned = clone_tree(c, romfs, destination / "romfs") and cloned
     return cloned
 
@@ -797,7 +797,7 @@ def ensure_extract(c, game, packages, env, logs, valid=None):
     """共用解包目录：校验快照对得上就复用（打复用行），否则按所选包重解、核程序位数与 DLC、写快照。→ 解包目录。
     valid：调用方刚判过的 extract_valid（Mac 打包发计划前判，免得算两遍）"""
     base = shared_dir(c, game)
-    base.mkdir(parents=True, exist_ok=True)
+    make_dirs(base)
     extraction = base / "extract"
     identity = input_identity(game)
     if valid is None:
@@ -903,12 +903,12 @@ def seed_from_sibling(c, game, roots, kuan):
     for cur in sibling_roots(c, game):
         if cur.parent == mine:
             continue
-        roots.mkdir(parents=True, exist_ok=True)
+        make_dirs(roots)
         dst = roots / (kuan + "@sib-" + cur.name.split("@", 1)[-1])
         if dst.exists():
             layout.remove_tree(dst)
         log = c.logs / (c.task + "-sibling.log")
-        log.parent.mkdir(parents=True, exist_ok=True)
+        make_dirs(log.parent)
         try:
             c.run([sys.executable, c.engine / "tools/clonedir.py", "--report", cur, dst], log, c.env())
         except Failure:
@@ -1003,14 +1003,14 @@ def prepare(c):
                         engineBundleId=read(c.engine / "engine.json", {}).get("id"))
         key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:24]
         root = contained(layout.root_of(c, game["id"]), layout.build_dir(c, game["id"]) / key)
-        root.mkdir(parents=True, exist_ok=True)
+        make_dirs(root)
         # 会复用缓存的步：共用解包快照对得上 → 解包；现行镜像就是从这一份产物根（同样的代码、工具、输入）出的（game.json imageKey）→ 改写与准备资源、
         #   直连库（各阶段按键跳过）。直连库若其实要重出（跑局知识等变了，DirectWatcher 看到直连临时版本），当场改回冷步
         unpack_ok = extract_valid(c, game)
         warm = layout.game_info(c, game["id"]).get("imageKey") == key and layout.current_root(c, root / "roots" / (game["id"] + layout.CURRENT)) is not None
         ms.plan(c, size_gb, "build_dual", reused=(["unpack"] if unpack_ok else []) + (["refresh", "analyze", "direct"] if warm else []))
         logs = c.logs / c.task
-        logs.mkdir(parents=True, exist_ok=True)
+        make_dirs(logs)
         env.update(S2A_ROOTS=str(root / "roots"), S2A_ROOTS_SHARED=str(root / "never-shared"),
                    S2A_ROOTS_PRIV=str(root / "roots-private"), S2A_FONTS=str(fonts))
         extraction = ensure_extract(c, game, packages, env, logs, valid=unpack_ok)
@@ -1059,7 +1059,7 @@ def prepare(c):
         temporary = image.with_name("mac.partial")
         if temporary.exists():
             layout.remove_tree(temporary)
-        temporary.parent.mkdir(parents=True, exist_ok=True)
+        make_dirs(temporary.parent)
         temporary.mkdir()
         try:
             all_cloned = clone_tree(c, current, temporary, materialize_romfs=True)

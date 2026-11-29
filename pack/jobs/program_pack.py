@@ -25,7 +25,7 @@ import shutil
 import sys
 import tempfile
 
-from core import Failure
+from core import Failure, make_dirs
 import programs
 
 SCHEMA = 1
@@ -106,7 +106,7 @@ def build(c, gid, *, kit=None, shell=None, info=None, banner=None, platform="ios
     elif shell is None:
         import ipa
         shell = ipa.container_shell(c, ipa.current_shell_id(c))
-    dest.parent.mkdir(parents=True, exist_ok=True)
+    make_dirs(dest.parent)
     work = Path(tempfile.mkdtemp(prefix=".package-", dir=dest.parent))
     try:
         log = c.logs / (c.task + "-program.log")
@@ -157,7 +157,7 @@ def sign(c, gid, team, bundle, signer, *, pkg=None, platform="ios", kit=None):
     key = (pkg / KEY).read_text(encoding="utf-8") + f"\t{team}\t{bundle}" + _signer_tag(signer)
     if (dest / KEY).is_file() and (dest / KEY).read_text(encoding="utf-8") == key and (dest / CATALOGUE).is_file():
         return dest
-    dest.parent.mkdir(parents=True, exist_ok=True)
+    make_dirs(dest.parent)
     work = Path(tempfile.mkdtemp(prefix=".signed-", dir=dest.parent))
     try:
         out = work / "program"

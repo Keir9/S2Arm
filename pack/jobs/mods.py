@@ -13,7 +13,7 @@ import tempfile
 import zipfile
 from pathlib import Path
 
-from core import Failure
+from core import Failure, make_dirs
 import layout
 
 DIR = "mods"
@@ -60,9 +60,9 @@ def _unpack(src, work):
                 raise Failure("这个压缩包解开超过 16 GB：%s" % src.name, code="job_failed")
             dst = out.joinpath(*parts)
             if i.is_dir():
-                dst.mkdir(parents=True, exist_ok=True)
+                make_dirs(dst)
                 continue
-            dst.parent.mkdir(parents=True, exist_ok=True)
+            make_dirs(dst.parent)
             with z.open(i) as r, open(dst, "wb") as w:
                 shutil.copyfileobj(r, w, 1 << 20)
     return out
@@ -136,7 +136,7 @@ def import_paths(c, game, paths):
     下次出包 / S 级升级时编进程序，code_index）；同名整份替换。→ {imported: [名字], notes: [说明]}。一个都没找到 = 报错（说清要什么结构）"""
     gid = game["id"].upper()
     home = mods_dir(c, gid)
-    home.mkdir(parents=True, exist_ok=True)
+    make_dirs(home)
     imported, notes = [], []
     for raw in paths:
         src = Path(raw)
@@ -250,7 +250,7 @@ def code_index(c, game):
     lines = ["\t".join(["game", "title_id", "path", "type", "source", "license", "in_pack", "sha256", "mod", "origin"])]
     for name, f in rows:
         rel = f"{name}/{f.name}"
-        (out / name).mkdir(parents=True, exist_ok=True)
+        make_dirs(out / name)
         shutil.copyfile(f, out / rel)
         data = f.read_bytes()
         lines.append("\t".join(["", gid, rel, "pchtxt" if f.suffix.lower() == ".pchtxt" else "ips", "mod", "", "yes",

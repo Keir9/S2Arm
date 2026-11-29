@@ -101,7 +101,7 @@ class MacSettings(unittest.TestCase):
         for rel in ("tools/game_defaults.py", "launchers/shared/game_settings.v1.json"):
             (eng / rel).parent.mkdir(parents=True, exist_ok=True); shutil.copy(ROOT / rel, eng / rel)
         shutil.copy(FIX, eng / "launchers/shared/game_defaults.v1.tsv")
-        c = jobcase.fake_context(tmp, engine=eng)
+        c = jobcase.fake_context(tmp, engine=eng); c.library.mkdir(parents=True, exist_ok=True)   # 库根要在（core.make_dirs 不替作业建库根）
         mac = layout.image_mac(c, PID); mac.mkdir(parents=True, exist_ok=True); (mac / "main.fixups.tsv").write_text("# BUILD_ID\t2222222222222222\n")
         (mac / "s2a_caps.tsv").write_text("direct\t0\n")
         s = community.mac_settings(c, PID)
@@ -131,7 +131,7 @@ from pathlib import Path
 import community, layout
 sys.path.append({str(ROOT / "pack/jobs/tests")!r}); import jobcase
 assert Path(community.__file__).resolve().parent == Path({str(eng / "pack/jobs")!r}).resolve()
-c = jobcase.fake_context(Path({str(tmp)!r}), engine=Path({str(eng)!r}))
+c = jobcase.fake_context(Path({str(tmp)!r}), engine=Path({str(eng)!r})); c.library.mkdir(parents=True, exist_ok=True)   # 库根要在（core.make_dirs 不替作业建库根）
 mac = layout.image_mac(c, {PID!r}); mac.mkdir(parents=True, exist_ok=True); (mac / "main.fixups.tsv").write_text("# BUILD_ID\\t2222222222222222\\n")
 (mac / "s2a_caps.tsv").write_text("direct\\t0\\n")
 s = community.mac_settings(c, {PID!r})
@@ -149,7 +149,7 @@ print(s["docked"]["value"], s["docked"].get("recommended"))
         eng = tmp / "engine"
         (eng / "launchers/shared").mkdir(parents=True); shutil.copy(ROOT / "launchers/shared/game_settings.v1.json", eng / "launchers/shared")
         shutil.copy(FIX, eng / "launchers/shared/game_defaults.v1.tsv")
-        c = jobcase.fake_context(tmp, engine=eng)
+        c = jobcase.fake_context(tmp, engine=eng); c.library.mkdir(parents=True, exist_ok=True)   # 库根要在（core.make_dirs 不替作业建库根）
         mac = layout.image_mac(c, PID); mac.mkdir(parents=True, exist_ok=True); (mac / "main.fixups.tsv").write_text("# BUILD_ID\t2222222222222222\n")
         s = community.mac_settings(c, PID)
         self.assertNotIn("recommended", s["docked"])

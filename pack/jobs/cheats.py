@@ -16,7 +16,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-from core import Failure, atomic, read
+from core import Failure, atomic, read, make_dirs
 
 TIMEOUT = 10
 MAX_BYTES = 4 << 20
@@ -115,7 +115,7 @@ def fetch(c, game, libraries=None):
     gid, bid = game["id"].upper(), main_build(c, game)
     bids = {bid} if bid else set()
     d = cheats_dir(c, gid)
-    d.mkdir(parents=True, exist_ok=True)
+    make_dirs(d)
     src = read(d / "sources.json", {}) or {}
     got = []
     for repo, short, get in libraries:
@@ -178,7 +178,7 @@ def import_files(c, game, paths, share_on=None):
     """玩家导入：Atmosphere txt 拷进 cheats/（同名覆盖），登记 from = player；解析不出条目的不收。
     share_on（缺省 SHARE_DEFAULT）：勾了「分享给其他玩家」就逐份上传（share）。→ [{name, shared}]"""
     d = cheats_dir(c, game["id"].upper())
-    d.mkdir(parents=True, exist_ok=True)
+    make_dirs(d)
     src = read(d / "sources.json", {}) or {}
     done = []
     for raw in paths:
@@ -328,7 +328,7 @@ def note_crash(c, game, docs=None):
     tags = sorted(list(x) for x in on)
     hc = read(d / "host_crash.json", None)
     if where == "host" and not (isinstance(hc, dict) and hc.get("on") == tags):
-        d.mkdir(parents=True, exist_ok=True)
+        make_dirs(d)
         atomic(d / "host_crash.json", {"on": tags, "at": int(time.time())})
         return
     (d / "host_crash.json").unlink(missing_ok=True)
@@ -350,7 +350,7 @@ def note_crash(c, game, docs=None):
             data["settings"]["widescreen"] = False
         import community
         atomic(community.launch_path(c, gid), data)
-    d.mkdir(parents=True, exist_ok=True)
+    make_dirs(d)
     atomic(d / "crashed.json", {"cheats": keys, "patches": patches, "fps": fps, "fullscreen": fs, "at": int(time.time()), "off": True})
     # 记下这次自动关掉的、当时的版本：换了版本（多半修了引起崩溃的毛病）自动重开一次（restore_after_update）
     remember_auto_off(c, d, off, "crash", where)
@@ -366,7 +366,7 @@ def remember_auto_off(c, d, off, cause, where=""):
     now = int(time.time())
     for t, k in off:
         meta[f"{t}\t{k}"] = {"cause": cause, "at": now}
-    d.mkdir(parents=True, exist_ok=True)
+    make_dirs(d)
     atomic(d / "auto_off.json", {"ver": app_version(c), "off": prev + [list(x) for x in off], "where": where or ao.get("where") or "unknown", "meta": meta})
 
 

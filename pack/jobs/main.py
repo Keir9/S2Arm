@@ -51,7 +51,7 @@ import sgrade
 import sizes
 import target
 import toolchain
-from core import (KEEP_DAYS, KEEP_FAILED_PER_OPERATION, KEEP_PER_OPERATION, KEEP_TOTAL, Cancelled, Context, Failure, Paused, TERMINAL_STATES, cancel, describe, journal, pid_alive, prune_jobs,
+from core import (make_dirs, KEEP_DAYS, KEEP_FAILED_PER_OPERATION, KEEP_PER_OPERATION, KEEP_TOTAL, Cancelled, Context, Failure, Paused, TERMINAL_STATES, cancel, describe, journal, pid_alive, prune_jobs,
                   read_events, request_path, status)
 
 import build
@@ -79,7 +79,7 @@ class StderrGuard:
 
     def _spill(self):
         if self._file is None:
-            self._fallback.parent.mkdir(parents=True, exist_ok=True)
+            make_dirs(self._fallback.parent)
             self._file = open(self._fallback, "a", encoding="utf-8", errors="replace")
             self._file.write(f"[s2a] 标准错误写不进了（{self.broken}），之后的输出改写这里\n")  # 非玩家句
         return self._file
@@ -218,7 +218,7 @@ def _run_request(request_path, *, context_class=Context, operation_overrides=Non
         ended.set()
         if not isinstance(error, Failure) or c.last_log is None:
             log = c.logs / (c.task + "-exception.log")
-            log.parent.mkdir(parents=True, exist_ok=True)
+            make_dirs(log.parent)
             log.write_text(c.redact(traceback.format_exc()))
             c.last_log = log
         # 取消（SIGTERM / 启动器没了）会把正在跑的工具一起停掉，工具因此报的错只是取消的后果，照取消收尾。否则 report_failure →

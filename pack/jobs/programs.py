@@ -25,7 +25,7 @@ import tempfile
 import threading
 import time
 
-from core import Failure
+from core import Failure, make_dirs
 import layout
 
 EXEFS, RECIPE = "exefs.tar.zst", "recipe.tar.zst"
@@ -125,7 +125,7 @@ def _write(path, base, files):
             info.size, info.mode, info.mtime = f.stat().st_size, 0o644, 0
             with open(f, "rb") as src:
                 t.addfile(info, src)
-    path.parent.mkdir(parents=True, exist_ok=True)
+    make_dirs(path.parent)
     data = _compress(buf.getvalue())
     try:   # 同一内容出同一字节：已是这份就不换（别的进程刚迁移完、正开着它读时，Windows 上换它会报 WinError 32）
         if path.read_bytes() == data:
@@ -156,14 +156,14 @@ def _extract(c, path, dest):
     """归档解到 dest（先解到 dest.partial 再改名，中途断了不留半个）；只认普通文件、相对路径不出界"""
     part = dest.with_name(f"{dest.name}.{os.getpid()}.{threading.get_ident()}.partial")   # 各自的临时目录：并发解同一份不互相删
     shutil.rmtree(part, ignore_errors=True)
-    part.mkdir(parents=True)
+    make_dirs(part, exist_ok=False)
     with tarfile.open(fileobj=io.BytesIO(_decompress(Path(path).read_bytes())), mode="r") as t:
         for m in t.getmembers():
             rel = Path(m.name)
             if not m.isfile() or rel.is_absolute() or ".." in rel.parts:
                 continue
             out = part / rel
-            out.parent.mkdir(parents=True, exist_ok=True)
+            make_dirs(out.parent)
             with t.extractfile(m) as src, open(out, "wb") as dst:
                 shutil.copyfileobj(src, dst)
     _put_dir(c, part, dest)
@@ -180,7 +180,7 @@ def save_exefs(c, gid, exefs):
     _write(layout.program_store(c, gid, create=True) / EXEFS, exefs, files)
     dest = cache(c, gid) / "exefs"
     if dest.resolve() != exefs.resolve():
-        part = dest.with_name("exefs.partial"); shutil.rmtree(part, ignore_errors=True); part.mkdir(parents=True)
+        part = dest.with_name("exefs.partial"); shutil.rmtree(part, ignore_errors=True); make_dirs(part, exist_ok=False)
         for f in files:
             shutil.copyfile(f, part / f.name)
         _put_dir(c, part, dest)
@@ -238,7 +238,7 @@ def rebuild(c, gid):
     kit = cache(c, gid) / "kit"
     # 临时目录必须和 kit 同卷：原先缓存的上级不在（第一次用、或玩家「释放空间」清过缓存）就落到系统临时目录（C: / 内置盘），
     #   游戏库在别的盘时最后 os.replace 跨卷报 WinError 17 / EXDEV，现建失败、这款更新 iPhone / 装机失败（11-16 Windows 实机按配方现建实测）
-    cache(c, gid).parent.mkdir(parents=True, exist_ok=True)
+    make_dirs(cache(c, gid).parent)
     work = Path(tempfile.mkdtemp(prefix=".kit-", dir=cache(c, gid).parent))
     try:
         built = work / "kit"
@@ -251,7 +251,7 @@ def rebuild(c, gid):
             if rows.is_file() and rows.stat().st_size:   # 社区补丁 / 金手指要改代码的行（出包与 S 级补进时同一份）
                 env["S2A_CPATCH_TSV"] = str(rows)
             rr.rewrite_modules(rr.rewriter_bin(c), env, exefs, built, built / "widen_sites.tsv")
-        kit.parent.mkdir(parents=True, exist_ok=True)
+        make_dirs(kit.parent)
         _put_dir(c, built, kit)
     finally:
         shutil.rmtree(work, ignore_errors=True)
@@ -294,7 +294,7 @@ def _adopt(c, gid):
     kit = cache(c, gid) / "kit"
     if old_kits and not (store / RECIPE).is_file():
         if not (kit / "main.npdm").is_file():
-            kit.parent.mkdir(parents=True, exist_ok=True)
+            make_dirs(kit.parent)
             shutil.rmtree(kit, ignore_errors=True)
             shutil.copytree(old_kits[0], kit)
         # 旧 kit 不一定能按配方现建回同样的字节：老版本改写器出的、或 S 级补进时没同步补丁行表的（11-16 之前的 rewrite_refresh）。

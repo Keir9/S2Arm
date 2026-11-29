@@ -10056,6 +10056,10 @@
   "en": "“{0}” ({1}) holds a different game library with {2} games, not the one S2Arm remembered. Click Continue anyway to use it; if it isn’t the one you want, choose your game library again in Settings."
  },
  {
+  "source": "接上游戏库所在的磁盘，或把挪走的游戏库文件夹放回原处，再试一次；文件夹换了地方，就到设置里重新选游戏库。",
+  "en": "Connect the disk your game library is on, or put the moved library folder back where it was, then try again. If the folder now lives somewhere else, choose your game library again in Settings."
+ },
+ {
   "source": "点「仍然继续」改用这个游戏库；不是你要的，就到设置里重新选游戏库。",
   "en": "Click Continue anyway to use this game library; if it isn’t the one you want, choose your game library again in Settings."
  },

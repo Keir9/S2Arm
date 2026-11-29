@@ -21,7 +21,7 @@ import sys
 from pathlib import Path
 
 import layout
-from core import Failure
+from core import Failure, make_dirs
 
 BF_GEN = 1   # 1：#1152（d34f14298）片元自算 NDC→uv、_bf 输出上限 8、容样本掩码成员、认单行块 return
 WIN = os.name == "nt"   # Windows 重出走 Windows 出包的直连库那一步（_rebuild_win），Mac 走 bash 阶段脚本链（STAGES）
@@ -57,7 +57,7 @@ def rebuild(c, gid, src_root, plat, work):
     plat：macos / ios（S2A_PACK_PLAT：Mac 版只出 Mac 库、iPhone 只出 iOS 库）。Windows：_rebuild_win（这台电脑没装 Metal 开发工具 → None）"""
     if WIN:
         return _rebuild_win(c, gid, src_root, work)
-    work = Path(work); roots = work / "roots"; roots.mkdir(parents=True)
+    work = Path(work); roots = work / "roots"; make_dirs(roots, exist_ok=False)
     tag = f"{gid}@sgbf"
     _clone(c, src_root, roots / tag)
     for stale_out in ("shaders/direct", ".stage_direct", ".stage_direct_seed", ".stage_direct_cpso"):   # 旧库与它的阶段键不带进来：键对得上会被当成「已是本树」跳过
@@ -71,7 +71,7 @@ def rebuild(c, gid, src_root, plat, work):
     import library
     env.update(S2A_ROOTS=str(roots), S2A_ROOTS_SHARED=str(work / "never-shared"), S2A_ROOTS_PRIV=str(work / "roots-private"), S2A_PACK_PLAT=plat,
                S2A_DIRECT_CACHE=str(library.direct_cache_dir(c, gid)))
-    logs = Path(c.logs) / c.task; logs.mkdir(parents=True, exist_ok=True)
+    logs = Path(c.logs) / c.task; make_dirs(logs)
     # 步与步之间报「已完成几步 / 共几步」（D-QPGF，Mac 0.6.4：更新这款重编着色器 247 秒停在第一步、done / total 一直空，按钮一直「更新中 0%」）：
     #   没有分段计划的作业按本段计数插值整单进度（pack/jobs/overall.py），只增不减；步内工具自己写的 S2A_PROGRESS 计数照常上报
     n = len(STAGES)
@@ -127,10 +127,10 @@ def _rebuild_win(c, gid, src_root, work):
         p = root / stale_out
         layout.remove_tree(p) if p.is_dir() else p.unlink(missing_ok=True)
     _win_profile(c, root)
-    work.mkdir(parents=True, exist_ok=True)
+    make_dirs(work)
     env = c.env()
     env.update(S2A_PACK_PLAT="ios", S2A_TARGET="ios", S2A_PY=sys.executable, S2A_DIRECT_CACHE=str(library.direct_cache_dir(c, gid)))
-    logs = Path(c.logs) / c.task; logs.mkdir(parents=True, exist_ok=True)
+    logs = Path(c.logs) / c.task; make_dirs(logs)
     try:
         c.run([sys.executable, "-X", "utf8", "-c", WIN_DIRECT, str(root), str(work), gid.upper()], logs / "sgbf_win_direct.log", env, cwd=c.engine)
     except Failure:
@@ -269,7 +269,7 @@ def ios_inputs(c, gid, work):
     if gimg.is_file() and exefs is not None:
         root = Path(work) / "src"
         h = img.header(str(gimg))
-        root.mkdir(parents=True)
+        make_dirs(root, exist_ok=False)
         with open(gimg, "rb") as f:
             # 标准 RomFS 段原样拷成产物根的镜像 romfs.std（段内偏移相对段首，拷出来就是独立的标准 RomFS），不再展开成几十万个散文件
             if h["romfs"][1]:
@@ -293,7 +293,7 @@ def ios_inputs(c, gid, work):
         # 旧版出包（约 11-20 前）留下的散文件形态：.pack/romfs/ 原目录树 + index.tsv（#1961：被当成「没原料」，误报「游戏文件不在了」）。
         # romfs/ 有几 GB：只做目录链接、不拷；重出各阶段只读 romfs/，临时目录删掉时 rmtree 只删链接、不进原目录
         root = Path(work) / "src"
-        root.mkdir(parents=True)
+        make_dirs(root, exist_ok=False)
         _link_dir(pack / "romfs", root / "romfs")
         if (pack / "aoc").is_dir():
             _link_dir(pack / "aoc", root / "aoc")
@@ -326,7 +326,7 @@ def _link_dir(src, dst):
 
 
 def _copy_range(f, off, size, dst):
-    dst.parent.mkdir(parents=True, exist_ok=True)
+    make_dirs(dst.parent)
     f.seek(off)
     with open(dst, "wb") as g:
         left = size

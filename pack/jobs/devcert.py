@@ -33,7 +33,7 @@ import threading
 import zipfile
 from pathlib import Path
 
-from core import Failure, atomic, read, replace_retrying
+from core import Failure, atomic, read, replace_retrying, make_dirs
 from errors import device_of, on_device
 
 # S2Arm 要的权限：提高内存上限（大游戏必需，Apple ID 模式也带）+ 扩展寻址（付费账号才有，大地址窗口）；描述文件没开就不带、提示大游戏可能闪退
@@ -85,7 +85,7 @@ def fetch_rcodesign(dest, side, cache=None):
     import hashlib as _h, tarfile, urllib.request
     name, want, member = RCODESIGN_RELEASE[side]
     cache, dest = Path(cache or rcodesign_cache()), Path(dest)
-    cache.mkdir(parents=True, exist_ok=True)
+    make_dirs(cache)
     src = cache / name
     if not src.is_file():
         tmp = src.with_suffix(".part")
@@ -97,7 +97,7 @@ def fetch_rcodesign(dest, side, cache=None):
     got = _h.sha256(src.read_bytes()).hexdigest()
     if got != want:
         raise SystemExit(f"【红】{src} 的 SHA-256 是 {got}，钉的是 {want}：不是 apple-codesign {RCODESIGN_VERSION} 官方发布件，拒打")  # 非玩家句
-    dest.mkdir(parents=True, exist_ok=True)
+    make_dirs(dest)
     top = name.rsplit(".tar.gz", 1)[0].rsplit(".zip", 1)[0]
     for inner, out in ((member, member), ("COPYING", "LICENSE-apple-codesign-MPL-2.0.txt")):
         if name.endswith(".zip"):
@@ -398,7 +398,7 @@ ROOT_FILES = ("cert.p12", "profile.mobileprovision", "password.dpapi")
 
 def folder(c):
     d = c.private / "devcert"
-    d.mkdir(parents=True, exist_ok=True, mode=0o700)
+    make_dirs(d, mode=0o700)
     return d
 
 
@@ -517,7 +517,7 @@ def store(c):
                 sha, prof = stray
                 eid = _fresh_id(s, str(prof.get("UUID") or sha).lower())
                 to = entry_dir(c, eid)
-                to.mkdir(parents=True, exist_ok=True)
+                make_dirs(to)
                 for n in ROOT_FILES:
                     if (folder(c) / n).is_file():
                         _put(to / n, folder(c) / n)
@@ -941,7 +941,7 @@ def operation(c):
                 if old and old != sha:   # 先删旧密码再存新的：Windows 两份都在这个条目目录里，后删会把刚存的删掉
                     _drop_secret(c, s, old, eid)
                 to = entry_dir(c, eid)
-                to.mkdir(parents=True, exist_ok=True)
+                make_dirs(to)
                 secrets(c, eid).save(sha, password)
                 for k, v in s["entries"].items():   # 同一张证书的别的条目：换成这次规整的 p12（都用最新的密码打得开）
                     if k != eid and v.get("certSha1") == sha:
@@ -1011,7 +1011,7 @@ def export_ipa(c, payload, bid=None):
     """签好的 App 另存一份 IPA 到游戏库根 S2Arm.signed.ipa（玩家要自己留存 / 换别的工具装时用；装机照常走数据线直装）。不压缩：几十 MB，存一份一两秒。
     bid（独立 App）：写进私有目录 standalone/<包名>.signed.ipa（signed_app_ipa），由 install.put_app / export_app 挪进这款的游戏文件夹（app_folder.py），游戏库根不留东西"""
     out = signed_app_ipa(c, bid) if bid else c.library / "S2Arm.signed.ipa"
-    out.parent.mkdir(parents=True, exist_ok=True)
+    make_dirs(out.parent)
     tmp = out.with_name(out.name + ".tmp")
     with zipfile.ZipFile(tmp, "w", zipfile.ZIP_STORED) as z:
         for p in sorted(Path(payload).rglob("*")):

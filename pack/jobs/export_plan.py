@@ -28,7 +28,7 @@ from pathlib import Path
 import sys
 
 import batch as plans
-from core import Cancelled, Paused, atomic, journal
+from core import Cancelled, Paused, atomic, journal, make_dirs
 from errors import Failure, library_lock_failure
 import filelock
 
@@ -179,7 +179,7 @@ def _run_step(c, child, gid, platform, plan, location, followUp):
     if followUp:
         request["followUp"] = True
     path = c.logs / "jobs" / (child + ".request.json")
-    path.parent.mkdir(parents=True, exist_ok=True)
+    make_dirs(path.parent)
     atomic(path, request)
     seen = {}
     def relay(line):

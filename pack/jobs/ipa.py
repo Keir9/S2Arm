@@ -18,7 +18,7 @@ import sys
 import tempfile
 import zipfile
 from pathlib import Path
-from core import Failure, atomic, contained, display_version, read, release_version, resolve_path
+from core import Failure, atomic, contained, display_version, read, release_version, resolve_path, make_dirs
 import layout
 
 
@@ -253,7 +253,7 @@ def _build(c):
         raise Failure("应用内置引擎太旧，没有打 iPhone 包的工具，请安装最新版 S2Arm。")
     drop_half_consumed(c, gid)   # 上次写 IMG 边写边删到一半被打断：产物根 RomFS 残缺，先清掉整个出包工作目录再出
     out = contained(layout.root_of(c, gid), layout.ios_work(c, gid))
-    out.mkdir(parents=True, exist_ok=True)
+    make_dirs(out)
     import milestones as ms
     size_gb = sum(p.get("size", 0) for p in {p["sha256"]: p for p in selected_packages(game)}.values()) / 1e9
     ms.plan(c, size_gb, "ipa_dual")
@@ -266,7 +266,7 @@ def _build(c):
         #   iPhone 还没有现行根、Mac 已有 → 克隆 Mac 的现行根起步（build.seed_from_sibling），平台无关阶段按键跳过、只出 iOS 相关的
         from build import ensure_extract, seed_from_sibling, oneclick_kuan
         logs = c.logs / c.task
-        logs.mkdir(parents=True, exist_ok=True)
+        make_dirs(logs)
         extraction = ensure_extract(c, game, selected_packages(game), env, logs)
         import patches   # 金手指 / 社区补丁（11-12）：解包后按真构建号查库，交改写阶段（同 build.prepare）
         patches.prepare(c, game, extraction, env, target="ios")   # iPhone 包不带画面类补丁（patches.fetch）
@@ -330,7 +330,7 @@ def _build(c):
                 ms.enter(c, stage)
         # 交付物 / 包号 / 画面模式从一键出包的事件流取（--events，最后一条 result；10-26 照上游 --progress json），不按人读完成行的字面抠
         events = c.logs / (c.task + "-ipa.events.jsonl")
-        events.parent.mkdir(parents=True, exist_ok=True); events.write_text("")   # 先清空：只认本轮写的 result
+        make_dirs(events.parent); events.write_text("")   # 先清空：只认本轮写的 result
         before_milestone = getattr(c, "milestone", None)
         refresh_log = out / "logs/refresh.log"
         refresh_before = _log_identity(refresh_log)
@@ -533,7 +533,7 @@ def adopt_product(c):
         raise Failure(f"产物根里没有 main.npdm（{root}）。", code="package_failed")  # 非玩家句
     c.begin("收资源包", 2, 2)  # 非玩家句
     image = layout.image_ios(c, gid)
-    image.mkdir(parents=True, exist_ok=True)
+    make_dirs(image)
     tmp = image / (layout.IOS_PACK + ".adopt")
     if tmp.exists():
         _rm(c, layout.root_of(c, gid), tmp)
@@ -551,7 +551,7 @@ def _swap_pack(c, gid, pack_dir, want):
     import host_update
     from library import _rm
     image = layout.image_ios(c, gid)
-    image.mkdir(parents=True, exist_ok=True)   # 程序件改存专用文件夹（layout.program_store）后，image/ios 不再由存程序件时顺带建
+    make_dirs(image)   # 程序件改存专用文件夹（layout.program_store）后，image/ios 不再由存程序件时顺带建
     managed = layout.root_of(c, gid)
     dest, old = image / layout.IOS_PACK, image / (layout.IOS_PACK + ".old")
     if old.exists():
@@ -794,7 +794,7 @@ def assemble(c, gid, others=(), *, failed=(), root=None, dest=None, agreed=None,
     if not icon.is_file():
         raise Failure("这个 S2Arm 安装包不完整（缺应用图标），请重新下载 S2Arm。", code="engine_incomplete")
     out = Path(dest) if dest else Path(tempfile.mkdtemp(prefix=".container-", dir=c.library))
-    out.mkdir(parents=True, exist_ok=True)
+    make_dirs(out)
     app, ipa = out / "S2Arm.app", out / "S2Arm.ipa"
     log = c.logs / (c.task + "-container.log")
     shutil.rmtree(app, ignore_errors=True)
@@ -853,7 +853,7 @@ def assemble_shell(c, *, dest=None):
     if not icon.is_file():
         raise Failure("这个 S2Arm 安装包不完整（缺应用图标），请重新下载 S2Arm。", code="engine_incomplete")
     out = Path(dest) if dest else Path(tempfile.mkdtemp(prefix=".container-", dir=c.library))
-    out.mkdir(parents=True, exist_ok=True)
+    make_dirs(out)
     app, ipa = out / "S2Arm.app", out / "S2Arm.ipa"
     log = c.logs / (c.task + "-container.log")
     shutil.rmtree(app, ignore_errors=True)

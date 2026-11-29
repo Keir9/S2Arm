@@ -8,7 +8,7 @@ from pathlib import Path
 import os
 import shutil
 import uuid
-from core import Failure, atomic, contained, read
+from core import Failure, atomic, contained, read, make_dirs
 
 
 def install(c):
@@ -20,44 +20,21 @@ def install(c):
     identity = manifest.get("id", "")
     if manifest.get("schema") != 1 or len(identity) != 64 or any(x not in "0123456789abcdef" for x in identity):
         raise Failure("应用内置引擎不完整，请重新安装完整应用。")
-    # 游戏库可能在作业中途被挪走 / 改名 / 拔盘（11-29 新候选「游戏库离线」验收：预检作业起时库还在、算出 <库>/hosts/engine.noindex，
-    #   几秒后库被挪走，解引擎时 mkdir(parents=True) 把整个库根连同 hosts/ 建回原处，启动器看到「库文件夹在」、不进离线）。
-    #   往默认位置里建目录只从已经存在的库根往下一级一级建（_make_root），库根不在就报 _HomeGone，重新算位置（这时退回私有目录）再装一次
+    # 游戏库可能在作业中途被挪走 / 改名 / 删掉（11-29 新候选「游戏库离线」验收：预检作业起时库还在、算出 <库>/hosts/engine.noindex，
+    #   几秒后库被挪走，解引擎时把整个库根连同 hosts/ 建回了原处）。建目录走 core.make_dirs：库根不在报 library_offline，
+    #   这时重新算位置（退回私有目录 engines.noindex）再装一次
     for attempt in (0, 1):
-        root = engines_root(c)
         try:
-            _install_at(c, source, manifest, identity, root)
+            _install_at(c, source, manifest, identity, engines_root(c))
             return
-        except _HomeGone:   # 第二次 engines_root 已退回私有目录（带 parents 建，不会再报）；库根又回来了才可能再撞上，那就照实抛出
-            if attempt:
+        except Failure as e:   # 第二次 engines_root 已退回私有目录；库根又回来了才可能再撞上，那就照实抛出
+            if e.code != "library_offline" or attempt:
                 raise
-
-
-class _HomeGone(Exception):
-    """引擎目录所在的默认位置（游戏库根）在作业中途不见了"""
-
-
-def _make_root(c, root):
-    """建引擎目录 root：默认位置（游戏库根）本身不建——它不在就报 _HomeGone，不在原路径上凭空建出一个「游戏库」来；
-    库根以下逐级 mkdir（不带 parents），库根在中途消失时下一级 mkdir 就失败。私有目录下的位置照常带 parents 建"""
-    home = root.parent.parent if root.parent.name == "hosts" else None
-    if home is None or root.is_relative_to(Path(c.private).expanduser().resolve()):
-        root.mkdir(parents=True, exist_ok=True)
-        return
-    if not home.is_dir():
-        raise _HomeGone(home)
-    try:
-        cur = home
-        for part in root.relative_to(home).parts:
-            cur = cur / part
-            cur.mkdir(exist_ok=True)
-    except FileNotFoundError:
-        raise _HomeGone(home) from None
 
 
 def _install_at(c, source, manifest, identity, root):
     destination = contained(root, root / identity)
-    _make_root(c, root)
+    make_dirs(root)
     _drop_old_copies(c, root)
     # 装好的副本直接用，不在每个作业开头逐文件复核（11-19 维护者：「每次启动都很慢……这种校验是不是自己给自己挖的坑」：原先每个作业——
     #   包括每次点开始——都对约 7600 个文件逐个 lstat，玩家机上冷缓存 / Windows 杀毒逐个扫要几秒）。只在没装过 / 没装完（无安装标记）时
@@ -128,10 +105,7 @@ def _reinstall(c, source, manifest, root, destination, identity):
         note = f"S2Arm 应用里的内置引擎有 {len(mismatch)} 个文件和清单对不上（如 {'、'.join(mismatch[:3])}），照常继续；后面出包或开游戏要是出错，重新安装完整的 S2Arm 一般就好。"  # 非玩家句
         c.diagnostic(note, "engine_incomplete", severity="warning", internal="；".join(mismatch[:50]))
     temporary = destination.with_name(identity + "." + uuid.uuid4().hex + ".partial")
-    try:
-        temporary.mkdir()   # root 已由 _make_root 建好；不带 parents：库根这时没了就失败，不把它建回来
-    except FileNotFoundError:
-        raise _HomeGone(root) from None
+    make_dirs(temporary, exist_ok=False)
     try:
         clone_tree(c, source, temporary)   # v0.2.3 清理：不再对刚拷出的副本再核一遍——源刚核过，clone_tree 拷错会自己报
         atomic(temporary / ".installed.json", dict(schema=2, id=identity, **({"bundleMismatch": mismatch} if mismatch else {})))
