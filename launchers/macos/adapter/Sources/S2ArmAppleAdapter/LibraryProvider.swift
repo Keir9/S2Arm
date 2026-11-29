@@ -225,40 +225,43 @@ public final class LibraryProvider {
 
     private var snapshotFile: URL { client.environment.privateRoot.appendingPathComponent("library-snapshot.json") }
 
-    /// 配着的游戏库文件夹整个不在了（玩家在访达里删了 / 挪走了，#1412）：库所在的盘连着、文件夹本身没有。
-    ///   外接盘没插上不算（作业层照旧报「磁盘没连上」，插上就回来，不能忘掉）
+    /// 配着的游戏库文件夹现在找不到：外接盘没接上，或文件夹被挪走 / 改名 / 删了（#1412）。
     public var libraryFolderGone: Bool {
         let path = client.environment.library
-        guard !path.isEmpty else { return false }
-        let parts = URL(fileURLWithPath: path).pathComponents
-        if parts.count > 2, parts[1] == "Volumes", !FileManager.default.fileExists(atPath: "/Volumes/" + parts[2]) { return false }
-        return !FileManager.default.fileExists(atPath: path)
+        return !path.isEmpty && !FileManager.default.fileExists(atPath: path)
     }
 
-    /// 读游戏库失败、且游戏库文件夹确实没了：忘掉它（preferences.json 的游戏库两项清空、删上次列表快照），回到新玩家的样子——欢迎页，
-    ///   放密钥 / 添加游戏时按 ensureLibrary 在 ~/S2Arm 重建（#1412：原先照旧显示上次的列表，顶上报「游戏库未连接或标识不符」，点删除也只是重复报错）。
-    ///   只在作业层也读不了时才忘（作业层是游戏库连没连上的权威判断）；返回忘没忘
-    private func forgetLibraryIfGone() -> Bool {
-        guard libraryFolderGone else { return false }
-        try? JobEnvironment.saveLibrary(privateRoot: client.environment.privateRoot, library: "", libraryId: "")
-        client.environment.library = ""
-        client.environment.libraryId = ""
-        try? FileManager.default.removeItem(at: snapshotFile)
-        return true
+    /// 游戏库离线时 load 回的失败码：前端保留选中的库和上次的列表（逐款置灰），文件夹回来后自动重读
+    public static let libraryOfflineCode = "library_offline"
+    public func libraryOfflineMessage() -> String {
+        "游戏库文件夹找不到了：\((client.environment.library as NSString).abbreviatingWithTildeInPath)。接上它所在的盘或把文件夹放回原处，会自动恢复；也可以在设置里重新选择游戏库。"
     }
 
-    /// 上一次读到的游戏列表：启动时先显示它，catalog 作业在后台跑完再替换。换了游戏库（libraryId 不符）、游戏库文件夹没了或没读过时为 nil。
+    /// 上一次读到的游戏列表：启动时先显示它，catalog 作业在后台跑完再替换。换了游戏库（libraryId 不符）或没读过时为 nil。
+    ///   游戏库文件夹现在找不到（离线）：照样给上次的列表，但每款都标成「未连接」（同存放位置离线：卡片置灰、出包 / 开始 / 搬移都不可点），
+    ///   不让旧列表冒充可用（#1412 原先的问题：旧列表照常可点、点了一直报「未连接或标识不符」）。
+    ///   文件夹在、但库标记不在或库号不符（这里换成了别的库）：不给
     public func lastKnownGames() -> [GameSummary]? {
         guard !client.environment.libraryId.isEmpty, !client.environment.library.isEmpty else { return nil }
-        // 库标记不在（库被删 / 搬走）或库号不符：缓存列表不能当成还在。只核 libraryId 会让删库后的旧列表一直挂着，删除 / 刷新都报 library_not_connected。
-        let marker = URL(fileURLWithPath: client.environment.library).appendingPathComponent(".s2arm-library.json")
-        guard let markerData = try? Data(contentsOf: marker),
-              let markerInfo = (try? JSONSerialization.jsonObject(with: markerData)) as? [String: Any],
-              markerInfo["id"] as? String == client.environment.libraryId else { return nil }
+        let offline = libraryFolderGone
+        if !offline {
+            let marker = URL(fileURLWithPath: client.environment.library).appendingPathComponent(".s2arm-library.json")
+            guard let markerData = try? Data(contentsOf: marker),
+                  let markerInfo = (try? JSONSerialization.jsonObject(with: markerData)) as? [String: Any],
+                  markerInfo["id"] as? String == client.environment.libraryId else { return nil }
+        }
         guard let data = try? Data(contentsOf: snapshotFile),
               let saved = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               saved["libraryId"] as? String == client.environment.libraryId,
-              let result = saved["result"] as? [String: Any] else { return nil }
+              var result = saved["result"] as? [String: Any] else { return nil }
+        if offline {
+            let path = client.environment.library
+            result["games"] = (result["games"] as? [[String: Any]] ?? []).map { g -> [String: Any] in
+                var g = g; var l = g["location"] as? [String: Any] ?? [:]
+                l["state"] = "offline"; if (l["path"] as? String ?? "").isEmpty { l["path"] = path }
+                g["location"] = l; return g
+            }
+        }
         remember(result)
         return Self.games(in: result)
     }
@@ -283,7 +286,10 @@ public final class LibraryProvider {
         do {
             return try client.start(operation: "catalog", extra: startup ? ["startup": true] : [:], onFinish: { outcome in
                 guard outcome.state == .completed else {
-                    if outcome.state == .failed, self.forgetLibraryIfGone() { completion(.failure(JobClientError(Self.noLibraryMessage))); return }
+                    // 游戏库离线（盘没接 / 文件夹被挪走）：不忘掉这个库、不删上次的列表（11-28 维护者：离线置灰、不消失，回来自动恢复）
+                    if outcome.state == .failed, self.libraryFolderGone {
+                        completion(.failure(JobClientError(self.libraryOfflineMessage(), code: Self.libraryOfflineCode))); return
+                    }
                     completion(.failure(JobClientError(outcome.message.isEmpty ? JobOutcome.interruptedMessage : outcome.message,
                                                        code: outcome.failureCode)))   // 带失败码：前端按码给动作（library_id_mismatch 问要不要改用这个库）
                     return
@@ -305,7 +311,7 @@ public final class LibraryProvider {
         guard !client.environment.library.isEmpty else { throw JobClientError(Self.noLibraryMessage) }
         let result: [String: Any]
         do { result = try await client.perform("catalog").result }
-        catch { if forgetLibraryIfGone() { throw JobClientError(Self.noLibraryMessage) }; throw error }
+        catch { if libraryFolderGone { throw JobClientError(libraryOfflineMessage(), code: Self.libraryOfflineCode) }; throw error }
         remember(result)
         return Self.games(in: result)
     }

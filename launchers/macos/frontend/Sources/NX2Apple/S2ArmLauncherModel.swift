@@ -647,6 +647,21 @@ public final class S2ArmLauncherModel: ObservableObject {
         return false
     }
 
+    /// 游戏库离线时每 2 秒看一眼文件夹回来没有，回来了就重读一次（重读成功即恢复；换了库或已在读时不重复起）
+    private var libraryBackWatch: Task<Void, Never>?
+    func watchLibraryComesBack() {
+        guard libraryBackWatch == nil else { return }
+        let library = provider.client.environment.library
+        libraryBackWatch = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(2))
+                guard let self else { return }
+                guard self.provider.client.environment.library == library else { self.libraryBackWatch = nil; return }
+                if !self.provider.library.libraryFolderGone { self.libraryBackWatch = nil; self.refresh(); return }
+            }
+        }
+    }
+
     public func refresh(_ done: (() -> Void)? = nil) {
         guard !loading else { refreshAgain = (refreshAgain ?? []) + (done.map { [$0] } ?? []); return }
         if let done { refreshWaiters.append(done) }
@@ -678,8 +693,15 @@ public final class S2ArmLauncherModel: ObservableObject {
                 if self.selectedID == nil || !games.contains(where: { $0.id == self.selectedID }) { self.selectedID = games.first?.id }
             case .failure(let error):
                 self.libraryError = error.message
-                if error.message == LibraryProvider.noLibraryMessage {   // 没有游戏库（含文件夹被删、适配层已忘掉，#1412）：不留旧列表，回欢迎页
+                if error.message == LibraryProvider.noLibraryMessage {   // 没配游戏库：回欢迎页
                     self.games = []; self.selectedID = nil; self.showingSnapshot = false
+                } else if error.code == LibraryProvider.libraryOfflineCode {
+                    // 游戏库离线（盘没接 / 文件夹被挪走，11-28 维护者：离线置灰、不消失）：不换库、不清选中，显示上次的列表、逐款标「未连接」
+                    //   （出包 / 开始 / 搬移都不可点），顶上横幅说清找不到哪个文件夹；文件夹回来后自动重读恢复
+                    if let known = self.provider.library.lastKnownGames(), !known.isEmpty { self.games = known }
+                    if self.selectedID == nil || !self.games.contains(where: { $0.id == self.selectedID }) { self.selectedID = self.games.first?.id }
+                    self.showingSnapshot = !self.games.isEmpty
+                    self.watchLibraryComesBack()
                 } else if error.code == "library_id_mismatch", !self.provider.client.environment.library.isEmpty {
                     // 这个位置是另一个游戏库（库号和记下的不同，11-17 维护者：说清是哪个、玩家点一下确认）：沿用换库确认，
                     //   「仍然继续」= 对这个文件夹重走选库（已有库直接打开、记下它的库号）后重读；「先不」= 照旧显示上次的列表

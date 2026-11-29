@@ -2990,6 +2990,7 @@
   "托管游戏文件缺失，请重新导入：{0}": "Le fichier de jeu géré est manquant, importez-le à nouveau : {0}",
   "找不到游戏文件「{0}」：它所在的磁盘没接上，或文件被挪走了。接上磁盘，或重新添加这款游戏": "Impossible de trouver le fichier de jeu « {0} ». Son lecteur est peut-être déconnecté ou le fichier a été déplacé. Reconnectez le lecteur ou ajoutez à nouveau le jeu.",
   "游戏库所在的磁盘「{0}」没连上：插上这块盘后再试一次。": "Le lecteur de bibliothèque « {0} » n'est pas connecté. Branchez-le et réessayez.",
+  "游戏库文件夹找不到了：{0}。接上它所在的盘或把文件夹放回原处，会自动恢复；也可以在设置里重新选择游戏库。": "Le dossier de la bibliothèque de jeux est introuvable : {0}. Rebranchez son lecteur ou remettez le dossier à sa place, il reviendra tout seul. Vous pouvez aussi choisir une autre bibliothèque dans les réglages.",
   "游戏库未连接或标识不符，请重新选择游戏库。": "La bibliothèque de jeux n'est pas connectée ou son identifiant ne correspond pas. Choisissez à nouveau la bibliothèque de jeux.",
   "「{0}」（{1}）里是另一个游戏库，有 {2} 款游戏，不是 S2Arm 上次记下的那个。点「仍然继续」就改用它；不是你要的，就到设置里重新选游戏库。": "« {0} » ({1}) contient une autre bibliothèque de jeux ({2} jeux), pas celle dont S2Arm se souvenait. Cliquez sur Continuer quand même pour l'utiliser ; si ce n'est pas la bonne, choisissez à nouveau votre bibliothèque dans les Réglages.",
   "点「仍然继续」改用这个游戏库；不是你要的，就到设置里重新选游戏库。": "Cliquez sur Continuer quand même pour utiliser cette bibliothèque de jeux ; si ce n'est pas la bonne, choisissez à nouveau votre bibliothèque dans les Réglages.",

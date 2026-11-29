@@ -67,22 +67,47 @@ import S2ArmAppleAdapter
 
     // 启动器打开后第一次读库失败（首次使用还没选游戏库 / 外置游戏库没挂上），之后读成功：后台循环在第一次读成功时开（11-16 Mac 整链：原先跟 startup 那一次绑死，
     //   第一次失败就整次不开，手机上留了代码模块也一直不亮「更新 iPhone」）
-    // #1412：玩家在访达里删了游戏库文件夹——作业层读库失败、文件夹确实没了：忘掉这个库，不留上次的列表、回欢迎页（不再一直报「游戏库未连接或标识不符」）
-    func testDeletedLibraryFolderGoesBackToWelcome() async throws {
+    func testLibraryFolderGoneStaysSelectedGreyedAndComesBack() async throws {
+        // 11-28 维护者：游戏库目录不在时不清空选中的库（取代 #1412 的「忘掉、回欢迎页」）——保留选中、上次的列表逐款置灰、顶上说清找不到哪个文件夹；
+        //   文件夹回来后自动重读恢复。期望按这条规则手写
         _ = NSApplication.shared
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("s2arm-gone-" + UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         try FileManager.default.createDirectory(at: root.appendingPathComponent("Jobs"), withIntermediateDirectories: true)
         try Data().write(to: root.appendingPathComponent("Jobs/main.py"))
-        let runner = KeptRunner(); runner.catalogFails = true; runner.catalog = ["games": [[String: Any]]()]
+        let library = root.appendingPathComponent("lib"), moved = root.appendingPathComponent("lib-moved")
+        try FileManager.default.createDirectory(at: library, withIntermediateDirectories: true)
+        try Data(#"{"id":"fixture"}"#.utf8).write(to: library.appendingPathComponent(".s2arm-library.json"))
+        let runner = KeptRunner()
+        runner.catalog = ["games": [["id": "0100A", "name": "Alpha", "ready": true, "missing": []] as [String: Any],
+                                    ["id": "0100B", "name": "Beta", "ready": true, "missing": []] as [String: Any]]]
         let model = S2ArmLauncherModel(client: JobClient(environment: JobEnvironment(
-            privateRoot: root, resources: root, library: root.appendingPathComponent("gone").path, libraryId: "fixture"), runner: runner))
+            privateRoot: root, resources: root, library: library.path, libraryId: "fixture"), runner: runner))
         model.refresh()
         for _ in 0..<300 where !model.libraryLoaded || model.loading { try? await Task.sleep(for: .milliseconds(10)) }
-        XCTAssertEqual(model.libraryError, LibraryProvider.noLibraryMessage, "按「还没有游戏库」处理")
-        XCTAssertTrue(model.games.isEmpty); XCTAssertFalse(model.showingSnapshot)
-        XCTAssertTrue(model.showsWelcome, "回欢迎页")
-        XCTAssertEqual(model.provider.client.environment.library, "", "忘掉了这个库：添加游戏时按新玩家在 ~/S2Arm 重建")
+        XCTAssertEqual(model.games.map(\.id), ["0100A", "0100B"])
+        model.selectedID = "0100B"
+        // 文件夹不在（挪走）：作业层读不了
+        try FileManager.default.moveItem(at: library, to: moved)
+        runner.catalogFails = true
+        model.refresh()
+        for _ in 0..<300 where model.loading || model.libraryError == nil { try? await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(model.libraryError?.contains("游戏库文件夹找不到了") == true, model.libraryError ?? "")
+        XCTAssertEqual(model.provider.client.environment.library, library.path, "不清空选中的库")
+        XCTAssertEqual(model.selectedID, "0100B", "选中的那款不变")
+        XCTAssertEqual(model.games.map(\.id), ["0100A", "0100B"], "上次的列表不消失")
+        XCTAssertEqual(Set(model.games.map(\.location.state)), ["offline"], "逐款置灰（未连接）")
+        XCTAssertTrue(model.showingSnapshot); XCTAssertFalse(model.showsWelcome, "不回欢迎页")
+        XCTAssertNotNil(model.staleLibraryError, "顶上横幅说原因")
+        // 放回原处：不用手动刷新，自己重读恢复
+        try FileManager.default.moveItem(at: moved, to: library)
+        runner.catalogFails = false
+        let before = runner.catalogs
+        for _ in 0..<1000 where runner.catalogs == before || model.loading || model.libraryError != nil { try? await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertGreaterThan(runner.catalogs, before, "文件夹回来后自己重读了")
+        XCTAssertNil(model.libraryError)
+        XCTAssertEqual(Set(model.games.map(\.location.state)), ["none"], "恢复成可用")
+        XCTAssertEqual(model.selectedID, "0100B")
     }
 
     // 11-17：游戏库文件夹里是另一个游戏库（作业层 library_id_mismatch）：不当「没有游戏库」忘掉，弹换库确认，确认对象就是这个文件夹、

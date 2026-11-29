@@ -50,7 +50,7 @@ final class LibraryProviderTests: XCTestCase {
     }
 
 
-    func testLastKnownGamesIsNotShownWhenLibraryMarkerIsGone() throws {
+    func testLastKnownGamesFollowsTheLibraryMarkerAndGoesOfflineWhenTheFolderIsGone() throws {
         let box = try Sandbox(); defer { box.remove() }
         let runner = FakeRunner()
         runner.script = { _ in ([eventLine("result", state: "succeeded", message: "操作完成", extra: #","result":{"games":[{"id":"0100A","name":"Alpha","display":"1.2.0","ready":true,"missing":[]}],"keys":{"ready":true},"jobs":[]}"#)], 0, false) }
@@ -60,8 +60,12 @@ final class LibraryProviderTests: XCTestCase {
         provider.load { _ in done.fulfill() }
         wait(for: [done], timeout: 5)
         XCTAssertEqual(provider.lastKnownGames()?.map(\.id), ["0100A"], "库标记在时缓存列表可用")
+        // 文件夹还在、库标记没了：这里已经不是这个游戏库，不给旧列表
+        try FileManager.default.removeItem(atPath: (box.environment().library as NSString).appendingPathComponent(".s2arm-library.json"))
+        XCTAssertNil(LibraryProvider(client: client(box, runner)).lastKnownGames(), "库标记没了：不显示缓存列表")
+        // 整个文件夹不在（离线）：给旧列表但逐款「未连接」，不能冒充可用（11-28 维护者：离线置灰、不消失）
         try FileManager.default.removeItem(atPath: box.environment().library)
-        XCTAssertNil(LibraryProvider(client: client(box, runner)).lastKnownGames(), "游戏库被删后不能显示缓存列表")
+        XCTAssertEqual(LibraryProvider(client: client(box, runner)).lastKnownGames()?.map(\.location.state), ["offline"], "游戏库文件夹不在：列表置灰保留")
     }
 
     func testNoLibraryFailsWithoutStartingAJob() throws {
@@ -75,11 +79,14 @@ final class LibraryProviderTests: XCTestCase {
         XCTAssertTrue(runner.starts.isEmpty)
     }
 
-    // #1412：玩家在访达里删了游戏库文件夹——忘掉它（设置里的游戏库两项清空、上次列表不再显示），按「还没有游戏库」回欢迎页，不起作业
-    func testDeletedLibraryFolderIsForgottenAndNoStaleListShows() throws {
+    // 游戏库离线（11-28 维护者：离线置灰、不消失，回来自动恢复；取代 #1412 的「删了就忘掉」）：
+    //   文件夹不在（挪走 / 改名 / 删了 / 盘没接）→ 设置里的库不清、上次的列表照样给但每款标「未连接」、load 回 library_offline；
+    //   文件夹放回 → 照常读、列表恢复成可用。期望按上面的规则手写
+    func testLibraryFolderGoneKeepsTheLibraryAndComesBack() throws {
         let box = try Sandbox(); defer { box.remove() }
         let runner = FakeRunner()
-        runner.script = { _ in ([eventLine("result", state: "succeeded", message: "操作完成", extra: #","result":{"games":[{"id":"0100A","name":"Alpha","ready":true,"missing":[]}]}"#)], 0, false) }
+        let ok = { (_: [String: Any]) in ([eventLine("result", state: "succeeded", message: "操作完成", extra: #","result":{"games":[{"id":"0100A","name":"Alpha","ready":true,"missing":[]}]}"#)], Int32(0), false) }
+        runner.script = ok
         let env = box.environment()
         try writeLibraryMarker(box)
         try JobEnvironment.saveLibrary(privateRoot: box.privateRoot, library: env.library, libraryId: env.libraryId)
@@ -87,34 +94,53 @@ final class LibraryProviderTests: XCTestCase {
         let done = expectation(description: "load")
         provider.load { _ in done.fulfill() }
         wait(for: [done], timeout: 5)
-        XCTAssertEqual(LibraryProvider(client: client(box, runner, env: env)).lastKnownGames()?.map(\.id), ["0100A"], "文件夹还在：照常显示上次的列表")
-        try FileManager.default.removeItem(atPath: env.library)
+        XCTAssertEqual(LibraryProvider(client: client(box, runner, env: env)).lastKnownGames()?.map(\.location.state), ["none"], "文件夹在：上次的列表照常可用")
+        // 挪走（同一盘上改名）：文件夹不在
+        let moved = env.library + "-moved"
+        try FileManager.default.moveItem(atPath: env.library, toPath: moved)
         runner.script = { _ in ([eventLine("result", state: "failed", message: "游戏库未连接或标识不符，请重新选择游戏库。")], 1, false) }   // 作业层的真实说法
         let gone = LibraryProvider(client: client(box, runner, env: env))
-        XCTAssertNil(gone.lastKnownGames(), "文件夹没了：不显示旧列表")
+        XCTAssertTrue(gone.libraryFolderGone)
+        let offline = try XCTUnwrap(gone.lastKnownGames(), "离线：照样给上次的列表")
+        XCTAssertEqual(offline.map(\.id), ["0100A"])
+        XCTAssertEqual(offline.map(\.location.state), ["offline"], "每款标「未连接」：界面置灰、不可出包 / 开始")
+        XCTAssertEqual(offline.first?.location.path, env.library, "未连接给的是游戏库文件夹的路径")
         let failed = expectation(description: "load gone")
-        var message: String?
-        gone.load { if case .failure(let e) = $0 { message = e.message }; failed.fulfill() }
+        var error: JobClientError?
+        gone.load { if case .failure(let e) = $0 { error = e }; failed.fulfill() }
         wait(for: [failed], timeout: 5)
-        XCTAssertEqual(message, LibraryProvider.noLibraryMessage, "按「还没有游戏库」回欢迎页，不再报未连接")
-        XCTAssertEqual(JobEnvironment.load(privateRoot: box.privateRoot, resources: box.resources).library, "", "设置里的游戏库已清空")
-        XCTAssertEqual(JobEnvironment.load(privateRoot: box.privateRoot, resources: box.resources).libraryId, "")
+        XCTAssertEqual(error?.code, LibraryProvider.libraryOfflineCode)
+        XCTAssertTrue(error?.message.contains("游戏库文件夹找不到了") == true, error?.message ?? "")
+        XCTAssertEqual(JobEnvironment.load(privateRoot: box.privateRoot, resources: box.resources).library, env.library, "设置里的游戏库不清")
+        XCTAssertEqual(JobEnvironment.load(privateRoot: box.privateRoot, resources: box.resources).libraryId, env.libraryId)
+        // 放回原处：照常读，列表恢复
+        try FileManager.default.moveItem(atPath: moved, toPath: env.library)
+        runner.script = ok
+        let back = LibraryProvider(client: client(box, runner, env: env))
+        XCTAssertFalse(back.libraryFolderGone)
+        let reloaded = expectation(description: "load back")
+        var games: [GameSummary]?
+        back.load { if case .success(let g) = $0 { games = g }; reloaded.fulfill() }
+        wait(for: [reloaded], timeout: 5)
+        XCTAssertEqual(games?.map(\.id), ["0100A"])
+        XCTAssertEqual(back.lastKnownGames()?.map(\.location.state), ["none"], "回来后不再标未连接")
     }
 
-    // 外接盘没插上不算「没了」：不忘掉，照旧起作业（作业层报「磁盘没连上」，插上就回来）
-    func testUnpluggedDiskLibraryIsNotForgotten() throws {
+    // 外接盘没插上：同样按离线处理（库不清、回 library_offline），照旧先起一次作业让作业层判
+    func testUnpluggedDiskLibraryIsKeptAsOffline() throws {
         let box = try Sandbox(); defer { box.remove() }
         let runner = FakeRunner()
         runner.script = { _ in ([eventLine("result", state: "failed", message: "游戏库所在的磁盘「Example」没连上：插上这块盘后再试一次。")], 1, false) }
         let env = box.environment(library: "/Volumes/Example/S2Arm")
         let provider = LibraryProvider(client: client(box, runner, env: env))
-        XCTAssertFalse(provider.libraryFolderGone)
+        XCTAssertTrue(provider.libraryFolderGone)
         let done = expectation(description: "load")
-        var message: String?
-        provider.load { if case .failure(let e) = $0 { message = e.message }; done.fulfill() }
+        var error: JobClientError?
+        provider.load { if case .failure(let e) = $0 { error = e }; done.fulfill() }
         wait(for: [done], timeout: 5)
         XCTAssertEqual(runner.starts.count, 1, "照旧起作业")
-        XCTAssertEqual(message, "游戏库所在的磁盘「Example」没连上：插上这块盘后再试一次。")
+        XCTAssertEqual(error?.code, LibraryProvider.libraryOfflineCode)
+        XCTAssertTrue(provider.libraryFolderGone, "不忘掉这个库（忘掉了库路径就是空的、不算离线）")
     }
 
     func testFailedCatalogReportsTheJobMessage() throws {

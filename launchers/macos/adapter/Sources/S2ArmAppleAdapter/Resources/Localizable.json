@@ -11150,5 +11150,9 @@
  {
   "source": "装一个通用 S2Arm（游戏库最前面「S2Arm」卡）后再推；如果它其实就是通用 S2Arm，用当初装它的工具装一次这一版的 S2Arm.ipa，再点这台的「重试」。",
   "en": "Install a general S2Arm (the \"S2Arm\" card at the front of the game library) and push again; if it really is a general S2Arm, reinstall this version's S2Arm.ipa with the tool you originally used, then click Retry for this device."
+ },
+ {
+  "source": "游戏库文件夹找不到了：{0}。接上它所在的盘或把文件夹放回原处，会自动恢复；也可以在设置里重新选择游戏库。",
+  "en": "The game library folder can't be found: {0}. Reconnect its drive or put the folder back, and it will come back on its own. You can also choose another library in Settings."
  }
 ]
