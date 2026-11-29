@@ -706,6 +706,35 @@ int main(void) {
             NSString *opt18 = mtk_opt_mesh_src(retSrc18, &dev18, &bstore18);
             VERIFY(!dev18 && !opt18, "⑱ 含早期 return 的网格着色器拒绝 dev=1 暂存改写（dev=%d opt=%d）", dev18, opt18 != nil);
         }
+        // ⑲ #674 网格笔的 27 号槽混合状态（11-28 0400486024DEC000 开场森林：地面由网格笔画，成片硬边纯黑）：网格管线经 pso_desc 建，片元同样按开关特化、固定混合关掉，
+        //   27 号槽（enc_r_slot27）按取管线时登记的 g_pso_pb / g_pso_pbst 绑。期望（按本测给的状态手写）：
+        //   ⑲a 上一笔普通绘制登记「不在着色器里混合」，这笔网格笔浮点目标开混合（RGB：ADD、SRC_ALPHA / ONE_MINUS_SRC_ALPHA；A：ADD、ONE / ONE_MINUS_SRC_ALPHA），片元带开关
+        //       → 登记目标 0 在着色器里混合，状态 (1, 5, 6) / (1, 2, 6)；
+        //   ⑲b 上一笔登记了目标 0 混合（因子 ONE / ONE），这笔网格笔的片元没有开关 → 登记 0。
+        //   反证：mtk_pso 不登记（修前）时两项都沿用上一笔，⑲a 得 0、⑲b 得 1
+        {
+            NvShader *fpb = [NvShader new]; fpb->stage = 1; strlcpy(fpb->key, "eeeeeeeeeeeeeeee_b", sizeof fpb->key); fpb->ventry = @"main0";
+            NSError *e = nil; id<MTLLibrary> l = [g_dev newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;\nconstant bool s2a_pb0_c [[function_constant(110)]];\n"
+                                                  "fragment float4 main0() { return s2a_pb0_c ? float4(0.5) : float4(1); }\n" options:nil error:&e]; REQUIRE(l);
+            fpb->fn = [l newFunctionWithName:@"main0"]; fpb->plib = l; REQUIRE(fpb->fn); REQUIRE(sh_fn_constants(fpb, l, @"main0", nil, 1, @"eeeeeeeeeeeeeeee_b"));
+            NvProg *mpb = [NvProg new]; mpb->sh[1] = fpb; mpb->sh[4] = md;
+            NvProg *mplain = [NvProg new]; mplain->sh[1] = fs; mplain->sh[4] = md;
+            uint32_t cf0 = g_pass.cfmt[0]; g_pass.cfmt[0] = MTLPixelFormatRGBA16Float;
+            S.color.blend_en = 1; S.chmask.mask = 0xf;
+            S.blend[0].eq_rgb = S.blend[0].eq_a = NVN_BLEND_EQUATION_ADD; S.blend[0].src_rgb = NVN_BLEND_FUNC_SRC_ALPHA; S.blend[0].dst_rgb = NVN_BLEND_FUNC_ONE_MINUS_SRC_ALPHA;
+            S.blend[0].src_a = NVN_BLEND_FUNC_ONE; S.blend[0].dst_a = NVN_BLEND_FUNC_ONE_MINUS_SRC_ALPHA;
+            NvShader *ms0 = g_mtk.ms, *ts0 = g_mtk.ts; uint64_t emu0 = g_mtk.emu; g_mtk.ms = md; g_mtk.ts = nil; g_mtk.emu = 0;
+            pso_key kp; memset(&kp, 0, sizeof kp); pso_pb_note(&kp, 0);   // 上一笔普通绘制：没在着色器里混合
+            (void)mtk_pso(mpb);
+            VERIFY(g_pso_pb == 1 && g_pso_pbst[0][0][0] == 1 && g_pso_pbst[0][0][1] == 5 && g_pso_pbst[0][0][2] == 6 && g_pso_pbst[0][1][0] == 1 && g_pso_pbst[0][1][1] == 2 && g_pso_pbst[0][1][2] == 6,
+                   "⑲a 网格笔登记自己的着色器混合：目标 %#x，RGB (%u, %u, %u)、A (%u, %u, %u)（期望 0x1，(1, 5, 6)、(1, 2, 6)）", g_pso_pb,
+                   g_pso_pbst[0][0][0], g_pso_pbst[0][0][1], g_pso_pbst[0][0][2], g_pso_pbst[0][1][0], g_pso_pbst[0][1][1], g_pso_pbst[0][1][2]);
+            kp.blend[0].eq_rgb = kp.blend[0].eq_a = NVN_BLEND_EQUATION_ADD; kp.blend[0].src_rgb = kp.blend[0].dst_rgb = kp.blend[0].src_a = kp.blend[0].dst_a = NVN_BLEND_FUNC_ONE;
+            pso_pb_note(&kp, 1);   // 上一笔普通绘制：目标 0 在着色器里混合
+            (void)mtk_pso(mplain);
+            VERIFY(g_pso_pb == 0, "⑲b 片元没有开关的网格笔登记 0，不沿用上一笔（实得 %#x）", g_pso_pb);
+            g_mtk.ms = ms0; g_mtk.ts = ts0; g_mtk.emu = emu0; g_pass.cfmt[0] = cf0; S.color.blend_en = 0;
+        }
         s2a_pso_archive_exit();
         pthread_mutex_lock(&g_par_wmu);
         pthread_mutex_unlock(&g_par_wmu);
