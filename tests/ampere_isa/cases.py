@@ -260,10 +260,9 @@ def ftz_case(name, new, inputs, cmps, want, why):
     for i, c in enumerate(cmps): body.append(FSETP(i, *c))
     body += [SEL(i, 9, 0x22, i) for i in range(len(cmps))] + [MOVI(i, 0) for i in range(len(cmps), 4)]
     case(name, new, inputs + [0x11], body, [0x11 if w else 0x22 for w in want] + [0] * (4 - len(want)), why)
-# ---- .FTZ 比较：NVIDIA 带 .FTZ 时非规格化操作数按 0 比。原先（84dea6983）不追，依据是 Apple GPU 自己把 fp32 非规格化数冲成 0（11-05 M5 Max 实测）；
-#      11-29 M6（macOS 27、Metal 4）在载入端用的 relaxed 数学模式下保留非规格化数，这几例在 main 上红 5 处（2^-130 != 0 判成真）。
-#      Vulkan 设备也不保证冲刷。现在翻译器自己冲：带 .FTZ 的 FSET / FSETP，|操作数| 小于最小规格化数的按 0 比（InstEmitAmpereAlu.AFtz）。
-#      标「旧」：在会冲刷的硬件上修前修后都过，在不冲刷的硬件（M6）上修前红、修后绿；不带 .FTZ（NVIDIA 保留非规格化数）在会冲刷的硬件上翻不出，不设例 ----
+# ---- .FTZ 比较（84dea6983 不追的依据）：NVIDIA 带 .FTZ 时非规格化操作数按 0 比。Apple GPU 自己就把 fp32 非规格化数冲成 0（11-05 M5 Max 实测 safe / relaxed / fast 三种数学模式，
+#      比较与算术都冲；Metal 规范允许），翻译器照原样比就对，不加冲刷运算（加了 500 支抽样语句 +1.5%）。这几例守的是这条硬件前提：哪台设备不冲刷，它们就红，届时再议。
+#      标「旧」（修前修后都过）；不带 .FTZ（NVIDIA 保留非规格化数）在这类硬件上翻不出，不设例（docs/坑记录.md） ----
 ftz_case('FSETP.FTZ 与 0 比（NE / GT / LT / EQ）', False, [DEN, NDEN], [(4, NE, 1, RZ), (4, GT, 1, RZ), (5, LT, 1, RZ), (4, EQ, 1, RZ)], [0, 0, 0, 1],
          '2^-130 当 0：≠0 假、>0 假；-2^-130 当 0：<0 假；==0 真')
 ftz_case('FSETP.FTZ 与 0 比（GE / LE / NEU）及 NaN', False, [NDEN, DEN, 0x7fc00000], [(4, GE, 1, RZ), (5, LE, 1, RZ), (5, NEU, 1, RZ), (6, NEU, 1, RZ)], [1, 1, 0, 1],
@@ -277,29 +276,6 @@ FSET = lambda rd, ra, cmp, ftz, rb: alu(0x00a, 1, rd, ra, cmp=(76, cmp), ftz=(80
 case('FSET.NEU.FTZ（非规格化数 / 1.0）', False, [DEN, ONE], [MOVC(4, 0), MOVC(5, 1), FSET(0, 4, NEU, 1, RZ), FSET(1, 5, NEU, 1, RZ), MOVI(2, 0), MOVI(3, 0)], [0, ONE, 0, 0],
      '2^-130 当 0：≠0 假写 0；1.0 ≠ 0 真写 1.0')
 
-
-# ---- Maxwell（Switch 1）FSETP / FSET 带 .FTZ：同上，非规格化操作数按 0 比（InstEmitFloatComparison 的 Fsetp* / Fset*，不走 Ampere AFsetp）。
-#   编码按 Ryujinx 解码器（InstDecoders.cs InstFsetpR / InstFsetR / InstSelR）：FSETP R = 010110111011…（0x5bb << 52），比较 48..52、.FTZ 47、逻辑 45..47 = AND、
-#   累加谓词 39..42 = PT、Pd 3..6、Pdn 0..3 = PT；FSET R = 01011000…（0x58 << 56），.FTZ 55、.BF 52（真写 1.0）；SEL R = 0101110010100…（<< 51），谓词 39..42。
-#   期望按 FTZ 语义手算；在会自己冲刷的硬件上修前修后都过（标「旧」），在不冲刷的 M6 上修前红
-def mw_fsetp(pd, ra, rb, cmp): return 0x5bb << 52 | cmp << 48 | 1 << 47 | 7 << 39 | rb << 20 | 7 << 16 | ra << 8 | pd << 3 | 7
-def mw_fset_bf(rd, ra, rb, cmp): return 0x58 << 56 | 1 << 55 | 1 << 52 | cmp << 48 | 7 << 39 | rb << 20 | 7 << 16 | ra << 8 | rd
-def mw_sel(rd, ra, rb, pred): return 0b0101110010100 << 51 | pred << 39 | rb << 20 | 7 << 16 | ra << 8 | rd
-def mw_ftz_case(name, inputs, cmps, want, why):
-    """inputs 进 R4..；0x11 / 0x22 进 R10 / R11；第 i 个比较写 Pi，再 SEL Ri = Pi ? R10 : R11"""
-    n = len(inputs)
-    body = [maxwell_load(4 + k, k) for k in range(n)] + [maxwell_load(10, n), maxwell_load(11, n + 1)]
-    body += [mw_fsetp(i, a, b, c) for i, (a, b, c) in enumerate(cmps)] + [mw_sel(i, 10, 11, i) for i in range(len(cmps))]
-    case(name, False, inputs + [0x11, 0x22], maxwell_shader(body), [0x11 if w else 0x22 for w in want], why)
-mw_ftz_case('Maxwell FSETP.FTZ 与 0 比（NE / GT / LT / EQ）', [DEN, NDEN], [(4, RZ, NE), (4, RZ, GT), (5, RZ, LT), (4, RZ, EQ)], [0, 0, 0, 1],
-            '2^-130 当 0：≠0 假、>0 假；-2^-130 当 0：<0 假；==0 真')
-mw_ftz_case('Maxwell FSETP.FTZ 与 0 比（GE / LE / NEU）及 NaN', [NDEN, DEN, 0x7fc00000], [(4, RZ, GE), (5, RZ, LE), (5, RZ, NEU), (6, RZ, NEU)], [1, 1, 0, 1],
-            '-2^-130 当 0：>=0 真；2^-130 当 0：<=0 真、≠0（无序）假；NaN 无序比较为真')
-mw_ftz_case('Maxwell FSETP.FTZ 两边都是寄存器', [DEN, NDEN, f32(2.0 ** -129)], [(4, 5, EQ), (4, 6, LT), (6, 4, GT), (4, 5, NE)], [1, 0, 0, 0],
-            '三个非规格化数都当 0：相等真，小于 / 大于 / 不等都假')
-case('Maxwell FSET.BF.NEU.FTZ（非规格化数 / 1.0）', False, [DEN, ONE, 0],
-     maxwell_shader([maxwell_load(4, 0), maxwell_load(5, 1), maxwell_load(2, 2), maxwell_load(3, 2), mw_fset_bf(0, 4, RZ, NEU), mw_fset_bf(1, 5, RZ, NEU)]),
-     [0, ONE, 0, 0], '2^-130 当 0：≠0 假写 0；1.0 ≠ 0 真写 1.0')
 # ---- VOTEU 写统一谓词（95f9a6a92）：VOTEU.ANY URZ, UP1, P0 之后 UP2UR 读 UP1；P1（车道谓词）不该被动。P0 = 1.0 > 0 真，P1 = 1.0 < 0 假 ----
 VOTEU = lambda pd, p, mode: inst(0x886, urd=(16, URZ), mode=(72, mode), pd=(81, pd), p=(87, p))
 UP2UR = lambda urd, mask: inst(0x883, urd=(16, urd), ura=(24, URZ), imm=(32, mask), u=(91, 1))

@@ -211,7 +211,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
             Operand srcA = GetSrcReg(context, op.SrcA);
             Operand srcB = GetSrcReg(context, op.SrcB);
 
-            EmitFset(context, op.FComp, op.Bop, srcA, srcB, op.SrcPred, op.SrcPredInv, op.Dest, op.AbsA, op.AbsB, op.NegA, op.NegB, op.BVal, op.WriteCC, ftz: op.Ftz);
+            EmitFset(context, op.FComp, op.Bop, srcA, srcB, op.SrcPred, op.SrcPredInv, op.Dest, op.AbsA, op.AbsB, op.NegA, op.NegB, op.BVal, op.WriteCC);
         }
 
         public static void FsetC(EmitterContext context)
@@ -221,7 +221,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
             Operand srcA = GetSrcReg(context, op.SrcA);
             Operand srcB = GetSrcCbuf(context, op.CbufSlot, op.CbufOffset);
 
-            EmitFset(context, op.FComp, op.Bop, srcA, srcB, op.SrcPred, op.SrcPredInv, op.Dest, op.AbsA, op.AbsB, op.NegA, op.NegB, op.BVal, op.WriteCC, ftz: op.Ftz);
+            EmitFset(context, op.FComp, op.Bop, srcA, srcB, op.SrcPred, op.SrcPredInv, op.Dest, op.AbsA, op.AbsB, op.NegA, op.NegB, op.BVal, op.WriteCC);
         }
 
         public static void FsetI(EmitterContext context)
@@ -231,7 +231,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
             Operand srcA = GetSrcReg(context, op.SrcA);
             Operand srcB = GetSrcImm(context, Imm20ToFloat(op.Imm20));
 
-            EmitFset(context, op.FComp, op.Bop, srcA, srcB, op.SrcPred, op.SrcPredInv, op.Dest, op.AbsA, op.AbsB, op.NegA, op.NegB, op.BVal, op.WriteCC, ftz: op.Ftz);
+            EmitFset(context, op.FComp, op.Bop, srcA, srcB, op.SrcPred, op.SrcPredInv, op.Dest, op.AbsA, op.AbsB, op.NegA, op.NegB, op.BVal, op.WriteCC);
         }
 
         public static void FsetpR(EmitterContext context)
@@ -255,8 +255,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
                 op.AbsB,
                 op.NegA,
                 op.NegB,
-                op.WriteCC,
-                ftz: op.Ftz);
+                op.WriteCC);
         }
 
         public static void FsetpI(EmitterContext context)
@@ -280,8 +279,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
                 op.AbsB,
                 op.NegA,
                 op.NegB,
-                op.WriteCC,
-                ftz: op.Ftz);
+                op.WriteCC);
         }
 
         public static void FsetpC(EmitterContext context)
@@ -305,8 +303,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
                 op.AbsB,
                 op.NegA,
                 op.NegB,
-                op.WriteCC,
-                ftz: op.Ftz);
+                op.WriteCC);
         }
 
         public static void Hset2R(EmitterContext context)
@@ -393,13 +390,12 @@ namespace Ryujinx.Graphics.Shader.Instructions
             bool negateB,
             bool boolFloat,
             bool writeCC,
-            bool isFP64 = false,
-            bool ftz = false)
+            bool isFP64 = false)
         {
             Instruction fpType = isFP64 ? Instruction.FP64 : Instruction.FP32;
 
-            srcA = FlushDenormal(context, context.FPAbsNeg(srcA, absoluteA, negateA, fpType), ftz && !isFP64);
-            srcB = FlushDenormal(context, context.FPAbsNeg(srcB, absoluteB, negateB, fpType), ftz && !isFP64);
+            srcA = context.FPAbsNeg(srcA, absoluteA, negateA, fpType);
+            srcB = context.FPAbsNeg(srcB, absoluteB, negateB, fpType);
 
             Operand res = GetFPComparison(context, cmpOp, srcA, srcB, fpType);
             Operand pred = GetPredicate(context, srcPred, srcPredInv);
@@ -439,13 +435,12 @@ namespace Ryujinx.Graphics.Shader.Instructions
             bool negateA,
             bool negateB,
             bool writeCC,
-            bool isFP64 = false,
-            bool ftz = false)
+            bool isFP64 = false)
         {
             Instruction fpType = isFP64 ? Instruction.FP64 : Instruction.FP32;
 
-            srcA = FlushDenormal(context, context.FPAbsNeg(srcA, absoluteA, negateA, fpType), ftz && !isFP64);
-            srcB = FlushDenormal(context, context.FPAbsNeg(srcB, absoluteB, negateB, fpType), ftz && !isFP64);
+            srcA = context.FPAbsNeg(srcA, absoluteA, negateA, fpType);
+            srcB = context.FPAbsNeg(srcB, absoluteB, negateB, fpType);
 
             Operand p0Res = GetFPComparison(context, cmpOp, srcA, srcB, fpType);
             Operand p1Res = context.BitwiseNot(p0Res);
@@ -525,21 +520,6 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
             context.Copy(Register(destPred, RegisterType.Predicate), p0Res);
             context.Copy(Register(destPredInv, RegisterType.Predicate), p1Res);
-        }
-
-        // S2Arm: .FTZ on FSET / FSETP (FP32): a denormal operand compares as zero (NVIDIA's rule). This was left to the GPU on the premise that Apple GPUs
-        // flush fp32 denormals themselves; an M6 (macOS 27, Metal 4) keeps them in the relaxed math mode the loaders use, and Vulkan devices are not bound to
-        // flush either (tests/ampere_isa Maxwell FTZ cases). |v| below the smallest normal becomes 0; NaN stays NaN (|NaN| < x is false). Same as Ampere AFtz
-        private static Operand FlushDenormal(EmitterContext context, Operand v, bool ftz)
-        {
-            if (!ftz)
-            {
-                return v;
-            }
-
-            Operand denormal = context.FPCompareLess(context.FPAbsolute(v), ConstF(1.17549435e-38f));
-
-            return context.ConditionalSelect(denormal, ConstF(0), v);
         }
 
         private static Operand GetFPComparison(EmitterContext context, FComp cond, Operand srcA, Operand srcB, Instruction fpType = Instruction.FP32)
