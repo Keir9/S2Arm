@@ -1982,7 +1982,7 @@ static int on_sub_thread_wa(void) { return atomic_load(&g_sub_thread_set) && pth
 static void wa_flush(uint64_t f) {
     static const char *nm[6] = {"graphics", "compute", "mesh", "mesh host lib", "upload commit", "shader lib"}; uint64_t t = 0; for (int i = 0; i < 6; i++) t += g_wa_fns[i];
     if (t > 300000000ull) { char b[300]; int o = 0; for (int i = 0; i < 6; i++) if (g_wa_fns[i]) o += snprintf(b + o, sizeof b - o, " %s %.0f", nm[i], g_wa_fns[i] / 1e6);
-        NSLog(@"[dm] 【分账】frame %llu submit-thread waits ms:%s", (unsigned long long)g_wa_f, b); fprintf(stderr, "[dm] 【分账】frame %llu submit-thread waits ms:%s\n", (unsigned long long)g_wa_f, b); }
+        NSLog(@"[dm] 【分账】frame %llu submit-thread waits ms:%s", (unsigned long long)g_wa_f, b); fprintf(stderr, "[dm] 【分账】frame %llu submit-thread waits ms:%s; thermal %ld\n", (unsigned long long)g_wa_f, b, (long)NSProcessInfo.processInfo.thermalState); }
     memset(g_wa_fns, 0, sizeof g_wa_fns); g_wa_f = f;
     static uint64_t lp; if (f != ~0ull && f >= lp + 300) { lp = f; char b[400]; int o = 0; for (int i = 0; i < 6; i++) o += snprintf(b + o, sizeof b - o, " %s %llu/%.0f", nm[i], g_wa_n[i], g_wa_ns[i] / 1e6);
         fprintf(stderr, "[dm] 【分账】up to frame %llu totals n/ms:%s\n", (unsigned long long)f, b); } }
