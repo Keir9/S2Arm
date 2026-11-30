@@ -565,7 +565,7 @@ namespace S2A.Dsh
         /// 同设备现编（DirectShaderCompiler：VS → GS → FS 原生几何）一样不转计算；Metal 那条（GeometryFinish）是几何转计算，产物与这里无关。
         /// 几何阶段没有 Metal 对应物、SPIRV-Cross 也出不了几何的 MSL，反射就照 .spv 本身写：按入口用到的资源变量（名字 = 翻译器的 OpName，与 Metal 参数缓冲的成员名同源）
         /// 拼出参数缓冲成员表交 DshCompiler.Reflect（与 vs / ps / cs 的 _b.json 同一套按名字分类：cbuf / c1 / sbuf / tex / samp…），参数号按成员先后编；
-        /// 再按它改写绑定号（BindToArgIds：参数号 × 6 + 3）。输出接口不配片元（翻译器不调 SetNextStage）：几何阶段只写着色器自己写的输出；单独翻的顶点 / 曲面细分求值阶段不同，写到的输出位置一律补满 4 个分量（没写的 (0, 0, 0, 1)，TranslatorContext.S2ASetStandaloneCompleteOutputs）。
+        /// 再按它改写绑定号（BindToArgIds：参数号 × 6 + 3）。输出接口不配片元（翻译器不调 SetNextStage）：只写着色器自己写的输出，与离线顶点阶段同一口径。
         /// 运行时描述符数组（池）、认不出的资源类型、直通型几何头报 DshError，不出这支（设备现编）。</summary>
         /// <param name="imgLoadRaw">同 CompileWithSpv：出库目标档案的 shaderStorageImageReadWithoutFormat。</param>
         public static Dictionary<string, byte[]> CompileGeometry(string key, byte[] code, byte[] ctl, ISpvCross xc, string tablesDir, bool imgLoadRaw, string workRoot = null)

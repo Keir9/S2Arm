@@ -209,31 +209,6 @@ static class Program
             VkLib.Build(pkg, prof, Path.Combine(root, "parfill"), xc, work, true, pc, "t", jobs: 4);
             VkLib.Build(pkg, prof, p2, xc, work, true, pc, "t", jobs: 4);
             Check($"⑫ 并行 4 路带仓再出：命中 {VkLib.CacheHits}、翻译 {VkLib.CacheMisses}（期望 4 / 0），与单路逐字节相同", VkLib.CacheHits == 4 && VkLib.CacheMisses == 0 && Eq(All(p2), single));
-            // ⑰ 单独翻的顶点 / 曲面细分求值：写到的输出位置一律写满 4 个分量（没写的按 Maxwell 缺省补 (0, 0, 0, 1)，TranslatorContext.S2ASetStandaloneCompleteOutputs）。
-            //   不补时苹果端 MSL 把输出清零（w = 0）、Vulkan 端是未定义值，片元读到没写的分量与按实际片元链接的翻译不同（0100F2C0115B6000 开场洞穴：片元读位置 0 的 w）。
-            //   夹具：顶点把 0.5 / 0.25 写到通用属性 0 的 x / y（AST 0x80，两个分量），其余不写。期望按规则手写：位置 0 最后写入的 4 个值 = (0.5, 0.25, 0, 1)
-            {
-                var vsPart = Bundles(Sph(1 | (3 << 5) | (1 << 10), -1), new[] { Mov32i(0, 0x3f000000), Mov32i(1, 0x3e800000), Ast(0, 0x80, 1), EXIT });
-                var ctlPart = new byte[0x880]; ctlPart[0x10] = 10; string kp = Key(ctlPart), pPart = Path.Combine(root, "vs_part"); Directory.CreateDirectory(pPart);
-                DshVk.CompileWithSpv(kp, "vs", vsPart, ctlPart, pPart, xc, prof, true, work);
-                var w = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, uint>(File.ReadAllBytes(Path.Combine(pPart, kp + "_b.spv"))).ToArray();
-                var loc = new Dictionary<uint, uint>(); var outVars = new HashSet<uint>(); var consts = new Dictionary<uint, uint>(); var chains = new Dictionary<uint, (uint Var, uint Idx)>();
-                var last = new Dictionary<uint, uint?>();   // 位置 0 每个分量最后一次写入的值：常量就记它的位模式，不是常量记 null
-                for (int i = 5; i < w.Length && (w[i] >> 16) > 0; i += (int)(w[i] >> 16))
-                {
-                    uint op = w[i] & 0xffff;
-                    if (op == 71 && w[i + 2] == 30) loc[w[i + 1]] = w[i + 3];                                   // OpDecorate … Location
-                    else if (op == 59 && w[i + 3] == 3) outVars.Add(w[i + 2]);                                  // OpVariable … Output
-                    else if (op == 43) consts[w[i + 2]] = w[i + 3];                                             // OpConstant
-                    else if (op == 65 && (w[i] >> 16) == 5) chains[w[i + 2]] = (w[i + 3], w[i + 4]);           // OpAccessChain 单下标
-                    else if (op == 62 && chains.TryGetValue(w[i + 1], out var c) && outVars.Contains(c.Var) && loc.TryGetValue(c.Var, out uint l) && l == 0 && consts.TryGetValue(c.Idx, out uint comp))
-                        last[comp] = consts.TryGetValue(w[i + 2], out uint v) ? v : null;                      // OpStore 指针 值
-                }
-                uint? G(uint k) => last.TryGetValue(k, out var v) ? v : null;
-                string Show(uint k) => !last.ContainsKey(k) ? "没写" : G(k) is uint b ? BitConverter.UInt32BitsToSingle(b).ToString("0.###") : "非常量";
-                Check($"⑰ 单独翻的顶点只写属性 0 的 x、y：位置 0 最后写入 ({Show(0)}, {Show(1)}, {Show(2)}, {Show(3)})（期望 0.5, 0.25, 0, 1）",
-                      G(0) == 0x3f000000 && G(1) == 0x3e800000 && G(2) == 0u && G(3) == 0x3f800000);
-            }
         }
         Console.WriteLine(bad == 0 ? "dsh_vklib 逐键产物：全过" : "dsh_vklib 逐键产物：有不通");
         return bad;

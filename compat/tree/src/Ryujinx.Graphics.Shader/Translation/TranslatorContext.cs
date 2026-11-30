@@ -226,15 +226,6 @@ namespace Ryujinx.Graphics.Shader.Translation
         /// 非直通型（异度神剑3 131 支里 129 支）只记它自己写的输出，片元可能读、它没写的 32 个通用输出由读取变体按缺省值 (0, 0, 0, 1) 直接给（S2AReaderDefaultsUnwritten）：
         /// 补进记录的话每个发射顶点要多存 128 字常数（95bfab6122539993 记录步长 5 → 133），场景帧几千笔几何绘制、每帧 GPU 1.5–3.3 秒、帧临时缓冲攒爆（10-31）。
         /// 直通型照旧按「片元读全部 32 个」转发（转发的是输入的值，只能进记录）</summary>
-        /// <summary>S2A：离线库单独翻译顶点 / 曲面细分求值阶段（不配片元）：本阶段写到的输出位置一律写满 4 个分量（AttributeUsage.S2ANextReadsOwnOutputs）。
-        /// 不补就留给驱动的未定义值：片元读到没写的分量时与按实际片元链接的现编不同（0100F2C0115B6000 开场洞穴，片元读位置 0 的 w，
-        /// 现编补 1、库件未定义，雾密度整张算错、画面变亮）</summary>
-        public void S2ASetStandaloneCompleteOutputs()
-        {
-            if (AttributeUsage.RequiresLinkedVaryingInterface) return;
-            if (Definitions.Stage == ShaderStage.Vertex || Definitions.Stage == ShaderStage.TessellationEvaluation) AttributeUsage.S2ANextReadsOwnOutputs();
-        }
-
         public void S2ASetStandaloneGeometryNextFragment()
         {
             if (Definitions.Stage != ShaderStage.Geometry) return;

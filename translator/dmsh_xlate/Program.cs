@@ -285,7 +285,6 @@ static class SwshXlate
     {
         var c = Translator.CreateContext(0, acc, new TranslationOptions(TargetLanguage.Spirv, TargetApi.Vulkan, flags));
         if (geometry) c.S2ASetStandaloneGeometryNextFragment();
-        else c.S2ASetStandaloneCompleteOutputs();   // vertex / tessellation evaluation translated alone: complete every output location it writes (unwritten components (0, 0, 0, 1)), as a linked translation gives the fragment shader; the on-device translator (S2A.Dsh) compiles this file too
         return c;
     }
 
