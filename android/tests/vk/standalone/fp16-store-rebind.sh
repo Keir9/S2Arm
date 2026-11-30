@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
+# 门禁间接：android/tests/vk/run.sh 默认档按 standalone/*.sh 通配逐个跑
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/../../../.." && pwd)
 [ "$#" -eq 0 ] || exit 64
