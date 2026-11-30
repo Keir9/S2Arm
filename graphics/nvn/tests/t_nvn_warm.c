@@ -1,4 +1,4 @@
-// 管线预热进度的纯逻辑（graphics/nvn/gfx/nvn/nvn_warm.h）：加载页何时交还宿主、速率滑动窗口。纯 C，不要 GPU。期望按规则手算，不跑被测实现推：
+// 管线预热进度的纯逻辑（graphics/nvn/gfx/nvn/nvn_warm.h）：加载页何时交还宿主、速率滑动窗口、云端种子按需表。纯 C，不要 GPU。期望按规则手算，不跑被测实现推：
 //   交还：玩家点「先开始玩」最优先；其次 idle ≥ 卡住阈值；最后总时长 ≥ 上限；阈值 / 上限为 0 不生效
 //   速率：每 0.1 秒完成 10 行（100 行/秒），第 3 秒、窗口 2 秒 → 窗口内最早样本 t = 1.0 s、完成 100 → (300 − 100) / 2 = 100；
 //         间隔不足 0.1 秒的样本不记；空环 0；窗口里没有样本（只在 0 秒有一个、完成 0，5 秒时完成 50）→ 用它：50 / 5 = 10
@@ -10,12 +10,22 @@ static int fails, checks;
 #define CHECK(c, ...) do { checks++; if (!(c)) { fails++; printf("✗ "); printf(__VA_ARGS__); putchar('\n'); } } while (0)
 #define S(x) ((uint64_t)((x) * 1e9))
 int main(void) {
-    // 中途到的云端种子（warm_cloud_late_due，期望按规则手写）：没起过 → 0；起了清单未定 → -1；清单里已有 → 0；不是本款 → 0；起了、清单已定、没有这份、是本款 → 1
-    CHECK(warm_cloud_late_due(0, 0, 0, 1) == 0, "云端种子：本局预热没起过 → 0（warm_start 自己读）");
-    CHECK(warm_cloud_late_due(1, 0, 0, 1) == -1, "云端种子：起了、清单还没定 → -1（等）");
-    CHECK(warm_cloud_late_due(1, 1, 1, 1) == 0, "云端种子：清单里已有这份 → 0");
-    CHECK(warm_cloud_late_due(1, 1, 0, 0) == 0, "云端种子：不是本款（多款容器）→ 0");
-    CHECK(warm_cloud_late_due(1, 1, 0, 1) == 1, "云端种子：起了、清单已定、没有这份、是本款 → 1（另起一批）");
+    // 云端种子按需建（warm_od，期望按规则手算）：表 N = 10 行，行 0–7 是 4 对着色器的管线行（每对 2 行：A A B B C C D D），行 8、9 不是管线行（键 0）。
+    //   本局游戏只登记了 A、C 两对（k = 2 对 → 4 行）：整张后台预热 0 行（表里不建），按需交出 4 行（0、1、4、5）；
+    //   同一对再登记一次 → 0 行（每行只交一次）；登记一对表里没有的 E → 0 行；不是管线行的 8、9 永远不交
+    { const uint64_t A = warm_od_hash("va", "fa"), B = warm_od_hash("vb", "fb"), C = warm_od_hash("vc", NULL), D = warm_od_hash("vd", "fd"), E = warm_od_hash("ve", "fe");
+      uint64_t keys[10] = {A, A, B, B, C, C, D, D, 0, 0}; warm_od o; memset(&o, 0, sizeof o);
+      CHECK(warm_od_build(&o, keys, 10) == 0 && o.n == 8 && o.rows == 10, "按需表：10 行里 8 行进表（实得 %ld）", o.n);
+      long out[16], n1 = warm_od_bump(&o, A, out, 16);
+      CHECK(n1 == 2 && out[0] == 0 && out[1] == 1, "登记 A：交出行 0、1（实得 %ld 行）", n1);
+      long n2 = warm_od_bump(&o, C, out, 16);
+      CHECK(n2 == 2 && out[0] == 4 && out[1] == 5, "登记 C（片元空）：交出行 4、5（实得 %ld 行）", n2);
+      CHECK(warm_od_bump(&o, A, out, 16) == 0, "A 再登记一次：0 行（每行只交一次）");
+      CHECK(warm_od_bump(&o, E, out, 16) == 0, "登记表里没有的 E：0 行");
+      long claimed = 0; for (long i = 0; i < o.rows; i++) claimed += o.claimed[i];
+      CHECK(claimed == 4 && !o.claimed[2] && !o.claimed[3] && !o.claimed[6] && !o.claimed[7] && !o.claimed[8] && !o.claimed[9], "本局 N = 10 行、碰到 2 对：共交出 4 行，B、D 与非管线行都没建（实得 %ld）", claimed);
+      CHECK(warm_od_hash("va", "fa") != warm_od_hash("vaf", "a") && warm_od_hash("v", NULL) == warm_od_hash("v", ""), "指纹：分隔符分得开、片元空与空串同");
+      warm_od_free(&o); }
     CHECK(warm_hold_why(S(1), S(30), 1, S(600), S(20)) == WARM_WHY_PLAYER, "玩家点了先开始玩：优先于卡住");
     CHECK(warm_hold_why(S(30), S(20), 0, S(600), S(20)) == WARM_WHY_STALL, "20 秒没进展：交还（卡住）");
     CHECK(warm_hold_why(S(30), S(19.9), 0, S(600), S(20)) == WARM_WHY_NONE, "19.9 秒没进展：继续等");

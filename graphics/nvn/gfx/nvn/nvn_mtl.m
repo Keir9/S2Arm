@@ -107,6 +107,7 @@ static int grow_(void **p, size_t n, const char *what) {
 static void warm_start(void), warm_announce(void);
 static void warm_claim(void);
 static void warm_bump(const char *vk, const char *fk);   // 游戏登记着色器程序时把预热清单里这对着色器的管线提到队头（warm_pick）
+static void cloud_od_bump(const char *vk, const char *fk);   // 同一时刻：云端种子按需表里这一对的管线行交后台建（nvn_warm.h warm_od）
 
 static id<MTLDevice> g_dev;
 // 零拷贝缓冲一律从这里建（#1827）：Metal 的 currentAllocatedSize 把每个零拷贝缓冲按全长记一遍，同一段内存包几次记几次（11-20 本机：包 64 MB +64 MB、
@@ -9868,7 +9869,7 @@ static void *prog_get_ptr(const prog_t *cp) {   // Called only on the submit thr
         if (!sh && st == 2) strlcpy(o->gs_miss, k.UTF8String, sizeof o->gs_miss);
     }
     prog_fold_gs(o);   // a slice-writing geometry shader: the vertex shader's layer entry points instead
-    if (o->sh[0]) warm_bump(o->sh[0]->key, o->sh[1] ? o->sh[1]->key : NULL);   // 预热还在跑：这对着色器的管线插到队头（warm_pick）
+    if (o->sh[0]) { warm_bump(o->sh[0]->key, o->sh[1] ? o->sh[1]->key : NULL); cloud_od_bump(o->sh[0]->key, o->sh[1] ? o->sh[1]->key : NULL); }   // 预热还在跑：这对着色器的管线插到队头（warm_pick）；云端种子按需表里这一对的行交后台建
     if (o->sh[4] && !o->sh[4]->mesh_kind) {   // S2Arm tessellation: 从domain shader解析曲面细分参数（NVN2 网格着色器也在 4 号位，不是域着色器）（prog_get时，首次使用该程序绘制前）
         uint32_t dm = o->sh[4]->tess_mode;
         o->tess_dom = dm & 3; o->tess_part = (dm >> 4) & 3;
@@ -13554,8 +13555,10 @@ static int warm_prepare(NSArray<WarmTask *> *tasks, long lines) {
          lines, (unsigned long long)g_warm_shaders, (unsigned long long)g_warm_rps, (unsigned long long)g_warm_cps, (bp_now() - t0) / 1e9, workers, (bp_now() - t0) / 1e6, shown ? ", a long wait" : "");
     return 1;
 }
-// The prewarm lists: DM_PSO_MANIFEST (off = none), else the package's seed beside the shader map, the cloud seed beside the user list (pso_cloud.tsv) and this device's user list, each when it exists. nil = none. say: log why
-static _Atomic int g_warm_listed, g_warm_had_cloud;   // 本局清单定了没有、那时有没有云端种子（s2a_warm_cloud_arrived 判要不要另起一批）
+// The prewarm lists: DM_PSO_MANIFEST (off = none), else the package's seed beside the shader map and this device's user list, each when it exists. nil = none. say: log why
+//   The cloud seed (pso_cloud.tsv) is not a prewarm list: it is the on-demand table (cloud_od_load, nvn_warm.h warm_od)
+static NSString *cloud_seed_path(void) { NSString *user = pso_user_path(); return user ? [user.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"pso_cloud.tsv"] : nil; }
+static void cloud_od_load(NSString *path);
 static NSArray<NSString *> *warm_paths(int say) {
     const char *e = getenv("DM_PSO_MANIFEST");
     if (e && !strcmp(e, "off")) return nil;
@@ -13569,10 +13572,8 @@ static NSArray<NSString *> *warm_paths(int say) {
     else if (say) MLOG("pipeline prewarm: this package has no seed list (%s): prewarm uses this device's user list only", seed.UTF8String);
     NSString *user = pso_user_path();
     // 云端管线种子（11-25：手机直导 .s2arm 不经电脑出包，包里的种子表是导出那一刻的、常为空表）：App 导入 / 首次开这一款时按程序号取云端统一包
-    //   g/<号> 的管线种子（ios/cloud_seed.m），原样存在本机清单旁的 pso_cloud.tsv。行格式同 pso_user.tsv，别的版本的键、旧结构的行由 warm_parse 按本包库滤掉
-    //   （第 1 代键经 key_alias.tsv 换代），与包里种子表、本机清单的重复行只建一次
-    NSString *cloud = user ? [user.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"pso_cloud.tsv"] : nil;
-    if (cloud && [NSFileManager.defaultManager fileExistsAtPath:cloud]) { [all addObject:cloud]; if (say) atomic_store(&g_warm_had_cloud, 1); }
+    //   g/<号> 的管线种子（ios/cloud_seed.m），原样存在本机清单旁的 pso_cloud.tsv。11-29 #1842 起不进这里的整张预热（全体玩家的并集：iPad 上一款大型开放世界游戏（01007EF00011E000）8.7 万行，
+    //   后台编 231 秒、常驻 3 万条管线、实占 +1.4 GB、长帧）：warm_start 把它读成按需表（cloud_od_load），游戏登记哪一对着色器才建那一对的行
     if (user && [NSFileManager.defaultManager fileExistsAtPath:user]) [all addObject:user];
     else if (say) MLOG("pipeline prewarm: this device's user list %s%s", user ? "does not exist yet: " : "has no path (neither DM_PSO_USER nor DM_SAVE is set)", user ? user.UTF8String : "");
     return all.count ? all : nil;
@@ -13597,7 +13598,8 @@ static void warm_start(void) {
     // 混合管线的随包首查预热（nvn_hybrid.inc hybrid_pkg_warm）：进程里第一次从 Metal 4 归档查中有一次性初始化，开局在后台付掉，不落在提交线程的第一次首遇上
     if (@available(macOS 26.0, iOS 26.0, *)) if (hybrid_on()) dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ @autoreleasepool { if (@available(macOS 26.0, iOS 26.0, *)) hybrid_pkg_warm(); } });
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ pso_user_seen_load(); });   // the record's dedupe set, off the submit thread (pso_user_seen_load)
-    NSArray<NSString *> *paths = warm_paths(1); atomic_store(&g_warm_listed, 1);
+    { NSString *cloud = cloud_seed_path(); if (cloud && [NSFileManager.defaultManager fileExistsAtPath:cloud]) dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ @autoreleasepool { cloud_od_load(cloud); } }); }
+    NSArray<NSString *> *paths = warm_paths(1);
     if (!paths) return;
     if (!g_warm_items) g_warm_items = [NSMutableArray array];
     g_warm_t0 = bp_now(); atomic_store(&g_wp_t0, g_warm_t0);
@@ -13620,43 +13622,44 @@ static void warm_start(void) {
         });
         dispatch_group_notify(g, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ warm_finish(); }); } });
 }
-// 本局中途到的云端管线种子（11-28 时之笛首装：种子起局后约十几秒才下到，本局清单已定、没用它；开局 2–3 分钟进新场景时约 550 条首遇全不在清单里，
-//   一条条在提交线程上现编、合计 30 秒，出图停住。3 局清缓存首装 3 局都停）：种子写好就另起一批后台预热——等本局这一批收尾（工人与急件索引是一批一份），
-//   再按种子的顺序（录制局首次用到的先后）先建拉取基础管线、后编精确管线，同 warm_prepare 放行后那一段；游戏登记程序时这批照样插队（warm_bump）。
-//   判要不要起见 nvn_warm.h warm_cloud_late_due。编完照常 warm_finish（整张编完记「本包已完整预热」）
+// 云端种子按需表（11-29 #1842，nvn_warm.h warm_od）：本局读一次（开局 warm_start 见到文件就读；起局后才下到的，cloud_seed.m 写好时 s2a_warm_cloud_arrived 读）。
+//   游戏登记一对着色器（prog_get → cloud_od_bump，在首次用它绘制之前）时，表里这一对的管线行交给一条后台串行队列建（WARM_BG_QOS，编好的照常写进设备归档）；
+//   每行只建一次，没登记过的一行都不建。表读成之前已登记的程序不补（首遇照常走首遇路径）。
+//   11-28 0400486024DEC000 首装（种子起局后才下到、进新场景约 550 条首遇在提交线程上现编 30 秒）那件仍由这里接住：进场景时游戏先登记程序，这一对的行随即在后台建
+static os_unfair_lock g_cd_lock = OS_UNFAIR_LOCK_INIT;
+static warm_od g_cd;                      // 下标（g_cd_lock）
+static NSArray<WarmTask *> *g_cd_tasks;   // 表的行（读成后不变）
+static _Atomic int g_cd_loaded;           // 本局读过了（读一次）
+static _Atomic uint64_t g_cd_built;       // 按需交出去的行数
+static dispatch_queue_t cloud_od_queue(void) { static dispatch_queue_t q; static dispatch_once_t once; dispatch_once(&once, ^{ q = dispatch_queue_create("dm.nvn.cloud-od", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, WARM_BG_QOS, 0)); }); return q; }
+static void cloud_od_load(NSString *path) {
+    if (!path || atomic_exchange(&g_cd_loaded, 1)) return;
+    long lines = 0; NSArray<WarmTask *> *ts = warm_parse(@[path], &lines);
+    uint64_t *keys = calloc(ts.count ? ts.count : 1, sizeof *keys); long pairs = 0;
+    for (NSUInteger i = 0; i < ts.count; i++) { WarmTask *t = ts[i]; if (t->kind != 1 && t->kind != 4) continue;
+        keys[i] = warm_od_hash(t->vkey.UTF8String, t->fkey ? t->fkey.UTF8String : NULL); if (!keys[i]) keys[i] = 1; pairs++; }
+    warm_od o; memset(&o, 0, sizeof o); int ok = warm_od_build(&o, keys, (long)ts.count) == 0; free(keys);
+    if (!ok) { warm_od_free(&o); MLOG("【红】 pipeline prewarm: the cloud seed's on-demand table could not be built (out of memory): %s unused this run", path.UTF8String); return; }
+    os_unfair_lock_lock(&g_cd_lock); warm_od_free(&g_cd); g_cd = o; g_cd_tasks = ts; os_unfair_lock_unlock(&g_cd_lock);
+    MLOG("pipeline prewarm: the cloud seed %s: %ld lines kept as an on-demand table (%ld pipeline lines, built when the game registers their shader pair), none prewarmed in bulk", path.UTF8String, lines, pairs);
+}
+static void cloud_od_bump(const char *vk, const char *fk) {
+    if (!vk || !atomic_load(&g_cd_loaded)) return;
+    long rows[64]; uint64_t h = warm_od_hash(vk, fk); if (!h) h = 1;
+    os_unfair_lock_lock(&g_cd_lock); long n = warm_od_bump(&g_cd, h, rows, 64); NSArray<WarmTask *> *ts = g_cd_tasks; os_unfair_lock_unlock(&g_cd_lock);
+    if (n <= 0) return;
+    uint64_t total = atomic_fetch_add(&g_cd_built, (uint64_t)n) + (uint64_t)n, before = total - (uint64_t)n;
+    if (!before || (before ^ total) > before) MLOG("pipeline prewarm: cloud seed on demand: %llu lines handed to the background so far (the game registered their shader pairs)", (unsigned long long)total);
+    for (long k = 0; k < n; k++) { WarmTask *t = ts[(NSUInteger)rows[k]]; dispatch_async(cloud_od_queue(), ^{ @autoreleasepool { if (!dm_gfx_session_stopping()) warm_task(t); } }); }
+}
+// ios/cloud_seed.m：云端种子写好时调（多款容器别的款不算）。开局前到的 warm_start 自己读；起局后才到的在这里读成按需表
 __attribute__((visibility("default"))) void s2a_warm_cloud_arrived(const char *path) {
     if (!path || !*path) return;
     NSString *got = @(path);
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ @autoreleasepool {
-        NSString *user = pso_user_path(), *mine = user ? [user.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"pso_cloud.tsv"] : nil;
-        int same = mine && [mine.stringByStandardizingPath isEqualToString:got.stringByStandardizingPath], due;
-        while ((due = warm_cloud_late_due(g_warm_started > 0, atomic_load(&g_warm_listed), atomic_load(&g_warm_had_cloud), same)) < 0 && !dm_gfx_session_stopping()) usleep(100000);
-        if (due <= 0 || !prepare_on()) return;
-        while (atomic_load(&g_warm_running) && !dm_gfx_session_stopping()) usleep(200000);   // 本局这一批（多半是本机清单）先收尾
-        if (dm_gfx_session_stopping()) return;
-        atomic_store(&g_warm_had_cloud, 1);   // 一局只起一次
-        long lines = 0; NSArray<WarmTask *> *ts = warm_parse(@[got], &lines);
-        if (!lines) { MLOG("pipeline prewarm: the cloud seed arrived during this run but holds nothing to build here"); return; }
-        warm_urgent_index(ts);
-        g_warm_t0 = bp_now(); atomic_store(&g_wp_t0, g_warm_t0); atomic_store(&g_wp_total, lines);
-        atomic_store(&g_warm_running, 1); atomic_store(&g_wp_why, WARM_WHY_CONFIG); atomic_store(&g_wp_phase, WARM_BG);
-        const char *e = getenv("DM_PSO_BG_THREADS"); int workers = e && atoi(e) > 0 ? atoi(e) : 2; long n = (long)ts.count;
-        int base_first = hybrid_on();
-        MLOG("pipeline prewarm: the cloud seed arrived during this run: %ld lines in the background on %d workers%s", lines, workers,
-             base_first ? ", the pulling bases of their pairs first, then the exact pipelines" : "");
-        __block _Atomic long next = 0, bnext = 0; __block _Atomic int base_left = base_first ? workers : 0; uint64_t bt0 = bp_now();
-        dispatch_group_t g = dispatch_group_create();
-        for (int w = 0; w < workers; w++) dispatch_group_async(g, dispatch_get_global_queue(WARM_BG_QOS, 0), ^{
-            if (base_first) {
-                for (;;) { warm_yield(); if (dm_gfx_session_stopping()) break;
-                    long u = warm_pick_urgent(); if (u >= 0) { warm_task(ts[(NSUInteger)u]); continue; }
-                    long j = atomic_fetch_add(&bnext, 1); if (j >= n) break; warm_task_base(ts[(NSUInteger)j]); }
-                if (atomic_fetch_sub(&base_left, 1) == 1) MLOG("pipeline prewarm: cloud seed pulling bases done in %.1f s: %llu from the package, %llu built, %llu failed; the exact pipelines follow",
-                    (bp_now() - bt0) / 1e9, (unsigned long long)atomic_load(&g_hy_pb_pkg), (unsigned long long)atomic_load(&g_hy_pb_built), (unsigned long long)atomic_load(&g_hy_pb_fail));
-            }
-            for (;;) { long i = warm_pick(&next, n); if (i < 0 || dm_gfx_session_stopping()) break; warm_task(ts[(NSUInteger)i]); }
-        });
-        dispatch_group_notify(g, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ warm_finish(); });
+        NSString *mine = cloud_seed_path();
+        if (!mine || ![mine.stringByStandardizingPath isEqualToString:got.stringByStandardizingPath] || !g_warm_started) return;
+        cloud_od_load(got);
     } });
 }
 // S2Arm pso harvest (S2A_PSO_HARVEST=<folder>, Mac only, shader line 10-26): the pack builds the package's pipeline archives without running the game ("no trial run at pack
