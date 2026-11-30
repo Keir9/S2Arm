@@ -13861,6 +13861,7 @@ static id<MTLDepthStencilState> dss_get(int has_depth, int has_stencil) {
     }
     s = [g_dev newDepthStencilStateWithDescriptor:d];
     hm_put_id(&g_dss, &k, s);
+    { static uint64_t n, bad; uint64_t v; memcpy(&v, &S.ds, 8); n++; bad += v >> 39 != 0; if (!(n & (n - 1))) fprintf(stderr, "[dm] 【ds】深度态键 %llu 把，高 25 位非零 %llu 把\n", (unsigned long long)n, (unsigned long long)bad); }
     return s;
 }
 // Argument buffer: filled item by item per the B reflection (uniform slot r, separate texture / sampler slot r, storage buffer slot r, driver segments c0 / c2, c1, support_buffer)
