@@ -1976,6 +1976,20 @@ static void up_flush(void);
 // The upload batch belongs only to the submit thread (the thread that called nvn_be_sub_begin): the batch's encoder cannot be used across threads. Every entry point asserts current thread == submit thread,
 // and on mismatch prints the stack and aborts on the spot - so that 'another thread touched the batch' is exposed deterministically on Mac too, not by timing (real iOS device stuck at the main menu: the present thread flushed the submit thread's batch via q_cb).
 static pthread_t g_sub_thread; static _Atomic int g_sub_thread_set;
+// 测量臂（不合入）：提交线程等待按类分账。0 图形首遇 1 计算派发 2 网格管线 3 网格宿主库 4 上传提交 5 着色器库
+static uint64_t g_wa_ns[6], g_wa_n[6], g_wa_fns[6], g_wa_f = ~0ull; static _Atomic uint64_t g_cur_frame;
+static int on_sub_thread_wa(void) { return atomic_load(&g_sub_thread_set) && pthread_equal(pthread_self(), g_sub_thread); }
+static void wa_flush(uint64_t f) {
+    static const char *nm[6] = {"graphics", "compute", "mesh", "mesh host lib", "upload commit", "shader lib"}; uint64_t t = 0; for (int i = 0; i < 6; i++) t += g_wa_fns[i];
+    if (t > 300000000ull) { char b[300]; int o = 0; for (int i = 0; i < 6; i++) if (g_wa_fns[i]) o += snprintf(b + o, sizeof b - o, " %s %.0f", nm[i], g_wa_fns[i] / 1e6);
+        NSLog(@"[dm] 【分账】frame %llu submit-thread waits ms:%s", (unsigned long long)g_wa_f, b); fprintf(stderr, "[dm] 【分账】frame %llu submit-thread waits ms:%s\n", (unsigned long long)g_wa_f, b); }
+    memset(g_wa_fns, 0, sizeof g_wa_fns); g_wa_f = f;
+    static uint64_t lp; if (f != ~0ull && f >= lp + 300) { lp = f; char b[400]; int o = 0; for (int i = 0; i < 6; i++) o += snprintf(b + o, sizeof b - o, " %s %llu/%.0f", nm[i], g_wa_n[i], g_wa_ns[i] / 1e6);
+        fprintf(stderr, "[dm] 【分账】up to frame %llu totals n/ms:%s\n", (unsigned long long)f, b); } }
+static void wa_add(int i, uint64_t ns) { if (!on_sub_thread_wa()) return; uint64_t f = atomic_load(&g_cur_frame); if (f != g_wa_f) wa_flush(f); g_wa_ns[i] += ns; g_wa_n[i]++; g_wa_fns[i] += ns; }
+static int arm_env(const char *k) { const char *e = getenv(k); return e && *e == '1'; }
+static int arm_od_old(void) { static int v = -1; if (v < 0) { v = arm_env("DM_ARM_OD_OLD"); fprintf(stderr, "[dm] 【臂】按需 %s\n", v ? "旧" : "新"); } return v; }
+static int arm_occl_free(void) { static int v = -1; if (v < 0) { v = arm_env("DM_ARM_OCCL_FREE"); fprintf(stderr, "[dm] 【臂】遮挡 %s\n", v ? "放开" : "原样"); } return v; }
 static int on_sub_thread(void) { return atomic_load(&g_sub_thread_set) && pthread_equal(pthread_self(), g_sub_thread); }
 static void up_owner_check(const char *where) {
     if (!atomic_load(&g_sub_thread_set) || on_sub_thread()) return;
@@ -4851,7 +4865,9 @@ static void up_pool_trim(void) {   // submit thread (nvn_be_sub_begin): release 
         else MLOG("upload staging pool: %lu idle blocks released (%llu taken from the pool, %llu returned so far)", (unsigned long)drop.count, (unsigned long long)g_up_pool_hits, (unsigned long long)g_up_pool_puts);
         @autoreleasepool { for (id b in drop) res_remove((id<MTLResource>)b); } res_commit(); }
 }
-static void up_flush(void) {
+static void up_flush_(void);
+static void up_flush(void) { uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); up_flush_(); wa_add(4, clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0); }
+static void up_flush_(void) {
     up_owner_check("up_flush");
     if (!g_up_cb) return;
     uint64_t stl0 = stl_now(); atomic_fetch_add_explicit(&g_stl_flush_tex, 1, memory_order_relaxed);
@@ -12640,7 +12656,7 @@ static int fsk_no(int i) {
 static int zskip_vis_dead(void);
 static int skip_safe(NvShader *vs, NvShader *fs) {
     if (shader_writes(vs) || shader_writes(fs)) return 0;
-    if (!zskip_vis_dead()) return 0;
+    if (!arm_occl_free() && !zskip_vis_dead()) return 0;
     for (int i = 0; i < R.rt.n; i++) if (R.rt.color[i] && (!rt_fresh_now(R.rt.color[i]) || !rt_seen_steady(R.rt.color[i]))) return 0;
     if (R.rt.depth && (!rt_fresh_now(R.rt.depth) || !rt_seen_steady(R.rt.depth))) return 0;
     return 1;
@@ -12648,7 +12664,7 @@ static int skip_safe(NvShader *vs, NvShader *fs) {
 static int first_skip_ok(const pso_key *k, NvShader *vs, NvShader *fs) {
     if (!first_skip_on()) return 0;
     if (shader_writes(vs) || shader_writes(fs)) return FSKN(0);
-    if (!zskip_vis_dead()) return FSKN(4);   // an occlusion query counts it (see skip_safe)
+    if (!arm_occl_free() && !zskip_vis_dead()) return FSKN(4);   // an occlusion query counts it (see skip_safe)
     // Drawn every frame is not enough: a temporal history, accumulated decals or a partly updated shadow atlas are attached every frame and drawn on top of the last frame's content
     //   (direct line 10-26): a draw skipped there leaves its hole for good. Only a target started fresh this frame (cleared / covered) gets it back next frame
     for (int i = 0; i < R.rt.n; i++) if (R.rt.color[i] && !rt_fresh_now(R.rt.color[i])) return FSKN(1);
@@ -12933,7 +12949,7 @@ static void *pso_get_vs_ptr(NvProg *pr, NvShader *vs) {   // borrowed: g_pso hol
     if (!ps && fs && !ms_fn && !g_pso_fsfn && pso_fout_variant(pr, fs, &k, g_pso_lmap != NULL)) {   // S2Arm: integer attachments the library's entry points do not match
         e = nil; ps = [g_dev newRenderPipelineStateWithDescriptor:pso_desc(&k, vs, fs, nil, g_pso_lmap != NULL) error:&e];
     }
-    { uint64_t d_ = bp_now() - bt; g_bp_pso_n++; g_bp_pso_ns += d_; fe_sync_note(d_);
+    { uint64_t d_ = bp_now() - bt; g_bp_pso_n++; g_bp_pso_ns += d_; fe_sync_note(d_); wa_add(0, d_);
       // 首遇等待诊断（11-02 怪猎真机第 63 / 65 秒整帧 180 ms：5 条管线不在归档、首遇跳过判不安全，提交线程等后台编完）：每次这样等过就记一行——
       //   着色器对、归档键、等了多久、能不能跳（不能的原因看各目标：fresh = 这一帧清过 / 不读旧内容，steady = 前两帧都画过；存储写 = 着色器写存储），
       //   据此分出「下一帧会被重画满」与「真正累积（历史 / 贴花 / 图集）」两类目标，再定跳过判据。前 64 次逐条，之后 2 的幂次
@@ -13753,7 +13769,15 @@ static void cloud_od_push(const char *vk, const char *fk, int urgent) {
     }
     if (urgent || atomic_load(&g_cur_frame)) cloud_od_kick();
 }
-static void cloud_od_bump(const char *vk, const char *fk) { if (vk && atomic_load_explicit(&g_cd_loaded, memory_order_relaxed)) cloud_od_push(vk, fk, 1); }
+static dispatch_queue_t cloud_od_oldq(void) { static dispatch_queue_t q; static dispatch_once_t once; dispatch_once(&once, ^{ q = dispatch_queue_create("dm.nvn.cloud-od-old", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, WARM_BG_QOS, 0)); }); return q; }
+static void cloud_od_bump(const char *vk, const char *fk) {
+    if (!vk || !atomic_load_explicit(&g_cd_loaded, memory_order_relaxed)) return;
+    if (!arm_od_old()) { cloud_od_push(vk, fk, 1); return; }
+    uint64_t h = warm_od_hash(vk, fk); if (!h) h = 1; long r; NSArray<WarmTask *> *ts;
+    os_unfair_lock_lock(&g_cd_lock); long n = warm_od_push(&g_cd, h, 1); long rows[256]; long m = 0; while (m < 256 && (r = warm_od_take(&g_cd, 0)) >= 0) rows[m++] = r; ts = g_cd_tasks; os_unfair_lock_unlock(&g_cd_lock);
+    if (n) atomic_fetch_add(&g_cd_urgent, (uint64_t)n);
+    for (long k = 0; k < m; k++) { WarmTask *t = ts[(NSUInteger)rows[k]]; dispatch_async(cloud_od_oldq(), ^{ @autoreleasepool { if (!dm_gfx_session_stopping()) warm_task(t); } }); }
+}
 // 一对登记的键（不分阶段、不带 _b）→ 顶点 / 片元库名，排进普通栈。键还不在映射表里的（设备现编的）不排：首用时按急件走
 static void cloud_od_pair(NSArray<NSString *> *ks) {
     shmap_load();
@@ -13765,6 +13789,7 @@ static void cloud_od_pair(NSArray<NSString *> *ks) {
 }
 static dispatch_queue_t cloud_od_queue(void) { static dispatch_queue_t q; static dispatch_once_t once; dispatch_once(&once, ^{ q = dispatch_queue_create("dm.nvn.cloud-od", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0)); }); return q; }   // 只查表和排栈，不编
 static void cloud_od_register(NSArray<NSString *> *ks) {   // 游戏线程上：只记一笔
+    if (arm_od_old()) return;
     NSString *pk = [ks componentsJoinedByString:@"|"]; int run = 0;
     os_unfair_lock_lock(&g_cd_lock);
     if (!g_cd_seen) { g_cd_seen = [NSMutableSet set]; g_cd_early = [NSMutableArray array]; }
@@ -20735,7 +20760,7 @@ static void dispatch(const p_dispatch *dp) {
         }
         ps = par_compute_wait(fc ? se_fn(cs, fc) : cs->fn, par_ckey(cs, fc), &e, cwait, &gave_up);
         t_par_msl_note = t_par_msl_src = NULL; t_par_race = nil;
-        { uint64_t d_ = bp_now() - bt; g_bp_pso_n++; g_bp_pso_ns += d_; fe_sync_note(d_); }
+        { uint64_t d_ = bp_now() - bt; g_bp_pso_n++; g_bp_pso_ns += d_; fe_sync_note(d_); wa_add(1, d_); }
         if (gave_up) { if (!(cs->logged & (1ull << 40))) { cs->logged |= 1ull << 40; MLOG("【红】 compute pipeline %s%s still compiling after %lld ms: this dispatch skipped (not recorded as failed; used once the background build returns)",
                                                     cs->key, fc ? " (sampler-emulation variant)" : "", (long long)(cwait / 1000000)); } return; }
         // A failure is remembered like a success: it was rebuilt at every dispatch (Monster Hunter Rise's 36,880-byte threadgroup memory, over Apple's 32,768: 2,472–6,450 builds in one
