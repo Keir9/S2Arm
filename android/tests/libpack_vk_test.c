@@ -19,6 +19,7 @@
 #include "direct/libpack_vk.h"
 #include "nvn/nvn_vk_program_result.h"
 #include "libpack_texture_spirv.h"
+#include "../../graphics/third_party/spirv_cross/spirv.h"
 #include "../../graphics/nvn/gfx/nvn/include/nvn.h"
 
 static int fails;
@@ -352,7 +353,7 @@ static const uint32_t FO2_SPV[] = {
     0x000200f8u, 0x00000012u, 0x000100fdu, 0x00010038u,
 };
 // 图形 c0 用例：写一份 vs+fs 容器（g_dir）→ 打开 → 合成 vs+fs 程序 → 关。返回 s2a_libpack_program_v1 的 rc。
-static int c0_program(const char *vs_json, const void *vs_spv, size_t vs_n, const char *ps_json, const void *ps_spv, size_t ps_n,
+static int c0_program(const struct s2a_libpack_gfx *gfx, const char *vs_json, const void *vs_spv, size_t vs_n, const char *ps_json, const void *ps_spv, size_t ps_n,
                       uint8_t **j, size_t *jl, char *why, size_t why_size) {
     struct trec r[4] = {
         { .key = 0x0123456789abcdef, .kind = 1,  .len = (uint32_t)strlen(vs_json) },
@@ -369,7 +370,7 @@ static int c0_program(const char *vs_json, const void *vs_spv, size_t vs_n, cons
     struct s2a_libpack *lp = NULL;
     if (s2a_libpack_open(&lp, g_dir) != 1 || !lp) return -9;
     *j = NULL; *jl = 0;
-    int rc = s2a_libpack_program_v1(lp, keys, 0x3, NULL, 1, "h", "c", j, jl, why, why_size);
+    int rc = s2a_libpack_program_v1(lp, keys, 0x3, gfx, 1, "h", "c", j, jl, why, why_size);
     s2a_libpack_close(lp);
     return rc;
 }
@@ -1310,7 +1311,7 @@ int main(void) {
         char ps[512];
         uint8_t *j = NULL; size_t jl = 0; char w[192] = "";
         snprintf(ps, sizeof ps, PS_C0_FMT, 0u, 0u, 3u);
-        int rc = c0_program(VS_JSON, libpack_vert_spv, sizeof libpack_vert_spv, ps, libpack_c0_frag_spv, sizeof libpack_c0_frag_spv, &j, &jl, w, sizeof w);
+        int rc = c0_program(NULL, VS_JSON, libpack_vert_spv, sizeof libpack_vert_spv, ps, libpack_c0_frag_spv, sizeof libpack_c0_frag_spv, &j, &jl, w, sizeof w);
         if (rc != 0) printf("  fs c0 bank 0: rc=%d why=%s\n", rc, w);
         CHECK(rc == 0 && j, "graphics fs c0 bank 0 + Uniform Block at binding 22 → HIT");
         CHECK(has(j, "\"kind\":\"uniform\",\"stage\":\"fs\",\"set\":0,\"binding\":22,\"slot\":0}"), "fs c0 → uniform binding 22 slot 0");
@@ -1328,8 +1329,61 @@ int main(void) {
             nvn_vk_program_free(&prog);
         }
         free(j); j = NULL;
+        // 真实 LibPack → 图形程序解析 → 间接绘制使用的免拷判据。单独改变读的字或开关。
+        enum { OFF, STATIC, BASE_INSTANCE, DYNAMIC, POINTER_COPY, UNHANDLED };
+        for (int mode = OFF; mode <= UNHANDLED; mode++) {
+            struct s2a_libpack_gfx gfx = { .static_c0_reads = mode != OFF };
+            uint32_t fs[sizeof libpack_c0_frag_spv / sizeof(uint32_t) + 12];
+            size_t words = 5;
+            memcpy(fs, libpack_c0_frag_spv, words * sizeof *fs);
+            for (size_t i = 5; i < sizeof libpack_c0_frag_spv / sizeof *fs; ) {
+                const uint32_t *inst = libpack_c0_frag_spv + i;
+                unsigned wc = inst[0] >> 16, op = inst[0] & 65535;
+                uint32_t *p = fs + words;
+                memcpy(p, inst, wc * sizeof *p);
+                words += wc;
+                i += wc;
+                // data[96].x → data[100].y, the four bytes at 0x644.
+                if (mode == BASE_INSTANCE && op == SpvOpConstant && p[2] == 19) p[3] = 100;
+                if (mode == BASE_INSTANCE && op == SpvOpConstant && p[2] == 20) p[3] = 1;
+                if (mode == POINTER_COPY && op == SpvOpAccessChain) {
+                    uint32_t copy[] = {4u << 16 | SpvOpCopyObject, 21, fs[3]++, 22};
+                    memcpy(fs + words, copy, sizeof copy); words += 4;
+                }
+                if (mode == POINTER_COPY && op == SpvOpLoad) p[3] = 25;
+                if (mode == DYNAMIC && op == SpvOpLoad) {
+                    // Index comes from a real load, with a second chain/load in this function.
+                    uint32_t extra[] = {7u << 16 | SpvOpAccessChain, 21, 25, 16, 18, 23, 20,
+                                        4u << 16 | SpvOpLoad, 10, 26, 25};
+                    memcpy(fs + words, extra, sizeof extra); words += 11; fs[3] = 27;
+                }
+                if (mode == UNHANDLED && op == SpvOpLoad) {
+                    uint32_t other[] = {4u << 16 | SpvOpNot, 10, fs[3]++, 23};
+                    memcpy(fs + words, other, sizeof other); words += 4;
+                }
+            }
+            struct fd_program program = {0};
+            rc = c0_program(&gfx, VS_C0_JSON, libpack_c0_vert_spv, sizeof libpack_c0_vert_spv,
+                            ps, fs, words * sizeof *fs, &j, &jl, w, sizeof w);
+            int parsed = j && !nvn_vk_program_parse_graphics(j, jl, &program, w, sizeof w);
+            CHECK(!rc && parsed, "graphical LibPack c0 proof fixture loads and parses");
+            if (parsed) {
+                if (mode == STATIC) {
+                    CHECK(has(j, "\"c0Reads\":[[1536,4]]") && has(j, "\"c0ReadsStatic\":[[1536,4]]"),
+                          "both static read sets carry the real byte offset and size");
+                }
+                for (int bounded = 0; bounded <= 1; bounded++) {
+                    CHECK(nvn_vk_binst_unread(&program.stage[0], bounded) == (mode != 0),
+                          "real LibPack VS reading only 0x600 skips firstInstance copy only when enabled");
+                    CHECK(nvn_vk_binst_unread(&program.stage[1], bounded) == (mode == 1),
+                          "real LibPack FS skips copy for 0x600, preserves copy for 0x644 and switch off");
+                }
+                nvn_vk_program_free(&program);
+            }
+            free(j); j = NULL;
+        }
         // 顶点阶段同口径
-        rc = c0_program(VS_C0_JSON, libpack_c0_vert_spv, sizeof libpack_c0_vert_spv, PS_JSON, libpack_frag_spv, sizeof libpack_frag_spv, &j, &jl, w, sizeof w);
+        rc = c0_program(NULL, VS_C0_JSON, libpack_c0_vert_spv, sizeof libpack_c0_vert_spv, PS_JSON, libpack_frag_spv, sizeof libpack_frag_spv, &j, &jl, w, sizeof w);
         if (rc != 0) printf("  vs c0 bank 0: rc=%d why=%s\n", rc, w);
         CHECK(rc == 0 && has(j, "\"kind\":\"uniform\",\"stage\":\"vs\",\"set\":0,\"binding\":6,\"slot\":0}"), "graphics vs c0 bank 0 → uniform binding 6 slot 0");
         free(j); j = NULL;
@@ -1346,7 +1400,7 @@ int main(void) {
                 snprintf(extra, sizeof extra, "{\"msl_name\":\"fp_c9\",\"kind\":\"cbuf\",\"reg\":6,\"arg_id\":%u},", cases[c].arg);
                 if (at) { at += strlen("\"bindings\":["); memmove(at + strlen(extra), at, strlen(at) + 1); memcpy(at, extra, strlen(extra)); }
                 w[0] = 0;
-                rc = c0_program(vsj, libpack_vert_spv, sizeof libpack_vert_spv, psj, libpack_frag_spv, sizeof libpack_frag_spv, &j, &jl, w, sizeof w);
+                rc = c0_program(NULL, vsj, libpack_vert_spv, sizeof libpack_vert_spv, psj, libpack_frag_spv, sizeof libpack_frag_spv, &j, &jl, w, sizeof w);
                 if (!(rc == -1 && !j && strstr(w, "exceeds 16 bits"))) printf("  arg_id %u (%s): rc=%d why=%s\n", cases[c].arg, cases[c].ps ? "ps" : "vs", rc, w);
                 CHECK(rc == -1 && !j && strstr(w, "exceeds 16 bits"), "binding number beyond 16 bits is refused by name (no wrap, no truncation)");
                 free(j); j = NULL;
@@ -1356,7 +1410,7 @@ int main(void) {
         for (unsigned bank = 2; bank <= 3; bank++) {
             snprintf(ps, sizeof ps, PS_C0_FMT, bank, bank, 3u);
             w[0] = 0;
-            rc = c0_program(VS_JSON, libpack_vert_spv, sizeof libpack_vert_spv, ps, libpack_c0_frag_spv, sizeof libpack_c0_frag_spv, &j, &jl, w, sizeof w);
+            rc = c0_program(NULL, VS_JSON, libpack_vert_spv, sizeof libpack_vert_spv, ps, libpack_c0_frag_spv, sizeof libpack_c0_frag_spv, &j, &jl, w, sizeof w);
             if (!(rc == -1 && !j && strstr(w, "no consumable guest source"))) printf("  fs drvcb bank %u: rc=%d why=%s\n", bank, rc, w);
             CHECK(rc == -1 && !j && strstr(w, "no consumable guest source"), "graphics drvcb bank != 0 → REJECT (no consumable guest source)");
             free(j); j = NULL;
@@ -1364,7 +1418,7 @@ int main(void) {
         // 负控：错绑定号（_b.json 说 arg_id 4 = 绑定 28，.spv 在 28 没有声明）
         snprintf(ps, sizeof ps, PS_C0_FMT, 0u, 0u, 4u);
         w[0] = 0;
-        rc = c0_program(VS_JSON, libpack_vert_spv, sizeof libpack_vert_spv, ps, libpack_c0_frag_spv, sizeof libpack_c0_frag_spv, &j, &jl, w, sizeof w);
+        rc = c0_program(NULL, VS_JSON, libpack_vert_spv, sizeof libpack_vert_spv, ps, libpack_c0_frag_spv, sizeof libpack_c0_frag_spv, &j, &jl, w, sizeof w);
         if (!(rc == -1 && !j && strstr(w, "not a set 0 Uniform Block"))) printf("  wrong binding: rc=%d why=%s\n", rc, w);
         CHECK(rc == -1 && !j && strstr(w, "not a set 0 Uniform Block"), "c0 at a binding the SPIR-V does not declare → REJECT");
         free(j); j = NULL;
@@ -1376,7 +1430,7 @@ int main(void) {
             memcpy(bad, libpack_c0_frag_spv, sizeof bad);
             c0_patch_spv(bad, sizeof bad / sizeof bad[0], t);
             w[0] = 0;
-            rc = c0_program(VS_JSON, libpack_vert_spv, sizeof libpack_vert_spv, ps, bad, sizeof bad, &j, &jl, w, sizeof w);
+            rc = c0_program(NULL, VS_JSON, libpack_vert_spv, sizeof libpack_vert_spv, ps, bad, sizeof bad, &j, &jl, w, sizeof w);
             if (!(rc == -1 && !j && strstr(w, "not a set 0 Uniform Block"))) printf("  wrong type %s: rc=%d why=%s\n", what[t], rc, w);
             CHECK(rc == -1 && !j && strstr(w, "not a set 0 Uniform Block"), "c0 binding the SPIR-V cannot prove (type / set / ambiguous) → REJECT");
             free(j); j = NULL;

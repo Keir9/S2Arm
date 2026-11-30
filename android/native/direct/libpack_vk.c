@@ -354,6 +354,7 @@ struct lp_emitted_binding { uint32_t number; enum lp_binding_owner owner; };
 struct lp_emitted_bindings {
     struct lp_emitted_binding entry[LP_STAGE_BINDINGS];
     int count, uses_v2;
+    unsigned c0_count, c0_binding;
 };
 struct lp_spv_bindings {
     uint32_t number[LP_STAGE_BINDINGS];
@@ -494,6 +495,7 @@ static int lp_emit_bindings(struct jw *j, struct s2a_jv top, const char *lib_sta
                 if (!lp_spv_binding_is_set0_ubo(spv, spv_size, binding))
                     return lp_fail_reflect(why, why_size, "%s bindings[%u] %s drvcb bank 0 binding %u is not a set 0 Uniform Block in the SPIR-V",
                                    lib_stage, i, msl, binding);
+                emitted->c0_count++; emitted->c0_binding = binding;
                 slot = 0; has_slot = 1;
             }
         } else if (!strcmp(kind, "geometry") || !strcmp(kind, "sbuf") || !strcmp(kind, "sbuf_ubo")
@@ -950,6 +952,7 @@ static int lp_stage_ssbo_window(struct s2a_jv top, const struct s2a_libpack_gfx 
 }
 
 #include "libpack_fout.h"
+#include "libpack_c0_reads.h"
 
 static void lp_adapt_fragment(const struct s2a_libpack_color_outputs *color, uint8_t **spv, size_t *size) {
     struct s2a_frag_outputs base;
@@ -1089,6 +1092,8 @@ static int lp_stage_emit(struct s2a_libpack *lp, const uint8_t key[8], unsigned 
         jw_fmt(stages, "%s{\"stage\":\"%s\",\"spirv\":\"", *stage_mask ? "," : "", v1_stage);
         jw_b64(stages, spv, sn);
         jw_str(stages, "\"");
+        if (!compute && gfx && gfx->static_c0_reads && emitted->c0_count == 1)
+            lp_emit_static_c0_reads(stages, spv, sn, emitted->c0_binding);
         if (mask) jw_fmt(stages, ",\"attributeReadMask\":%u", mask);
         uint32_t fom = 0;
         if (!strcmp(v1_stage, "fs") && !s2a_libpack_spv_frag_outputs(spv, sn, &fom)) jw_fmt(stages, ",\"info\":{\"fragmentOutputMap\":%u}", fom);

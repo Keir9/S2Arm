@@ -15,8 +15,9 @@ glslc_bin=${GLSLC:-glslc}
 for s in libpack_full.vert libpack_c0.frag; do
     "$glslc_bin" --target-env=vulkan1.1 "$repo/android/tests/vk/shaders/$s" -o "$out/shaders/$s.spv"
 done
+"$glslc_bin" --target-env=vulkan1.1 -DREAD_FIRST_INSTANCE "$repo/android/tests/vk/shaders/libpack_c0.frag" -o "$out/shaders/base-instance.frag.spv"
 inc=()
-for d in android/tests/vkhost graphics/nvn/third_party/vulkan-headers/include graphics/nvn graphics/nvn/replay graphics/nvn/gfx/nvn graphics/nvn/gfx/tex \
+for d in android/native/gfx_plat android/tests/vkhost graphics/nvn/third_party/vulkan-headers/include graphics/nvn graphics/nvn/replay graphics/nvn/gfx/nvn graphics/nvn/gfx/tex \
          graphics/nvn/gfx/nvn/include android/native android/native/nvn android/native/direct runtime/include; do
     inc+=(-I "$repo/$d")
 done

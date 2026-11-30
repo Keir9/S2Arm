@@ -2,8 +2,11 @@
 // 布局（nvk_shader.c layout_ent：slot 0 → NVN_RB_DRV0）→ 回放绘制核心（rp_draw.c 按 0xA00 驱动段供数）→ Vulkan（lavapipe + 校验层）。
 // 片元着色器读 c0 的 0x600（槽 15 存储地址的低字）/ 0x604（高字）当颜色：像素对上绑定的存储缓冲地址字节才算读对。
 #define main backend_fixture_main
+#define nvn_plat_flag backend_fixture_flag
 #include "t_backend_vk.c"
 #undef main
+#undef nvn_plat_flag
+#include "nvk_session.h"
 #include "rp_shader.h"
 #include "rp_state.h"
 #include "rp_res.h"
@@ -19,7 +22,13 @@
 #include "direct/libpack_vk.h"
 #include <sys/stat.h>
 
-static int compile_calls;
+static int compile_calls, static_reads, first_instance_copies;
+static nvn_gpu_buf indirect_buffer;
+static const VkDrawIndirectCommand indirect_args = { .vertexCount = 3, .instanceCount = 1, .firstInstance = 37 };
+int nvn_plat_flag(const char *name, int dflt) {
+    if (!strcmp(name, "nvk_libpack_c0_reads")) return static_reads;
+    return backend_fixture_flag(name, dflt);
+}
 static const char *case_dir;
 static prog_t guest_program; static uint8_t guest_keys[6][8], guest_stages[6];
 static p_set_rt target; static tex_t target_tex; static nvn_gpu_view target_view; static nvn_gpu_tex target_tex_backend;
@@ -33,7 +42,7 @@ const prog_t *nvn_prog_snap_get(uint64_t serial, uint8_t keys[6][8], uint8_t *ok
 }
 int rp_depth_zero(void) { return 0; }
 int rp_origin_lower_left(void) { return 0; }
-void rp_perf_add(int index, uint64_t value) { (void)index; (void)value; }
+void rp_perf_add(int index, uint64_t value) { if (index == RP_PERF_BINST_ONE) first_instance_copies += (int)value; }
 uint64_t rp_frame(void) { return 1; }   // #996：rp_draw 首用策略按帧号判（rp_entry.c 的替身）
 uint64_t rp_seg_serial(void) { return 1; }
 void rp_occl_draw(nvn_gpu_cmd c) { (void)c; }
@@ -41,7 +50,11 @@ int rp_post_gpu_write(uint64_t a, uint64_t n) { (void)a; (void)n; return 0; }
 int rp_pool_find(uint64_t a, uint64_t n, const uint8_t **m, uint64_t *s) { (void)a; (void)n; (void)m; (void)s; return 0; }
 // 本夹具没有存储缓冲声明；空存储语义由真实 rp_buf GPU 用例验证。
 nvn_gpu_buf rp_buf_for_null_storage(void) { return NULL; }
-int rp_buf_resolve(nvn_gpu_cmd c, uint64_t a, uint64_t n, nvn_gpu_buf *b, uint64_t *o) { (void)c; (void)a; (void)n; (void)b; (void)o; return 0; }
+int rp_buf_resolve(nvn_gpu_cmd c, uint64_t a, uint64_t n, nvn_gpu_buf *b, uint64_t *o) {
+    (void)c;
+    if (!indirect_buffer || a != (uintptr_t)&indirect_args || n != sizeof indirect_args) return 0;
+    *b = indirect_buffer; *o = 0; return 1;
+}
 int rp_buf_gpu_pending(uint64_t a, uint64_t n) { (void)a; (void)n; return 0; }   // 本夹具没有 GPU 写回：恒无还没落地的写
 // #958 批量解析：逐段转给上面的单段替身（口径一致）
 int rp_buf_resolve_multi(int n, const uint64_t *a, const uint64_t *l, nvn_gpu_buf *b, uint64_t *o, unsigned char *ok) {
@@ -89,7 +102,8 @@ int rp_pass_begin(nvn_gpu_cmd c) {
     pass.color[0].load = NVN_GPU_LOAD_CLEAR; pass.color[0].store = NVN_GPU_STORE_STORE;
     pass.w = pass.h = 4; pass.layers = 1; nvn_gpu_pass_begin(c, &pass); return 1;
 }
-void rp_pass_flush(nvn_gpu_cmd c) { nvn_gpu_pass_end(c); }
+int rp_pass_is_open(void) { return pass_began; }
+void rp_pass_flush(nvn_gpu_cmd c) { if (pass_began) nvn_gpu_pass_end(c); pass_began = 0; }
 static const char profile_json[] = "{\"schema\":\"s2a-direct-profile-v1\",\"profileHash\":\"sha256-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"capabilities\":{\"storageBufferOffsetAlignment\":16}}";
 int s2a_direct_provider_compile_context(struct s2a_direct_compile_context *c) {
     memset(c, 0, sizeof *c); c->session = 4; c->generation = 6; c->direct_abi = 1;
@@ -165,6 +179,8 @@ static int run_case(const char *tag, const char *fs_json_fmt, const uint8_t *vs_
     memset(buf_cpu(rb), 0xEE, 64);   // 没画时读回仍是哨兵，不会被误当像素
     nvn_gpu_cmd cmd = begin_cmd(); p_draw draw = {0}; draw.prim = 4; draw.count = 3; draw.instances = 1;
     pass_began = 0;
+    if (indirect_buffer) draw.ind = (uintptr_t)&indirect_args;
+    first_instance_copies = 0;
     rp_draw(cmd, &draw, NULL, &draw);
     nvn_gpu_err e = {0};
     if (pass_began) {
@@ -229,6 +245,32 @@ int main(int argc, char **argv) {
         drew = run_case(neg[i].tag, neg[i].fmt, vs_spv, vs_n, fs_spv, fs_n, addr, px, &rej, &hit);
         CHECK(!drew && hit == 0 && rej == 1, "%s: library rejects (hits+%llu rejects+%llu), draw not made", neg[i].tag, (unsigned long long)hit, (unsigned long long)rej);
     }
+    uint8_t expected[64];
+    drew = run_case("direct-reference", FS_BANK0, vs_spv, vs_n, fs_spv, fs_n, addr, expected, &rej, &hit);
+    CHECK(drew && hit == 1, "direct reference rendered");
+    indirect_buffer = make_buf(sizeof indirect_args, NVN_GPU_MEM_SHARED, &indirect_args);
+    size_t read_n = 0;
+    snprintf(path, sizeof path, "%s/base-instance.frag.spv", case_dir);
+    uint8_t *read_spv = read_file(path, &read_n);
+    if (!read_spv) return 2;
+    for (static_reads = 0; static_reads <= 1; static_reads++) {
+        CHECK(nvk_shader_open() == 0, "start shader session for c0 read switch");
+        const char *tag = static_reads ? "indirect-on" : "indirect-off";
+        drew = run_case(tag, FS_BANK0, vs_spv, vs_n, fs_spv, fs_n, addr, px, &rej, &hit);
+        CHECK(drew && hit == 1 && !rej && !memcmp(px, expected, sizeof px), "%s: same 16 RGBA pixels", tag);
+        CHECK(first_instance_copies == !static_reads, "%s: copies=%d expected=%d", tag, first_instance_copies, !static_reads);
+        drew = run_case(static_reads ? "read-on" : "read-off", FS_BANK0, vs_spv, vs_n, read_spv, read_n, addr, px, &rej, &hit);
+        CHECK(drew && hit == 1 && !rej && first_instance_copies == 1, "%s: actual 0x644 read must copy", tag);
+        for (size_t i = 0; i < sizeof px; i += 4) {
+            CHECK(px[i] == indirect_args.firstInstance && !px[i+1] && !px[i+2] && !px[i+3],
+                  "%s: actual read of indirect firstInstance at pixel %zu", tag, i / 4);
+        }
+        printf("%s static shader copies expected=%d; checked nonzero firstInstance=%u and 16 pixels per shader\n",
+               tag, !static_reads, indirect_args.firstInstance);
+        nvk_shader_stop();
+    }
+    free(read_spv);
+    nvn_gpu_buf_release(indirect_buffer, NULL, NULL);
     nvn_gpu_err e = {0};
     nvn_gpu_view_release(target_view); nvn_gpu_tex_release(tex);
     CHECK(OK(nvn_gpu_close(5000000000ull, &e)), "close session"); s2a_vk_device_destroy(&g_dev, 1);

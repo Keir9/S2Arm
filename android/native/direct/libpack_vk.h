@@ -84,6 +84,7 @@ struct s2a_libpack_gfx {
     uint32_t storage_alignment;   // 后端实际的 minStorageBufferOffsetAlignment
     int require_ssbo_window;      // 本次绑定需要经验证的窗口合同
     const struct s2a_libpack_color_outputs *color_outputs; // NULL：预热等尚无实绑附件事实的调用方
+    int static_c0_reads;          // 从图形库模块提取静态驱动常量读集（会话开关）
 };
 int s2a_libpack_profile_geometry_shader(const char *profile_json, size_t profile_bytes);
 /* 能力核（见 .c）：删掉模块用不上的 Float64 / Int64 能力声明（本后端设备从不启用 shaderFloat64 / shaderInt64），

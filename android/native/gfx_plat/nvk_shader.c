@@ -57,7 +57,7 @@
 // merely until the managed compiler returns.
 #define NVK_SHADER_STOP_BIT (1u << 31)
 static _Atomic unsigned g_shader_admission;
-static _Atomic int g_libpack_fout_adapt;
+static _Atomic int g_libpack_fout_adapt, g_libpack_c0_reads;
 static int g_live_compile;   // 0 = 对照档，1 = 后台，-1 = 启动失败（具名退回原路径）；会话准备时定
 static uint32_t g_live_frame_ms, g_live_unsafe_ms;
 static uint64_t now_ns(void);
@@ -80,6 +80,7 @@ int nvk_shader_open(void) {
     } else if (expected != 0) return -1;
     g_live_compile = 0;
     atomic_store_explicit(&g_libpack_fout_adapt, nvn_plat_flag("nvk_libpack_fout_adapt", 0), memory_order_relaxed);
+    atomic_store_explicit(&g_libpack_c0_reads, nvn_plat_flag("nvk_libpack_c0_reads", 0), memory_order_relaxed);
     g_live_budget_frame = 0;
     g_live_spent_ns = 0;
     struct rp_shader_live_compile_stats discarded;
@@ -1531,18 +1532,19 @@ static struct s2a_libpack *libpack_for_locked(const char *root) {
 //   每次都重读库件、整份核 JSON、把 SPIR-V 转 base64 再合成，是回放线程第一大项。改为按键备忘合成好的字节，命中拷一份
 //   （调用方照旧 free）。本局常量逐字比对，不一致按没备忘走原路并替换；库句柄换了整表清空。总量封顶 LP_MEMO_CAP，
 //   满了不再新记（照走原路，结果不变）。只记命中：没有 / 坏照旧每次如实取。几何程序（0x7）按输入图元挑变体，不进备忘。
-enum { LP_MEMO_KLEN = 68, LP_MEMO_CAP = 64u << 20 };
+enum { LP_MEMO_KLEN = 69, LP_MEMO_CAP = 64u << 20 };
 struct lp_memo { uint8_t *json; size_t n; uint32_t abi; char *profile_hash, *closure; };
 static nvn_hmap g_lp_memo; static int g_lp_memo_init; static const struct s2a_libpack *g_lp_memo_lp; static size_t g_lp_memo_bytes;
 static _Atomic uint64_t g_n_lp_memo_hit, g_n_lp_memo_full;
 static void lp_memo_free(void *v) { struct lp_memo *m = v; free(m->json); free(m->profile_hash); free(m->closure); free(m); }
 static int lp_streq(const char *a, const char *b) { return !strcmp(a ? a : "", b ? b : ""); }
 static void lp_memo_key(uint8_t k[LP_MEMO_KLEN], const uint8_t keys[6][8], uint32_t stages,
-                        uint32_t state, uint32_t storage_alignment, const struct s2a_libpack_color_outputs *color) {
+                        uint32_t state, const struct s2a_libpack_gfx *gfx) {
+    const struct s2a_libpack_color_outputs *color = gfx->color_outputs;
     memcpy(k, keys, 48);
     memcpy(k + 48, &stages, 4);
     memcpy(k + 52, &state, 4);
-    memcpy(k + 56, &storage_alignment, 4);
+    memcpy(k + 56, &gfx->storage_alignment, 4);
     uint32_t writes = 0, types = 0;
     if (color) {
         writes = color->write_components;
@@ -1551,6 +1553,7 @@ static void lp_memo_key(uint8_t k[LP_MEMO_KLEN], const uint8_t keys[6][8], uint3
     }
     memcpy(k + 60, &writes, 4);
     memcpy(k + 64, &types, 4);
+    k[68] = (uint8_t)gfx->static_c0_reads;
 }
 static struct lp_memo *lp_memo_get_locked(const struct s2a_libpack *lp, const uint8_t k[LP_MEMO_KLEN], const struct s2a_direct_compile_context *pc) {
     if (!g_lp_memo_init) { nvn_hm_init(&g_lp_memo, LP_MEMO_KLEN); g_lp_memo_init = 1; }
@@ -1633,6 +1636,7 @@ static int libpack_fetch(const uint8_t identity[32], const uint8_t (*gkeys)[8], 
             .profile_bytes = pc->profile_bytes,
             .storage_alignment = caps.min_ssbo_align,
             .require_ssbo_window = state_ok == LIBPACK_SSBO_WINDOW,
+            .static_c0_reads = atomic_load_explicit(&g_libpack_c0_reads, memory_order_relaxed) != 0,
             .color_outputs = (color.uint_locations | color.sint_locations) ? &color : NULL,
         };
         if (ckey) {
@@ -1652,7 +1656,7 @@ static int libpack_fetch(const uint8_t identity[32], const uint8_t (*gkeys)[8], 
             for (int st = 0; st < (stages == 0x7u ? 3 : stages == 0x3u ? 2 : 1); st++) memcpy(keys[st], gkeys[st], 8);
             const int memo_ok = stages != 0x7u;   // 几何程序按输入图元挑变体，不进备忘
             uint8_t mk[LP_MEMO_KLEN];
-            lp_memo_key(mk, (const uint8_t (*)[8])keys, stages, state_ok, g.storage_alignment, g.color_outputs);
+            lp_memo_key(mk, (const uint8_t (*)[8])keys, stages, state_ok, &g);
             const struct lp_memo *m = memo_ok ? lp_memo_get_locked(lp, mk, pc) : NULL;
             if (m && (*bytes = malloc(m->n ? m->n : 1))) {
                 memcpy(*bytes, m->json, m->n); *len = m->n; lrc = S2A_LIBPACK_HIT;

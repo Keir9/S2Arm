@@ -6,6 +6,10 @@
 layout(set = 0, binding = 22, std140) uniform C0 { uvec4 data[160]; } c0;
 layout(location = 0) out vec4 o;
 void main() {
+#ifdef READ_FIRST_INSTANCE
+    o = unpackUnorm4x8(c0.data[100].y);
+#else
     uvec4 d = c0.data[96];
     o = unpackUnorm4x8(gl_FragCoord.x < 2.0 ? d.x : d.y);
+#endif
 }
