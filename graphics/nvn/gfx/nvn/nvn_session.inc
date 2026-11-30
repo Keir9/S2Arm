@@ -63,7 +63,7 @@ static int session_wait_backend(void) {
     }
     pthread_mutex_unlock(&g_mu);
     uint64_t end = now_ns() + 10000000000ull;
-    while (atomic_load(&g_up_pending) || atomic_load(&g_warm_running)) {
+    while (atomic_load(&g_up_pending) || atomic_load(&g_warm_running) || atomic_load(&g_cd_workers)) {
         if (now_ns() >= end) return -ETIMEDOUT;
         usleep(1000);
     }

@@ -26,9 +26,13 @@ void s2a_warm_cloud_arrived(const char *path);  // ios/cloud_seed.m：云端管�
 // 云端管线种子按需建（11-29 #1842：0.6.11 把全体玩家的并集种子整张交给后台预热，iPad 上一款大型开放世界游戏（01007EF00011E000）8.7 万行 → 后台 2 路编 231 秒、常驻渲染管线 3 万条，
 //   进程实占约 5.3 GB（0.6.10 约 3.9 GB）、系统压缩内存翻倍，30% 的 300 帧窗口 p95 超过 100 ms）：云端种子不再进整张预热，只当按程序查的表——
 //   游戏登记一对着色器（顶点 + 片元，prog 登记在首次用它绘制之前）时，表里这一对的管线行才交给后台建，每行只建一次；没登记过的一行都不建。
-//   这里只放下标：键 = 这一对的 64 位指纹（warm_od_hash），nvn_mtl.m 持 WarmTask 与锁
+//   11-30：只在绘制那条线程第一次用到程序时才交、一条道一次编一条，手机冷装（包里种子空）进新场景 547 次首遇合计 59 秒、整帧冻住 35 / 45 秒，而这些键本来就在表里——
+//   交得太晚。改成游戏登记程序（ProgramSetShaders，进场景 / 读区域时）就排进后台栈，几条道并行、最近登记的先建；绘制那条线程用到的一对是急件，先于普通的
+//   这里只放下标和两个栈：键 = 这一对的 64 位指纹（warm_od_hash），nvn_mtl.m 持 WarmTask 与锁
 #include <stdlib.h>
-typedef struct { uint64_t *key; long *row; long n; uint8_t *claimed; long rows; } warm_od;
+#include <string.h>
+// state[行]：0 没登记、1 在普通栈、2 在急件栈（普通栈里的旧位置作废）、3 已领走。st / sn：[0] 普通、[1] 急件，后进先出；每行在每个栈里最多进一次，容量 = 行数
+typedef struct { uint64_t *key; long *row; long n; uint8_t *state; long rows; long *st[2], sn[2]; } warm_od;
 static inline uint64_t warm_od_hash(const char *vk, const char *fk) {   // FNV-1a，「顶点键|片元键」
     uint64_t h = 1469598103934665603ull; const char *p;
     for (p = vk ? vk : ""; *p; p++) { h ^= (uint8_t)*p; h *= 1099511628211ull; }
@@ -36,12 +40,14 @@ static inline uint64_t warm_od_hash(const char *vk, const char *fk) {   // FNV-1
     for (p = fk ? fk : ""; *p; p++) { h ^= (uint8_t)*p; h *= 1099511628211ull; }
     return h;
 }
+static inline void warm_od_free(warm_od *o) { free(o->key); free(o->row); free(o->state); free(o->st[0]); free(o->st[1]); memset(o, 0, sizeof *o); }
 // 建下标：keys[i] = 第 i 行的键（不是管线行的传 0，不进表）。0 = 好，-1 = 内存不够
 static inline int warm_od_build(warm_od *o, const uint64_t *keys, long rows) {
     long n = 0; for (long i = 0; i < rows; i++) n += keys[i] != 0;
     o->key = (uint64_t *)malloc((size_t)(n ? n : 1) * sizeof *o->key); o->row = (long *)malloc((size_t)(n ? n : 1) * sizeof *o->row);
-    o->claimed = (uint8_t *)calloc((size_t)(rows ? rows : 1), 1); o->n = 0; o->rows = rows;
-    if (!o->key || !o->row || !o->claimed) return -1;
+    o->state = (uint8_t *)calloc((size_t)(rows ? rows : 1), 1); o->n = 0; o->rows = rows; o->sn[0] = o->sn[1] = 0;
+    for (int i = 0; i < 2; i++) o->st[i] = (long *)malloc((size_t)(n ? n : 1) * sizeof *o->st[i]);
+    if (!o->key || !o->row || !o->state || !o->st[0] || !o->st[1]) return -1;
     for (long i = 0; i < rows; i++) if (keys[i]) {   // 按键插入排序（同键按行号先后），查用二分
         long j = o->n++;
         while (j > 0 && o->key[j - 1] > keys[i]) { o->key[j] = o->key[j - 1]; o->row[j] = o->row[j - 1]; j--; }
@@ -49,16 +55,22 @@ static inline int warm_od_build(warm_od *o, const uint64_t *keys, long rows) {
     }
     return 0;
 }
-// 游戏登记了 key 这一对：表里这一对还没交出去的行记进 out（最多 cap 行）并标成已交，返回条数；没有这一对 / 都交过了返回 0
-static inline long warm_od_bump(warm_od *o, uint64_t key, long *out, long cap) {
+// 游戏登记了 key 这一对（urgent = 0）或绘制那条线程用到了它（1）：还没排过的行进栈，急件把普通栈里还没领的也提上来。返回这次进栈的行数；表里没有 / 都排过了返回 0
+static inline long warm_od_push(warm_od *o, uint64_t key, int urgent) {
     if (!o->n || !key) return 0;
     long lo = 0, hi = o->n;
     while (lo < hi) { long m = (lo + hi) / 2; if (o->key[m] < key) lo = m + 1; else hi = m; }
-    long got = 0;
-    for (long i = lo; i < o->n && o->key[i] == key && got < cap; i++) { long r = o->row[i]; if (!o->claimed[r]) { o->claimed[r] = 1; out[got++] = r; } }
+    long got = 0, e = lo; uint8_t want = urgent ? 2 : 1;
+    while (e < o->n && o->key[e] == key) e++;
+    for (long i = e - 1; i >= lo; i--) { long r = o->row[i]; if (o->state[r] >= want) continue; o->state[r] = want; o->st[urgent != 0][o->sn[urgent != 0]++] = r; got++; }   // 倒着压：同一对先领行号小的
     return got;
 }
-static inline void warm_od_free(warm_od *o) { free(o->key); free(o->row); free(o->claimed); o->key = NULL; o->row = NULL; o->claimed = NULL; o->n = o->rows = 0; }
+// 领一行：急件先，再普通（all = 0 只领急件）；被提成急件、或已领过的旧位置跳过。没有了 → -1
+static inline long warm_od_take(warm_od *o, int all) {
+    for (int u = 1; u >= (all ? 0 : 1); u--) while (o->sn[u]) { long r = o->st[u][--o->sn[u]]; if (o->state[r] == (u ? 2 : 1)) { o->state[r] = 3; return r; } }
+    return -1;
+}
+static inline int warm_od_pending(const warm_od *o) { return o->sn[0] || o->sn[1]; }
 void s2a_warm_play_now(void);                // 玩家点了「先开始玩」：加载页结束，剩下的转后台
 
 // 加载页该不该交还宿主：优先玩家；其次长时间没进展（idle = 距上次完成数变化）；最后总时长。0 = 继续等

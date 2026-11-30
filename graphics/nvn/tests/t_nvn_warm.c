@@ -11,21 +11,22 @@ static int fails, checks;
 #define S(x) ((uint64_t)((x) * 1e9))
 int main(void) {
     // 云端种子按需建（warm_od，期望按规则手算）：表 N = 10 行，行 0–7 是 4 对着色器的管线行（每对 2 行：A A B B C C D D），行 8、9 不是管线行（键 0）。
-    //   本局游戏只登记了 A、C 两对（k = 2 对 → 4 行）：整张后台预热 0 行（表里不建），按需交出 4 行（0、1、4、5）；
-    //   同一对再登记一次 → 0 行（每行只交一次）；登记一对表里没有的 E → 0 行；不是管线行的 8、9 永远不交
+    //   登记 = 进普通栈（后进先出，同一对先领行号小的），绘制用到 = 急件（先于普通，把普通栈里还没领的也提上来）；每行只领一次，没登记的 D 一行都不领
     { const uint64_t A = warm_od_hash("va", "fa"), B = warm_od_hash("vb", "fb"), C = warm_od_hash("vc", NULL), D = warm_od_hash("vd", "fd"), E = warm_od_hash("ve", "fe");
       uint64_t keys[10] = {A, A, B, B, C, C, D, D, 0, 0}; warm_od o; memset(&o, 0, sizeof o);
       CHECK(warm_od_build(&o, keys, 10) == 0 && o.n == 8 && o.rows == 10, "按需表：10 行里 8 行进表（实得 %ld）", o.n);
-      long out[16], n1 = warm_od_bump(&o, A, out, 16);
-      CHECK(n1 == 2 && out[0] == 0 && out[1] == 1, "登记 A：交出行 0、1（实得 %ld 行）", n1);
-      long n2 = warm_od_bump(&o, C, out, 16);
-      CHECK(n2 == 2 && out[0] == 4 && out[1] == 5, "登记 C（片元空）：交出行 4、5（实得 %ld 行）", n2);
-      CHECK(warm_od_bump(&o, A, out, 16) == 0, "A 再登记一次：0 行（每行只交一次）");
-      CHECK(warm_od_bump(&o, E, out, 16) == 0, "登记表里没有的 E：0 行");
-      long claimed = 0; for (long i = 0; i < o.rows; i++) claimed += o.claimed[i];
-      CHECK(claimed == 4 && !o.claimed[2] && !o.claimed[3] && !o.claimed[6] && !o.claimed[7] && !o.claimed[8] && !o.claimed[9], "本局 N = 10 行、碰到 2 对：共交出 4 行，B、D 与非管线行都没建（实得 %ld）", claimed);
+      CHECK(warm_od_take(&o, 1) == -1 && !warm_od_pending(&o), "什么都没登记：领不到");
+      CHECK(warm_od_push(&o, A, 0) == 2 && warm_od_push(&o, C, 0) == 2, "登记 A、C：各排 2 行");
+      CHECK(warm_od_push(&o, A, 0) == 0 && warm_od_push(&o, E, 0) == 0, "A 再登记、表里没有的 E：0 行");
+      CHECK(warm_od_take(&o, 0) == -1, "第一帧之前只领急件：没有急件就领不到");
+      long r = warm_od_take(&o, 1); CHECK(r == 4, "最近登记的先领：C 的第一行 4（实得 %ld）", r);
+      CHECK(warm_od_push(&o, A, 1) == 2 && warm_od_push(&o, C, 1) == 1, "绘制用到 A（2 行提成急件）、C（只剩行 5）");
+      long q[6]; for (int i = 0; i < 6; i++) q[i] = warm_od_take(&o, i > 1);
+      CHECK(q[0] == 5 && q[1] == 0 && q[2] == 1 && q[3] == -1, "急件后进先出：5、0、1，普通栈里的旧位置不再领（实得 %ld %ld %ld %ld）", q[0], q[1], q[2], q[3]);
+      CHECK(warm_od_push(&o, B, 1) == 2 && warm_od_take(&o, 0) == 2 && warm_od_take(&o, 0) == 3 && warm_od_push(&o, B, 0) == 0, "没登记过直接用到的 B：急件领 2、3，之后再登记不重排");
+      CHECK(!o.state[6] && !o.state[7] && !o.state[8] && !o.state[9] && !warm_od_pending(&o), "D 与非管线行一行都没领");
       CHECK(warm_od_hash("va", "fa") != warm_od_hash("vaf", "a") && warm_od_hash("v", NULL) == warm_od_hash("v", ""), "指纹：分隔符分得开、片元空与空串同");
-      warm_od_free(&o); }
+      (void)D; warm_od_free(&o); }
     CHECK(warm_hold_why(S(1), S(30), 1, S(600), S(20)) == WARM_WHY_PLAYER, "玩家点了先开始玩：优先于卡住");
     CHECK(warm_hold_why(S(30), S(20), 0, S(600), S(20)) == WARM_WHY_STALL, "20 秒没进展：交还（卡住）");
     CHECK(warm_hold_why(S(30), S(19.9), 0, S(600), S(20)) == WARM_WHY_NONE, "19.9 秒没进展：继续等");

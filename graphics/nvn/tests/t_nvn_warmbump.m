@@ -47,7 +47,25 @@ int main(void) {
         atomic_store(&g_fu_waiting, 0);
         ck(!dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC)) && atomic_load(&got) == 0, "④ 首遇等完：工人放行，领第 0 行");
         ck(atomic_load(&g_fu_yield_n) == 1 && atomic_load(&g_fu_yield_ns) > 0, "④ 计数：让路 1 次、累计 > 0");
+        // ⑤ 云端种子按需表：第一帧之前登记的只排着、不起道；第一帧之后的下一次提交（cloud_od_tick）起满 2 条道；急件第一帧之前就起道。
+        //   道起来后停在首遇让路里（g_fu_waiting = 1），测试先把栈领空再放行，道看到没有行就退，不真编
+        { unsetenv("DM_PSO_BG_THREADS"); atomic_store(&g_cur_frame, 0); atomic_store(&g_fu_waiting, 1); atomic_store(&g_cd_loaded, 1);
+          uint64_t keys[3] = {warm_od_hash("a_b", "x_b"), warm_od_hash("b_b", "y_b"), warm_od_hash("c_b", "z_b")}; warm_od_build(&g_cd, keys, 3);
+          { NSMutableArray *ts = [NSMutableArray array]; for (int i = 0; i < 3; i++) { WarmTask *t = [WarmTask new]; t->kind = 0; t->key = @"none"; [ts addObject:t]; } g_cd_tasks = ts; }
+          cloud_od_push("a_b", "x_b", 0); cloud_od_tick();
+          ck(atomic_load(&g_cd_pend) == 1 && atomic_load(&g_cd_workers) == 0, "⑤ 第一帧之前登记：排着、不起道");
+          cloud_od_bump("b_b", "y_b");
+          ck(atomic_load(&g_cd_workers) == 2 && atomic_load(&g_cd_urgent) == 1, "⑤ 绘制用到（急件）：第一帧之前也起 2 条道");
+          os_unfair_lock_lock(&g_cd_lock); long r0 = warm_od_take(&g_cd, 0), r1 = warm_od_take(&g_cd, 0); os_unfair_lock_unlock(&g_cd_lock);
+          ck(r0 == 1 && r1 == -1, "⑤ 第一帧之前只领得到急件那行");
+          atomic_store(&g_fu_waiting, 0); for (int i = 0; i < 3000 && atomic_load(&g_cd_workers); i++) usleep(10000);
+          ck(atomic_load(&g_cd_workers) == 0 && atomic_load(&g_cd_pend) == 1, "⑤ 没有急件：道退掉，普通行还排着");
+          atomic_store(&g_fu_waiting, 1); atomic_store(&g_cur_frame, 1); cloud_od_tick();
+          ck(atomic_load(&g_cd_workers) == 2, "⑤ 第一帧之后的下一次提交：起 2 条道");
+          os_unfair_lock_lock(&g_cd_lock); long r2 = warm_od_take(&g_cd, 1); os_unfair_lock_unlock(&g_cd_lock);
+          atomic_store(&g_fu_waiting, 0); for (int i = 0; i < 3000 && atomic_load(&g_cd_workers); i++) usleep(10000);
+          ck(r2 == 0 && atomic_load(&g_cd_pend) == 0 && atomic_load(&g_cd_workers) == 0, "⑤ 领到登记的那行；没登记的 c|z 不排，道退净"); }
     }
-    printf(bad ? "✗ t_nvn_warmbump：%d 项不通\n" : "✓ t_nvn_warmbump：9 项全过\n", bad);
+    printf(bad ? "✗ t_nvn_warmbump：%d 项不通\n" : "✓ t_nvn_warmbump：15 项全过\n", bad);
     return bad ? 1 : 0;
 }
