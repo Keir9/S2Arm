@@ -12,6 +12,11 @@ static uint64_t g_push_seq;
 
 int nvn_dpool_base(const void *pool, int tex);   // hle_nvn.c：描述符池的编号在宿主表里的起点
 
+// 可选后台预热。只链接共用回放的宿主与平台可以没有该实现。
+__attribute__((weak)) void nvk_prog_warm_register_stages(uint32_t stages, const uint8_t keys[][8]) {
+    (void)stages; (void)keys;
+}
+
 static void args_dirty_all(void) { memset(rp_args_dirty, 1, sizeof rp_args_dirty); }
 void rp_dirty_all(void) { rp_pso_dirty = rp_dss_dirty = 1; args_dirty_all(); }
 
@@ -117,6 +122,13 @@ int rp_state_op(uint32_t op, const void *a, uint32_t size) {
                 if (ch) { rp_pso_dirty = 1; args_dirty_all(); }
             }
             stage_sweep();
+            if (bp->stages & 0x1fu) {
+                uint32_t bound = rp_shader_graphics_stages();
+                if ((bound & 1u) && (rp_S.skey_ok & bound) == bound)
+                    nvk_prog_warm_register_stages(bound, (const uint8_t (*)[8])rp_S.skey);
+            }
+            if ((bp->stages & 32u) && rp_S.cser && (rp_S.skey_ok & 32u))
+                nvk_prog_warm_register_stages(32, (const uint8_t (*)[8])&rp_S.skey[5]);
             return 1; }
         case OP_BIND_STATE: {
             p_bind_state rec; memcpy(&rec, a, sizeof rec); nvn_state_canon(rec.kind, rec.bytes);   // 不是状态的位不进 rp_S / 管线描述

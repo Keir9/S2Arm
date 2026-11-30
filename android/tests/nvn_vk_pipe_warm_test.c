@@ -1,6 +1,6 @@
 // 管线预热清单的宿主单测：链生产 nvk_vk_pipe_warm.c，假程序来源 + 假 nvn_gpu_pipe_get。
 // 覆盖：逐字段往返（每个字段改一点都必须往返后不等）、同配方去重与 uses、散列撞但字节不同必须不命中、
-// 上限与淘汰（含缺省上限 8192 与硬顶）、跨会话落盘/读回（顺序 = uses 降序）、坏文件整份拒绝、stats 转发。
+// 上限与淘汰（含缺省及显式上限）、跨会话落盘/读回（顺序 = uses 降序）、坏文件整份拒绝、stats 转发。
 //
 // 跨会话的部分用「同一个二进制换参数再跑一次」实现（模块是进程单例，load 只读一次）：
 //   父进程建临时目录、按顺序子进程跑各模式；缓存目录经环境变量交给子进程。
@@ -26,6 +26,7 @@ static int g_pipe_fail;
 static uint64_t g_fake_hits = 12345;
 
 int nvn_plat_flag(const char *name, int dflt) {
+    if (!strcmp(name, "nvk_warm_demand") && getenv("S2A_TEST_EAGER")) return 0;
     if (!strcmp(name, "nvk_compute_warm")) return getenv("S2A_COMPUTE_WARM") ? atoi(getenv("S2A_COMPUTE_WARM")) : dflt;
     if (!strcmp(name, "nvk_warm_max")) { const char *e = getenv("S2A_PW_MAX"); return e && *e ? atoi(e) : dflt; }
     if (!strcmp(name, "nvk_pw_diag")) { const char *e = getenv("S2A_PW_DIAG"); return e && *e ? atoi(e) : dflt; }   // #1372：诊断开关，缺省 0
@@ -506,13 +507,13 @@ static int mode_cap(void) {
 }
 
 // ---- 模式：缺省上限（#1325）----
-// 没设 nvk_warm_max 时清单留 8192 条（= 硬顶）；设成比硬顶还大的数（hardcap 模式，S2A_PW_MAX=100000）也只留 8192。
+// 缺省保留全部 9000 条；显式上限 8192 时验证淘汰规则。
 // 期望手算：热 100 条各记 3 次（uses 3），冷 8900 条各记 1 次（uses 1）。前 8192 条进表后表满（100 热 + 冷序号 100..8191），
 // 之后每进一条冷的就挤掉冷里最老的一条：8192..8999 共 808 条进来，挤掉冷序号 100..907；
 // 留下 100 热 + 冷序号 908..8999（8092 条）= 8192 条。序号藏在第 2 条流的 stride 里（每个序号一份不同的配方）。
 // 变异体：缺省回到 4096 → 读回 4096 条，红。
-static int mode_defcap_impl(void) {
-    enum { HOT = 100, TOTAL = 9000, KEEP = 8192, BASE = 1000 };
+static int mode_limit_impl(unsigned keep) {
+    enum { HOT = 100, TOTAL = 9000, BASE = 1000 };
     uint8_t id[32];
     ident_fill(id, 0x66);
     prog_setup(0x66);
@@ -523,8 +524,8 @@ static int mode_defcap_impl(void) {
         for (int k = 0; k < (i < HOT ? 3 : 1); k++) nvk_pipe_warm_note(&d, id);
     }
     nvk_pipe_warm_save();
-    CHECK(nvk_pipe_warm_load() == KEEP, "default cap: save+load must bring back exactly %d recipes", KEEP);
-    CHECK(nvk_pipe_warm_pending() == KEEP, "default cap: %d recipes pending", KEEP);
+    CHECK(nvk_pipe_warm_load() == (int)keep, "default cap: save+load must bring back exactly %d recipes", (int)keep);
+    CHECK(nvk_pipe_warm_pending() == (int)keep, "default cap: %d recipes pending", (int)keep);
     static unsigned char seen[TOTAL];
     memset(seen, 0, sizeof seen);
     int dup = 0, bad = 0, taken = 0, hot_first = 1;
@@ -538,19 +539,22 @@ static int mode_defcap_impl(void) {
         if (taken < HOT && idx >= HOT) hot_first = 0;   // uses 降序：前 100 条必须是热的
         taken++;
     }
-    CHECK(bad == 0 && dup == 0 && taken == KEEP, "default cap: %d distinct recipes handed out (bad %d, dup %d, taken %d)", KEEP, bad, dup, taken);
+    CHECK(bad == 0 && dup == 0 && taken == (int)keep, "default cap: %d distinct recipes handed out (bad %d, dup %d, taken %d)", (int)keep, bad, dup, taken);
     int hot_ok = 1, evicted_ok = 1, kept_ok = 1;
     for (uint32_t i = 0; i < HOT; i++) if (!seen[i]) hot_ok = 0;
-    for (uint32_t i = HOT; i <= 907; i++) if (seen[i]) evicted_ok = 0;
-    for (uint32_t i = 908; i < TOTAL; i++) if (!seen[i]) kept_ok = 0;
+    for (uint32_t i = HOT; i < HOT + TOTAL - keep; i++) if (seen[i]) evicted_ok = 0;
+    for (uint32_t i = HOT + TOTAL - keep; i < TOTAL; i++) if (!seen[i]) kept_ok = 0;
+    struct nvk_pipe_warm_stats pressure;
+    nvk_pipe_warm_stats(&pressure);
+    CHECK(pressure.capacity_hits == TOTAL - keep, "pipeline replacements match configured limit");
     CHECK(hot_ok, "default cap: all 100 hot recipes (uses 3) survive");
-    CHECK(evicted_ok, "default cap: the 808 oldest cold recipes (100..907) are the ones evicted");
-    CHECK(kept_ok, "default cap: the newest 8092 cold recipes (908..8999) are kept");
+    CHECK(evicted_ok, "default cap: oldest cold recipes outside the limit are evicted");
+    CHECK(kept_ok, "default cap: newest cold recipes within the limit are kept");
     CHECK(hot_first, "default cap: hot recipes are handed out first (uses desc)");
     return g_fail;
 }
-static int mode_defcap(void) { unsetenv("S2A_PW_MAX"); return mode_defcap_impl(); }
-static int mode_hardcap(void) { setenv("S2A_PW_MAX", "100000", 1); return mode_defcap_impl(); }
+static int mode_defcap(void) { unsetenv("S2A_PW_MAX"); return mode_limit_impl(9000); }
+static int mode_configured_cap(void) { setenv("S2A_PW_MAX", "8192", 1); return mode_limit_impl(8192); }
 
 // ---- 模式：落盘 / 读回 ----
 static int file_path(char *out, size_t n) {
@@ -1401,7 +1405,7 @@ static int mode_aging_epoch(void) {
     return g_fail;
 }
 
-static const char *k_modes[] = {"compute", "compute_off", "compute_first", "compute_keep", "fields", "dedup", "collide", "cap", "defcap", "hardcap", "frozen", "lease", "save", "load", "save_race",
+static const char *k_modes[] = {"compute", "compute_off", "compute_first", "compute_keep", "fields", "dedup", "collide", "cap", "defcap", "configured-cap", "frozen", "lease", "save", "load", "save_race",
                                 "tag_reload", "tag_prog", "tag_twin",
                                 "aging_thrash", "aging_touch", "aging_epoch",
                                 "diag_thrash", "diag_vary", "diag_calm", "diag_evict", "diag_clear", "diag_mt"};
@@ -1457,14 +1461,77 @@ static int diag_equiv(const char *self, const char *base) {
     return fail;
 }
 
+static int large_manifest(const char *mode) {
+    enum { TOTAL = 90001 };
+    uint8_t id[32];
+    ident_fill(id, 0x66);
+    prog_setup(0x66);
+    if (!strcmp(mode, "large-save")) {
+        nvn_gpu_pipe_desc d;
+        base_desc(&d);
+        for (uint32_t n = 1; n <= TOTAL; n++) {
+            uint32_t group = (n + 1) / 2;
+            memcpy(id + 28, &group, sizeof group);
+            d.stream[1].stride = n;
+            nvk_pipe_warm_note(&d, id);
+        }
+        nvk_pipe_warm_save();
+        return 0;
+    }
+    int loaded = nvk_pipe_warm_load();
+    struct nvk_pipe_rec rec;
+    if (!strcmp(mode, "large-idle")) {
+        int pending = nvk_pipe_warm_pending();
+        int taken = nvk_pipe_warm_take(&rec);
+        printf("pipe idle: loaded=%d pending=%d taken=%d\n", loaded, pending, taken);
+        if (getenv("S2A_TEST_EAGER")) return loaded != TOTAL || pending != TOTAL || taken != 1;
+        return loaded != TOTAL || pending != 0 || taken != 0;
+    }
+    uint32_t group = 1;
+    memcpy(id + 28, &group, sizeof group);
+    id[0] ^= 1;
+    nvk_pipe_warm_register_program(id);
+    CHECK(nvk_pipe_warm_pending() == 0, "wrong complete program identity releases no recipes");
+    id[0] ^= 1;
+    nvk_pipe_warm_register_program(id);
+    CHECK(nvk_pipe_warm_pending() == 2, "one registered program releases just its two recipes");
+    memcpy(g_prog.identity, id, 32);
+    static uint8_t seen[TOTAL + 1];
+    unsigned distinct = 0;
+    for (int i = 0; i < 2; i++) {
+        if (!nvk_pipe_warm_take(&rec) || nvk_pipe_warm_build(&rec)) continue;
+        uint32_t n = g_last_desc.stream[1].stride;
+        if (n >= 1 && n <= 2 && !seen[n]) { seen[n] = 1; distinct++; }
+    }
+    nvk_pipe_warm_register_program(id);
+    CHECK(nvk_pipe_warm_pending() == 0, "repeat program registration releases no recipes");
+    for (group = 2; group <= (TOTAL + 1) / 2; group++) {
+        memcpy(id + 28, &group, sizeof group);
+        nvk_pipe_warm_register_program(id);
+    }
+    while (nvk_pipe_warm_take(&rec)) {
+        memcpy(g_prog.identity, rec.prog_identity, 32);
+        if (nvk_pipe_warm_build(&rec)) continue;
+        uint32_t n = g_last_desc.stream[1].stride;
+        if (n && n <= TOTAL && !seen[n]) {
+            seen[n] = 1;
+            distinct++;
+        }
+    }
+    printf("pipelines requested=%u loaded=%d distinct=%u\n", TOTAL, loaded, distinct);
+    return loaded == TOTAL && distinct == TOTAL && !g_fail ? 0 : 1;
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && (!strcmp(argv[1], "large-save") || !strcmp(argv[1], "large-load") || !strcmp(argv[1], "large-idle")))
+        return large_manifest(argv[1]);
     if (argc >= 3 && !strcmp(argv[1], "badfile")) return mode_badfile(argv[2]) ? 1 : 0;
     if (argc >= 3 && (!strcmp(argv[1], "tag_old") || !strcmp(argv[1], "tag_new"))) return mode_tag(!strcmp(argv[1], "tag_new"), atoi(argv[2])) ? 1 : 0;
     if (argc >= 2) {
         const char *m = argv[1];
         int (*fn)(void) = !strcmp(m, "compute") ? mode_compute : !strcmp(m, "compute_off") ? mode_compute_off : !strcmp(m, "compute_first") ? mode_compute_first : !strcmp(m, "compute_keep") ? mode_compute_keep : !strcmp(m, "fields") ? mode_fields : !strcmp(m, "dedup") ? mode_dedup :
                           !strcmp(m, "collide") ? mode_collide : !strcmp(m, "cap") ? mode_cap :
-                          !strcmp(m, "defcap") ? mode_defcap : !strcmp(m, "hardcap") ? mode_hardcap :
+                          !strcmp(m, "defcap") ? mode_defcap : !strcmp(m, "configured-cap") ? mode_configured_cap :
                           !strcmp(m, "frozen") ? mode_frozen : !strcmp(m, "lease") ? mode_lease :
                           !strcmp(m, "save_race") ? mode_save_race : !strcmp(m, "tag_reload") ? mode_tag_reload :
                           !strcmp(m, "tag_prog") ? mode_tag_prog : !strcmp(m, "tag_twin") ? mode_tag_twin :
@@ -1481,7 +1548,8 @@ int main(int argc, char **argv) {
     const char *dir = getenv("S2A_PW_DIR");
     char tmp[512];
     if (!dir || !*dir) {
-        snprintf(tmp, sizeof tmp, "/tmp/s2a-pw-XXXXXX");
+        const char *root = getenv("TMPDIR");
+        if (snprintf(tmp, sizeof tmp, "%s/s2a-pw-XXXXXX", root && *root ? root : "/tmp") >= (int)sizeof tmp) return 2;
         if (!mkdtemp(tmp)) { perror("mkdtemp"); return 2; }
         setenv("S2A_PW_DIR", tmp, 1);
     }
@@ -1530,6 +1598,6 @@ int main(int argc, char **argv) {
         printf("%-8s %s\n", "diag_eq", rc == 0 ? "ok" : "FAIL");
         if (rc != 0) fail = 1;
     }
-    printf("%s\n", fail ? "FAIL" : "PASS 主机管道：逐字段往返 / 去重 uses / 散列碰撞不去重 / 上限淘汰（含缺省 8192 与硬顶）/ 跨会话清单 / 坏文件整份拒绝 / 本局预热集冻结 / 程序借用不泄漏 / 并发保存不损坏 / 管线标签路径与完整路径清单逐字节相同（含淘汰、最近序号、重载、换程序身份）/ 颠簸与逐帧变化量诊断计数（含负对照、淘汰集合清空、并发守恒、日志与比对在清单锁外、缺省关且开关不改落盘）");
+    printf("%s\n", fail ? "FAIL" : "PASS 主机管道：逐字段往返 / 去重 uses / 散列碰撞不去重 / 上限淘汰（含缺省及显式上限）/ 跨会话清单 / 坏文件整份拒绝 / 本局预热集冻结 / 程序借用不泄漏 / 并发保存不损坏 / 管线标签路径与完整路径清单逐字节相同（含淘汰、最近序号、重载、换程序身份）/ 颠簸与逐帧变化量诊断计数（含负对照、淘汰集合清空、并发守恒、日志与比对在清单锁外、缺省关且开关不改落盘）");
     return fail;
 }

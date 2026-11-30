@@ -32,7 +32,7 @@ PIPE_MAGIC, PIPE_FORMAT, PIPE_DESC, PIPE_HDR = b'S2APW1\0\0', 2, 352, 32
 PIPE_ENTRY = 32 + PIPE_DESC + 4
 PIPE_NAME = f'pipes-v{PIPE_FORMAT}-{PIPE_DESC}.bin'
 PROG_PREFIX = 'programs-v1-'
-PROG_MAX, PIPE_MAX = 16384, 8192   # 宿主硬顶（NVK_PROG_WARM_ABS_MAX / NVK_PW_MAX_HARD）
+PROG_MAX, PIPE_MAX = 262144, 262144   # 宿主硬顶（NVK_PROG_WARM_ABS_MAX / NVK_PW_MAX_HARD）
 
 
 def read(path):
@@ -48,6 +48,7 @@ def fnv1a64(b):
 
 def prog_check(name, b, records=None):
     """程序清单 → (闭包 hex16, profile hex16, 身份集合)；坏了抛 ValueError（原因）"""
+    if len(b) > 512 << 20: raise ValueError('程序清单超过文件上限')
     if len(b) < PROG_HDR + 8: raise ValueError('文件太短')
     magic, ver, ent, cnt = struct.unpack_from('<IIII', b, 0)
     if magic != PROG_MAGIC: raise ValueError('magic 不符')

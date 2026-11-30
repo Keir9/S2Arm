@@ -1,5 +1,6 @@
 // 预热调度：见 nvn_warm.h 的合同。一个后台线程按「先程序、后管线」的顺序把清单喂完。
 #include "nvn_warm.h"
+#include "nvn_vk_warm_options.h"
 #include "nvn_vk_prog_warm.h"
 #include "nvn_vk_pipe_warm.h"
 #include "nvn_plat.h"
@@ -100,6 +101,15 @@ static int warm_wait_flag_locked(uint32_t ms) {
     return pthread_cond_timedwait(&g_exit, &g_mu, &dl) == ETIMEDOUT;
 }
 
+static _Atomic uint64_t rows_generation;
+static _Thread_local uint64_t observed_generation;
+static void rows_ready(void) {
+    pthread_mutex_lock(&g_mu);
+    atomic_fetch_add(&rows_generation, 1);
+    pthread_cond_signal(&g_wake);
+    pthread_mutex_unlock(&g_mu);
+}
+
 // 预热线程的睡眠一律走这里：Stop 一到就立刻醒（否则要等满一个睡眠粒度，那段延迟会直接吃掉
 // Stop 的 500 毫秒统一截止）。返回 1 = 已请停，调用方应尽快走到退出点。线程：[预热线程]。
 static int warm_sleep_or_stop(uint32_t ms) {
@@ -109,7 +119,7 @@ static int warm_sleep_or_stop(uint32_t ms) {
     dl.tv_nsec += (long)(ms % 1000) * 1000000L;
     if (dl.tv_nsec >= 1000000000L) { dl.tv_sec++; dl.tv_nsec -= 1000000000L; }
     pthread_mutex_lock(&g_mu);
-    while (g_state != W_STOPPING)
+    while (g_state != W_STOPPING && observed_generation == atomic_load(&rows_generation))
         if (pthread_cond_timedwait(&g_wake, &g_mu, &dl) == ETIMEDOUT) break;
     int stop = g_state == W_STOPPING;
     pthread_mutex_unlock(&g_mu);
@@ -134,6 +144,9 @@ static void warm_progress(const char *tag) {
     memset(&qs, 0, sizeof qs);
     nvk_prog_warm_stats(&ps);
     nvk_pipe_warm_stats(&qs);
+    if (ps.capacity_hits || qs.capacity_hits)
+        warm_log("nvk warm capacity_hits programs=%llu pipes=%llu",
+                 (unsigned long long)ps.capacity_hits, (unsigned long long)qs.capacity_hits);
     struct nvk_pipe_creation_stats psos[NVK_PIPE_CREATION_BUCKETS];
     const enum nvk_pipe_feedback_mode feedback = nvn_vk_pipe_creation_stats(psos);
     const char *mode = feedback == NVK_PIPE_FEEDBACK_ON ? "on" :
@@ -210,18 +223,19 @@ static int qretry_push(const struct nvk_pipe_rec *r) {
 
 // 清单加载：本局 profile / 编译闭包可能还没冻结（provider activate 的顺序），最多重试约 10 秒。
 // 之后仍拿不到按「本局没有清单」处理：拿不到上下文不是清单坏了，不拿它当失败重试到底。
-static int warm_load(void) {
+static int warm_load(int *ondemand) {
+    int np = -1, nq = -1;
     for (int i = 0; i < 100; i++) {
         if (warm_stopping()) return -1;
-        int np = nvk_prog_warm_load();
-        int nq = nvk_pipe_warm_load();
-        if (np >= 0 || nq >= 0) {
-            warm_log("nvk warm 清单：程序 %d 条、管线 %d 条", np, nq);
-            return np + nq;
-        }
+        if (np < 0) np = nvk_prog_warm_load();
+        if (nq < 0) nq = nvk_pipe_warm_load();
+        if (np >= 0 && nq >= 0) break;
         (void)warm_sleep_or_stop(100);
     }
-    return -2;
+    if (np < 0 && nq < 0) return -2;
+    *ondemand = nvk_warm_demand_for(np > nq ? np : nq);
+    warm_log("nvk warm 清单：程序 %d 条、管线 %d 条 demand=%d", np, nq, *ondemand);
+    return (np > 0 ? np : 0) + (nq > 0 ? nq : 0);
 }
 
 static void warm_leave(void) {
@@ -258,7 +272,11 @@ static void *warm_main(void *unused) {
         warm_thread_name("nvk-warm");
     }
     g_t0 = warm_now_ms();
-    int loaded = warm_load();
+    observed_generation = atomic_load(&rows_generation);
+    int ondemand = 0;
+    int loaded = warm_load(&ondemand);
+    nvk_prog_warm_collection(0, ondemand, ondemand ? rows_ready : NULL);
+    nvk_pipe_warm_collection(0, ondemand, ondemand ? rows_ready : NULL);
     if (loaded == -1) {   // 载入重试期间就收到 Stop：照常落盘退出（清单落盘归本线程）
         warm_log("nvk warm：载入清单时收到 Stop，清单没载入");
         warm_exit_stop();
@@ -282,6 +300,15 @@ static void *warm_main(void *unused) {
     for (;;) {
         if (warm_stopping()) { warm_exit_stop(); return NULL; }
         int did = 0;
+        uint64_t generation = atomic_load(&rows_generation);
+        if (ondemand && generation != observed_generation) {
+            observed_generation = generation;
+            prog_budget = nvk_prog_warm_pending();
+            pipe_budget = nvk_pipe_warm_pending();
+            prog_done = prog_budget == 0;
+            drained = 0;
+            idle_rounds = 0;
+        }
         // 清单做完了不是「线程退休」：本局还在不断记录新的身份/配方，定期落盘要靠这条线程
         // （bench / 玩家直接杀进程时不会有 Stop，只有这里的周期性 save 能把记录留下来）。
         if (drained) goto idle;
@@ -292,7 +319,10 @@ static void *warm_main(void *unused) {
                 prog_budget--;
                 int rc = nvk_prog_warm_build(&pr);
                 did = 1;
-                if (rc == 0) atomic_fetch_add(&g_prog_built, 1);
+                if (rc == 0) {
+                    atomic_fetch_add(&g_prog_built, 1);
+                    if (ondemand) nvk_pipe_warm_register_program(pr.identity);
+                }
                 else if (rc == 1) { if (pretry_push(&pr)) atomic_fetch_add(&g_prog_failed, 1); }
                 else atomic_fetch_add(&g_prog_failed, 1);
             } else {
@@ -304,7 +334,10 @@ static void *warm_main(void *unused) {
             for (int i = 0; i < WARM_RETRY; i++) {
                 if (!g_pretry[i].used) continue;
                 int rc = nvk_prog_warm_build(&g_pretry[i].rec);
-                if (rc == 0) { g_pretry[i].used = 0; atomic_fetch_add(&g_prog_built, 1); }
+                if (rc == 0) {
+                    g_pretry[i].used = 0; atomic_fetch_add(&g_prog_built, 1);
+                    if (ondemand) nvk_pipe_warm_register_program(g_pretry[i].rec.identity);
+                }
                 else if (rc < 0) { g_pretry[i].used = 0; atomic_fetch_add(&g_prog_failed, 1); }
                 else if (warm_now_ms() - g_pretry[i].first_ms > WARM_PROG_RETRY_MS) { g_pretry[i].used = 0; atomic_fetch_add(&g_prog_failed, 1); }
                 did = 1;
@@ -313,12 +346,14 @@ static void *warm_main(void *unused) {
         }
         // 第三遍：管线（要程序先发布；程序清单全部走完之后才开始，顺序由这份循环保证）。
         if (!did && prog_done) {
-            if (pipe_budget > 0 && nvk_pipe_warm_take(&qr)) {
+            int free_retry = 0;
+            for (unsigned i = 0; i < WARM_RETRY; i++) free_retry += !g_qretry[i].used;
+            if (pipe_budget > 0 && free_retry && nvk_pipe_warm_take(&qr)) {
                 pipe_budget--;
                 int rc = nvk_pipe_warm_build(&qr);
                 did = 1;
                 if (rc == 0) atomic_fetch_add(&g_pipe_built, 1);
-                else if (rc == 1) { if (qretry_push(&qr)) atomic_fetch_add(&g_pipe_failed, 1); }
+                else if (rc > 0) { if (qretry_push(&qr)) atomic_fetch_add(&g_pipe_failed, 1); }
                 else atomic_fetch_add(&g_pipe_failed, 1);
             }
         }
@@ -328,7 +363,8 @@ static void *warm_main(void *unused) {
                 int rc = nvk_pipe_warm_build(&g_qretry[i].rec);
                 if (rc == 0) { g_qretry[i].used = 0; atomic_fetch_add(&g_pipe_built, 1); }
                 else if (rc < 0) { g_qretry[i].used = 0; atomic_fetch_add(&g_pipe_failed, 1); }
-                else if (warm_now_ms() - g_qretry[i].first_ms > WARM_PIPE_RETRY_MS) { g_qretry[i].used = 0; atomic_fetch_add(&g_pipe_failed, 1); }
+                else if (rc == 1 && warm_now_ms() - g_qretry[i].first_ms > WARM_PIPE_RETRY_MS) { g_qretry[i].used = 0; atomic_fetch_add(&g_pipe_failed, 1); }
+                if (g_qretry[i].used) continue;
                 did = 1;
                 break;
             }
@@ -338,7 +374,7 @@ static void *warm_main(void *unused) {
             int retry_left = 0;
             for (int i = 0; i < WARM_RETRY; i++) retry_left += g_pretry[i].used + g_qretry[i].used;
             if (!more && !retry_left) { drained = 1; atomic_store(&g_why, WHY_DONE); warm_progress("清单完成"); }
-            else if (!more && retry_left && ++idle_rounds > 400) { drained = 1; atomic_store(&g_why, WHY_DONE); warm_progress("清单完成（在途重试到期）"); }
+            else if (!ondemand && !more && retry_left && ++idle_rounds > 400) { drained = 1; atomic_store(&g_why, WHY_DONE); warm_progress("清单完成（在途重试到期）"); }
             if (more) idle_rounds = 0;
             if (!drained) (void)warm_sleep_or_stop(WARM_TICK_MS);
         } else {
@@ -376,8 +412,12 @@ void nvk_warm_start(void) {
     atomic_store(&g_why, WHY_DONE);
     g_state = W_RUNNING;
     g_live = 1;
+    nvk_prog_warm_collection(1, 0, NULL);
+    nvk_pipe_warm_collection(1, 0, NULL);
     int rc = pthread_create(&g_th, NULL, warm_main, NULL);
     if (rc) {
+        nvk_prog_warm_collection(0, 0, NULL);
+        nvk_pipe_warm_collection(0, 0, NULL);
         g_live = 0;
         g_state = W_IDLE;
         pthread_mutex_unlock(&g_mu);

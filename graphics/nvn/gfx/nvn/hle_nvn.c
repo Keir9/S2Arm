@@ -1157,6 +1157,8 @@ const prog_t *nvn_prog_snap_get(uint64_t serial, uint8_t keys[6][8], uint8_t *ok
 #if defined(__ANDROID__) || defined(__OHOS__)
 // 源快照的 program 生命周期 pin：身份用 content_sha（不按 prog_t* 指针），引用记在 serial 的快照条目上。
 // SetShaders 换代 / program Finalize 时统一解 pin；同一 serial 的重复 Bind 去重。
+// 弱链接[nvntest]：nvk_prog_warm_register_stages
+extern void nvk_prog_warm_register_stages(uint32_t stages, const uint8_t keys[][8]) __attribute__((weak));
 extern int s2a_source_pin_key(const uint8_t key[8], struct s2a_source_pin_ref *out) __attribute__((weak));
 extern int s2a_source_unpin_ref(const struct s2a_source_pin_ref *ref) __attribute__((weak));
 static void prog_pin_add(uint64_t serial, const void *owner, const struct s2a_source_pin_ref *ref) {
@@ -1649,6 +1651,18 @@ NVN(nvnProgramSetShaders, NVNboolean, NVNprogram *p, int n, const NVNshaderData 
         if (dump && sd[i].control) { size_t cl = nvn2_on() && nvn2_ctl(sd[i].control) ? NVN2_CTL_COPY : 0x880; void *c = calloc(1, 0x880); memcpy(c, sd[i].control, cl); o->sd[i].control = c; }   // NVN2: the section is only 0xe0 bytes
     }
 #if defined(__ANDROID__) || defined(__OHOS__)
+    if (n && k->ok == (1u << n) - 1u && nvk_prog_warm_register_stages) {
+        uint8_t stage_keys[6][8] = {{0}};
+        uint32_t mask = 0;
+        for (int i = 0; i < n; i++) {
+            unsigned stage = k->stage[i];
+            if (stage >= 6 || (mask & (1u << stage))) { mask = 0; break; }
+            mask |= 1u << stage;
+            memcpy(stage_keys[stage], k->key[i], 8);
+        }
+        if (mask == 32u) nvk_prog_warm_register_stages(mask, (const uint8_t (*)[8])&stage_keys[5]);
+        else if ((mask & 1u) && !(mask & 32u)) nvk_prog_warm_register_stages(mask, (const uint8_t (*)[8])stage_keys);
+    }
     prog_snap_put(o, k->key, k->ok, k->stage);   // 安卓：设置时就按序号存（游戏可能按值复制程序对象再绑定，控制段在本次调用后可能失效）
     prog_pin_set_owner(o->serial, o);             // 该 serial 的 pin 归属固定为原件，拷贝先 Bind 不抢 owner
     for (int i = 0; i < npin; i++) prog_pin_add(o->serial, o, &pinrefs[i]);

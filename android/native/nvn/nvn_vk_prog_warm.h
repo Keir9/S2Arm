@@ -69,6 +69,9 @@ int nvk_prog_warm_load(void);
 int nvk_prog_warm_seed_dir(char *out, size_t n);
 
 // 预热带游标：1 = 取到一条（游标推进）；0 = 没有更多。
+// 载入期间暂记登记；任一清单过大时，两份冻结清单都改为按登记键消费。
+void nvk_prog_warm_collection(int begin, int defer, void (*wake)(void));
+void nvk_prog_warm_register_stages(uint32_t stages, const uint8_t keys[][8]);
 int nvk_prog_warm_take(struct nvk_prog_rec *out);
 int nvk_prog_warm_pending(void);
 
@@ -80,7 +83,7 @@ int nvk_prog_warm_pending(void);
 int nvk_prog_warm_build(const struct nvk_prog_rec *rec);
 
 // 真实 resolve 成功后记录一条（提交线程）：带上当次源快照的 c1 与 uses=1。去重（identity 已有则
-// uses++、刷新记录）与有界（上限按 uses 淘汰最冷的一条；`debug.s2a.nvk_warm_max` 可改，缺省 8192、硬顶 16384）。
+// uses++、刷新记录）与有界（上限按 uses 淘汰最冷的一条；`debug.s2a.nvk_warm_max` 可改，按需分配，缺省上限 262144）。
 void nvk_prog_warm_note(const struct nvk_prog_rec *rec);
 int nvk_prog_warm_touch(const uint8_t identity[32]);   // 清单里有这个身份就加一次使用（不改内容）：1 = 有
 
@@ -101,6 +104,7 @@ struct nvk_prog_warm_stats {
     uint64_t pending;     // 还没有处理完的条数
     uint64_t draw_hits;   // 真实 draw 命中「预建」程序对象的次数（验收用）
     uint64_t draw_miss;   // 真实 draw 没命中、自己同步准备的次数（同一身份预热过却仍 miss 的证据）
+    uint64_t capacity_hits;   // 记录或保存时达到容量上限的次数
 };
 void nvk_prog_warm_stats(struct nvk_prog_warm_stats *out);
 

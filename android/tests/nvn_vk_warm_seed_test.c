@@ -21,7 +21,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -364,7 +366,87 @@ static const struct { const char *name; void (*fn)(void); } k_cases[] = {
     {"seed_program_missing", case_seed_program_missing}, {"no_seed_candidates", case_no_seed_candidates}, {"no_seed_root", case_no_seed_root},
 };
 
+// 两张真实清单在同一进程载入。写入另用进程，ru_maxrss 只包含读端。
+// 同阶段元组可有多个程序身份，同程序身份可有多个不同的绘制配方。
+static uint64_t monotonic_ns(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000000000 + (uint64_t)t.tv_nsec;
+}
+static int large_pair(const char *mode, const char *dir) {
+    static const unsigned sizes[] = {2, 256, 8192, 81551};
+    const int writing = !strcmp(mode, "--write-large-pair");
+    static uint8_t c1[256];
+    struct nvk_prog_rec rec = {.stage_mask = 3, .c1_ok = 3, .c1_len = {256,256}, .c1 = {c1,c1}};
+    nvn_gpu_pipe_desc d = {0};
+    d.st[0].sh = (nvn_gpu_shader)(uintptr_t)1;
+    d.st[1].sh = (nvn_gpu_shader)(uintptr_t)2;
+    d.cfmt[0] = 0x23;
+    d.samples = 1;
+    snprintf(g_cache, sizeof g_cache, "%s", dir);
+    if (!writing) {
+        CHECK(nvk_prog_warm_load() == 90001, "read 90001 programs together");
+        CHECK(nvk_pipe_warm_load() == 90001, "read 90001 recipes together");
+        CHECK(!nvk_prog_warm_pending() && !nvk_pipe_warm_pending(), "no initial work in either table");
+        struct rusage u;
+        CHECK(!getrusage(RUSAGE_SELF, &u), "read peak RSS");
+#ifdef __APPLE__
+        long rss_kib = u.ru_maxrss / 1024;
+#else
+        long rss_kib = u.ru_maxrss;
+#endif
+        printf("warm pair peak RSS after load: %ld KiB\n", rss_kib);
+    }
+    uint32_t total = 0;
+    for (unsigned group = 0; group < sizeof sizes / sizeof sizes[0]; group++) {
+        uint8_t key[32] = {0};
+        w32(key, total + 1);
+        w32(rec.keys[0], group + 1);
+        w32(rec.keys[1], group + 8);
+        if (writing) {
+            for (unsigned j = 0; j < sizes[group]; j++) {
+                w32(rec.identity, total + j + 1);
+                nvk_prog_warm_note(&rec);
+                d.stream[1].stride = total + j + 1;
+                nvk_pipe_warm_note(&d, key);
+            }
+        } else {
+            uint64_t t = monotonic_ns();
+            nvk_prog_warm_register_stages(3, rec.keys);
+            uint64_t u = monotonic_ns();
+            nvk_pipe_warm_register_program(key);
+            uint64_t v = monotonic_ns();
+            printf("fanout=%u register_prog_ns=%llu register_pipe_ns=%llu\n",
+                   sizes[group], (unsigned long long)(u-t), (unsigned long long)(v-u));
+            nvk_prog_warm_register_stages(3, rec.keys);
+            nvk_pipe_warm_register_program(key);
+        }
+        total += sizes[group];
+        if (!writing) CHECK(nvk_prog_warm_pending() == (int)total && nvk_pipe_warm_pending() == (int)total,
+                            "registration releases exact fanout once; expected %u", total);
+    }
+    if (writing) { nvk_prog_warm_save(); nvk_pipe_warm_save(); }
+    return failures != 0;
+}
+
 int main(int argc, char **argv) {
+    if (argc == 3 && !strcmp(argv[1], "--pipeline-only")) {
+        snprintf(g_cache, sizeof g_cache, "%s", argv[2]);
+        uint8_t id[32] = {1};
+        nvk_pipe_warm_collection(1, 0, NULL);
+        nvk_pipe_warm_register_program(id);   // 前台已发布，清单还在加载
+        CHECK(nvk_prog_warm_load() == 0 && nvk_pipe_warm_load() == 90001, "pipeline-only local cache loads");
+        nvk_pipe_warm_collection(0, 1, NULL);
+        CHECK(nvk_pipe_warm_pending() == 2, "early published identity releases two recipes with no program rows");
+        struct nvk_pipe_rec recipe;
+        for (int i = 0; i < 2; i++)
+            CHECK(nvk_pipe_warm_take(&recipe) && !memcmp(recipe.prog_identity, id, 32), "matching early recipe");
+        nvk_pipe_warm_register_program(id);
+        CHECK(!nvk_pipe_warm_take(&recipe), "repeated registration after draining releases no recipes");
+        return failures != 0;
+    }
+    if (argc == 3 && (!strcmp(argv[1], "--write-large-pair") || !strcmp(argv[1], "--read-large-pair")))
+        return large_pair(argv[1], argv[2]);
     if (argc == 3 && !strcmp(argv[1], "--emit")) {
         setup(argv[2], "input");
         write_prog(g_seed_prog, k_seed_prog, k_masks, 2, g_profile, 0);

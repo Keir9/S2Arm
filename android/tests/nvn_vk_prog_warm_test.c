@@ -1,5 +1,5 @@
 // 程序预热清单的宿主回归（nvn_vk_prog_warm.c）：纯逻辑 + 文件层，无 GPU。
-// 覆盖：首次无文件 / 记录去重与 uses / 有界淘汰最冷（含缺省上限 8192）/ uses 热点排序 / 落盘→读回逐字段一致（含 c1）/
+// 覆盖：首次无文件 / 记录去重与 uses / 有界淘汰最冷（含显式上限 8192）/ uses 热点排序 / 落盘→读回逐字段一致（含 c1）/
 //       坏文件整份拒绝（magic·版本·条目大小·条数·长度·FNV·截断）/ 本局有效性整份拒绝（profile·ABI·闭包）/
 //       合法条目容量过滤 / 落盘没变化不重写 / 统计记账 / reset。
 // 期望值不来自被测实现：uses 与淘汰结果按测试自己构造的顺序手算，文件长度按格式手算（60 + Σ(112 + 各有效阶段 c1 补齐到 4) + 8；mkrec 掩码 3 的条目 = 112 + 2×0x100 = 624）。
@@ -36,6 +36,7 @@ static int32_t g_abi = 7;
 static char g_last_red[512], g_last_warn[512], g_last_info[2048];
 const char *nvn_plat_dir(int which) { return which == NVN_PLAT_DIR_CACHE && g_dir[0] ? g_dir : NULL; }
 int nvn_plat_flag(const char *name, int dflt) {
+    if (!strcmp(name, "nvk_warm_demand") && getenv("S2A_TEST_EAGER")) return 0;
     if (!strcmp(name, "nvk_warm_max")) return g_warm_max >= 0 ? g_warm_max : dflt;
     return dflt;
 }
@@ -113,8 +114,72 @@ static void set_mtime(const char *path, time_t t) { struct utimbuf u = { t, t };
 static int load_now(void) { return nvk_prog_warm_load(); }
 static void stats_now(struct nvk_prog_warm_stats *s) { nvk_prog_warm_stats(s); }
 
-int main(void) {
-    char tmpl[] = "/tmp/nvk-prog-warm-XXXXXX";
+static int large_manifest(const char *mode, const char *dir) {
+    enum { TOTAL = 90001 };
+    snprintf(g_dir, sizeof g_dir, "%s", dir);
+    if (!strcmp(mode, "large-save")) {
+        struct nvk_prog_rec rec = mkrec(1, 7);
+        for (uint32_t n = 1; n <= TOTAL; n++) {
+            uint32_t group = (n + 1) / 2;
+            memcpy(rec.keys[1], &group, sizeof group);
+            memcpy(rec.identity, &n, sizeof n);
+            nvk_prog_warm_note(&rec);
+        }
+        nvk_prog_warm_save();
+        return 0;
+    }
+    if (strcmp(mode, "large-load") && strcmp(mode, "large-idle")) return 2;
+    int loaded = nvk_prog_warm_load();
+    struct nvk_prog_rec rec;
+    if (!strcmp(mode, "large-idle")) {
+        int pending = nvk_prog_warm_pending();
+        int taken = nvk_prog_warm_take(&rec);
+        printf("prog idle: loaded=%d pending=%d taken=%d\n", loaded, pending, taken);
+        if (getenv("S2A_TEST_EAGER")) return loaded != TOTAL || pending != TOTAL || taken != 1;
+        return loaded != TOTAL || pending != 0 || taken != 0;
+    }
+    struct nvk_prog_rec binding = mkrec(1, 7);
+    uint32_t group = 1;
+    memcpy(binding.keys[1], &group, sizeof group);
+    nvk_prog_warm_register_stages(3, binding.keys);  // 同 VS/FS、缺 GS
+    CHECK(nvk_prog_warm_pending() == 0, "wrong stage mask releases no rows");
+    nvk_prog_warm_register_stages(7, binding.keys);
+    CHECK(nvk_prog_warm_pending() == 2, "one registered stage tuple releases just two programs");
+    unsigned first_seen = 0;
+    for (int i = 0; i < 2; i++) {
+        uint32_t n = 0;
+        if (!nvk_prog_warm_take(&rec)) break;
+        memcpy(&n, rec.identity, sizeof n);
+        if (n == 1 || n == 2) first_seen |= 1u << n;
+    }
+    CHECK(first_seen == 6, "both distinct matching program identities returned");
+    nvk_prog_warm_register_stages(7, binding.keys);
+    CHECK(nvk_prog_warm_pending() == 0, "repeat stage registration releases nothing");
+    for (group = 2; group <= (TOTAL + 1) / 2; group++) {
+        memcpy(binding.keys[1], &group, sizeof group);
+        nvk_prog_warm_register_stages(7, binding.keys);
+    }
+    static uint8_t seen[TOTAL + 1];
+    seen[1] = seen[2] = 1;
+    unsigned distinct = 2;
+    while (nvk_prog_warm_take(&rec)) {
+        uint32_t n;
+        memcpy(&n, rec.identity, sizeof n);
+        if (n && n <= TOTAL && !seen[n] && rec.c1_ok == 7 &&
+            rec.c1_len[2] == NVK_PROG_REC_C1_MIN && rec.c1[2][0] == 5) {
+            seen[n] = 1;
+            distinct++;
+        }
+    }
+    printf("programs requested=%u loaded=%d distinct=%u\n", TOTAL, loaded, distinct);
+    return loaded == TOTAL && distinct == TOTAL && !failures ? 0 : 1;
+}
+
+int main(int argc, char **argv) {
+    if (argc == 3) return large_manifest(argv[1], argv[2]);
+    const char *tmp = getenv("TMPDIR");
+    char tmpl[512];
+    if (snprintf(tmpl, sizeof tmpl, "%s/nvk-prog-warm-XXXXXX", tmp && *tmp ? tmp : "/tmp") >= (int)sizeof tmpl) return 1;
     char *dir = mkdtemp(tmpl);
     CHECK(dir != NULL, "temp dir");
     if (!dir) return 1;
@@ -343,19 +408,22 @@ int main(void) {
         CHECK(load_now() == 3 && nvk_prog_warm_contains(cs.identity), "the compute program is still there after save + load");
     }
 
-    // 3b) 缺省上限 8192（#1325）：没设 nvk_warm_max 时清单留 8192 条，挤掉的是最冷的。
+    // 3b) 显式上限 8192（#1325）：设 nvk_warm_max=8192 时清单留 8192 条，挤掉的是最冷的。
     //     期望手算：热组 1..100 各记 3 次（uses 3），冷组 101..9000 各记 1 次（8900 条）。前 8192 条进表后表满
     //     （100 热 + 冷 101..8192），之后每进一条冷的就挤掉冷里最老的一条：8193..9000 共 808 条进来，挤掉 101..908；
     //     留下 100 热 + 冷 909..9000（8092 条）= 8192 条。落盘 → 读回逐条核对集合，热的排在最前。
-    //     变异体：缺省回到 4096 → 读回 4096 条；缺省抬到硬顶 16384 → 读回 9000 条；两个都红。
     {
-        dir_reset();   // g_warm_max = -1：nvn_plat_flag 返回代码里传进来的缺省值
+        dir_reset();
+        g_warm_max = 8192;
         for (uint32_t n = 1; n <= 100; n++) { struct nvk_prog_rec r = mkwide(n); for (int k = 0; k < 3; k++) nvk_prog_warm_note(&r); }
         for (uint32_t n = 101; n <= 9000; n++) { struct nvk_prog_rec r = mkwide(n); nvk_prog_warm_note(&r); }
+        struct nvk_prog_warm_stats pressure;
+        stats_now(&pressure);
+        CHECK(pressure.capacity_hits == 808, "program table counts 808 replacements");
         nvk_prog_warm_save();
         nvk_prog_warm_reset();
         int nloaded = load_now();
-        CHECK(nloaded == 8192, "default limit keeps exactly 8192 entries, got %d", nloaded);
+        CHECK(nloaded == 8192, "configured limit keeps exactly 8192 entries, got %d", nloaded);
         static unsigned char seen[9001];
         memset(seen, 0, sizeof seen);
         int dup = 0, hot_first = 1, taken = 0;
@@ -373,7 +441,7 @@ int main(void) {
         for (uint32_t n = 1; n <= 100; n++) if (!seen[n]) hot_ok = 0;
         for (uint32_t n = 101; n <= 908; n++) if (seen[n]) evicted_ok = 0;
         for (uint32_t n = 909; n <= 9000; n++) if (!seen[n]) kept_ok = 0;
-        CHECK(hot_ok, "all 100 hot entries (uses 3) survive the default limit");
+        CHECK(hot_ok, "all 100 hot entries (uses 3) survive the configured limit");
         CHECK(evicted_ok, "the 808 oldest cold entries (101..908) are the ones evicted");
         CHECK(kept_ok, "the newest 8092 cold entries (909..9000) are kept");
         CHECK(hot_first, "hot entries are handed out first (uses desc)");

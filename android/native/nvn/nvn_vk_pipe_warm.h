@@ -63,6 +63,9 @@ void nvk_pipe_warm_test_hash_const(int on);
 //   （目录名 = 闭包 + profile 摘要），并逐条核程序身份在程序清单里（nvk_prog_warm_contains），不在的不收：那条永远等不到程序发布。
 //   程序清单还没定（-1）时 load 返回 -1 让预热线程稍后重试；种子不在 / 坏只打一行黄，本局按没有清单走。本局落盘照常写本机路径。
 int nvk_pipe_warm_load(void);        // 开局读清单 + 整份校验；返回可用条数（<0 = 关闭/失败）
+// 载入期间暂记登记；任一清单过大时，两份冻结清单都改为按登记键消费。
+void nvk_pipe_warm_collection(int begin, int defer, void (*wake)(void));
+void nvk_pipe_warm_register_program(const uint8_t identity[32]);
 int nvk_pipe_warm_take(struct nvk_pipe_rec *out);
 int nvk_pipe_warm_pending(void);
 
@@ -73,7 +76,7 @@ int nvk_pipe_warm_build(const struct nvk_pipe_rec *rec);
 
 // 真实创建成功后记录一条（提交线程）。着色器句柄 / nspec / spec 不进记录、不参与判等；nspec 非 0 或
 // 程序没有身份就直接跳过；去重按整份配方字节 + 程序身份（重复只 uses++）；有界：上限
-// debug.s2a.nvk_warm_max（缺省 8192，也是硬顶）。
+// debug.s2a.nvk_warm_max（缺省上限 262144，也是硬顶）。
 // 满了的淘汰目标：先在「本轮没碰过」的条目里挑 uses 最小、同 uses 最久没用的那条。「碰过」= 本轮新记进来、被命中、
 // 被标签快路径刷新过；载入进来之后一次都没被碰过的旧条目算「没碰过」。没有这样的条目了（本轮碰过的配方把表占满）
 // 就开新一轮：全部算没碰过，再按同一规则挑。这样刚记进来的配方在旧条目挤光之前不会被下一条新配方挤掉——
@@ -105,6 +108,7 @@ struct nvk_pipe_warm_stats {
     uint64_t draw_hits;   // 转发 backend：真实 draw 命中「后台预建」对象的次数（验收读数）
     uint64_t tag_hits;    // 换管线时标签对得上、只加了计数的次数（没走序列化 / 散列 / 查表）
     uint64_t epochs;      // 满表时「本轮碰过的条目把表占满、开新一轮」的次数（见 nvk_pipe_warm_note 的淘汰规则）
+    uint64_t capacity_hits;   // 记录或保存时达到容量上限的次数
 };
 void nvk_pipe_warm_stats(struct nvk_pipe_warm_stats *out);
 

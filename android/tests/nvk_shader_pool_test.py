@@ -75,7 +75,7 @@ def main():
             rc |= result.returncode
         return rc
 
-    live_modes = ('--tess-request', '--live-compile-default', '--live-compile-thread', '--live-compile-pending',
+    live_modes = ('--warm-publish', '--tess-request', '--live-compile-default', '--live-compile-thread', '--live-compile-pending',
                   '--live-compile-stop', '--cs-libpack', '--lp-gate', '--lp-numeric')
     if len(sys.argv) == 2 and sys.argv[1] in live_modes:
         result = run(sys.argv[1][2:], original, args=(sys.argv[1],))

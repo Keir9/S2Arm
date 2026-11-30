@@ -16,14 +16,18 @@
 // 隐私上不多留原文）。任一与当前会话不一致就整份拒绝——那是另一台设备 / 另一版翻译器的清单，拿来做
 // 预热只会白读盘。条目的阶段键只作日志/定位：开局 source_store 还是空的，预热不依赖它（c1 随记录落盘）。
 //
-// 有界：上限 debug.s2a.nvk_warm_max（缺省 8192 条，一条 88 字节头 + 各阶段 c1 整段，常见约 0.9 KB，约 7 MB）。满了淘汰 uses 最低
+// 有界：上限 debug.s2a.nvk_warm_max（缺省上限 262144 条，按需分配，一条 88 字节头 + 各阶段 c1 整段，常见约 0.9 KB，约 7 MB）。满了淘汰 uses 最低
 // （同 uses 淘汰最久没用）的一条，不拒绝新条目：热点优先才让常见路线先安全。
-// 缺省为什么是 8192：真机同进程 45 秒里出现 4430 个不同身份；世界场景一条路线（站着、前走、折返、转视角，约 6 分钟）
+// 旧上限为何是 8192：真机同进程 45 秒里出现 4430 个不同身份；世界场景一条路线（站着、前走、折返、转视角，约 6 分钟）
 // 一局出现 6533 个。缺省 4096 时只有走动才会用到的程序排在 uses 低位被挤掉，每次走进新区域都要在回放线程上
 // 读盘 / 现场编；读数见 docs/坑记录.md「预热清单上限 4096 → 8192」一条。
 #include "direct/installed_seed.h"
 #include "nvn_vk_prog_warm.h"
 #include "nvn_vk_warm_options.h"
+#include "nvn_vk_warm_index.h"
+static void (*wake_worker)(void);
+static int watch_registrations;
+static void prog_index_locked(void);
 
 #include <dirent.h>
 #include <errno.h>
@@ -58,9 +62,9 @@ enum {
     REC_LAST_USE = REC_USES + 4,
     NVK_PROG_WARM_ENTRY = REC_LAST_USE + 8,   // 112 字节 + 有效阶段按顺序补齐到 4 字节的 c1
 };
-#define NVK_PROG_WARM_FILE_MAX (64u << 20)  // 读文件的体积硬顶（8192 条 × 平均 c1 约 1 KB ≈ 9 MB；硬顶留余量，超了整份拒）
-#define NVK_PROG_WARM_ABS_MAX 16384u        // 上限的硬顶（flag 调再大也不超过它）
-#define NVK_PROG_WARM_DEFAULT_MAX 8192      // 缺省上限（真机走一圈 6533 个身份；一条约 0.9 KB，约 7 MB）
+#define NVK_PROG_WARM_FILE_MAX (512u << 20)
+#define NVK_PROG_WARM_ABS_MAX 262144u
+#define NVK_PROG_WARM_DEFAULT_MAX NVK_PROG_WARM_ABS_MAX
 #define NVK_PROG_WARM_MAX_PATH 640
 
 // c1 只读副本：只追加、按内容去重、进程内不释放。记录按值拷给预热线程 / 冻结快照 / 落盘排序，指针一直有效，
@@ -133,6 +137,7 @@ static struct {
     // 只影响下一局清单，**绝不改这份快照**——否则 take 的游标会走在「正在被 qsort / 淘汰的数组」上，同一身份
     // 被取两次、另一个身份永远漏掉（外部复核 prog_order_probe / pipe_order_probe 复现的 A→A）。
     struct nvk_prog_rec *plan;
+    struct warm_row_index index;
     uint32_t plan_n, plan_i;
     uint32_t limit;
     int dirty;                    // 上次落盘以来有变化（save 的快路径）
@@ -180,6 +185,8 @@ static void stats_reset(void) { memset(&g.st, 0, sizeof g.st); }
 static void reset_locked(void) {
     g.reset_seq++;
     free(g.v); g.v = NULL;
+    warm_rows_free(&g.index);
+    __atomic_store_n(&watch_registrations, 0, __ATOMIC_RELEASE);
     free(g.plan); g.plan = NULL;
     g.n = g.cap = 0;
     ix_clear_locked();
@@ -622,6 +629,8 @@ int nvk_prog_warm_load(void) {
     free(g.v); g.v = merged; g.n = n; g.cap = cap;
     ix_rebuild_locked();
     free(g.plan); g.plan = plan; g.plan_n = plan_n; g.plan_i = 0;
+    if (g.index.indexed) warm_rows_free(&g.index);
+    if (nvk_warm_demand_for(loaded)) prog_index_locked();
     g.limit = limit; g.max_rank = max_rank;
     g.st.loaded = loaded;
     g.st.rejected = filtered;
@@ -640,18 +649,65 @@ int nvk_prog_warm_load(void) {
 
 // 只走开局冻结的快照：与 note / 淘汰 / 落盘排序完全解耦（快照不可变，所以这里不需要持锁读内容，
 // 只用锁保护游标）。返回 1 = 取到；0 = 本局快照取完。
+static void stage_index_key(uint32_t stages, const uint8_t keys[][8], struct warm_index_key *out) {
+    memset(out, 0, sizeof *out);
+    out->bytes[0] = (uint8_t)stages;
+    if (stages == 32u) memcpy(out->bytes + 1, keys[0], 8);
+    else for (unsigned i = 0; i < NVK_PROG_REC_STAGES; i++)
+        if (stages & (1u << i)) memcpy(out->bytes + 1 + i * 8, keys[i], 8);
+}
+static void prog_row_key(const void *plan, uint32_t row, struct warm_index_key *key) {
+    const struct nvk_prog_rec *r = (const struct nvk_prog_rec *)plan + row;
+    stage_index_key(r->stage_mask, r->keys, key);
+}
+void nvk_prog_warm_register_stages(uint32_t stages, const uint8_t keys[][8]) {
+    if (!__atomic_load_n(&watch_registrations, __ATOMIC_ACQUIRE)) return;
+    struct warm_index_key key;
+    stage_index_key(stages, keys, &key);
+    pthread_mutex_lock(&g.mu);
+    void (*wake)(void) = wake_worker;
+    int queued = warm_rows_claim(&g.index, &key, g.plan, prog_row_key);
+    pthread_mutex_unlock(&g.mu);
+    if (queued < 0) nvn_plat_log(NVN_PLAT_LOG_RED, "warm", "预热登记键暂存失败");
+    if (queued > 0 && wake) wake();
+}
+static void prog_index_locked(void) {
+    __atomic_store_n(&watch_registrations, 1, __ATOMIC_RELEASE);
+    if (g.plan_n && !g.index.indexed && warm_rows_build(&g.index, g.plan_n, g.plan, prog_row_key))
+        nvn_plat_log(NVN_PLAT_LOG_RED, "warm", "预热行索引分配失败");
+}
+void nvk_prog_warm_collection(int begin, int defer, void (*wake)(void)) {
+    pthread_mutex_lock(&g.mu);
+    __atomic_store_n(&watch_registrations, begin || defer || g.index.indexed, __ATOMIC_RELEASE);
+    wake_worker = wake;
+    if (begin) g.index.collecting = 1;
+    else {
+        if (defer) prog_index_locked();
+        warm_rows_end_collection(&g.index);
+    }
+    pthread_mutex_unlock(&g.mu);
+}
+static uint32_t prog_pending_locked(void) {
+    uint32_t end = g.index.indexed ? g.index.ready_n : g.plan_n;
+    return end - g.plan_i;
+}
+
 int nvk_prog_warm_take(struct nvk_prog_rec *out) {
     if (!out) return 0;
     pthread_mutex_lock(&g.mu);
-    int have = g.plan_i < g.plan_n;
-    if (have) { *out = g.plan[g.plan_i]; g.plan_i++; }
+    int have = prog_pending_locked() != 0;
+    if (have) {
+        uint32_t row = g.index.indexed ? warm_rows_take(&g.index) : g.plan_i;
+        *out = g.plan[row];
+        g.plan_i++;
+    }
     pthread_mutex_unlock(&g.mu);
     return have;
 }
 
 int nvk_prog_warm_pending(void) {
     pthread_mutex_lock(&g.mu);
-    uint32_t pending = g.plan_i < g.plan_n ? g.plan_n - g.plan_i : 0;
+    uint32_t pending = prog_pending_locked();
     pthread_mutex_unlock(&g.mu);
     return (int)pending;
 }
@@ -723,6 +779,7 @@ void nvk_prog_warm_note(const struct nvk_prog_rec *rec_in) {
     uint32_t limit = g.limit;
     if (limit < 1) limit = 1;
     if (g.n >= limit) {
+        g.st.capacity_hits++;
         // 满了淘汰最冷的一条（uses 最低；同 uses 最久没用），不拒绝新条目：热点优先。
         //   计算程序保底不淘汰（每局几十条，它的管线单条要建 7–8 秒；图形程序流转快，满表时别让它们把计算项挤掉），
         //   全表都是计算程序时（实际碰不到）照旧挑最冷的。
@@ -767,7 +824,7 @@ void nvk_prog_warm_stats(struct nvk_prog_warm_stats *out) {
     if (!out) return;
     pthread_mutex_lock(&g.mu);
     *out = g.st;
-    out->pending = g.plan_i < g.plan_n ? g.plan_n - g.plan_i : 0;
+    out->pending = prog_pending_locked();
     pthread_mutex_unlock(&g.mu);
 }
 
@@ -836,17 +893,9 @@ void nvk_prog_warm_save(void) {
             pthread_mutex_unlock(&g_save_mu);
             return;
         }
-        len = (size_t)NVK_PROG_WARM_HDR_FIELDS + NVK_PROG_WARM_SUM;
-        for (uint32_t i = 0; i < g.n; i++) {
-            len += NVK_PROG_WARM_ENTRY;
-            for (int st = 0; st < NVK_PROG_REC_STAGES; st++) if (g.v[i].rec.c1_ok & (1u << st)) len += pad4(g.v[i].rec.c1_len[st]);
-        }
-        buf = (uint8_t *)malloc(len);
-        if (!buf) { pthread_mutex_unlock(&g.mu); pthread_mutex_unlock(&g_save_mu); nvn_plat_log(NVN_PLAT_LOG_RED, "warm", "【红】程序清单落盘：内存不足，本局不写"); return; }
         // 落盘顺序 = 下局预热带顺序：uses 降序、同 uses 最近用过的先。排的是下标表（副本），不改 g.v。
         uint32_t *idx = (uint32_t *)malloc((size_t)g.n * sizeof *idx);
         if (!idx) {
-            free(buf);
             pthread_mutex_unlock(&g.mu);
             pthread_mutex_unlock(&g_save_mu);
             nvn_plat_log(NVN_PLAT_LOG_RED, "warm", "【红】程序清单落盘：排序下标分配失败（保留旧文件，下次再写）");
@@ -856,15 +905,36 @@ void nvk_prog_warm_save(void) {
         g_cmp_base = g.v;
         qsort(idx, g.n, sizeof *idx, slot_cmp_idx);
         g_cmp_base = NULL;
+        len = NVK_PROG_WARM_HDR_FIELDS + NVK_PROG_WARM_SUM;
+        uint32_t count = 0;
+        for (; count < g.n; count++) {
+            const struct nvk_prog_rec *rec = &g.v[idx[count]].rec;
+            size_t bytes = NVK_PROG_WARM_ENTRY;
+            for (int st = 0; st < NVK_PROG_REC_STAGES; st++)
+                if (rec->c1_ok & (1u << st)) bytes += pad4(rec->c1_len[st]);
+            if (bytes > NVK_PROG_WARM_FILE_MAX - len) {
+                g.st.capacity_hits++;
+                break;
+            }
+            len += bytes;
+        }
+        buf = malloc(len);
+        if (!buf) {
+            free(idx);
+            pthread_mutex_unlock(&g.mu);
+            pthread_mutex_unlock(&g_save_mu);
+            nvn_plat_log(NVN_PLAT_LOG_RED, "warm", "程序清单落盘：内存不足，本局不写");
+            return;
+        }
         uint8_t *p = buf;
         put_u32(&p, NVK_PROG_WARM_MAGIC);
         put_u32(&p, NVK_PROG_WARM_VERSION);
         put_u32(&p, NVK_PROG_WARM_ENTRY);
-        put_u32(&p, g.n);
+        put_u32(&p, count);
         memcpy(p, g.profile_sha, 32); p += 32;
         put_u32(&p, (uint32_t)g.direct_abi);
         memcpy(p, g.closure_sha, 8); p += 8;
-        for (uint32_t i = 0; i < g.n; i++) {
+        for (uint32_t i = 0; i < count; i++) {
             const struct slot *s = &g.v[idx[i]];
             memcpy(p, s->rec.identity, 32); p += 32;
             put_u32(&p, s->rec.stage_mask);

@@ -31,7 +31,10 @@
 // debug.s2a.nvk_warm 的假替身。平台开关在进程内不变（nvn_plat.h 契约），所以「关」与「开」用两次进程跑：
 // 本程序第二次带 NVK_WARM_OFF=1 起，断言起不来线程。
 static int g_flag = 1;
-static int g_prog_total = 6, g_pipe_total = 4;
+static atomic_int g_prog_total = 6, g_pipe_total = 4;
+static int large_demand, large_pipe_loads;
+static atomic_int demand_idle;
+static void (*registered_wake)(void);
 static int g_prog_taken, g_pipe_taken;
 static atomic_int g_order_violation;    // 管线先于程序被取走 = 1
 static atomic_int g_retry_prog = 2;     // 前 2 次调用返回 1（在途），之后成功
@@ -59,6 +62,7 @@ enum nvk_pipe_feedback_mode nvn_vk_pipe_creation_stats(struct nvk_pipe_creation_
 int nvn_plat_flag(const char *name, int dflt) { (void)dflt; return strcmp(name, "nvk_warm") == 0 ? g_flag : dflt; }
 void nvn_plat_log(int level, const char *cls, const char *text) {
     (void)cls;
+    if (large_demand && text && strstr(text, "清单完成")) atomic_store(&demand_idle, 1);
     if (level == 2) atomic_store(&g_red_seen, 1);   // NVN_PLAT_LOG_RED = 2（graphics/nvn/replay/nvn_plat.h）
     if (text && strstr(text, "nvk warm 收尾:") &&
         strstr(text, "PSO feedback=on") && strstr(text, "gfx_warm=2/1/1/1/100/103/200") &&
@@ -72,7 +76,16 @@ static int64_t now_ms(void) {
     return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
-int nvk_prog_warm_load(void) { return g_prog_total; }
+void nvk_prog_warm_collection(int begin, int defer, void (*wake)(void)) {
+    if (large_demand && !begin) { assert(defer && wake); registered_wake = wake; }
+}
+void nvk_pipe_warm_collection(int begin, int defer, void (*wake)(void)) { (void)begin; (void)defer; (void)wake; }
+void nvk_pipe_warm_register_program(const uint8_t id[32]) {
+    assert(large_demand && !id[0] && atomic_load(&g_prog_built) == 1);
+    atomic_store(&g_pipe_total, 1);
+    registered_wake();
+}
+int nvk_prog_warm_load(void) { return large_demand ? 90001 : g_prog_total; }
 int nvk_prog_warm_pending(void) { return g_prog_total - g_prog_taken; }
 int nvk_prog_warm_take(struct nvk_prog_rec *out) {
     if (g_prog_taken >= g_prog_total) return 0;
@@ -106,7 +119,10 @@ void nvk_prog_warm_stats(struct nvk_prog_warm_stats *o) {
     o->pending = (uint64_t)(g_prog_total - g_prog_taken);
 }
 
-int nvk_pipe_warm_load(void) { return g_pipe_total; }
+int nvk_pipe_warm_load(void) {
+    if (large_demand && ++large_pipe_loads == 1) return -1;
+    return large_demand ? 90001 : g_pipe_total;
+}
 int nvk_pipe_warm_pending(void) { return g_pipe_total - g_pipe_taken; }
 int nvk_pipe_warm_take(struct nvk_pipe_rec *out) {
     if (g_pipe_taken >= g_pipe_total) return 0;
@@ -261,6 +277,21 @@ static void t_order_and_counts(void) {
 
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);   // 断言跳 abort 时不丢读数行（负对照要看到真实的 Stop 耗时）
+    if (getenv("NVK_WARM_DEMAND_TEST")) {
+        large_demand = 1; g_pipe_total = g_prog_total = 0; g_retry_prog = 0;
+        nvk_warm_start();
+        int64_t deadline = now_ms() + 3000;
+        while (!atomic_load(&demand_idle) && now_ms() < deadline) usleep(1000);
+        assert(atomic_load(&demand_idle) && !g_prog_built && !g_pipe_built);
+        assert(large_pipe_loads == 2);
+        g_prog_total = 1; registered_wake();
+        deadline = now_ms() + 3000;
+        while (!g_pipe_built && now_ms() < deadline) usleep(1000);
+        assert(g_prog_built == 1 && g_pipe_built == 1);
+        assert(nvk_warm_stop() == 0);
+        puts("demand scheduler: idle=0, registered=1 program, ready=1 pipeline on the warm thread");
+        return 0;
+    }
     const char *off = getenv("NVK_WARM_OFF");
     const char *slow = getenv("NVK_WARM_SLOW_SAVE_US");
     const int delay_us = slow && slow[0] ? atoi(slow) : 0;

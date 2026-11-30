@@ -1,6 +1,6 @@
 // 管线预热清单的实现，合同见 nvn_vk_pipe_warm.h。
 //
-// 数据：固定槽位数组（上限 debug.s2a.nvk_warm_max，缺省 8192、也是硬顶）+ 每条一个散列桶链。散列只作预筛，
+// 数据：按需增长的槽位数组（debug.s2a.nvk_warm_max，缺省上限 262144）+ 每条一个散列桶链。散列只作预筛，
 // 命中要 identity + 紧凑配方整份逐字节相等（旧层按 64 位散列直接命中撞过一次：同 hash 不同配方会
 // 复用不兼容管线）。note 在提交线程（每次「管线状态变了」一笔，世界场景里几乎每笔绘制一次），所以：
 // 同一条后端管线第二次起按管线标签只加计数（nvk_pipe_warm_note_prog：不序列化、不散列、不查表）；
@@ -23,6 +23,10 @@
 #include <unistd.h>
 
 #include "nvn_vk_warm_options.h"
+#include "nvn_vk_warm_index.h"
+static void (*wake_worker)(void);
+static int watch_registrations;
+static void pipe_index_locked(void);
 #include "nvn_plat.h"     // nvn_plat_flag / nvn_plat_log
 #include "rp_shader.h"    // struct rp_prog / rp_shader_prog_identity
 
@@ -45,10 +49,8 @@ int nvk_prog_warm_contains(const uint8_t identity[32]) __attribute__((weak));
 #define NVK_PW_FORMAT 2u   // 2：程序身份是代表身份（同一组着色器句柄只记一条），旧清单里同一条管线按身份重复上万条，作废重采
 #define NVK_PW_ENTRY (32 + NVK_PW_DESC_BYTES + 4)
 #define NVK_PW_HDR 32
-#define NVK_PW_MAX_HARD 8192          // 内存上限：8192 × 400 B ≈ 3.2 MiB
+#define NVK_PW_MAX_HARD 262144
 #define NVK_PW_FILE_MAX (NVK_PW_HDR + (size_t)NVK_PW_MAX_HARD * NVK_PW_ENTRY)
-#define NVK_PW_DEF_CAP 8192           // 缺省上限 = 硬顶：同一路线一局的管线配方撞满 8192（4096 时走动才用到的配方被挤掉，走进新区域现建管线）
-_Static_assert(NVK_PW_DEF_CAP <= NVK_PW_MAX_HARD, "缺省上限不能超过硬顶");
 #define NVK_PW_MEMO 4
 
 static const char k_magic[8] = {'S', '2', 'A', 'P', 'W', '1', 0, 0};
@@ -67,13 +69,14 @@ static struct pw_state {
     char path[520];
     int inited;             // 槽位数组 / 桶已分配
     int loaded;             // load 已经成功走过一次
-    uint32_t cap;
+    uint32_t cap, limit;
     uint32_t nbucket;       // cap 向上取 2 的幂
     uint32_t count;
     // 本局预热集：load 时冻结的一份值拷贝（程序身份 + 紧凑配方），take 只走它。运行期的 note / 淘汰 /
     // 热点重排（note_gen → order 重建）只写 g.recs / g.order，只影响下一局清单——否则 take 的游标会走在
     // 正在被重排的 order 上：同一配方取两次、另一个配方永远漏掉（外部复核 pipe_order_probe 的 A→A）。
     struct nvk_pipe_rec *plan;
+    struct warm_row_index index;
     uint32_t plan_n, plan_i;
     struct nvk_pipe_rec *recs;
     uint32_t *uses;         // 与 recs 平行：使用次数（落盘用）
@@ -249,7 +252,7 @@ static int pw_same(const struct nvk_pipe_rec *r, const uint8_t *desc, const uint
 
 // ---- 槽位与桶 ----
 static uint32_t pw_cap_from_flag(void) {
-    int v = nvn_plat_flag("nvk_warm_max", NVK_PW_DEF_CAP);
+    int v = nvn_plat_flag("nvk_warm_max", NVK_PW_MAX_HARD);
     if (v < 1) v = 1;
     if (v > NVK_PW_MAX_HARD) v = NVK_PW_MAX_HARD;
     return (uint32_t)v;
@@ -257,30 +260,48 @@ static uint32_t pw_cap_from_flag(void) {
 
 static uint32_t pw_bucket_of(uint64_t h, uint32_t nbucket) { return (uint32_t)(h & (nbucket - 1)); }
 
-// 分配槽位数组（幂等）。失败返回 -1：note 只计数，不影响绘制。
+// Retain stable slot indices (including issued tags). If one realloc fails,
+// all arrays still contain their old prefix and the old hash chains remain valid.
+static int pw_reserve_locked(uint32_t need) {
+    if (need <= g.cap) return 0;
+    uint32_t cap = g.cap ? g.cap : 64;
+    while (cap < need) cap *= 2;
+    if (cap > g.limit) cap = g.limit;
+    uint32_t nb = 1;
+    while (nb < cap) nb <<= 1;
+#define PW_RESIZE(member, count) do { \
+        void *p = realloc(g.member, (size_t)(count) * sizeof *g.member); \
+        if (!p) return -1; \
+        g.member = p; \
+    } while (0)
+    PW_RESIZE(recs, cap);
+    PW_RESIZE(uses, cap);
+    PW_RESIZE(seen, cap);
+    PW_RESIZE(gen, cap);
+    PW_RESIZE(hash, cap);
+    PW_RESIZE(next, cap);
+    PW_RESIZE(used, cap);
+    PW_RESIZE(fresh, cap);
+    PW_RESIZE(order, cap);
+    PW_RESIZE(bucket, nb);
+#undef PW_RESIZE
+    memset(g.used + g.cap, 0, cap - g.cap);
+    memset(g.fresh + g.cap, 0, cap - g.cap);
+    for (uint32_t i = 0; i < nb; i++) g.bucket[i] = -1;
+    for (uint32_t i = 0; i < g.count; i++) {
+        uint32_t b = pw_bucket_of(g.hash[i], nb);
+        g.next[i] = g.bucket[b];
+        g.bucket[b] = (int32_t)i;
+    }
+    g.nbucket = nb;
+    g.cap = cap;
+    return 0;
+}
+
 static int pw_init_locked(void) {
     if (g.inited) return 0;
-    g.cap = pw_cap_from_flag();
-    uint32_t nb = 1;
-    while (nb < g.cap) nb <<= 1;
-    g.nbucket = nb;
-    g.recs = calloc(g.cap, sizeof *g.recs);
-    g.uses = calloc(g.cap, sizeof *g.uses);
-    g.seen = calloc(g.cap, sizeof *g.seen);
-    g.gen = calloc(g.cap, sizeof *g.gen);
-    g.hash = calloc(g.cap, sizeof *g.hash);
-    g.next = calloc(g.cap, sizeof *g.next);
-    g.used = calloc(g.cap, 1);
-    g.fresh = calloc(g.cap, 1);
-    g.order = calloc(g.cap, sizeof *g.order);
-    g.bucket = malloc((size_t)nb * sizeof *g.bucket);
-    if (!g.recs || !g.uses || !g.seen || !g.gen || !g.hash || !g.next || !g.used || !g.fresh || !g.order || !g.bucket) {
-        free(g.recs); free(g.uses); free(g.seen); free(g.gen); free(g.hash); free(g.next); free(g.used); free(g.fresh); free(g.order); free(g.bucket);
-        g.recs = NULL; g.uses = NULL; g.seen = NULL; g.gen = NULL; g.hash = NULL; g.next = NULL; g.used = NULL; g.fresh = NULL; g.order = NULL; g.bucket = NULL;
-        return -1;
-    }
-    for (uint32_t i = 0; i < nb; i++) g.bucket[i] = -1;
-    for (uint32_t i = 0; i < g.cap; i++) g.next[i] = -1;
+    g.limit = pw_cap_from_flag();
+    if (pw_reserve_locked(1)) return -1;
     for (int i = 0; i < NVK_PW_MEMO; i++) g.memo[i].slot = -1;
     g.inited = 1;
     return 0;
@@ -339,7 +360,8 @@ static struct pw_dg_state {
     uint64_t *ev;                       // 被淘汰过的配方散列（开放寻址，0 = 空；装满 3/4 清空重来）
     uint32_t ev_n;
     int win_s_fresh, win_s_reins;       // 本窗口两类样本各抽过没有
-    struct nvk_pipe_rec *snap;          // 抽样用的清单快照：g.cap 条（缺省 ≈ 3.2 MiB），只在诊断开时分配；抢到名额时持锁拷一份，锁外比对
+    uint32_t snap_cap;
+    struct nvk_pipe_rec *snap;          // 抽样用的清单快照：最多 g.cap 条，随清单扩容，只在诊断开时分配；抢到名额时持锁拷一份，锁外比对
     uint32_t snap_n;                    // 快照里的条数
     int snap_busy;                      // 1 = 快照正在被锁外比对（原子读写）；忙时不抢新名额，免得它在比对中途被覆盖
 } dg = { .on = -1 };
@@ -493,6 +515,7 @@ static int pw_dg_on_locked(struct pw_dg_out *o) {
         if (!dg.on) return 0;
         dg.ev = calloc((size_t)1 << PW_DG_EV_BITS, sizeof *dg.ev);
         dg.snap = calloc(g.cap, sizeof *dg.snap);
+        dg.snap_cap = dg.snap ? g.cap : 0;
         if (dg.snap) memset(dg.snap, 0, (size_t)g.cap * sizeof *dg.snap);   // 开机时一次性把页占住：别等到第一次抽样拷贝时才在锁里缺页
         dg.t0 = pw_dg_now();
         snprintf(o->line, sizeof o->line,
@@ -523,6 +546,12 @@ static void pw_dg_new_locked(struct pw_dg_out *o, const uint8_t *desc, const uin
     uint64_t *total = reins ? &dg.c.samples_reins : &dg.c.samples_fresh;
     if (*won || *total >= PW_DG_SAMPLE_MAX || !dg.snap || g.count == 0 || __atomic_load_n(&dg.snap_busy, __ATOMIC_ACQUIRE)) return;
     const uint64_t t0 = pw_dg_now();
+    if (g.count > dg.snap_cap) {
+        struct nvk_pipe_rec *p = realloc(dg.snap, (size_t)g.cap * sizeof *p);
+        if (!p) return;
+        dg.snap = p;
+        dg.snap_cap = g.cap;
+    }
     memcpy(dg.snap, g.recs, (size_t)g.count * sizeof *dg.snap);   // 槽位按顺序填，已用的就是 [0, count)
     dg.snap_n = g.count;
     o->snap_us = (pw_dg_now() - t0) / 1000u;
@@ -549,6 +578,7 @@ static void pw_dg_out_run(const struct pw_dg_out *o) {
 // 清单也学不到本局的配方。先挑没碰过的，新配方在旧条目挤光之前不会被下一条新配方挤掉；旧条目里仍是 uses 最小的先走，
 // 热点旧配方留到最后。
 static uint32_t pw_victim_locked(void) {
+    if (g.count < g.cap) return g.count;   // occupied slots are contiguous
     uint32_t cold = UINT32_MAX, hot = UINT32_MAX;   // 没碰过的最小条目 / 碰过的最小条目
     for (uint32_t i = 0; i < g.cap; i++) {
         if (!g.used[i]) return i;
@@ -577,6 +607,7 @@ static uint32_t pw_insert_locked(const uint8_t *desc, const uint8_t ident[32], u
     uint32_t slot = pw_victim_locked();
     if (dg.on > 0) { dg.c.scans++; dg.c.scan_ns += pw_dg_now() - dg_t0; }   // 诊断：只计数，不影响上面的选择
     if (g.used[slot]) {
+        g.st.capacity_hits++;
         if (dg.on > 0) { dg.c.evicts++; pw_dg_ev_add(g.hash[slot]); }      // 诊断：记下被淘汰配方的散列（覆盖之前读）
         __atomic_fetch_add(&g.st.rejected, 1, __ATOMIC_RELAXED);   // 上限满了淘汰最冷的：不拒绝新配方，代价记在这里
         pw_unlink_locked(slot);
@@ -683,6 +714,12 @@ static void pw_note(const nvn_gpu_pipe_desc *d, const uint8_t prog_identity[32],
                 return;
             }
     }
+    if (g.count == g.cap && g.cap < g.limit && pw_reserve_locked(g.count + 1)) {
+        __atomic_fetch_add(&g.st.rejected, 1, __ATOMIC_RELAXED);
+        pthread_mutex_unlock(&g.mu);
+        if (dgon) pw_dg_out_run(&dgo);
+        return;
+    }
     __atomic_fetch_add(&g.st.recorded, 1, __ATOMIC_RELAXED);
     if (dgon) pw_dg_new_locked(&dgo, desc, prog_identity, h);   // 先归类 / 抽样（拷下插入前的清单），再插
     const uint32_t slot = pw_insert_locked(desc, prog_identity, h, 1);
@@ -716,6 +753,7 @@ int nvk_pipe_warm_note_prog(const nvn_gpu_pipe_desc *d, const struct rp_prog *p,
     if (!d || !p || (p->is_compute && !nvn_plat_flag("nvk_compute_warm", 0))) return 0;
     if (!rp_shader_prog_identity(p, ident)) return 0;   // 只读 32 字节，不加锁
     if (pw_id_zero(ident)) return 0;
+    nvk_pipe_warm_register_program(ident);
     if (np && nvn_gpu_pipe_warm_tag) {
         const uint64_t t = nvn_gpu_pipe_warm_tag(np);
         if (t && pw_touch_tag(t, ident)) return 1;
@@ -741,19 +779,57 @@ static void pw_build_order_locked(void) {
     g.order_gen = g.note_gen;
 }
 
+static void pipe_row_key(const void *plan, uint32_t row, struct warm_index_key *key) {
+    const struct nvk_pipe_rec *r = (const struct nvk_pipe_rec *)plan + row;
+    memset(key, 0, sizeof *key);
+    memcpy(key->bytes, r->prog_identity, 32);
+}
+void nvk_pipe_warm_register_program(const uint8_t identity[32]) {
+    if (!__atomic_load_n(&watch_registrations, __ATOMIC_ACQUIRE)) return;
+    struct warm_index_key key = {0};
+    memcpy(key.bytes, identity, 32);
+    pthread_mutex_lock(&g.mu);
+    void (*wake)(void) = wake_worker;
+    int queued = warm_rows_claim(&g.index, &key, g.plan, pipe_row_key);
+    pthread_mutex_unlock(&g.mu);
+    if (queued < 0) nvn_plat_log(NVN_PLAT_LOG_RED, "warm", "预热登记键暂存失败");
+    if (queued > 0 && wake) wake();
+}
+static void pipe_index_locked(void) {
+    __atomic_store_n(&watch_registrations, 1, __ATOMIC_RELEASE);
+    if (g.plan_n && !g.index.indexed && warm_rows_build(&g.index, g.plan_n, g.plan, pipe_row_key))
+        nvn_plat_log(NVN_PLAT_LOG_RED, "warm", "预热行索引分配失败");
+}
+void nvk_pipe_warm_collection(int begin, int defer, void (*wake)(void)) {
+    pthread_mutex_lock(&g.mu);
+    __atomic_store_n(&watch_registrations, begin || defer || g.index.indexed, __ATOMIC_RELEASE);
+    wake_worker = wake;
+    if (begin) g.index.collecting = 1;
+    else {
+        if (defer) pipe_index_locked();
+        warm_rows_end_collection(&g.index);
+    }
+    pthread_mutex_unlock(&g.mu);
+}
+static uint32_t pipe_pending_locked(void) {
+    uint32_t end = g.index.indexed ? g.index.ready_n : g.plan_n;
+    return end - g.plan_i;
+}
+
 int nvk_pipe_warm_take(struct nvk_pipe_rec *out) {
     if (!out) return 0;
     memset(out, 0, sizeof *out);
     pthread_mutex_lock(&g.mu);
-    if (g.plan_i >= g.plan_n) { pthread_mutex_unlock(&g.mu); return 0; }
-    *out = g.plan[g.plan_i++];   // 开局冻结快照，不可变：与 note / 淘汰 / 重排完全解耦
+    if (!pipe_pending_locked()) { pthread_mutex_unlock(&g.mu); return 0; }
+    uint32_t row = g.index.indexed ? warm_rows_take(&g.index) : g.plan_i;
+    *out = g.plan[row]; g.plan_i++;   // 开局冻结快照，不可变：与 note / 淘汰 / 重排完全解耦
     pthread_mutex_unlock(&g.mu);
     return 1;
 }
 
 int nvk_pipe_warm_pending(void) {
     pthread_mutex_lock(&g.mu);
-    int n = g.plan_i < g.plan_n ? (int)(g.plan_n - g.plan_i) : 0;
+    int n = (int)pipe_pending_locked();
     pthread_mutex_unlock(&g.mu);
     return n;
 }
@@ -933,7 +1009,7 @@ int nvk_pipe_warm_load(void) {
     if (!pw_ensure_dir_locked()) { pthread_mutex_unlock(&g.mu); return -1; }   // 目录还没出来：预热线程稍后重试
     char path[sizeof g.path];
     snprintf(path, sizeof path, "%s", g.path);
-    uint32_t cap = g.cap;
+    uint32_t cap = g.limit;
     pthread_mutex_unlock(&g.mu);
 
     uint8_t *buf = NULL;
@@ -999,6 +1075,12 @@ int nvk_pipe_warm_load(void) {
         return 0;
     }
     pthread_mutex_lock(&g.mu);
+    if (pw_reserve_locked(cnt)) {
+        pthread_mutex_unlock(&g.mu);
+        free(buf);
+        pw_log(1, "管线预热清单无法分配 %u 个槽位", cnt);
+        return -1;
+    }
     // 同一进程里第二次 load（测试 / 重新开局）要先清掉上一份的槽位与桶：哈希链是按槽位下标串的，
     // 留着旧链会让新表指到上一份的条目上。
     memset(g.used, 0, g.cap);
@@ -1046,6 +1128,7 @@ int nvk_pipe_warm_load(void) {
             for (uint32_t i = 0; i < cnt; i++) if (g.recs[i].desc[0] != 0x80) g.plan[g.plan_n++] = g.recs[i]; }
         else pw_log(1, "【红】管线预热清单：本局预热集快照分配失败（本局不预热，清单照常记录）");
     }
+    if (nvk_warm_demand_for(cnt)) pipe_index_locked();
     g.clock = file_cnt;   // 最近序号接着文件里最大的那个往后发（种子滤掉几条时 seen 仍按文件位置算）
     g.loaded = 1;
     g.dirty = 0;
@@ -1133,7 +1216,7 @@ void nvk_pipe_warm_stats(struct nvk_pipe_warm_stats *out) {
     memset(out, 0, sizeof *out);
     pthread_mutex_lock(&g.mu);
     *out = g.st;
-    out->pending = g.plan_i < g.plan_n ? g.plan_n - g.plan_i : 0;
+    out->pending = pipe_pending_locked();
     out->rejected = g.st.rejected + g.save_fail;
     pthread_mutex_unlock(&g.mu);
     out->draw_hits = nvn_gpu_pipe_warm_hits ? nvn_gpu_pipe_warm_hits() : 0;   // 转发后端：真实 draw 命中预建对象

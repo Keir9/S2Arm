@@ -57,6 +57,26 @@ PY
   -I "$repo/graphics/nvn/replay" -I "$repo/graphics/nvn/gfx/nvn" -I "$repo/graphics/nvn/gfx/nvn/include" -I "$repo/graphics/nvn/gfx/tex" \
   -o "$tmp/t_pipe" "$android/tests/nvn_vk_pipe_warm_test.c" "$android/native/nvn/nvn_vk_pipe_warm.c"
 "$tmp/t_pipe"
+mkdir "$tmp/program-large" "$tmp/pipe-large"
+"$tmp/t_prog" large-save "$tmp/program-large"
+"$tmp/t_prog" large-idle "$tmp/program-large"
+S2A_TEST_EAGER=1 "$tmp/t_prog" large-idle "$tmp/program-large"
+"$tmp/t_prog" large-load "$tmp/program-large"
+S2A_PW_DIR="$tmp/pipe-large" "$tmp/t_pipe" large-save
+S2A_PW_DIR="$tmp/pipe-large" "$tmp/t_pipe" large-idle
+S2A_TEST_EAGER=1 S2A_PW_DIR="$tmp/pipe-large" "$tmp/t_pipe" large-idle
+S2A_PW_DIR="$tmp/pipe-large" "$tmp/t_pipe" large-load
+python3 -B - "$android/tools" "$tmp/program-large" "$tmp/pipe-large" <<'VALIDATE'
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import vk_warm_seed
+program, = Path(sys.argv[2]).glob('programs-v1-*.bin')
+pipeline = Path(sys.argv[3]) / vk_warm_seed.PIPE_NAME
+assert len(vk_warm_seed.prog_check(program.name, program.read_bytes())[2]) == 90001
+assert len(vk_warm_seed.pipe_check(pipeline.read_bytes())) == 90001
+print('PASS: seed validator accepted both 90001-entry files')
+VALIDATE
 # 负对照（管线清单满表淘汰规则：先挑本轮没碰过的旧条目）：各改被测实现一处，整套用例必须红在对应的断言上（编译失败不算红）
 python3 - "$repo" "$tmp" <<'PY'
 import os, pathlib, re, subprocess, sys
@@ -137,6 +157,12 @@ PY
   -I "$repo/graphics/nvn/replay" -I "$repo/graphics/nvn/gfx/nvn" -I "$repo/graphics/nvn/gfx/nvn/include" -I "$repo/graphics/nvn/gfx/tex" \
   -o "$tmp/t_seed" "$android/tests/nvn_vk_warm_seed_test.c" "$android/native/nvn/nvn_vk_prog_warm.c" "$android/native/nvn/nvn_vk_pipe_warm.c" "$android/native/direct/program_cache.c" "$android/native/direct/sha256.c"
 "$tmp/t_seed"
+mkdir "$tmp/large-pair"
+"$tmp/t_seed" --write-large-pair "$tmp/large-pair"
+"$tmp/t_seed" --read-large-pair "$tmp/large-pair"
+mkdir "$tmp/pipe-only"
+cp "$tmp/large-pair"/pipes-*.bin "$tmp/pipe-only/"
+"$tmp/t_seed" --pipeline-only "$tmp/pipe-only"
 # Run the actual installer first so the reader sees the same relative object links as Android.
 mkdir -p "$tmp/java" "$tmp/games" "$tmp/cache"
 "$tmp/t_seed" --emit "$tmp"

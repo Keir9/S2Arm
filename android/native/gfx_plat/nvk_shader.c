@@ -3393,14 +3393,22 @@ static int resolve_compute_slow(const struct rp_prog **out, const struct s2a_dir
     return 0;
 }
 
+// 弱链接[shaderpool]：nvk_pipe_warm_register_program（独立着色器夹具不链管线清单）。
+extern void nvk_pipe_warm_register_program(const uint8_t identity[32]) __attribute__((weak));
 int rp_shader_resolve(const struct rp_shader_req *q, const struct rp_prog **out) {
     pool_log_flush();
     if (shader_enter()) { *out = NULL; nvn_unimpl("shader", "compile_stopped", NULL); return -1; }
-    int rc = shader_resolve_graphics(q, out); shader_leave(); return rc;
+    int rc = shader_resolve_graphics(q, out);
+    if (!rc && *out && nvk_pipe_warm_register_program) nvk_pipe_warm_register_program((*out)->identity);
+    shader_leave();
+    return rc;
 }
 int rp_shader_resolve_compute(const struct rp_prog **out) {
     if (shader_enter()) { *out = NULL; nvn_unimpl("shader", "compile_stopped", NULL); return -1; }
-    int rc = shader_resolve_compute(out); shader_leave(); return rc;
+    int rc = shader_resolve_compute(out);
+    if (!rc && *out && nvk_pipe_warm_register_program) nvk_pipe_warm_register_program((*out)->identity);
+    shader_leave();
+    return rc;
 }
 
 static _Atomic uint64_t g_n_lib_reject;

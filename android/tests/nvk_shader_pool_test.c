@@ -969,6 +969,12 @@ static int emit_compute_request(const char *profile_path, const char *closure, c
     return !(rc == -1 && compiler_calls == 1 && failures == 0);
 }
 
+static uint8_t registered_recipe_identity[32];
+static unsigned registered_programs;
+void nvk_pipe_warm_register_program(const uint8_t identity[32]) {
+    memcpy(registered_recipe_identity, identity, 32);
+    registered_programs++;
+}
 static void graphics_fact_reuse_test(void) {
     rp_shader_reset(); s2a_source_clear(); rp_state_reset(); nvn_unimpl_reset();
     uint8_t keys[3][8]; for (unsigned st = 0; st < 3; st++) gs_source(st, 0, keys[st]);
@@ -981,6 +987,8 @@ static void graphics_fact_reuse_test(void) {
     bind_pools(100); fake_gs_success = fake_gs_fact_deps = 1; separate_fixture = 1; fake_reg_changes = 0;
     struct rp_shader_req q = {0}; q.prim = 4; const struct rp_prog *p = NULL;
     compiler_calls = 0; CHECK(!rp_shader_resolve(&q, &p) && p && compiler_calls == 1, "fact reuse initial real producer resolves");
+    CHECK(p && registered_programs && !memcmp(p->identity, registered_recipe_identity, 32),
+          "foreground resolved identity reaches pipeline-only warm plan");
     const struct rp_prog *first = p;
     rp_S.tex[0][2] = 77;
     CHECK(!rp_shader_resolve(&q, &p) && p == first && compiler_calls == 1, "unqueried combined texture reuses compiled program");
@@ -2978,6 +2986,7 @@ int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--tess-request")) return tess_request_test(NULL, NULL, NULL, 0);
     if (argc == 5 && (!strcmp(argv[1], "--emit-tess") || !strcmp(argv[1], "--execute-tess")))
         return tess_request_test(argv[2], argv[3], argv[4], !strcmp(argv[1], "--execute-tess"));
+    if (argc == 2 && !strcmp(argv[1], "--warm-publish")) { graphics_fact_reuse_test(); return failures != 0; }
     if (argc == 2 && !strcmp(argv[1], "--lp-gate")) return lp_gate_test();
     if (argc == 2 && !strcmp(argv[1], "--live-compile-default")) return live_compile_thread_test(0);
     if (argc == 2 && !strcmp(argv[1], "--live-compile-thread")) return live_compile_thread_test(1);
