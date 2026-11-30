@@ -347,7 +347,6 @@ namespace Ryujinx.Audio.Renderer.Dsp
         private long S2ADepthTargetFrames()
         {
             long target = S2ADepthFrames;
-            bool gcTolerant = false;
 
             for (int i = 0; i < OutputDevices.Length; i++)
             {
@@ -362,22 +361,10 @@ namespace Ryujinx.Audio.Renderer.Dsp
                 {
                     target = io;
                 }
-
-                gcTolerant |= d.S2AGcTolerant;
-            }
-
-            // S2Arm (11-29 爆音根因): 设备取数不进托管时,水位再加上刚经历过的 GC 停顿(S2AGcDepth;GetTotalPauseDuration 不分配)。
-            //   叠加而不是取大:水位是设备平时就要的(IO 周期粒度),停顿期间设备照拉,停多久就得额外多存多久(第二轮:IO 水位 128 ms、
-            //   加深 150 ms 取大只多 22 ms,179 ms 的停顿照样断)
-            if (gcTolerant)
-            {
-                target += S2AGcDepth.Step(ref _s2aGc, S2ANowNs(), GC.GetTotalPauseDuration().Ticks) * Constants.TargetSampleRate / 1_000_000_000;
             }
 
             return target;
         }
-
-        private S2AGcDepthState _s2aGc;
 
         // True: paced by depth (the next render may start now). False: no fed output can tell its depth: use the wall clock
         private bool S2ADepthWait(long increment, long timeNow)

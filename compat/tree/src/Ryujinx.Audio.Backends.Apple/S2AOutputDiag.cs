@@ -574,8 +574,6 @@ namespace Ryujinx.Audio.Backends.Apple
         }
 
 
-        private static long _repGcDepthMs;
-
         private static void ReporterLoop()
         {
             while (true)
@@ -594,18 +592,6 @@ namespace Ryujinx.Audio.Backends.Apple
                 long nanSamples = Interlocked.Exchange(ref Ryujinx.Audio.Renderer.Dsp.Command.DeviceSinkCommand.S2ANaNSamples, 0);
                 long lateNs = Interlocked.Exchange(ref AudioProcessor.S2AMaxLateNs, 0);
                 HudAudio(-1, 0, skipped);   // 渲染丢周期是整个渲染器的，不分会话：单报一次
-
-                // S2Arm (11-29 爆音根因): GC 停顿加深预存（S2AGcDepth）——这 10 秒抬过、或目标变了才打
-                long gcBumps = Interlocked.Exchange(ref Ryujinx.Audio.Renderer.Dsp.S2AGcDepth.Bumps, 0);
-                long gcHints = Interlocked.Exchange(ref Ryujinx.Audio.Renderer.Dsp.S2AGcDepth.Hints, 0);
-                long gcMaxUs = Interlocked.Exchange(ref Ryujinx.Audio.Renderer.Dsp.S2AGcDepth.MaxPauseUs, 0);
-                long gcCur = Volatile.Read(ref Ryujinx.Audio.Renderer.Dsp.S2AGcDepth.CurrentMs);
-
-                if (gcBumps > 0 || gcHints > 0 || Math.Abs(gcCur - _repGcDepthMs) >= 10)
-                {
-                    _repGcDepthMs = gcCur;
-                    Console.Error.WriteLine($"[声] GC 停顿加深预存：这 10 秒抬高 {gcBumps} 次、长帧预抬 {gcHints} 次、最长一次 GC 停顿 {gcMaxUs / 1000.0:F1} ms，现额外预存 {gcCur} ms（叠在配速水位上；上限 {Ryujinx.Audio.Renderer.Dsp.S2AGcDepth.CapMs} ms；60 秒没有接近的停顿后每秒降 2 ms）");
-                }
 
                 for (int i = 0; i < MaxSessions; i++)
                 {

@@ -170,9 +170,6 @@ namespace S2A.Services.Tests
 
         public static int Main(string[] args)
         {
-            // 苹果拉取输出的原生回调（宿主里静态链）：单测经 test.sh 给出的动态库调同一份代码；专项也要，所以放在最前
-            System.Runtime.InteropServices.NativeLibrary.SetDllImportResolver(typeof(Ryujinx.Audio.Backends.Apple.AppleHardwareDeviceDriver).Assembly, (name, _, _) =>   // 平台例外：本行只给苹果音频后端接单测用的原生回调库
-                name == "s2a_native" && Environment.GetEnvironmentVariable("S2A_AOUT_DYLIB") is string aout ? System.Runtime.InteropServices.NativeLibrary.Load(aout) : 0);
             if (args is ["--offline-socket-shutdown"]) return OfflineSocketShutdown();
             // 自动发现（TestDiscovery.cs）：test.sh 按 --list-modes 逐个起独立进程；标了 [SoloTest] 的启动前模式在这里直接跑
             if (args is ["--list-modes"]) { foreach (string m in TestDiscovery.Modes()) Console.WriteLine(m); return 0; }

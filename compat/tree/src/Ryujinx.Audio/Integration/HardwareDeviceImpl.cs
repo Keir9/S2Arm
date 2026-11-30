@@ -20,9 +20,6 @@ namespace Ryujinx.Audio.Integration
         // S2Arm (#2157 评审 #15): IO 周期配速水位(旧会话不实现 IS2AIOAwareDepth → -1 → 处理器用自己的 30 ms 地板,行为不变)
         public long S2AIODepthFrames => _session is IS2AIOAwareDepth d ? d.S2AIODepthFrames : -1;
 
-        // S2Arm (11-29 爆音根因): 设备取数不进托管(GC 停顿挡不住它)——处理器才按 GC 停顿加深预存(S2AGcDepth)
-        public bool S2AGcTolerant => _session is IS2AGcTolerantOutput g && g.S2AGcTolerant;
-
         private readonly byte[] _buffer;
 
         // S2Arm: one AudioBuffer per tag, reused every 4 rounds (was a new one per round); all fields are re-set before queueing
@@ -111,16 +108,6 @@ namespace Ryujinx.Audio.Integration
     {
         /// <summary>Pacing floor in frames for this output; 0 = nothing to add (the processor keeps its own floor).</summary>
         long S2AIODepthFrames { get; }
-    }
-
-    /// <summary>
-    /// S2Arm (11-29 爆音根因): an output whose device callback never enters managed code (it plays from a native ring),
-    /// so a GC pause stops only the producer and what is buffered keeps playing. Only then does a deeper buffer help:
-    /// the render loop raises its depth after GC pauses (Renderer.Dsp.S2AGcDepth) for such outputs only.
-    /// </summary>
-    public interface IS2AGcTolerantOutput
-    {
-        bool S2AGcTolerant { get; }
     }
 
     /// <summary>

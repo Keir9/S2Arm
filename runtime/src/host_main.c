@@ -457,7 +457,6 @@ static int host_run(int argc, char **argv) {
           fn, (unsigned long long)fs, (unsigned long long)fh); }
     { void s2a_vm_top(const char *); s2a_vm_top("C# 初始化后"); void s2a_vm_low(const char *); s2a_vm_low("C# 初始化后"); }
     { void s2a_guest_va_report(const char *); s2a_guest_va_report("C# 初始化后"); }
-    { void s2a_gc_lock_start(void); s2a_gc_lock_start(); }   // 托管堆锁进物理内存（gclock.c，11-29 爆音根因：换出的堆把回收停顿拉到几百 ms；仅 Mac）
     s2a_window_span_arm();   // 低区碰底死的局在崩溃处理里记跨度：路径与取数函数这里先备好（vawin.c，#1143）
     { void s2a_va_watch_start(void); s2a_va_watch_start(); }   // 地址走势（30 秒一行、只进日志）：11-17 归「诊断读数」，玩家包也开（远程定因要它）
     s2a_lowva_start();   // 低区统一记账巡检（lowva.c）：每秒实测保留量、余量不够叫可腾退的腾

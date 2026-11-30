@@ -25,9 +25,6 @@ esac
 VPX_A=$(bash "$HERE/vpx/build.sh" "$HOST_RID" 2>/dev/null | tail -1); [ -f "$VPX_A" ] && export S2A_VPX_DYLIB=${VPX_A%/*}/libs2a_vpx.dylib
 # Opus 解码（libopus + 垫片）：同上
 OPUS_A=$(bash "$HERE/opus/build.sh" "$HOST_RID" 2>/dev/null | tail -1); [ -f "$OPUS_A" ] && export S2A_OPUS_DYLIB=${OPUS_A%/*}/libs2a_opus.dylib
-# 苹果拉取输出的原生回调（runtime/src/aout_pull.c，宿主里静态链）：单测经动态库调同一份代码（原生回调是唯一实现，没有托管退路）
-AOUT_DIR=$HERE/S2A.Services.Tests/bin/native; mkdir -p "$AOUT_DIR"
-${CC:-clang} -dynamiclib -O2 -Wall -o "$AOUT_DIR/libs2a_aout.dylib" "$HERE/../runtime/src/aout_pull.c" && export S2A_AOUT_DYLIB=$AOUT_DIR/libs2a_aout.dylib
 cd "$HERE/S2A.Services.Tests"
 # 构建成败看命令自己的退出码，筛选只决定打印什么（10-26 #414）：原先这条管道在 set -euo pipefail 下，
 #   中文成功汇总（「0 个错误」）与合法空输出会让 grep 返回 1、整步提前退出，后面的单测一次都不跑；

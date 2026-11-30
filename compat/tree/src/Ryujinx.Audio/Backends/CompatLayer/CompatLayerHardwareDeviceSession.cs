@@ -6,17 +6,11 @@ using System.Runtime.InteropServices;
 
 namespace Ryujinx.Audio.Backends.CompatLayer
 {
-    class CompatLayerHardwareDeviceSession : HardwareDeviceSessionOutputBase, Ryujinx.Audio.Integration.IS2AOutputDepth,
-        Ryujinx.Audio.Integration.IS2AIOAwareDepth, Ryujinx.Audio.Integration.IS2AGcTolerantOutput
+    class CompatLayerHardwareDeviceSession : HardwareDeviceSessionOutputBase, Ryujinx.Audio.Integration.IS2AOutputDepth
     {
         // S2Arm (11-13 断音): the renderer's output always comes through this wrapper; pass the real session's depth through (frames:
         //   downmixing keeps the frame count, the rate is the real session's)
         public long S2ABufferedFrames => _realSession is Ryujinx.Audio.Integration.IS2AOutputDepth d ? d.S2ABufferedFrames : -1;
-
-        // S2Arm (11-29 爆音根因): the IO-period floor and the GC tolerance must pass through too. Only the depth above did, so the
-        //   renderer never saw either (an action game Mac run: floor logged 6144 frames, ring held ~1200; GC depth never engaged)
-        public long S2AIODepthFrames => _realSession is Ryujinx.Audio.Integration.IS2AIOAwareDepth d ? d.S2AIODepthFrames : -1;
-        public bool S2AGcTolerant => _realSession is Ryujinx.Audio.Integration.IS2AGcTolerantOutput g && g.S2AGcTolerant;
 
         private readonly HardwareDeviceSessionOutputBase _realSession;
         private readonly SampleFormat _userSampleFormat;

@@ -131,7 +131,7 @@ namespace S2A.Services
         }
 
         // 继承 HardwareDeviceSessionOutputBase：Ryujinx 兼容层与 AudioPeakDriver 都要求真实会话是这个基类
-        private sealed class Session : HardwareDeviceSessionOutputBase, IS2AOutputDepth, IS2AIOAwareDepth, IS2AGcTolerantOutput
+        private sealed class Session : HardwareDeviceSessionOutputBase, IS2AOutputDepth
         {
             private readonly AudioFallbackDriver _owner;
             private readonly object _lock = new();
@@ -159,10 +159,6 @@ namespace S2A.Services
                     return real is IS2AOutputDepth depth ? depth.S2ABufferedFrames : -1;
                 }
             }
-
-            // 11-29 爆音根因：IO 周期水位、GC 停顿不挡取数也透传；改无声后（_real = null）两样都不报
-            public long S2AIODepthFrames => Volatile.Read(ref _real) is IS2AIOAwareDepth d ? d.S2AIODepthFrames : -1;
-            public bool S2AGcTolerant => Volatile.Read(ref _real) is IS2AGcTolerantOutput g && g.S2AGcTolerant;
 
             // 改无声：记下真实会话最后的已播样本数，之后不再调真实会话（它留到 Dispose 时再释放：可能正是它的线程在报错）
             internal void Fail()

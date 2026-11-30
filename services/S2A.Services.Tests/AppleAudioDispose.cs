@@ -36,14 +36,11 @@ namespace S2A.Services.Tests
                         AppleHardwareDeviceDriver driver = new();
                         IHardwareDeviceSession session = driver.OpenDeviceSession(
                             IHardwareDeviceDriver.Direction.Output, memory, SampleFormat.PcmInt16, 48000, 2);
-                        // 拉取回调在原生（11-29）：回调入参是原生共享结构，会话不再持回调 GCHandle；还在会话手里的托管句柄不许再有
-                        if (session.GetType().GetField("_gcHandle", BindingFlags.NonPublic | BindingFlags.Instance) != null)
-                            throw new InvalidOperationException("拉取会话又持回调GCHandle了（回调应在原生）");
-                        // 盯驱动的「需要更新」事件句柄槽：会话与驱动各释放一次后让普通事件复用这个槽，再重复释放，复用者的信号不许被旧对象破坏
-                        nint original = driver.GetUpdateRequiredEvent().SafeWaitHandle.DangerousGetHandle();
-                        if (original == 0) throw new InvalidOperationException("真实音频驱动未持有事件句柄");
+                        FieldInfo handleField = session.GetType().GetField("_gcHandle", BindingFlags.NonPublic | BindingFlags.Instance)
+                            ?? throw new InvalidOperationException("找不到实际音频回调GCHandle");
+                        nint original = GCHandle.ToIntPtr((GCHandle)handleField.GetValue(session));
+                        if (original == 0) throw new InvalidOperationException("真实音频会话未持有回调句柄");
                         session.Dispose();
-                        driver.Dispose();
 
                         // Only ordinary event construction reuses the released slot.
                         // No GCHandle is manually freed, forged or reassigned here.
@@ -71,13 +68,15 @@ namespace S2A.Services.Tests
                         reused.Set();
                         if (!reused.WaitOne(0) || reused.WaitOne(0))
                             throw new InvalidOperationException($"第{round}轮AutoResetEvent已失去自动复位语义");
+                        if (((GCHandle)handleField.GetValue(session)).IsAllocated)
+                            throw new InvalidOperationException($"第{round}轮音频会话仍持已释放句柄");
                         GC.Collect();
                         GC.WaitForPendingFinalizers();
                         reused.Set();
                         if (!reused.WaitOne(0) || reused.WaitOne(0))
                             throw new InvalidOperationException($"第{round}轮GC后事件语义被旧句柄释放破坏");
                         foreach (AutoResetEvent evnt in events) evnt.Dispose();
-                        Console.WriteLine($"真实Apple音频Dispose {round}/10：拉取会话建/关（回调在原生、不持 GCHandle），驱动事件旧槽由AutoResetEvent复用，重复session/driver Dispose及GC后信号均正确；事件数{events.Count}");
+                        Console.WriteLine($"真实Apple音频Dispose {round}/10：拉取会话建/关，旧槽由AutoResetEvent复用，重复session/driver Dispose及GC后信号均正确；事件数{events.Count}");
                     }
                     finally { memory.DecrementReferenceCount(); }
                 }
