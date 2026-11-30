@@ -3,7 +3,6 @@ using Ryujinx.Audio.Renderer.Server.Splitter;
 using Ryujinx.Audio.Renderer.Utils;
 using System;
 using System.Diagnostics;
-using System.Runtime.CompilerServices;
 
 namespace Ryujinx.Audio.Renderer.Server.Mix
 {
@@ -205,69 +204,15 @@ namespace Ryujinx.Audio.Renderer.Server.Mix
         //   草稿、只有游戏段用(影子自己的那份即可),不搬。混音字段没有拍写侧(CommandGenerator 只读),整拷
         internal void S2ACommitFrom(MixContext shadow)
         {
-            S2ACopyMixes(shadow._mixes.Span, _mixes.Span);
+            shadow._mixes.Span.CopyTo(_mixes.Span);
             shadow._sortedMixes.Span.CopyTo(_sortedMixes.Span);
             shadow.EdgeMatrix.S2ACopyTo(EdgeMatrix);
         }
 
-        // S2Arm (影子顺序表 · D-82F6 / D-NN9N,0.6.11 回归): MixInfo 的效果处理顺序表是裸指针(各指自己的工作缓冲)。原先整结构体
-        //   拷贝把指针一起拷过去:影子混音指着 live 的表,锁外解析段的 MixInfo.Update(清表再按影子效果重填)直接改 live 的表,
-        //   而渲染拍不等 Update 的锁、同时在读——新加效果的槽号先于 live 效果落账出现,GenerateEffects 读到 Invalid 槽抛异常;
-        //   也会读到清到一半的表(-1 提前截断,这一拍本混音的效果不出)。拷完结构体换回目的端自己的缓冲,只拷表的内容
-        private static void S2ACopyMixes(ReadOnlySpan<MixInfo> source, Span<MixInfo> destination)
-        {
-            for (int i = 0; i < source.Length; i++)
-            {
-                nint own = destination[i].S2AEffectOrderPointer;
-                uint ownCount = destination[i].EffectProcessingOrderArrayMaxCount;
-
-                destination[i] = source[i];
-                destination[i].S2ABindEffectOrder(own, ownCount);
-
-                Span<int> from = source[i].EffectProcessingOrderArray;
-                Span<int> to = destination[i].EffectProcessingOrderArray;
-
-                Debug.Assert(from.Length == to.Length);
-
-                from[..Math.Min(from.Length, to.Length)].CopyTo(to);
-            }
-        }
-
-        // S2Arm (影子顺序表): 影子混音各分一段自己的顺序表(固定对象堆,MixInfo 存的是裸指针,不能被 GC 搬走),长度同 live 对应混音。建影子时调一次
-        internal void S2ABindOwnEffectOrders(MixContext live)
-        {
-            Span<MixInfo> mine = _mixes.Span;
-            ReadOnlySpan<MixInfo> theirs = live._mixes.Span;
-            int total = 0;
-
-            for (int i = 0; i < theirs.Length; i++)
-            {
-                total += (int)theirs[i].EffectProcessingOrderArrayMaxCount;
-            }
-
-            _s2aEffectOrderStorage = GC.AllocateArray<int>(Math.Max(total, 1), pinned: true);
-
-            int offset = 0;
-
-            for (int i = 0; i < mine.Length && i < theirs.Length; i++)
-            {
-                uint count = theirs[i].EffectProcessingOrderArrayMaxCount;
-
-                unsafe
-                {
-                    mine[i].S2ABindEffectOrder(count == 0 ? nint.Zero : (nint)Unsafe.AsPointer(ref _s2aEffectOrderStorage[offset]), count);
-                }
-
-                offset += (int)count;
-            }
-        }
-
-        private int[] _s2aEffectOrderStorage;   // 影子混音的顺序表存储(S2ABindOwnEffectOrders;live 的表在工作缓冲里,不用这个)
-
         // S2Arm (#12/#13 拆分): 锁1 快照方向(live→影子):整组拷进影子,解析段在影子上跑混音段
         internal void S2ASnapshotTo(MixContext shadow)
         {
-            S2ACopyMixes(_mixes.Span, shadow._mixes.Span);
+            _mixes.Span.CopyTo(shadow._mixes.Span);
             _sortedMixes.Span.CopyTo(shadow._sortedMixes.Span);
             EdgeMatrix.S2ACopyTo(shadow.EdgeMatrix);
         }

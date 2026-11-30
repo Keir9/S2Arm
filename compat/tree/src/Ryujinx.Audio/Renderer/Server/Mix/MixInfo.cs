@@ -65,7 +65,7 @@ namespace Ryujinx.Audio.Renderer.Server.Mix
         /// <summary>
         /// The effect processing order storage.
         /// </summary>
-        private nint _effectProcessingOrderArrayPointer;   // S2Arm：去掉 readonly——影子混音换绑自己的顺序表缓冲（S2ABindEffectOrder）
+        private readonly nint _effectProcessingOrderArrayPointer;
 
         /// <summary>
         /// The max element count that can be found in the effect processing order storage.
@@ -119,16 +119,6 @@ namespace Ryujinx.Audio.Renderer.Server.Mix
         /// <summary>
         /// The array used to order effects associated to this mix.
         /// </summary>
-        // S2Arm (影子顺序表 · D-82F6): 顺序表是裸指针，整结构体拷贝会把指针一起拷走。MixContext 在影子快照 / 落账时拷完结构体
-        //   用这两个把目的端换回自己的缓冲，只拷表的内容（MixContext.S2ACopyMixes）
-        internal readonly nint S2AEffectOrderPointer => _effectProcessingOrderArrayPointer;
-
-        internal void S2ABindEffectOrder(nint pointer, uint maxCount)
-        {
-            _effectProcessingOrderArrayPointer = pointer;
-            EffectProcessingOrderArrayMaxCount = maxCount;
-        }
-
         public readonly Span<int> EffectProcessingOrderArray
         {
             get

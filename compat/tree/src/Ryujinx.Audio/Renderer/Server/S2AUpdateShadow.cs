@@ -237,7 +237,6 @@ namespace Ryujinx.Audio.Renderer.Server
                 new MixInfo[mixCount],
                 S2ANodeStatesWorkBuffer(mixCount),
                 new byte[EdgeMatrix.GetWorkBufferSize(mixCount)]);
-            MixContext.S2ABindOwnEffectOrders(liveMixContext);   // 影子混音用自己的顺序表(不是 live 的,见 MixContext.S2ACopyMixes)
 
             // ---- 声音段记录 ----
             VoiceInUse = new bool[voiceCount];
