@@ -12539,20 +12539,25 @@ static int pso_fout_variant(NvProg *pr, NvShader *fs, const pso_key *k, int merg
 static int g_first_skipped;   // pso_get_ returned nil to skip this draw (the draw counts it instead of logging a failure)
 static uint64_t g_fsk_draws, g_fsk_frames, g_fsk_run, g_fsk_run_max, g_fsk_last_f, g_fsk_occl;   // g_fsk_occl: skipped while an occlusion query counted (its sample count reads low that frame)
 static int shader_writes(NvShader *s) { if (!s) return 0; for (int i = 0; i < s->rf.nb; i++) if (s->rf.b[i].rw) return 1; return 0; }
-static uint64_t g_fsk_no[4], g_fsk_no_n;   // why a first use was built here instead: [0] a shader writes storage [1] a target is loaded, not started fresh [2] a target not drawn every frame [3] background table full
-static const char *const g_fsk_no_s[4] = {"a shader writes storage", "a target not started fresh this frame", "a target not drawn in the last two frames", "background table full"};
+static uint64_t g_fsk_no[5], g_fsk_no_n;   // why a first use was built here instead: [0] a shader writes storage [1] a target is loaded, not started fresh [2] a target not drawn every frame [3] background table full [4] an occlusion query counts it
+static const char *const g_fsk_no_s[5] = {"a shader writes storage", "a target not started fresh this frame", "a target not drawn in the last two frames", "background table full", "an occlusion query counts it"};
 static int fsk_no(int i) {
     g_fsk_no[i]++; uint64_t n = ++g_fsk_no_n;
-    if (!(n & (n - 1))) MLOG("first-use skip: %llu first uses built on the submit thread instead (%s %llu, %s %llu, %s %llu, %s %llu); %llu draws skipped so far",
+    if (!(n & (n - 1))) MLOG("first-use skip: %llu first uses built on the submit thread instead (%s %llu, %s %llu, %s %llu, %s %llu, %s %llu); %llu draws skipped so far",
                              (unsigned long long)n, g_fsk_no_s[0], (unsigned long long)g_fsk_no[0], g_fsk_no_s[1], (unsigned long long)g_fsk_no[1], g_fsk_no_s[2], (unsigned long long)g_fsk_no[2],
-                             g_fsk_no_s[3], (unsigned long long)g_fsk_no[3], (unsigned long long)g_fsk_draws);
+                             g_fsk_no_s[3], (unsigned long long)g_fsk_no[3], g_fsk_no_s[4], (unsigned long long)g_fsk_no[4], (unsigned long long)g_fsk_draws);
     return 0;
 }
 #define FSKN(i) fsk_no(i)
 // Whether losing this draw costs at most a frame: no shader writes storage, every target is started fresh this frame and was drawn in the last two frames (first_skip_ok's rules).
 //   Every skip goes through it: the first-use skip, a compile past its limit and a frame past its wait budget (pso_pend_take)
+// A draw an occlusion query counts, with a report before the query's next reset, is not skipped either: its samples go into a result the game reads back, and a game that waits on
+//   that result to go on (0100F2C0115B6000 at boot with every shader compiled on the device: the frame stayed black for minutes, behind the title it never reached) reads the count
+//   short. The draw is drawn with its pair's pulling pipeline when there is one (the hybrid stand-in, before any skip), else it waits for its own (zskip_vis_dead, below)
+static int zskip_vis_dead(void);
 static int skip_safe(NvShader *vs, NvShader *fs) {
     if (shader_writes(vs) || shader_writes(fs)) return 0;
+    if (!zskip_vis_dead()) return 0;
     for (int i = 0; i < R.rt.n; i++) if (R.rt.color[i] && (!rt_fresh_now(R.rt.color[i]) || !rt_seen_steady(R.rt.color[i]))) return 0;
     if (R.rt.depth && (!rt_fresh_now(R.rt.depth) || !rt_seen_steady(R.rt.depth))) return 0;
     return 1;
@@ -12560,6 +12565,7 @@ static int skip_safe(NvShader *vs, NvShader *fs) {
 static int first_skip_ok(const pso_key *k, NvShader *vs, NvShader *fs) {
     if (!first_skip_on()) return 0;
     if (shader_writes(vs) || shader_writes(fs)) return FSKN(0);
+    if (!zskip_vis_dead()) return FSKN(4);   // an occlusion query counts it (see skip_safe)
     // Drawn every frame is not enough: a temporal history, accumulated decals or a partly updated shadow atlas are attached every frame and drawn on top of the last frame's content
     //   (direct line 10-26): a draw skipped there leaves its hole for good. Only a target started fresh this frame (cleared / covered) gets it back next frame
     for (int i = 0; i < R.rt.n; i++) if (R.rt.color[i] && !rt_fresh_now(R.rt.color[i])) return FSKN(1);
