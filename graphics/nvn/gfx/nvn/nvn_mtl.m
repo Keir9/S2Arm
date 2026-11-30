@@ -1987,6 +1987,42 @@ static void wa_flush(uint64_t f) {
     static uint64_t lp; if (f != ~0ull && f >= lp + 300) { lp = f; char b[400]; int o = 0; for (int i = 0; i < 6; i++) o += snprintf(b + o, sizeof b - o, " %s %llu/%.0f", nm[i], g_wa_n[i], g_wa_ns[i] / 1e6);
         fprintf(stderr, "[dm] 【分账】up to frame %llu totals n/ms:%s\n", (unsigned long long)f, b); } }
 static void wa_add(int i, uint64_t ns) { if (!on_sub_thread_wa()) return; uint64_t f = atomic_load(&g_cur_frame); if (f != g_wa_f) wa_flush(f); g_wa_ns[i] += ns; g_wa_n[i]++; g_wa_fns[i] += ns; }
+
+// 测量臂（不合入）：提交线程一次提交超过 300 ms 就每 20 ms 采一次它的栈（挂起 → 走 fp → 放开），提交完按叶子聚类打印：每组前 10 个返回地址（宿主地址减映像基址，供 atos）
+#include <mach-o/dyld.h>
+#include <mach/mach.h>
+static _Atomic uint64_t g_sp_t0; static _Atomic int g_sp_on;
+enum { SP_MAX = 4000, SP_D = 14 };
+static uint64_t g_sp[SP_MAX][SP_D]; static int g_sp_n; static uint64_t g_sp_frame;
+static int sp_cmp(const void *a, const void *b) { return memcmp(a, b, sizeof g_sp[0]); }
+static void sp_dump(uint64_t ms) {
+    if (!g_sp_n) return; int n = g_sp_n; qsort(g_sp, (size_t)n, sizeof g_sp[0], sp_cmp);
+    fprintf(stderr, "[dm] 【采样】frame %llu submit %llu ms, %d samples / 20 ms\n", (unsigned long long)g_sp_frame, (unsigned long long)ms, n);
+    uintptr_t base = (uintptr_t)_dyld_get_image_header(0);
+    for (int i = 0; i < n;) { int j = i; while (j < n && !memcmp(g_sp[i], g_sp[j], sizeof g_sp[0])) j++;
+        char b[900]; int o = 0; for (int d = 0; d < SP_D && g_sp[i][d]; d++) { Dl_info di; uintptr_t a = g_sp[i][d];
+            if (dladdr((void *)a, &di) && di.dli_fbase == (void *)base) o += snprintf(b + o, sizeof b - o, " +%lx", (long)(a - base));
+            else { const char *f = di.dli_fname ? strrchr(di.dli_fname, '/') : NULL; o += snprintf(b + o, sizeof b - o, " %s:%s", f ? f + 1 : "?", di.dli_sname ? di.dli_sname : "?"); }
+            if (o > 800) break; }
+        fprintf(stderr, "[dm] 【采样】%d%s\n", j - i, b); i = j; }
+    g_sp_n = 0;
+}
+static void *sp_main(void *u) { (void)u;
+    for (;;) { usleep(20000); uint64_t t0 = atomic_load(&g_sp_t0); if (!t0 || !atomic_load(&g_sub_thread_set)) continue;
+        uint64_t ms = (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1000000; if (ms < 300 || g_sp_n >= SP_MAX) continue;
+        thread_t th = pthread_mach_thread_np(g_sub_thread); uint64_t pc[SP_D] = {0}; int k = 0;
+        uintptr_t lo = (uintptr_t)pthread_get_stackaddr_np(g_sub_thread), sz = pthread_get_stacksize_np(g_sub_thread);
+        if (thread_suspend(th) != KERN_SUCCESS) continue;
+        arm_thread_state64_t st; mach_msg_type_number_t c = ARM_THREAD_STATE64_COUNT;
+        if (thread_get_state(th, ARM_THREAD_STATE64, (thread_state_t)&st, &c) == KERN_SUCCESS) {
+            pc[k++] = arm_thread_state64_get_pc(st); uintptr_t fp = arm_thread_state64_get_fp(st);
+            while (k < SP_D && fp > lo - sz && fp < lo - 16 && !(fp & 7)) { uint64_t *f = (uint64_t *)fp; pc[k++] = f[1] & 0x7fffffffffull; if (f[0] <= fp) break; fp = f[0]; } }
+        thread_resume(th);
+        if (atomic_load(&g_sp_t0) == t0) memcpy(g_sp[g_sp_n++], pc, sizeof pc); }
+    return NULL; }
+static void sp_begin(void) { if (!atomic_exchange(&g_sp_on, 1)) { pthread_t t; pthread_create(&t, NULL, sp_main, NULL); pthread_detach(t); }
+    g_sp_frame = atomic_load(&g_cur_frame); atomic_store(&g_sp_t0, clock_gettime_nsec_np(CLOCK_UPTIME_RAW)); }
+static void sp_end(void) { uint64_t t0 = atomic_exchange(&g_sp_t0, 0); if (!t0) return; uint64_t ms = (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1000000; if (ms >= 300) { usleep(1000); sp_dump(ms); } else g_sp_n = 0; }
 static int arm_env(const char *k) { const char *e = getenv(k); return e && *e == '1'; }
 static int arm_od_old(void) { static int v = -1; if (v < 0) { v = arm_env("DM_ARM_OD_OLD"); fprintf(stderr, "[dm] 【臂】按需 %s\n", v ? "旧" : "新"); } return v; }
 static int arm_occl_free(void) { static int v = -1; if (v < 0) { v = arm_env("DM_ARM_OCCL_FREE"); fprintf(stderr, "[dm] 【臂】遮挡 %s\n", v ? "放开" : "原样"); } return v; }
@@ -2036,6 +2072,7 @@ static void pool_age(void);   // below (with gmem_scan)
 static int g_dsp_game_bar;
 static uint32_t g_game_barrier;   // pending NVN barrier bits issued since the last draw pass began (draw_barriers=game)
 void nvn_be_sub_begin(void) {
+    sp_begin();
     adhoc_drop();   // 上一次提交里地址兜底登记的池（addr_adhoc）
     dsnap_stale();   // #387: depth may change between submissions (CPU writes, other queues)
     mtl_init(); g_sub_serial++; pthread_mutex_lock(&g_mu); pool_reap(0, 0); pool_age(); pthread_mutex_unlock(&g_mu); g_pkg_epoch++;   // pool_reap：游戏已释放、回放用完的池；pool_age：久不取址的池出驻留集
@@ -3383,7 +3420,9 @@ static uint64_t rchk_verify(void) {
     free(ks); free(vs); CFRelease(seen);
     g_rchk_bad += bad; return bad;
 }
-uint64_t nvn_be_sub_commit(void) {
+static uint64_t sub_commit_(void);
+uint64_t nvn_be_sub_commit(void) { uint64_t r = sub_commit_(); sp_end(); return r; }
+static uint64_t sub_commit_(void) {
     gpu_hang_inject();
     if (__builtin_expect(g_rchk > 0, 0)) rchk_verify();
     lc_land();   // clears still waiting (the command list ends with them)
@@ -9754,7 +9793,8 @@ static NvShader *shader_used(NvShader *o, NSString *pc, int stage) {
 }
 static NvShader *shader_get(NSString *pc, int stage) {
     warm_claim();
-    NvShader *o = shader_load_submit(pc, stage, 0, stage_depth_moded(stage) && atomic_load(&g_depth_zero));
+    uint64_t wt0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); NvShader *o = shader_load_submit(pc, stage, 0, stage_depth_moded(stage) && atomic_load(&g_depth_zero));
+    { uint64_t wd = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - wt0; if (wd > 100000) wa_add(5, wd); }
     if (!o) return nil;   // the third tier: a shader not prefetched yet is loaded here, at its first use (it is compiled already, only the read is left)
     return shader_used(o, pc, stage);
 }
