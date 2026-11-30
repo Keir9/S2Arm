@@ -31,6 +31,7 @@
 #include <sys/stat.h>
 #include <time.h>
 
+#include "nvn_vk_fp16_store.h"
 #include "nvn_backend.h"
 #include "nvn_vk_cold_guard.h"
 #include "nvn_refl.h"
@@ -220,8 +221,25 @@ struct nvn_vk_blend_shader {
     uint8_t slots;
 };
 
+enum { HALF_STORE_MAX_BINDINGS = 128 };
+
+struct half_store_shader {
+    uint32_t *source;
+    size_t words;
+    uint32_t count;
+    uint8_t slot_for_ent[HALF_STORE_MAX_BINDINGS];  // Slot index plus one, zero for ineligible bindings.
+    struct half_store_binding bindings[];
+};
+
+struct half_store_variant {
+    uint64_t mask[2];
+    VkPipeline pipeline;
+    struct half_store_variant *next;
+};
+
 struct nvn_gpu_shader_s {
     VkShaderModule mod;
+    struct half_store_shader *half_store;
     struct nvn_vk_blend_shader *blend_guard;
     int missing_storage_format_feature;
     const char *missing_vertex_feature;   // #1072：顶点阶段写存储 / 写裁剪、剔除距离要的特性设备没启用（特性名）；NULL = 不缺
@@ -259,6 +277,7 @@ struct nvn_gpu_pipe_s {
     uint8_t warm;          // 1 = 这份对象是预热带 / 预热线程建的，真实 draw 第一次命中时计数（见 nvn_gpu_pipe_get）
     uint64_t warm_tag;     // 管线预热清单的标签（槽号 + 槽代号，见 nvn_vk_pipe_warm.h）；0 = 没设过。原子读写，随对象销毁
     struct nvn_gpu_pipe_s *all_next;
+    struct half_store_variant *half_store_variants;
     nvn_gpu_shader cshader;
     uint8_t lib_stages;  // 出包预编阶段掩码
     uint8_t pd_prefrag;  // 顶点前各阶段（非片元）采样 / 读写图像或写存储：开着的通道里要先看「此前附件写」是否对顶点阶段可见（nvn_vk_pass_dep.h）
@@ -4144,6 +4163,37 @@ static nvn_gpu_rc spv_texel_formats(const void *blob, size_t bytes,
     return r;
 }
 
+// Shader creation has the module and layout, but not the view formats of untyped storage images.
+static int half_store_prepare(struct nvn_gpu_shader_s *sh, const uint32_t *source, size_t words) {
+    if (sh->nent > HALF_STORE_MAX_BINDINGS) return 0;   // Four descriptor sets, at most 32 layout entries each.
+    struct half_store_binding candidates[HALF_STORE_MAX_BINDINGS];
+    uint32_t count = 0;
+    for (uint32_t i = 0; i < sh->nent; i++) {
+        const nvn_gpu_layout_ent *ent = &sh->ents[i];
+        if (ent->cls != NVN_GPU_RES_IMAGE || !(ent->access & NVN_GPU_ACC_W) || ent->count > 1) continue;
+        candidates[count++] = (struct half_store_binding){.set = ent->set, .binding = ent->binding, .ent = i};
+    }
+    if (!count) return 0;
+    uint32_t *unused;
+    size_t unused_words;
+    if (half_store_rewrite(source, words, candidates, count, &unused, &unused_words) < 0) return -1;
+    uint32_t matched = 0;
+    for (uint32_t i = 0; i < count; i++)
+        if (candidates[i].matched) candidates[matched++] = candidates[i];
+    if (!matched) return 0;
+    struct half_store_shader *info = calloc(1, sizeof *info + matched * sizeof *candidates);
+    if (!info) return -1;
+    info->source = malloc(words * sizeof *source);
+    if (!info->source) { free(info); return -1; }
+    memcpy(info->source, source, words * sizeof *source);
+    info->words = words;
+    info->count = matched;
+    memcpy(info->bindings, candidates, matched * sizeof *candidates);
+    for (uint32_t i = 0; i < matched; i++) info->slot_for_ent[candidates[i].ent] = (uint8_t)(i + 1);
+    sh->half_store = info;
+    return 0;
+}
+
 static void destroy_shader_objects(VkDevice dev, struct nvn_gpu_shader_s *sh) {
     if (sh->mod) vkDestroyShaderModule(dev, sh->mod, NULL);
     if (sh->blend_guard) {
@@ -4155,6 +4205,10 @@ static void destroy_shader_objects(VkDevice dev, struct nvn_gpu_shader_s *sh) {
     }
     free(sh->ents);
     free(sh->tfmt);
+    if (sh->half_store) {
+        free(sh->half_store->source);
+        free(sh->half_store);
+    }
     free(sh->write_bounds);
     free(sh);
 }
@@ -4485,6 +4539,12 @@ nvn_gpu_rc nvn_gpu_shader_load(const nvn_gpu_shader_src *s, nvn_gpu_shader *out,
             s2a_sha256_init(&hash);
             s2a_sha256_update(&hash, ci.pCode, ci.codeSize);
             s2a_sha256_final(&hash, sh->spirv_digest);
+        }
+        if (module_result == VK_SUCCESS && sh->stage == NVN_GPU_SH_CS &&
+            half_store_prepare(sh, ci.pCode, ci.codeSize / sizeof(uint32_t)) < 0) {
+            free(array_code);
+            destroy_shader_objects(g.d, sh);
+            return fail(err, NVN_GPU_E_OOM, "FP16 3D 存储：着色器选靶分配失败");
         }
         if (module_result == VK_SUCCESS && sh->stage == NVN_GPU_SH_CS && nvn_plat_flag("nvk_land_bound", 0))
             sh->write_bounds = s2a_spirv_write_bounds(ci.pCode, ci.codeSize, sh->entry, sh->ents, sh->nent);
@@ -4883,6 +4943,12 @@ static void destroy_pipe_objects(struct nvn_gpu_pipe_s *p) {
     if (!p) return;
     if (p->pipe) vkDestroyPipeline(g.d, p->pipe, NULL);
     if (p->pass) vkDestroyRenderPass(g.d, p->pass, NULL);
+    while (p->half_store_variants) {
+        struct half_store_variant *variant = p->half_store_variants;
+        p->half_store_variants = variant->next;
+        vkDestroyPipeline(g.d, variant->pipeline, NULL);
+        free(variant);
+    }
     if (p->layout) vkDestroyPipelineLayout(g.d, p->layout, NULL);
     // 描述符组布局（p->dsl / p->dlay）归布局表所有，会话收尾由 dlay_close 销毁，这里只借用过、不销毁
     for (int i = 0; i < 6; i++) { free(p->stage_ents[i]); free(p->stage_tfmt[i]); free(p->stage_dyn[i]); }
@@ -5783,6 +5849,32 @@ nvn_gpu_rc nvn_gpu_pipe_get(const nvn_gpu_pipe_desc *d, int mode, nvn_gpu_pipe *
     return result;
 }
 
+static VkResult cpipe_create_handle(VkShaderModule module, const char *entry,
+                                     VkPipelineLayout layout, VkPipeline *out) {
+    VkComputePipelineCreateInfo cp;
+    memset(&cp, 0, sizeof cp);
+    cp.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+    cp.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    cp.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    cp.stage.module = module;
+    cp.stage.pName = entry;
+    cp.layout = layout;
+    VkPipelineCreationFeedback feedback = {0};
+    VkPipelineCreationFeedbackCreateInfo feedback_info = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO,
+        .pNext = cp.pNext,
+        .pPipelineCreationFeedback = &feedback,
+    };
+    const int want_feedback = atomic_load_explicit(&g_pipe_feedback, memory_order_relaxed) == NVK_PIPE_FEEDBACK_ON;
+    if (want_feedback) cp.pNext = &feedback_info;
+    const uint64_t pc_t0 = now_ns();   // 同图形管线：超过 3 毫秒打一行，用来对长帧
+    VkResult cpvr = vkCreateComputePipelines(g.d, g_plc, 1, &cp, NULL, out);
+    const uint64_t wall_ns = now_ns() - pc_t0;
+    pipe_creation_note(1, wall_ns, cpvr == VK_SUCCESS && want_feedback ? &feedback : NULL);
+    if (cpvr == VK_SUCCESS) plc_created();
+    return cpvr;
+}
+
 static nvn_gpu_rc cpipe_build(const nvn_gpu_stage_desc *cs, int mode, nvn_gpu_pipe *out, nvn_gpu_err *err) {
     (void)mode;
     if (!out) return fail(err, NVN_GPU_E_ARG, "out 为空");
@@ -5858,31 +5950,12 @@ static nvn_gpu_rc cpipe_build(const nvn_gpu_stage_desc *cs, int mode, nvn_gpu_pi
         destroy_pipe_objects(p);
         return fail(err, NVN_GPU_E_UNSUPPORTED, "vkCreatePipelineLayout 失败");
     }
-    VkComputePipelineCreateInfo cp;
-    memset(&cp, 0, sizeof cp);
-    cp.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
-    cp.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-    cp.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-    cp.stage.module = sh->mod;
-    cp.stage.pName = sh->entry;
-    cp.layout = p->layout;
-    VkPipelineCreationFeedback feedback = {0};
-    VkPipelineCreationFeedbackCreateInfo feedback_info = {
-        .sType = VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO,
-        .pNext = cp.pNext,
-        .pPipelineCreationFeedback = &feedback,
-    };
-    const int want_feedback = atomic_load_explicit(&g_pipe_feedback, memory_order_relaxed) == NVK_PIPE_FEEDBACK_ON;
-    if (want_feedback) cp.pNext = &feedback_info;
-    const uint64_t pc_t0 = now_ns();   // 同图形管线：超过 3 毫秒打一行，用来对长帧
-    VkResult cpvr = vkCreateComputePipelines(g.d, g_plc, 1, &cp, NULL, &p->pipe);
-    const uint64_t wall_ns = now_ns() - pc_t0;
-    pipe_creation_note(1, wall_ns, cpvr == VK_SUCCESS && want_feedback ? &feedback : NULL);
+    const uint64_t pc_t0 = now_ns();
+    VkResult cpvr = cpipe_create_handle(sh->mod, sh->entry, p->layout, &p->pipe);
     if (cpvr != VK_SUCCESS) {
         destroy_pipe_objects(p);
         return fail(err, NVN_GPU_E_COMPILE, "vkCreateComputePipelines 失败（VkResult %d，%u 项资源）", (int)cpvr, sh->nent);
     }
-    plc_created();
     {
       static int slowc = -1; if (slowc < 0) slowc = nvn_plat_flag("nvk_hitch_log", 0) != 0;
       const uint64_t dt = slowc ? now_ns() - pc_t0 : 0;
@@ -7660,6 +7733,86 @@ void nvn_gpu_draw(nvn_gpu_cmd ch, const nvn_gpu_draw_args *a) {
 #define VK_NOT_YET(c, name) set_sticky((c), NVN_GPU_E_UNSUPPORTED, name "：D8 第一段未实现（随后接通道 / 管线）")
 
 static int g_test_no_xfer_bar;   // 测试钩子 nvn_gpu_vk_test_xfer_barrier 置（文件末）
+static int half_store_view(const struct nvn_gpu_view_s *view) {
+    return view && view->type == VK_IMAGE_VIEW_TYPE_3D &&
+           (view->format == VK_FORMAT_R16_SFLOAT || view->format == VK_FORMAT_R16G16_SFLOAT ||
+            view->format == VK_FORMAT_R16G16B16A16_SFLOAT);
+}
+
+// Vulkan permits both infinity and a finite endpoint when converting finite overflow.
+// Choose the finite endpoint for binary16 volume writes, matching the normal output
+// seen on hosts that saturate natively. A formatless module can bind other formats.
+// Only the submission thread selects variants. They live as long as the base pipeline.
+static VkPipeline half_store_compute_pipeline(struct nvn_gpu_cmd_s *c, struct nvn_gpu_pipe_s *p) {
+    const struct half_store_shader *info = p->cshader->half_store;
+    if (!info) return p->pipe;
+    uint64_t mask[2] = {0};
+    for (uint32_t i = 0; i < c->nbinds[NVN_GPU_SH_CS]; i++) {
+        const nvn_gpu_binding *binding = &c->binds[NVN_GPU_SH_CS][i].b;
+        if (binding->cls != NVN_GPU_RES_IMAGE || binding->elem || binding->ent >= HALF_STORE_MAX_BINDINGS) continue;
+        const unsigned slot = info->slot_for_ent[binding->ent];
+        if (!slot) continue;
+        const unsigned index = slot - 1;
+        const uint64_t bit = UINT64_C(1) << (index % 64);
+        // Follow descriptor update order if the caller supplies a scalar binding twice.
+        if (half_store_view(binding->u.view)) mask[index / 64] |= bit;
+        else mask[index / 64] &= ~bit;
+    }
+    if (!(mask[0] | mask[1])) return p->pipe;
+    for (struct half_store_variant *hit = p->half_store_variants; hit; hit = hit->next)
+        if (hit->mask[0] == mask[0] && hit->mask[1] == mask[1]) return hit->pipeline;
+
+    struct half_store_binding selected[HALF_STORE_MAX_BINDINGS];
+    for (size_t i = 0; i < info->count; i++) {
+        selected[i] = info->bindings[i];
+        selected[i].enabled = (mask[i / 64] >> (i % 64)) & 1u;
+    }
+    uint32_t *words;
+    size_t count;
+    const int rewritten = half_store_rewrite(info->source, info->words, selected, info->count, &words, &count);
+    if (rewritten <= 0) {
+        set_sticky(c, rewritten < 0 ? NVN_GPU_E_OOM : NVN_GPU_E_COMPILE, "FP16 3D 存储：变体 SPIR-V 生成失败");
+        return VK_NULL_HANDLE;
+    }
+    struct half_store_variant *variant = calloc(1, sizeof *variant);
+    if (!variant) {
+        free(words);
+        set_sticky(c, NVN_GPU_E_OOM, "FP16 3D 存储：管线变体分配失败");
+        return VK_NULL_HANDLE;
+    }
+    VkShaderModuleCreateInfo ci = {
+        .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+        .codeSize = count * sizeof *words,
+        .pCode = words,
+    };
+    VkShaderModule module;
+    VkResult result = vkCreateShaderModule(g.d, &ci, NULL, &module);
+    if (result == VK_SUCCESS) {
+        result = cpipe_create_handle(module, p->cshader->entry, p->layout, &variant->pipeline);
+        vkDestroyShaderModule(g.d, module, NULL);
+    }
+    if (result != VK_SUCCESS) {
+        if (variant->pipeline) vkDestroyPipeline(g.d, variant->pipeline, NULL);
+        free(variant);
+        free(words);
+        set_sticky(c, pipe_vk_res_code(result, NVN_GPU_E_COMPILE), "FP16 3D 存储：管线变体创建失败（VkResult %d）", (int)result);
+        return VK_NULL_HANDLE;
+    }
+    s2a_sha256 hash;
+    uint8_t digest[32];
+    char text[65];
+    s2a_sha256_init(&hash);
+    s2a_sha256_update(&hash, words, ci.codeSize);
+    s2a_sha256_final(&hash, digest);
+    s2a_sha256_hex(digest, text);
+    nvn_plat_log(NVN_PLAT_LOG_INFO, "fp16-store", text);
+    free(words);
+    memcpy(variant->mask, mask, sizeof mask);
+    variant->next = p->half_store_variants;
+    p->half_store_variants = variant;
+    return variant->pipeline;
+}
+
 void nvn_gpu_dispatch(nvn_gpu_cmd ch, nvn_gpu_pipe ph, uint32_t x, uint32_t y, uint32_t z, nvn_gpu_buf ind, uint64_t off) {
     struct nvn_gpu_cmd_s *c = ch;
     if (!c || !rc_is(c->sticky, NVN_GPU_OK)) return;
@@ -7680,11 +7833,13 @@ void nvn_gpu_dispatch(nvn_gpu_cmd ch, nvn_gpu_pipe ph, uint32_t x, uint32_t y, u
     c->pipe = p;
     if (!prepare_bind_layouts(c, 1)) return;
     if (!bind_descriptor_groups(c, p, 1)) return;
+    VkPipeline pipeline = half_store_compute_pipeline(c, p);
+    if (!pipeline) return;
     if (c->push_have[NVN_GPU_SH_CS] && p->stage_push_bytes[NVN_GPU_SH_CS])
         vkCmdPushConstants(c->cb, p->layout, VK_SHADER_STAGE_COMPUTE_BIT,
                            p->stage_push_off[NVN_GPU_SH_CS], p->stage_push_bytes[NVN_GPU_SH_CS],
                            c->push_data[NVN_GPU_SH_CS] + p->stage_push_off[NVN_GPU_SH_CS]);
-    vkCmdBindPipeline(c->cb, VK_PIPELINE_BIND_POINT_COMPUTE, p->pipe);
+    vkCmdBindPipeline(c->cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
     // 之前录过缓冲作目标的传输（核心的池镜像同步、缓冲写 / 填 / 拷贝、贴图→缓冲）：契约说之后的读看到新值（nvn_backend.h buf_write），
     // 传输自己只在开头带屏障，这里补一道再派发；连续派发之间不加（NVN 不保证无屏障的派发之间的顺序，游戏屏障另走 nvn_gpu_barrier）
     if (c->xfer_dirty && !g_test_no_xfer_bar) full_barrier(c);
