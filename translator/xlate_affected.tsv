@@ -80,3 +80,4 @@ key	2d7c7840aeaebd07	fe74fad7be531f3e
 key	2d7c7840aeaebd07	ff090590cf33f108
 step	2d7c7840aeaebd07	d5d6d23a5cc268f7	2	#2320 追不到存储缓冲的全局访存 Maxwell 也走内存池表、不再删掉（2 款 42496 键新旧各翻一遍，变了 1 键；手上其余 11 款资源包早于 LIB_GEN 1、没有客体输入，没比到）
 key	d5d6d23a5cc268f7	441121bf63993bb0
+release	0.6.12	d5d6d23a5cc268f7
