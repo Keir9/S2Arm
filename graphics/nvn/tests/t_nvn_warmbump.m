@@ -15,6 +15,11 @@ static NSArray<WarmTask *> *mk(void) {
 static NSString *seq(_Atomic long *next, int k) { NSMutableArray *o = [NSMutableArray array]; for (int i = 0; i < k; i++) [o addObject:@(warm_pick(next, 6))]; return [o componentsJoinedByString:@" "]; }
 int main(void) {
     @autoreleasepool {
+        // 开局前段取行：S 行占数据行的名额但不取；行数到 rows 停；管线到 WARM_OPEN_PIPES 停
+        { NSArray *r = open_prefix_rows("# open-prefix 4\nS\tk\t0\nR\ta\n# x\nC\tb\nM\tc\nR\td\n", 4);
+          ck(r.count == 3 && [r[0] hasPrefix:@"R"] && [r[2] hasPrefix:@"M"], "开局前段：4 个数据行（S R C M）取 3 条，第 5 行不取");
+          NSMutableString *m = [NSMutableString string]; for (int i = 0; i < 600; i++) [m appendFormat:@"R\t%d\n", i];
+          ck(open_prefix_rows(m.UTF8String, 1000).count == 500 && open_prefix_rows(m.UTF8String, 0).count == 0, "开局前段：600 条管线取 500；没有标记取 0"); }
         _Atomic long next = 0; warm_urgent_index(mk());
         ck([seq(&next, 7) isEqualToString:@"0 1 2 3 4 5 -1"], "① 不插队：按清单顺序，领完回 -1");
 
