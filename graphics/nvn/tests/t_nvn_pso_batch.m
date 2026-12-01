@@ -6,6 +6,12 @@
 static unsigned checks, failures;
 #define REQUIRE(c) do { if (!(c)) { fprintf(stderr, "FAIL setup %s:%d: %s\n", __FILE__, __LINE__, #c); exit(1); } } while (0)
 #define VERIFY(c, ...) do { checks++; int ok_ = !!(c); if (!ok_) failures++; printf("%s ", ok_ ? "PASS" : "FAIL"); printf(__VA_ARGS__); putchar('\n'); fflush(stdout); } while (0)
+// ⑯ 的假归档：照 Metal 失败分支的两种坏法——不判空就写 *error（给 nil 即崩）、交回的指针是失效的（谁 retain 谁崩），返回 NO
+static void **g_fake_slot;
+@interface FakeArchive : NSObject @end
+@implementation FakeArchive
+- (BOOL)serializeToURL:(NSURL *)url error:(void **)e { (void)url; g_fake_slot = e; *e = (void *)0x10; return NO; }
+@end
 int main(void) { @autoreleasepool {
     g_dev = MTLCreateSystemDefaultDevice(); REQUIRE(g_dev);
     char tmpl[] = "/tmp/t_pso_batch.XXXXXX"; REQUIRE(mkdtemp(tmpl));
@@ -110,6 +116,9 @@ int main(void) { @autoreleasepool {
       VERIFY(r1 == (ssize_t)(sizeof head - 1 + n) && !memcmp(rb, head, sizeof head - 1) && !memcmp(rb + sizeof head - 1, buf, n) && r2 < 0 && r3 < 0,
              "⑮b 崩溃转储：写盘线程在序列化时写出 %zd 字节（期望 %zu：首行 + 这一批逐字节）；别的线程 %zd、不在序列化里 %zd（期望都没有可读）", r1, sizeof head - 1 + n, r2, r3);
       rmdir(cd); }
+    // ⑯ D-SKTJ / D-A2PJ：序列化失败时 Metal 不判空就碰 *error → 必须给真槽位；交回的指针失效 → 不能 retain / 读。期望：不崩、返回 NO、槽位非空
+    { BOOL r; @autoreleasepool { r = par_serialize((id<MTLBinaryArchive>)[FakeArchive new], @"/tmp/t-fake.metalarchive"); }
+      VERIFY(!r && g_fake_slot, "⑯ 序列化失败：error 给了真槽位（%d，应 1）、失效指针没人碰、返回 %d（应 0）", g_fake_slot != NULL, r); }
     if (failures) { printf("✗ t_nvn_pso_batch：%u 项里 %u 项不符\n", checks, failures); return 1; }
     printf("✓ t_nvn_pso_batch：%u 项全过（70 条管线写成 3 个批文件，按键全部取回；老版本的 .writing 与全机真崩标记都删掉、照常写；序列化失败不读 error、只计数；正常收局不留标记）\n", checks); return 0;
 } }
