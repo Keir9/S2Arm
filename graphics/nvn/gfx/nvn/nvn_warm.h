@@ -71,6 +71,26 @@ static inline long warm_od_take(warm_od *o, int all) {
     return -1;
 }
 static inline int warm_od_pending(const warm_od *o) { return o->sn[0] || o->sn[1]; }
+// 开局前段（首装后台提前编）：种子文件开头的注释里写一行「# open-prefix N」= 紧接着的前 N 个数据行是按首遇先后的开局前段。没有这行 = 没有前段，什么都不做。
+//   只编其中的管线行（R / C / M），最多 WARM_OPEN_PIPES 条；起局 WARM_OPEN_DELAY_NS 后才开，2 路；停因见 warm_open_why（停了本局不再开）
+enum { WARM_OPEN_ROWS = 1000, WARM_OPEN_PIPES = 500 };
+#define WARM_OPEN_DELAY_NS 30000000000ull
+#define WARM_OPEN_WALL_NS 120000000000ull
+#define WARM_OPEN_AVAIL_MIN (1ull << 30)
+enum { WARM_OPEN_GO, WARM_OPEN_HOT, WARM_OPEN_MEM, WARM_OPEN_WALL };
+static inline long warm_open_marker(const char *txt) {   // 行首注释里的 N，夹到 [0, WARM_OPEN_ROWS]；第一个数据行之后的不算
+    for (const char *p = txt; p && (*p == '#' || *p == '\n' || *p == '\r'); ) {
+        if (!strncmp(p, "# open-prefix ", 14)) { long n = strtol(p + 14, NULL, 10); return n < 0 ? 0 : n > WARM_OPEN_ROWS ? WARM_OPEN_ROWS : n; }
+        p = strchr(p, '\n'); if (p) p++;
+    }
+    return 0;
+}
+// el = 开编以来；thermal：系统热状态（-1 不知道）；has_avail = 0：本平台没有内存上限（不按内存停）
+static inline int warm_open_why(uint64_t el, int thermal, int has_avail, uint64_t avail) {
+    if (thermal >= 2) return WARM_OPEN_HOT;
+    if (has_avail && avail < WARM_OPEN_AVAIL_MIN) return WARM_OPEN_MEM;
+    return el >= WARM_OPEN_WALL_NS ? WARM_OPEN_WALL : WARM_OPEN_GO;
+}
 void s2a_warm_play_now(void);                // 玩家点了「先开始玩」：加载页结束，剩下的转后台
 
 // 加载页该不该交还宿主：优先玩家；其次长时间没进展（idle = 距上次完成数变化）；最后总时长。0 = 继续等
