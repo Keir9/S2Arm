@@ -5,6 +5,8 @@
 //   ④ 后台已有 PSO_AHEAD（8）条在编 → 往前看不再踢，只踢手头这条（踢出计数 +1、后面那笔状态 0）。
 //   ⑥ 滚动：后面 12 笔新管线，第一次缺管线时后台已满（8 条在编）→ 一条不交、12 条都记在清单；腾空后同一提交再缺一条 → 补交，清单走到至少第 7 条、头一条已在后台表里；
 //     DM_NVN_PSO_ROLL=0 同样情形一条不补（原行为）。期望：在编上限 8、手头那条占 1，所以至少补 7（编得快的只会更多）
+//   ⑦ 派发：本提交后面的派发要的计算管线也进前瞻：第一次缺管线后清单里有它、在后台编好、经预热那条路被领进计算表（不在派发那一刻才编）；
+//     已在表里的不再记。反证：去掉前瞻里 OP_DISPATCH 那一支 → ⑦ 前两项红
 //   反证（11-02 实跑）：pso_get_vs 换回改前顺序（手头这条先等、取到就返回，往前看从没跑；马力欧派对普查 11-02 整局 0 行「parallel precompile」、第 30722 帧 61 条串行 1796 ms）
 //   → ① 两项红（B 状态 0、踢出 1 条），② ③ 照过；③ 的反证按代码：改前表满一律拒，新管线不进表
 //   ⑤（审计 #1565 P1-101）往前看解析后面换画布的贴图只取格式 / 采样数：图像对象（IMAGE）落在没写权限的共享贴图上时，前瞻不升级（升级经 blit() 结束手头开着的渲染遍，
@@ -21,7 +23,8 @@ static NSString *const source = @"#include <metal_stdlib>\nusing namespace metal
 "vertex VO v0(uint i [[vertex_id]]) { VO o; o.p = float4(float(i & 1), float(i >> 1), 0, 1); o.a = float4(1); return o; }\n"
 "struct F0 { float4 a [[user(locn0)]]; };\n"
 "fragment float4 fa(F0 i [[stage_in]]) { return i.a; }\n"
-"fragment float4 fb(F0 i [[stage_in]]) { return i.a.wzyx * 0.5; }\n";
+"fragment float4 fb(F0 i [[stage_in]]) { return i.a.wzyx * 0.5; }\n"
+"kernel void kc(device float *b [[buffer(0)]], uint i [[thread_position_in_grid]]) { b[i] = float(i); }\n";
 
 static NvShader *shader(id<MTLLibrary> lib, NSString *fn, const char *key, int stage) {
     NvShader *s = [NvShader new]; s->stage = stage; s->fn = [lib newFunctionWithName:fn]; REQUIRE(s->fn); strlcpy(s->key, key, sizeof s->key);
@@ -116,6 +119,25 @@ int main(void) {
                 for (int i = 0; i < 12; i++) { int t = 0; (void)pso_pend_take(&k6[i], &t, 0); }
             }
             S.prog = NULL; g_exec_next = NULL; unsetenv("DM_NVN_PSO_ROLL"); g_pso_roll = -1;
+        }
+        {   // ⑦ 派发的计算管线
+            NvShader *cs = [NvShader new]; cs->stage = 5; cs->fn = [lib newFunctionWithName:@"kc"]; REQUIRE(cs->fn); strlcpy(cs->key, "8888888888888888_b", sizeof cs->key); [keep6 addObject:cs];
+            NvProg *pc = [NvProg new]; pc->sh[5] = cs; static prog_t gp7; gp7.serial = 0x77007000ull; serial_put(gp7.serial, pc);
+            static uint8_t c7[512]; size_t at = 0; op_hdr hb = {OP_BIND_PROGRAM, (uint32_t)(sizeof hb + sizeof(p_bind_program_id))}; p_bind_program_id bp; memset(&bp, 0, sizeof bp); bp.prog = &gp7; bp.serial = gp7.serial; bp.stages = 0x20;
+            memcpy(c7, &hb, sizeof hb); memcpy(c7 + sizeof hb, &bp, sizeof bp); at += hb.size;
+            op_hdr hd = {OP_DISPATCH, (uint32_t)(sizeof hd + sizeof(p_dispatch))}; memcpy(c7 + at, &hd, sizeof hd); at += hd.size; memcpy(c7 + at, &end, sizeof end);
+            NvShader *fq = shader(lib, @"fa", "9999999999999999_b", 1); [keep6 addObject:fq]; NvProg *pq = [NvProg new]; pq->sh[0] = vs; pq->sh[1] = fq;
+            const void *ck = (__bridge const void *)cs;
+            memset(&g_pass, 0, sizeof g_pass); g_pass.cfmt[0] = (uint32_t)MTLPixelFormatRGBA8Unorm; g_pass.samples = 1;
+            S.prog = NULL; g_exec_next = c7; g_nrest = 0; g_hoist_n = 0; g_sub_serial++; uint64_t ck0 = g_ahead_cs_kicked;
+            ps = pso_get_(pq, nil);
+            VERIFY(ps && g_ahead_cs_kicked - ck0 == 1, "⑦ 前瞻看到派发：计算管线交后台 1 条（实得 %llu）", (unsigned long long)(g_ahead_cs_kicked - ck0));
+            for (int i = 0; i < 1000 && atomic_load(&g_ahead_cs_busy); i++) usleep(10000);
+            warm_claim(); VERIFY(hm_get_id(&g_cps, &ck), "⑦ 编好后被领进计算表，派发直接取用");
+            g_sub_serial++; ck0 = g_ahead_cs_kicked; NvShader *fr = shader(lib, @"fb", "aaaa999999999999_b", 1); [keep6 addObject:fr]; NvProg *pr2 = [NvProg new]; pr2->sh[0] = vs; pr2->sh[1] = fr;
+            S.prog = NULL; g_exec_next = c7; ps = pso_get_(pr2, nil);
+            VERIFY(ps && g_ahead_cs_kicked == ck0, "⑦ 已在表里的不再交（+%llu，期望 0）", (unsigned long long)(g_ahead_cs_kicked - ck0));
+            S.prog = NULL; g_exec_next = NULL;
         }
         {   // ⑤ 前瞻不升级共享贴图
             static uint8_t *mem; REQUIRE(!posix_memalign((void **)&mem, 65536, 1 << 20)); memset(mem, 0, 1 << 20);
