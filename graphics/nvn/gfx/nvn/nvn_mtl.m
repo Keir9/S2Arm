@@ -13491,7 +13491,7 @@ static void warm_task_(WarmTask *t) {
         if (t->kind == 4) {   // a task / mesh pipeline: built here and handed to the mesh draws' table (nvn_geometry.inc), so the scene's first mesh draw neither waits nor is skipped
             pso_skey sk; [t->rs[0] getBytes:&sk length:sizeof sk]; NSData *mk = nil;
             id ps = mtk_warm(&sk, t->vkey, t->fkey, t->tkey, t->pad, &mk);
-            if (ps) { WarmItem *item = [WarmItem new]; item->kind = 4; item->object = ps; item->mkey = mk; warm_enqueue(item); g_warm_mps++; }
+            if (ps) { WarmItem *item = [WarmItem new]; item->kind = 4; item->object = ps; item->mkey = mk; warm_enqueue(item); uint64_t mp_ = ++g_warm_mps; if (mp_ == 1 || mp_ == 42 || mp_ == 66 || !(mp_ & (mp_ - 1))) fprintf(stderr, "[dm] 【M】第 %llu 条网格精确管线编完，帧 %llu，起局后 %.1f s\n", (unsigned long long)mp_, (unsigned long long)atomic_load(&g_cur_frame), g_warm_t0 ? (bp_now() - g_warm_t0) / 1e9 : 0.0); }
             g_warm_done++; return;
         }
         pso_skey sk; [t->rs[0] getBytes:&sk length:sizeof sk];
@@ -13638,6 +13638,23 @@ static void warm_tick_full(long total) { if (!atomic_exchange(&g_wp_full_sent, 1
 //   31 条等的管线 31 条都在清单里，只是后台还没排到。判据（维护者 10-29）：首装一次性 loading ≤ 15 s、之后不卡 → 首帧前满核编清单最前面（首遇先后）的，
 //   15 s（DM_PSO_PREPARE_MAX_MS）到点必放行、前端也不能延长，剩下的交给后台 DM_PSO_BG_THREADS 路 utility（同 11-02 的后台）
 //   11-22 #502：有加载页前端时不再到点放行（玩家选择等、编译还在往前走，到点硬进 = 替玩家做决定、半编进局首遇卡顿）；只在玩家点「先开始玩」或前端判无进展时放行。上限只管没有前端的宿主（Mac、单测）
+// 先建基础那一遍（warm_prepare 的 base_first）领到清单第 j 行：图形行只建拉取基础管线，精确的留给下一遍；计算 / 网格行没有基础可建，当场按清单顺序编精确的
+//   （先前整遍跳过它们，押到几万条图形行的基础都建完之后，首装局内网格 / 计算一条都轮不到；标成已领，下一遍不重编）。着色器库行（只装载库）照旧押后
+#ifndef WARM_BASE_EXACT
+#define WARM_BASE_EXACT warm_task     // 单测换成计数的
+#define WARM_BASE_R warm_task_base
+#endif
+static void warm_task_base(WarmTask *t);
+static _Atomic long g_warm_bg_after_cap;   // 到点放行后由后台 utility 工人编的行数（单测 t_nvn_warm_cap 看）
+static int warm_claim_row(long i) {   // 1 = 这一行由我领走（没有标记数组或超出时也算领到，同 warm_pick）
+    os_unfair_lock_lock(&g_wu_lock); _Atomic(uint8_t) *c = g_wu_claim; long cn = g_wu_n; os_unfair_lock_unlock(&g_wu_lock);
+    return !c || i >= cn || !atomic_exchange(&c[i], 1);
+}
+static void warm_base_step(NSArray<WarmTask *> *tasks, long j) {
+    WarmTask *t = tasks[(NSUInteger)j];
+    if (t->kind == 2 || t->kind == 4) { if (warm_claim_row(j)) { atomic_fetch_add(&g_warm_bg_after_cap, 1); WARM_BASE_EXACT(t); } }
+    else WARM_BASE_R(t);
+}
 static int prepare_on(void) {
     static int v = -1;
     if (v < 0) { const char *e = getenv("DM_PSO_PREPARE"); v = !(e && !strcmp(e, "0")); }
@@ -13667,7 +13684,6 @@ __attribute__((visibility("default"))) int s2a_warm_progress(s2a_warm_state *o) 
     return 1;
 }
 __attribute__((visibility("default"))) void s2a_warm_play_now(void) { atomic_store(&g_wp_play, 1); }
-static _Atomic long g_warm_bg_after_cap;   // 到点放行后由后台 utility 工人编的行数（单测 t_nvn_warm_cap 看）
 #ifndef WARM_PREPARE_TASK
 #define WARM_PREPARE_TASK warm_task   // the prepare workers' per-line call (t_nvn_warmtick.m swaps in one that holds the last line to test the tail release)
 #endif
@@ -13720,7 +13736,7 @@ static int warm_prepare(NSArray<WarmTask *> *tasks, long lines) {
               if (base_first) {
                   for (;;) { warm_yield(); if (dm_gfx_session_stopping()) break;
                       long u = warm_pick_urgent(); if (u >= 0) { atomic_fetch_add(&g_warm_bg_after_cap, 1); warm_task(tasks[(NSUInteger)u]); continue; }
-                      long j = atomic_fetch_add(&bnext, 1); if (j >= n) break; warm_task_base(tasks[(NSUInteger)j]); }
+                      long j = atomic_fetch_add(&bnext, 1); if (j >= n) break; warm_base_step(tasks, j); }
                   if (atomic_fetch_sub(&base_left, 1) == 1) MLOG("pipeline prewarm: pulling bases ahead done in %.1f s: %llu from the package, %llu built (%.1f s of building), %llu failed; the exact pipelines follow",
                       (bp_now() - bt0) / 1e9, (unsigned long long)atomic_load(&g_hy_pb_pkg), (unsigned long long)atomic_load(&g_hy_pb_built), atomic_load(&g_hy_pb_ns) / 1e9, (unsigned long long)atomic_load(&g_hy_pb_fail));
               }
