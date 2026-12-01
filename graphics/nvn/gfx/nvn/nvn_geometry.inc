@@ -1312,6 +1312,46 @@ static void mtk_first_drawn(id p, const mtk_key *mk, NvShader *ts, NvShader *ms,
     MLOG("task / mesh pipeline first drawn at frame %llu: %s; still building %d", (unsigned long long)atomic_load_explicit(&g_cur_frame, memory_order_relaxed),
          mtk_name(p), atomic_load(&g_mtk_inflight));
 }
+// 提交内前瞻的网格半边（pso_predict_rest_ / pso_ahead）：后面网格绘制的键按普通遍（不合并、不采样模拟）填，同 mtk_pso；宿主自跑任务 / 网格阶段时（mtk_emu_on）那一笔的管线
+//   要等阶段跑起来才知道，不看。清单记键与着色器，mtk_ahead_pump 交后台，在编不超过 mtk_width 条
+enum { MTK_QN = 96 };
+static struct { mtk_key k; void *ts, *ms, *fs; } g_mtk_ahead[MTK_QN]; static int g_mtk_ahead_n, g_mtk_ahead_i; static uint64_t g_mtk_ahead_kicked;
+static void mtk_ahead_reset(void) { g_mtk_ahead_n = g_mtk_ahead_i = 0; }
+static int mtk_ahead_add(NvProg *pr, const uint32_t cf[8], uint32_t df, uint32_t sf, uint32_t samples) {
+    if (!g_mesh_ok || mtk_emu_on() || mtk_pace()) return 1;
+    __unsafe_unretained NvShader *ms = pr->sh[4], *ts = pr->sh[3], *fs = pr->sh[1];
+    if (!ms || ms->mesh_kind != 2 || !ms->fn || (fs && !fs->fn)) return 0;
+    if (!ms->mesh_task || (ts && ts->mesh_kind != 1)) ts = nil;
+    if (ms->mesh_task && (!ts || !ts->fn)) return 0;
+    mtk_key mk; memset(&mk, 0, sizeof mk); pso_key_fill(&mk.k, ms, fs, cf, df, sf, samples, 0);
+    memset(mk.k.attr, 0, sizeof mk.k.attr); memset(mk.k.stream, 0, sizeof mk.k.stream);
+    mk.ts = (__bridge void *)ts;
+    uint32_t want = fs && (fs->rf.has_user & 2) ? fs->rf.user_in : 0; if (want && vp_fn(ms, want)) mk.pad = want;
+    for (int i = 0; i < g_mtk_ahead_n; i++) if (!memcmp(&g_mtk_ahead[i].k, &mk, sizeof mk)) return 0;
+    os_unfair_lock_lock(&g_pso_mtk_lock); id have = hm_get_id(&g_pso_mtk, &mk); os_unfair_lock_unlock(&g_pso_mtk_lock);
+    if (have) return 0;
+    if (g_mtk_ahead_n >= MTK_QN) return 1;
+    g_mtk_ahead[g_mtk_ahead_n].k = mk; g_mtk_ahead[g_mtk_ahead_n].ts = (__bridge void *)ts; g_mtk_ahead[g_mtk_ahead_n].ms = (__bridge void *)ms; g_mtk_ahead[g_mtk_ahead_n].fs = (__bridge void *)fs; g_mtk_ahead_n++;
+    return g_mtk_ahead_n >= MTK_QN;
+}
+static int mtk_ahead_pump(void) {
+    while (g_mtk_ahead_i < g_mtk_ahead_n && atomic_load(&g_mtk_inflight) < mtk_width()) {
+        int i = g_mtk_ahead_i++; mtk_key mk = g_mtk_ahead[i].k;
+        __unsafe_unretained NvShader *ts = (__bridge NvShader *)g_mtk_ahead[i].ts, *ms = (__bridge NvShader *)g_mtk_ahead[i].ms, *fs = (__bridge NvShader *)g_mtk_ahead[i].fs;
+        if (quar_has(ms, fs)) continue;
+        os_unfair_lock_lock(&g_pso_mtk_lock); id have = hm_get_id(&g_pso_mtk, &mk);
+        if (!have) { if (!g_pso_mtk_building) g_pso_mtk_building = [NSObject new]; mtk_put_locked(&mk, g_pso_mtk_building); }
+        os_unfair_lock_unlock(&g_pso_mtk_lock);
+        if (have) continue;
+        id<MTLFunction> pf = mk.pad ? vp_fn(ms, mk.pad) : nil;
+        id m = mtk_desc(&mk.k, ts, ms, fs, pf, 0, nil);
+        NSString *names = [NSString stringWithFormat:@"task %s mesh %s%s fragment %s", ts ? ts->key : "-", ms->key, pf ? " (padded)" : "", fs ? fs->key : "-"];
+        mtk_kick(m, &mk.k, ts, ms, fs, 0, 0, names, &mk, 1);
+        mtk_record(&mk, ts, ms, fs, 0);
+        uint64_t n = ++g_mtk_ahead_kicked; if (!(n & (n - 1))) MLOG("task / mesh pipelines handed to the background by the lookahead: %llu so far (building now %d)", (unsigned long long)n, atomic_load(&g_mtk_inflight));
+    }
+    return g_mtk_ahead_n - g_mtk_ahead_i;
+}
 static id<MTLRenderPipelineState> mtk_pso(NvProg *raster) {
     NvShader *ts = g_mtk.ts, *ms = g_mtk.ms, *fs = raster->sh[1]; int merged = g_pso_lmap != NULL;
     if (advb_gate(raster->gp, ms, fs)) return nil;   // NVN advanced blend: its variant first (nvn_advblend.inc)
@@ -1355,6 +1395,7 @@ static id<MTLRenderPipelineState> mtk_pso(NvProg *raster) {
         mtk_kick(m, k, ts, ms, fs, merged, g_pso_fsfn != nil, names, &mk, why != NULL);
         if (!mk.emu) mtk_record(&mk, ts, ms, fs, merged);   // 请求编译时就记：只在一小段画面里用到、又编得慢的管线（0400486024DEC000 一段事件里那条 2 秒的），等它编好那笔已不再画，「第一次画出」时记就永远进不了种子
     }
+    if (!merged && !mk.emu) pso_ahead();   // a first use: the later ones of this submission (ordinary and mesh) compile beside it
     if (!why) return nil;   // building in the background, and this draw may wait for it
     __unsafe_unretained id p = mtk_wait(&mk, why);
     if (p) { if (!g_mtk_drawn) g_mtk_drawn = [NSMutableSet set];
