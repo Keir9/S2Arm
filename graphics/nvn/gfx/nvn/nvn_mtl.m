@@ -948,6 +948,7 @@ static int present_link_from_env(void) {
     return v;
 }
 static void present_fsr_env_check(void);   // nvn_present_fsr.inc
+static void arm_cbench(id<MTLDevice> dev); static int arm_env(const char *k);
 void mtl_init(void) {
     if (g_dev) return;
     present_fsr_env_check();   // 选了 Fsr 且 S2A_SCALING_FILTER_LEVEL 非法：起局就报红退出，不等第一次上屏（present_options 是首次上屏编码时才读的）
@@ -958,6 +959,7 @@ void mtl_init(void) {
     s2a_mtl_slot_take("mtl_init");   // machine-wide Metal client slot (graphics/metal/mtl_slot.h): taken before the device, held until exit
     g_dev = MTLCreateSystemDefaultDevice();
     if (!g_dev) MDIE("no Metal device");
+    if (arm_env("DM_ARM_CBENCH")) arm_cbench(g_dev);
     if (!g_dev.hasUnifiedMemory) MDIE("needs a unified-memory device (zero-copy memory pools)");
     int os26 = 0, family4 = 0, ios26x = 0; const char *be_why;
     if (@available(macOS 26.0, iOS 26.0, *)) { os26 = 1; family4 = [g_dev supportsFamily:MTLGPUFamilyMetal4]; }
@@ -2023,21 +2025,42 @@ static void *sp_main(void *u) { (void)u;
 static void sp_begin(void) { if (!atomic_exchange(&g_sxp_on, 1)) { pthread_t t; pthread_create(&t, NULL, sp_main, NULL); pthread_detach(t); }
     g_sxp_frame = atomic_load(&g_cur_frame); atomic_store(&g_sxp_t0, clock_gettime_nsec_np(CLOCK_UPTIME_RAW)); }
 static void sp_end(void) { uint64_t t0 = atomic_exchange(&g_sxp_t0, 0); if (!t0) return; uint64_t ms = (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1000000; if (ms >= 300) { usleep(1000); sp_dump(ms); } else g_sxp_n = 0; }
-// 测量臂（不合入）：DM_ARM_WIPE=1 起局最早处删掉本 App 容器里的系统 Metal 缓存（App 的缓存 / 临时目录下名字带 metal / gpuarchiver 的项），代替重装几十分钟推送；删了什么逐项打印，冷不冷看首遇读数
-#include <dirent.h>
-static void arm_wipe_dir(const char *dir, int depth) {
-    DIR *d = opendir(dir); if (!d) return; struct dirent *e;
-    while ((e = readdir(d))) { if (e->d_name[0] == '.' && (!e->d_name[1] || e->d_name[1] == '.')) continue;
-        NSString *p = [NSString stringWithFormat:@"%s/%s", dir, e->d_name];
-        if (strcasestr(e->d_name, "com.apple.metal") || strcasestr(e->d_name, "gpuarchiver")) { NSError *err = nil; BOOL ok = [NSFileManager.defaultManager removeItemAtPath:p error:&err]; fprintf(stderr, "[dm] 【清】%s %s\n", ok ? "删" : "删不掉", p.UTF8String); }
-        else if (depth && e->d_type == DT_DIR) arm_wipe_dir(p.fileSystemRepresentation, depth - 1); }
-    closedir(d);
-}
+// 测量臂（不合入）：DM_ARM_WIPE=1 起局最早处删两个白名单路径（Library/Caches/com.apple.metal 与 Library/Caches/<包名>/com.apple.metal），删前列清单；别的一律不碰
 __attribute__((constructor)) static void arm_wipe(void) {
+    const char *iso = getenv("DM_ARM_ISO");
+    if (iso && *iso == '1') { @autoreleasepool {   // 用户清单 / 管线归档 / 兜底现编指到临时目录的新目录
+        NSString *d = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"armiso-%d/wire", getpid()]];
+        [NSFileManager.defaultManager createDirectoryAtPath:[d stringByAppendingPathComponent:@"shaders"] withIntermediateDirectories:YES attributes:nil error:nil];
+        setenv("DM_PSO_USER", [d stringByAppendingPathComponent:@"pso_user.tsv"].fileSystemRepresentation, 1); setenv("DM_MSL_FALLBACK", [d stringByAppendingPathComponent:@"shaders"].fileSystemRepresentation, 1);
+        fprintf(stderr, "[dm] 【隔离】用户清单与归档目录 %s\n", d.UTF8String); } }
 #if TARGET_OS_IPHONE
     const char *v = getenv("DM_ARM_WIPE"); if (!v || *v != '1') return;
-    @autoreleasepool { for (NSString *r in @[[NSHomeDirectory() stringByAppendingPathComponent:@"Library/Caches"], NSTemporaryDirectory()]) arm_wipe_dir(r.fileSystemRepresentation, 2); }
+    @autoreleasepool { NSFileManager *fm = NSFileManager.defaultManager; NSString *c = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Caches"];
+        for (NSString *p in @[[c stringByAppendingPathComponent:@"com.apple.metal"], [[c stringByAppendingPathComponent:NSBundle.mainBundle.bundleIdentifier ?: @"-"] stringByAppendingPathComponent:@"com.apple.metal"]]) {
+            NSDirectoryEnumerator *en = [fm enumeratorAtPath:p]; NSString *f; unsigned n = 0; unsigned long long by = 0;
+            while ((f = en.nextObject)) if ([en.fileAttributes.fileType isEqual:NSFileTypeRegular]) { n++; by += en.fileAttributes.fileSize; if (n <= 40) fprintf(stderr, "[dm] 【清】将删 %s/%s %llu\n", p.UTF8String, f.UTF8String, (unsigned long long)en.fileAttributes.fileSize); }
+            BOOL had = [fm fileExistsAtPath:p]; NSError *e = nil; BOOL ok = !had || [fm removeItemAtPath:p error:&e];
+            fprintf(stderr, "[dm] 【清】%s：%s，%u 个文件 %llu KB\n", p.UTF8String, !had ? "本来没有" : ok ? "已删" : "删不掉", n, by >> 10); } }
 #endif
+}
+// 测量臂（不合入）：DM_ARM_CBENCH=1 开 Metal 后先量编译服务并行度：两组各 24 支互不相同的片元管线（随机常数，库先建好、只计后端编译），一组逐条、一组 8 路并发，比墙钟
+static void arm_cbench(id<MTLDevice> dev) {
+    enum { N = 24 }; uint64_t seed = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); double wall[2] = {0}, sum[2] = {0};
+    for (int set = 0; set < 2; set++) { @autoreleasepool {
+        NSMutableArray *fn = [NSMutableArray array]; id<MTLFunction> vf = nil;
+        for (int k = 0; k < N; k++) { NSMutableString *m = [NSMutableString stringWithString:@"#include <metal_stdlib>\nusing namespace metal;\nstruct V{float4 p[[position]];float2 u;};\nvertex V v(uint i[[vertex_id]]){V o;o.p=float4(i&1,i>>1,0,1);o.u=o.p.xy;return o;}\nfragment float4 f(V i[[stage_in]],constant float4*c[[buffer(0)]],texture2d<float> t[[texture(0)]]){constexpr sampler s;float4 a=c[0];\n"];
+            for (int l = 0; l < 120; l++) [m appendFormat:@"a=fma(sin(a.yzwx*%f+c[%d]),t.sample(s,i.u+a.xy*%f),a+c[%d]*%f);if(a.x>%f)a=pow(abs(a),float4(%f));\n", (double)((seed >> (l % 23)) % 9973) / 997. + k + set * 100 + l, l % 8, l * .013 + k, (l + k) % 8, l * .7 + set, l * .01 + k * .1, 1.1 + l * .01 + k * .003];
+            [m appendString:@"return a;}\n"]; NSError *e = nil; id<MTLLibrary> lb = [dev newLibraryWithSource:m options:nil error:&e]; if (!lb) { fprintf(stderr, "[dm] 【微基准】库建不出 %s\n", e.localizedDescription.UTF8String); return; }
+            [fn addObject:[lb newFunctionWithName:@"f"]]; vf = [lb newFunctionWithName:@"v"]; }
+        double *each = calloc(N, sizeof *each); uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        void (^one)(size_t) = ^(size_t k) { MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new]; d.vertexFunction = vf; d.fragmentFunction = fn[k]; d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+            uint64_t a = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); NSError *e = nil; id p = [dev newRenderPipelineStateWithDescriptor:d error:&e]; each[k] = (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - a) / 1e6; if (!p) fprintf(stderr, "[dm] 【微基准】管线建不出\n"); };
+        if (!set) for (size_t k = 0; k < N; k++) one(k);
+        else { dispatch_semaphore_t sem = dispatch_semaphore_create(8); dispatch_group_t g = dispatch_group_create(); for (size_t k = 0; k < N; k++) { dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER); dispatch_group_async(g, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ one(k); dispatch_semaphore_signal(sem); }); } dispatch_group_wait(g, DISPATCH_TIME_FOREVER); }
+        wall[set] = (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1e6; for (int k = 0; k < N; k++) sum[set] += each[k]; free(each); } }
+    long mc = -1; if (@available(macOS 13.3, iOS 26.0, *)) if ([dev respondsToSelector:@selector(maximumConcurrentCompilationTaskCount)]) mc = (long)dev.maximumConcurrentCompilationTaskCount;
+    fprintf(stderr, "[dm] 【微基准】各 %d 条：逐条墙钟 %.0f ms（单条均 %.1f），8 路墙钟 %.0f ms（单条均 %.1f），墙钟比 %.2f；核 %lu、系统报并发编译 %ld、热状态 %ld\n", N, wall[0], sum[0] / N, wall[1], sum[1] / N, wall[0] / wall[1],
+            (unsigned long)NSProcessInfo.processInfo.activeProcessorCount, mc, (long)NSProcessInfo.processInfo.thermalState);
 }
 static int arm_env(const char *k) { const char *e = getenv(k); return e && *e == '1'; }
 static int arm_od_old(void) { static int v = -1; if (v < 0) { v = arm_env("DM_ARM_OD_OLD"); fprintf(stderr, "[dm] 【臂】按需 %s\n", v ? "旧" : "新"); } return v; }
@@ -13714,7 +13737,7 @@ static int warm_prepare(NSArray<WarmTask *> *tasks, long lines) {
 }
 // The prewarm lists: DM_PSO_MANIFEST (off = none), else the package's seed beside the shader map and this device's user list, each when it exists. nil = none. say: log why
 //   The cloud seed (pso_cloud.tsv) is not a prewarm list: it is the on-demand table (cloud_od_load, nvn_warm.h warm_od)
-static NSString *cloud_seed_path(void) { NSString *user = pso_user_path(); return user ? [user.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"pso_cloud.tsv"] : nil; }
+static NSString *cloud_seed_path(void) { const char *cs_ = getenv("DM_ARM_CLOUD"); if (cs_ && *cs_) return @(cs_); if (arm_env("DM_ARM_ISO") && s2a_npdm_program_id) { const char *dc = getenv("S2A_DOCS"); if (dc && *dc) return [NSString stringWithFormat:@"%s/wire/%016llX/pso_cloud.tsv", dc, (unsigned long long)s2a_npdm_program_id()]; } NSString *user = pso_user_path(); return user ? [user.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"pso_cloud.tsv"] : nil; }
 static void cloud_od_load(NSString *path);
 static NSArray<NSString *> *warm_paths(int say) {
     const char *e = getenv("DM_PSO_MANIFEST");

@@ -1287,7 +1287,9 @@ static id mtk_wait(const mtk_key *mk, const char *why) {
         if (budget ? g_mtk_wait_frame_ns + (bp_now() - t0) >= budget : (cap && bp_now() - t0 >= cap)) break;
         usleep(200);
     }
-    uint64_t dt = bp_now() - t0; wa_add(2, dt); g_mtk_wait_frame_ns += dt; g_mtk_waits++; g_mtk_wait_ns += dt; if (dt > g_mtk_wait_max) g_mtk_wait_max = dt;
+    uint64_t dt = bp_now() - t0; wa_add(2, dt); g_mtk_wait_frame_ns += dt;
+    { static struct { const char *w; uint64_t n, ns; } W[8]; static uint64_t lf; int i = 0; while (i < 7 && W[i].w && strcmp(W[i].w, why)) i++; W[i].w = why; W[i].n++; W[i].ns += dt;
+      if (f != lf) { lf = f; char b[500]; int o = 0; for (int j = 0; j < 8 && W[j].w; j++) o += snprintf(b + o, sizeof b - o, " [%s] %llu/%.0f", W[j].w, (unsigned long long)W[j].n, W[j].ns / 1e6); fprintf(stderr, "[dm] 【网格理由】frame %llu n/ms:%s\n", (unsigned long long)f, b); } } g_mtk_waits++; g_mtk_wait_ns += dt; if (dt > g_mtk_wait_max) g_mtk_wait_max = dt;
     if (!done) g_mtk_wait_over++;
     if (!(g_mtk_waits & (g_mtk_waits - 1)) || !done) MLOG("%stask / mesh draw that cannot be skipped (%s) waited for its background pipeline %.1f ms (%s); %llu waits so far, %.1f ms in all, longest %.1f ms, %llu not ready in time (skipped; %s %d ms)",
         done ? "" : "【红】 ", why, dt / 1e6, done ? "ready" : "not ready: skipped this frame", (unsigned long long)g_mtk_waits, g_mtk_wait_ns / 1e6, g_mtk_wait_max / 1e6, (unsigned long long)g_mtk_wait_over,
