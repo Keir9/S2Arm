@@ -65,6 +65,19 @@ int main(void) { @autoreleasepool {
       VERIFY(atomic_load(&g_par_ser_failed) == sf0 + 1 && atomic_load(&g_par_written) == w2 && !had,
              "⑥b 序列化失败（目录写不进）：不崩、没写成计数 +%llu（应 1）、写成 +%llu（应 0）、键没记成已写（%d，应 0）",
              (unsigned long long)(atomic_load(&g_par_ser_failed) - sf0), (unsigned long long)(atomic_load(&g_par_written) - w2), had); }
+    // ⑥d 序列化失败不动已有归档（11-30 D-SKTJ）：归档目录只读时写一批 → 失败；已写的批文件与索引逐字节不变、没有残留 .tmp；目录恢复可写后同一批照写成、按键取得回
+    { NSMutableDictionary *was = [NSMutableDictionary dictionary]; NSFileManager *fm = NSFileManager.defaultManager;
+      for (NSString *n in [fm contentsOfDirectoryAtPath:g_par_dir error:nil]) was[n] = [NSData dataWithContentsOfFile:[g_par_dir stringByAppendingPathComponent:n]];
+      uint64_t sf0 = atomic_load(&g_par_ser_failed), w3 = atomic_load(&g_par_written); REQUIRE(!chmod(g_par_dir.fileSystemRepresentation, 0555));
+      par_write_batch(@[@[@"t-ser-ro", descs[4]]]);
+      REQUIRE(!chmod(g_par_dir.fileSystemRepresentation, 0755));
+      NSArray *now = [fm contentsOfDirectoryAtPath:g_par_dir error:nil]; int same = now.count == was.count;
+      for (NSString *n in now) same &= [was[n] isEqualToData:[NSData dataWithContentsOfFile:[g_par_dir stringByAppendingPathComponent:n]]];
+      VERIFY(was.count == 4 && same && atomic_load(&g_par_ser_failed) == sf0 + 1 && atomic_load(&g_par_written) == w3,
+             "⑥d 序列化失败：已有 %lu 个文件（应 4：3 批 + 索引）逐字节不变 %d（应 1）、失败计数 +%llu（应 1）、写成 +%llu（应 0）", (unsigned long)was.count, same,
+             (unsigned long long)(atomic_load(&g_par_ser_failed) - sf0), (unsigned long long)(atomic_load(&g_par_written) - w3));
+      par_write_batch(@[@[@"t-ser-ro", descs[4]]]);
+      VERIFY(atomic_load(&g_par_written) == w3 + 1 && par_archive_for(@"t-ser-ro"), "⑥d 下次照写：写成 +%llu（应 1）、按键取得回", (unsigned long long)(atomic_load(&g_par_written) - w3)); }
     g_par_nowrite = 1;   // 版本先验命中时（⑬）：par_note 不进待写队列
     pthread_mutex_lock(&g_par_mu); NSUInteger before = g_par_todo.count; pthread_mutex_unlock(&g_par_mu);
     par_note(@"t-after-dead-write", descs[0]);
