@@ -16902,6 +16902,9 @@ enum { PSO_AHEAD = 8 };
 //   清单用完、之后又有 PSO_RESCAN 次首遇不在清单里（着色器当时还没装入的）才再看一次。DM_NVN_PSO_ROLL=0 回到只看一次（A/B 用）
 enum { PSO_QN = 160, PSO_RESCAN = 8 };
 static struct { pso_key k; void *vs, *fs; } g_ahead[PSO_QN]; static int g_ahead_n, g_ahead_i, g_ahead_miss;   // 普通管线清单、下一条、看完之后的首遇数（提交线程）
+enum { PSO_AHEAD_CS = 2, PSO_QN_CS = 64 };   // 计算管线后台在编上限（系统编译服务一共约 4 路，多了挤图形与网格）/ 清单长
+static struct { void *cs; } g_ahead_cs[PSO_QN_CS]; static int g_ahead_cs_n, g_ahead_cs_i; static _Atomic int g_ahead_cs_busy; static uint64_t g_ahead_cs_kicked;
+static void cs_ahead_add(NvProg *pr); static int cs_ahead_pump(void);   // 派发的计算管线（g_cps 之后定义）
 static int mtk_ahead_add(NvProg *pr, const uint32_t cf[8], uint32_t df, uint32_t sf, uint32_t samples);   // nvn_geometry.inc：网格绘制的键进网格清单，1 = 清单满
 static void mtk_ahead_reset(void); static int mtk_ahead_pump(void);   // 补满网格管线；返回还有几条没交
 static int g_pso_roll = -1;   // 单测置回 -1 重读
@@ -16910,21 +16913,21 @@ static int arm_ahead(void) { static int v; if (!v) { const char *e = getenv("DM_
 static void pso_ahead_pump(void) {
     int busy = 0; pthread_mutex_lock(&g_pp_mu); for (int i = 0; i < PSO_PEND_MAX; i++) busy += g_pp[i].used && !g_pp[i].done; pthread_mutex_unlock(&g_pp_mu);
     while (g_ahead_i < g_ahead_n && busy < arm_ahead()) { uint64_t k0 = g_pp_kicked; int i = g_ahead_i++; pso_pend_kick(&g_ahead[i].k, (__bridge NvShader *)g_ahead[i].vs, (__bridge NvShader *)g_ahead[i].fs); busy += g_pp_kicked != k0; }
-    mtk_ahead_pump();
+    mtk_ahead_pump(); cs_ahead_pump();
 }
 // 每次首遇（普通 / 网格）：本提交第一次 = 看一遍；之后补满，清单用完又连着缺 PSO_RESCAN 次再看一遍
 static void pso_ahead(void) {
     if (g_pp_submit_mark != g_sub_serial) { g_pp_submit_mark = g_sub_serial; g_ahead_miss = 0; pso_predict_rest(); return; }
     if (!pso_roll_on()) return;
     g_ahead_miss++;
-    if (g_ahead_i >= g_ahead_n && !mtk_ahead_pump() && g_ahead_miss >= PSO_RESCAN) { g_ahead_miss = 0; pso_predict_rest(); return; }
+    if (g_ahead_i >= g_ahead_n && !mtk_ahead_pump() && !cs_ahead_pump() && g_ahead_miss >= PSO_RESCAN) { g_ahead_miss = 0; pso_predict_rest(); return; }
     pso_ahead_pump();
 }
 // 前瞻自己的账（审计 P1-91：首遇密集时它在提交线程上多花多少、其中 tex_mtl 几次）：次数 / 纳秒 / tex_mtl 调用，跟「parallel precompile」那行一起打
 static uint64_t g_ppr_n, g_ppr_ns, g_ppr_tex;
 static void pso_predict_rest_(void);
 static void pso_predict_rest(void) {
-    g_ahead_n = g_ahead_i = 0; mtk_ahead_reset();   // 上一次提交留下的（着色器可能已放掉）一并丢
+    g_ahead_n = g_ahead_i = g_ahead_cs_n = g_ahead_cs_i = 0; mtk_ahead_reset();   // 上一次提交留下的（着色器可能已放掉）一并丢
     if (!g_exec_next) return;
     uint64_t t0 = bp_now(), x0 = g_tex_mtl_n;
     pso_predict_rest_();
@@ -16972,6 +16975,7 @@ static void pso_predict_rest_(void) {
             }
             continue;
         }
+        if (hq.op == OP_DISPATCH) { if (pso_roll_on()) { __unsafe_unretained NvProg *cp = S.cprog ? prog_peek(S.cprog) : nil; if (cp) cs_ahead_add(cp); } continue; }
         if (hq.op == OP_CLEAR_COLOR || hq.op == OP_CLEAR_DS) continue;
         state_op(hq.op, aq, hq.size);
     }
@@ -20642,6 +20646,25 @@ static void draw_emit(id en, MTLPrimitiveType mp, int prim, const p_draw *dw, co
 static nvn_hmap g_cps = {.klen = sizeof(void *)};
 typedef struct { const void *cs; uintptr_t fc; } cps_se_key;
 static nvn_hmap g_cps_se = {.klen = sizeof(cps_se_key)};   // S2Arm #800: compute pipelines of the sampler-emulation variant (se_want), by shader and SE_* bits: keyed apart from main0's
+// 派发的计算管线也进提交内前瞻（pso_predict_rest_）：键 = 着色器对象（不带采样模拟），编好经预热那条路（WarmItem）交提交线程；同键在途由 par_compute 去重
+static void cs_ahead_add(NvProg *pr) {
+    __unsafe_unretained NvShader *cs = pr->sh[5]; if (!cs || !cs->fn || cs->tensor == 1 || cs->builtin) return;
+    { static int off = -1; if (off < 0) off = arm_env("DM_ARM_NOCS"); if (off) return; }
+    const void *k = (__bridge const void *)cs; if (hm_get_id(&g_cps, &k)) return;
+    for (int i = 0; i < g_ahead_cs_n; i++) if (g_ahead_cs[i].cs == k) return;
+    if (g_ahead_cs_n < PSO_QN_CS) g_ahead_cs[g_ahead_cs_n++].cs = (void *)k;
+}
+static int cs_ahead_pump(void) {
+    while (g_ahead_cs_i < g_ahead_cs_n && atomic_load(&g_ahead_cs_busy) < PSO_AHEAD_CS) {
+        NvShader *cs = (__bridge NvShader *)g_ahead_cs[g_ahead_cs_i++].cs; const void *k = (__bridge const void *)cs; if (hm_get_id(&g_cps, &k)) continue;
+        atomic_fetch_add(&g_ahead_cs_busy, 1); g_ahead_cs_kicked++;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ @autoreleasepool {
+            NSError *e = nil; id ps = par_compute(cs->fn, par_ckey(cs, 0), &e);
+            if (ps) { WarmItem *it = [WarmItem new]; it->kind = 2; it->key = @(cs->key); it->shader = cs; it->object = ps; warm_enqueue(it); g_warm_cps++; }
+            atomic_fetch_sub(&g_ahead_cs_busy, 1); } });
+    }
+    return g_ahead_cs_n - g_ahead_cs_i;
+}
 #include "nvn_pso_budget.inc"   // 管线额度：常驻条数、按最后用到的帧淘汰、预热按额度停（S2Arm 11-22，AGX 编译变体额度）
 static void warm_claim(void) {
     cloud_od_tick();
@@ -20846,6 +20869,8 @@ static void dispatch(const p_dispatch *dp) {
     pb_tick();   // 管线额度（nvn_pso_budget.inc）
     nvn_hmap *pb_use = fc ? &g_pb_use_s : &g_pb_use_c, *pb_gone = fc ? &g_pb_gone_s : &g_pb_gone_c;
     id<MTLComputePipelineState> ps = hm_get_id(cps, ck);
+    if (!ps) { warm_claim(); ps = hm_get_id(cps, ck); }   // 前瞻 / 预热在后台编好的（cs_ahead_pump）
+    if (!ps && !fc) pso_ahead();   // 首遇：本提交后面的（普通、网格、计算）都在后台编着
     if ((id)ps == (id)NSNull.null) return;   // its pipeline failed before: built once, reported once (see below)
     if (ps) pb_touch(pb_use, ck);
     if (!ps) {
