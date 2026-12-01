@@ -856,6 +856,23 @@ void s2a_mic_notice(int reason) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ snap_result_check(); });   // 兜住「恢复失败、进程直接退出」：下次打开时说
     NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
     [nc addObserverForName:UIApplicationWillResignActiveNotification object:nil queue:nil usingBlock:^(NSNotification *n) { (void)n; display_focus_publish(NO); LOG("iOS 壳：失去焦点（仍在前台，游戏照跑）"); }];
+    for (const char *vt_ = getenv("S2A_DIAG_VMTAG_AT"); vt_ && *vt_; ) { char *vn_ = NULL; double at = strtod(vt_, &vn_); if (vn_ == vt_) break; vt_ = *vn_ == ',' ? vn_ + 1 : NULL;   // 诊断（不合入）：到点按 vm 标签拆账（脏页 / 已压缩 / 常驻）
+      if (at > 0) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(at * NSEC_PER_SEC)), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        static struct { uint64_t dirty, swap, res, virt; unsigned n; } tg[256]; static uint64_t ext_dirty, sh_dirty; memset(tg, 0, sizeof tg);
+        vm_address_t a = 0; natural_t depth = 0; uint64_t t0 = now_ns(); unsigned regions = 0;
+        for (;;) { vm_size_t sz = 0; vm_region_submap_info_data_64_t i; mach_msg_type_number_t c = VM_REGION_SUBMAP_INFO_COUNT_64;
+            if (vm_region_recurse_64(mach_task_self(), &a, &sz, &depth, (vm_region_recurse_info_t)&i, &c) != KERN_SUCCESS) break;
+            if (i.is_submap) { depth++; continue; }
+            unsigned k = i.user_tag & 255; tg[k].dirty += (uint64_t)i.pages_dirtied * vm_kernel_page_size; tg[k].swap += (uint64_t)i.pages_swapped_out * vm_kernel_page_size; tg[k].res += (uint64_t)i.pages_resident * vm_kernel_page_size; tg[k].virt += sz; tg[k].n++;
+            if (i.external_pager) ext_dirty += (uint64_t)i.pages_dirtied * vm_kernel_page_size; if (i.share_mode == SM_SHARED || i.share_mode == SM_TRUESHARED) sh_dirty += (uint64_t)i.pages_dirtied * vm_kernel_page_size;
+            a += sz; regions++; }
+        task_vm_info_data_t v; mach_msg_type_number_t vc = TASK_VM_INFO_COUNT; task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&v, &vc);
+        uint64_t sd = 0, ss = 0; for (int k = 0; k < 256; k++) { sd += tg[k].dirty; ss += tg[k].swap; }
+        LOG("[vmtag] 打点 %.0f 秒：实占 %llu 已压缩 %llu 匿名 %llu 图形账 %llu MB；区域 %u 个扫了 %.0f ms；区域合计 脏 %llu 已压缩 %llu MB，外部页脏 %llu 共享脏 %llu MB", at, (unsigned long long)v.phys_footprint >> 20, (unsigned long long)v.compressed >> 20, (unsigned long long)v.internal >> 20,
+            (unsigned long long)v.ledger_tag_graphics_footprint >> 20, regions, (now_ns() - t0) / 1e6, (unsigned long long)(sd >> 20), (unsigned long long)(ss >> 20), (unsigned long long)(ext_dirty >> 20), (unsigned long long)(sh_dirty >> 20));
+        for (int r = 0; r < 18; r++) { int b = -1; for (int k = 0; k < 256; k++) if (tg[k].n && (b < 0 || tg[k].dirty + tg[k].swap > tg[b].dirty + tg[b].swap)) b = k; if (b < 0) break;
+            LOG("[vmtag] 标签 %d：脏 %llu 已压缩 %llu 常驻 %llu 虚拟 %llu MB，%u 段", b, (unsigned long long)(tg[b].dirty >> 20), (unsigned long long)(tg[b].swap >> 20), (unsigned long long)(tg[b].res >> 20), (unsigned long long)(tg[b].virt >> 20), tg[b].n); tg[b].n = 0; }
+      }); }
     [nc addObserverForName:UIApplicationDidEnterBackgroundNotification object:nil queue:nil usingBlock:^(NSNotification *n) { (void)n; display_focus_publish(NO); s2a_dguard_background(1, now_ns()); { int s2a_playtime_flush(void); s2a_playtime_flush(); } { void s2a_diag_session_fg(int); s2a_diag_session_fg(0); } s2a_ios_suspend_enqueue(1, "进后台"); s2a_guest_run_mark(0); }];   // 直连安全网：后台被杀 / 玩家划掉不算崩
     // 直连安全网：前台收到内存告警算这局的失败证据（之后被系统按内存杀掉进不了崩溃处理）；玩满 60 秒照样清零，进后台撤回
     [nc addObserverForName:UIApplicationDidReceiveMemoryWarningNotification object:nil queue:nil usingBlock:^(NSNotification *n) { (void)n;
