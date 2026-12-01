@@ -1,8 +1,10 @@
 // 首遇管线并行预编（pso_predict_rest）与后台表满时的回收（pso_pend_kick）：直接包含生产 nvn_mtl.m 调 pso_get_，着色器是现编的真 Metal 函数。期望按规则手写，不由被测实现推出：
 //   ① 一次提交里第一次缺管线：先把本提交后面的绘制要的管线踢到后台（并行编），再等手头这条 → 手头这条拿到时，后面那条 B 已在后台表里（排着或编完）；
-//   ② 同一提交里画到 B：从后台取（拿到计数 +1），不在提交线程现建；同一提交第二次缺管线不再往前看（踢出计数只 +1 = B 自己那次已在表里，不重复踢）；
+//   ② 同一提交里画到 B：从后台取（拿到计数 +1），不在提交线程现建；同一提交第二次缺管线不重复踢（B 已在表里）；
 //   ③ 后台表满、其中有编完没人取的 → 腾出一格给新踢的（回收计数 +1）；全在编 → 拒（新管线不进表，调用方照旧现建），回收计数不变；
 //   ④ 后台已有 PSO_AHEAD（8）条在编 → 往前看不再踢，只踢手头这条（踢出计数 +1、后面那笔状态 0）。
+//   ⑥ 滚动：后面 12 笔新管线，第一次缺管线时后台已满（8 条在编）→ 一条不交、12 条都记在清单；腾空后同一提交再缺一条 → 补交，清单走到至少第 7 条、头一条已在后台表里；
+//     DM_NVN_PSO_ROLL=0 同样情形一条不补（原行为）。期望：在编上限 8、手头那条占 1，所以至少补 7（编得快的只会更多）
 //   反证（11-02 实跑）：pso_get_vs 换回改前顺序（手头这条先等、取到就返回，往前看从没跑；马力欧派对普查 11-02 整局 0 行「parallel precompile」、第 30722 帧 61 条串行 1796 ms）
 //   → ① 两项红（B 状态 0、踢出 1 条），② ③ 照过；③ 的反证按代码：改前表满一律拒，新管线不进表
 //   ⑤（审计 #1565 P1-101）往前看解析后面换画布的贴图只取格式 / 采样数：图像对象（IMAGE）落在没写权限的共享贴图上时，前瞻不升级（升级经 blit() 结束手头开着的渲染遍，
@@ -58,7 +60,7 @@ int main(void) {
         uint64_t n0 = g_bp_pso_n; ps = pso_get_(pb, nil);
         VERIFY(ps && g_pp_taken - take0 == 2 && g_bp_pso_n == n0 + 1, "② B 从后台取（拿到计数 A、B 共 +%llu），建管线计数 +%llu（计的是这次取用的等待，不是现建）",
                (unsigned long long)(g_pp_taken - take0), (unsigned long long)(g_bp_pso_n - n0));
-        VERIFY(g_pp_kicked - kick0 == 2, "② 同一提交第二次缺管线不再往前看、B 不重复踢（踢出计数仍 2，实得 %llu）", (unsigned long long)(g_pp_kicked - kick0));
+        VERIFY(g_pp_kicked - kick0 == 2, "② 同一提交第二次缺管线 B 不重复踢（踢出计数仍 2，实得 %llu）", (unsigned long long)(g_pp_kicked - kick0));
 
         // ④ 后台已有 PSO_AHEAD 条在编：往前看不再踢（只踢手头这条），后面那笔留到它自己画时再踢
         pthread_mutex_lock(&g_pp_mu);
@@ -87,6 +89,34 @@ int main(void) {
         VERIFY(pso_pend_state(&kd) == 0 && g_pp_dropped == d0, "③ 表满、全在编：拒（新管线不进表，调用方现建），不回收在编的");
         pthread_mutex_lock(&g_pp_mu); for (int i = 0; i < PSO_PEND_MAX; i++) g_pp[i].used = 0; pthread_mutex_unlock(&g_pp_mu);
 
+        NSMutableArray *keep6 = [NSMutableArray array];   // 着色器活到测试完：管线键里是对象地址，放掉后新对象撞上旧键
+        {   // ⑥ 滚动补满
+            static uint8_t c6[12 * 256 + 64]; static prog_t gp6[12]; NvShader *f6[12]; NvProg *p6[12]; pso_key k6[12]; size_t at = 0;
+            op_hdr hb = {OP_BIND_PROGRAM, (uint32_t)(sizeof hb + sizeof(p_bind_program_id))};
+            for (int i = 0; i < 12; i++) { char key[24]; snprintf(key, sizeof key, "6666666666666%03d_b", i); f6[i] = shader(lib, i & 1 ? @"fb" : @"fa", key, 1); p6[i] = [NvProg new]; p6[i]->sh[0] = vs; p6[i]->sh[1] = f6[i]; [keep6 addObject:f6[i]];
+                gp6[i].serial = 0x77006000ull + (unsigned)i; serial_put(gp6[i].serial, p6[i]);
+                p_bind_program_id bp; memset(&bp, 0, sizeof bp); bp.prog = &gp6[i]; bp.serial = gp6[i].serial; bp.stages = 0x1f; memcpy(c6 + at, &hb, sizeof hb); memcpy(c6 + at + sizeof hb, &bp, sizeof bp); at += hb.size; memcpy(c6 + at, &h, sizeof h); at += h.size; }
+            memcpy(c6 + at, &end, sizeof end);
+            memset(&g_pass, 0, sizeof g_pass); g_pass.cfmt[0] = (uint32_t)MTLPixelFormatRGBA8Unorm; g_pass.samples = 1;
+            for (int roll = 1; roll >= 0; roll--) {
+                setenv("DM_NVN_PSO_ROLL", roll ? "1" : "0", 1); g_pso_roll = -1;
+                pthread_mutex_lock(&g_pp_mu); for (int i = 0; i < PSO_PEND_MAX; i++) { g_pp[i].used = 0; }
+                for (int i = 0; i < PSO_AHEAD; i++) { int s_ = PSO_PEND_MAX - 1 - i; memset(&g_pp[s_].k, 0, sizeof g_pp[s_].k); memcpy(&g_pp[s_].k, &s_, sizeof s_); g_pp[s_].ps = nil; g_pp[s_].done = 0; g_pp[s_].late = 0; g_pp[s_].stuck = 0; g_pp[s_].used = 1; }
+                pthread_mutex_unlock(&g_pp_mu);
+                for (int i = 0; i < 12; i++) { pso_key_fill(&k6[i], vs, f6[i], g_pass.cfmt, 0, 0, 1, 0); hm_del_id(&g_pso, &k6[i]); }
+                char ka[2][24]; snprintf(ka[0], 24, "7777777777777%02da_b", roll); snprintf(ka[1], 24, "7777777777777%02db_b", roll);
+                NvProg *q[2]; for (int j = 0; j < 2; j++) { q[j] = [NvProg new]; q[j]->sh[0] = vs; q[j]->sh[1] = shader(lib, j ? @"fb" : @"fa", ka[j], 1); [keep6 addObject:q[j]->sh[1]]; }
+                S.prog = NULL; g_exec_next = c6; g_nrest = 0; g_hoist_n = 0; g_sub_serial++; kick0 = g_pp_kicked;
+                ps = pso_get_(q[0], nil);
+                VERIFY(ps && g_ahead_n == 12 && g_ahead_i == 0 && g_pp_kicked - kick0 == 1, "⑥ 后台满：12 条都记进清单、一条没交（清单 %d、走到 %d、踢出 %llu）", g_ahead_n, g_ahead_i, (unsigned long long)(g_pp_kicked - kick0));
+                pthread_mutex_lock(&g_pp_mu); for (int i = 0; i < PSO_AHEAD; i++) g_pp[PSO_PEND_MAX - 1 - i].used = 0; pthread_mutex_unlock(&g_pp_mu);
+                ps = pso_get_(q[1], nil);
+                if (roll) VERIFY(ps && g_ahead_i >= 7 && pso_pend_state(&k6[0]) != 0, "⑥ 腾空后同一提交再缺一条：补交（走到 %d ≥ 7，头一条状态 %d）", g_ahead_i, pso_pend_state(&k6[0]));
+                else VERIFY(ps && g_ahead_i == 0 && pso_pend_state(&k6[0]) == 0, "⑥ DM_NVN_PSO_ROLL=0：不补（走到 %d）", g_ahead_i);
+                for (int i = 0; i < 12; i++) { int t = 0; (void)pso_pend_take(&k6[i], &t, 0); }
+            }
+            S.prog = NULL; g_exec_next = NULL; unsetenv("DM_NVN_PSO_ROLL"); g_pso_roll = -1;
+        }
         {   // ⑤ 前瞻不升级共享贴图
             static uint8_t *mem; REQUIRE(!posix_memalign((void **)&mem, 65536, 1 << 20)); memset(mem, 0, 1 << 20);
             static pool_t pool; pool = (pool_t){.magic = MAGIC('P', 'O', 'O', 'L'), .flags = NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED, .mem = mem, .size = 1 << 20};

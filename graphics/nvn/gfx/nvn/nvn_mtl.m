@@ -12467,7 +12467,7 @@ static void pso_key_fill(pso_key *k, NvShader *vs, NvShader *fs, const uint32_t 
 static struct { pso_key k; id<MTLRenderPipelineState> ps; int used, done, late, stuck; } g_pp[PSO_PEND_MAX];   // late: the submit thread already waited its limit for it once (pso_pend_take); stuck: a draw that cannot be skipped waited the unsafe cap for it
 static pthread_mutex_t g_pp_mu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_pp_cv = PTHREAD_COND_INITIALIZER;
 static uint64_t g_pp_submit_mark, g_pp_kicked, g_pp_taken, g_pp_dropped;   // Whether this submission has already been predicted (by submission serial); cumulative kicked / taken / dropped untaken (pso_pend_kick) counts
-static void pso_predict_rest(void);
+static void pso_predict_rest(void), pso_ahead(void);
 // A pixel shader that reads a user(locn) its vertex shader does not write makes a pipeline Metal refuses: on the Mac the build returns an error, on iOS it aborted inside Metal
 // (The Witcher 3, 10-26 test device 2, cold run, frame 1758: SIGABRT under pso_get_ on a vertex / pixel pair the build had not paired, so vs_pad gave the vertex shader nothing).
 // Checked before any pipeline with the pair is built (pso_get_, pso_pend_kick, the prewarm). report: one red line, and the pair goes to pso_user.tsv as a P row, from which the next
@@ -12975,7 +12975,7 @@ static void *pso_get_vs_ptr(NvProg *pr, NvShader *vs) {   // borrowed: g_pso hol
     //   61 new pipelines in one frame, 1,796 ms; 0 "parallel precompile" lines in the whole run). Kicked first, the draw at hand is ahead of them in the queue
     if (!g_pso_lmap && !ms_fn && !g_pso_fsfn) {
         pso_pend_kick(&k, vs, fs);   // nothing when already queued (an earlier lookahead) or refused (table full: compiled here below)
-        if (g_pp_submit_mark != g_sub_serial) { g_pp_submit_mark = g_sub_serial; pso_predict_rest(); }
+        pso_ahead();
     }
     int fu_cls = fu_list_class(&k, vs, fs);   // 分类取开始等的那一刻（#1001）
     atomic_fetch_add(&g_fu_waiting, 1); int fu_busy0 = atomic_load(&g_warm_busy); uint64_t fu_t0 = bp_now(), fu_take = 0, fu_build = 0;
@@ -12988,7 +12988,7 @@ static void *pso_get_vs_ptr(NvProg *pr, NvShader *vs) {   // borrowed: g_pso hol
         g_first_skipped = 1; PSO_WHY("still compiling in the background past the wait limit"); return NULL; }
     if (ps) g_pp_taken++;
     else {
-        if (g_pp_submit_mark != g_sub_serial) { g_pp_submit_mark = g_sub_serial; pso_predict_rest(); }   // First miss in this submission: first kick the later ones out to compile in parallel, then synchronously compile the one at hand
+        pso_ahead();   // first keep the later ones compiling in parallel, then synchronously compile the one at hand
         MTLRenderPipelineDescriptor *d = pso_desc(&k, vs, fs, ms_fn ? ms_fn : g_pso_fsfn, g_pso_lmap != NULL);
         NSString *akey = par_rkey(&k, vs, fs, g_pso_lmap != NULL, ms_fn ? ms_fn : g_pso_fsfn);
         ps = par_render(d, akey, &e);
@@ -16874,10 +16874,33 @@ static void *prog_peek_ptr(const prog_t *p) {
 //   lookahead that also guessed the other depth / stencil attach modes and loaded the shaders kicked 362 pipelines of which its draws took 97, and they all queued at the one compiler
 //   service with the pipeline the frame waited for. A guess that misses costs a background compile; one the draw needs is waited for at its draw as before
 enum { PSO_AHEAD = 8 };
+// 前瞻看到的键先记成本提交的清单，后台始终保持 PSO_AHEAD 条在编：每次首遇（pso_ahead）补满一次。原先一次提交只看一次、只交 8 条，之后的首遇逐条串行——
+//   冷装手机进场景一次提交剩 8955 笔绘制、首遇 264 条，只有 8 条并行，整帧 44 秒；网格绘制一条都不看，热缓存的 Mac 上一帧 40 条网格管线也逐条等，11.3 秒。
+//   清单用完、之后又有 PSO_RESCAN 次首遇不在清单里（着色器当时还没装入的）才再看一次。DM_NVN_PSO_ROLL=0 回到只看一次（A/B 用）
+enum { PSO_QN = 160, PSO_RESCAN = 8 };
+static struct { pso_key k; void *vs, *fs; } g_ahead[PSO_QN]; static int g_ahead_n, g_ahead_i, g_ahead_miss;   // 普通管线清单、下一条、看完之后的首遇数（提交线程）
+static int mtk_ahead_add(NvProg *pr, const uint32_t cf[8], uint32_t df, uint32_t sf, uint32_t samples);   // nvn_geometry.inc：网格绘制的键进网格清单，1 = 清单满
+static void mtk_ahead_reset(void); static int mtk_ahead_pump(void);   // 补满网格管线；返回还有几条没交
+static int g_pso_roll = -1;   // 单测置回 -1 重读
+static int pso_roll_on(void) { if (g_pso_roll < 0) { const char *e = getenv("DM_NVN_PSO_ROLL"); g_pso_roll = !(e && !strcmp(e, "0")); } return g_pso_roll; }
+static void pso_ahead_pump(void) {
+    int busy = 0; pthread_mutex_lock(&g_pp_mu); for (int i = 0; i < PSO_PEND_MAX; i++) busy += g_pp[i].used && !g_pp[i].done; pthread_mutex_unlock(&g_pp_mu);
+    while (g_ahead_i < g_ahead_n && busy < PSO_AHEAD) { uint64_t k0 = g_pp_kicked; int i = g_ahead_i++; pso_pend_kick(&g_ahead[i].k, (__bridge NvShader *)g_ahead[i].vs, (__bridge NvShader *)g_ahead[i].fs); busy += g_pp_kicked != k0; }
+    mtk_ahead_pump();
+}
+// 每次首遇（普通 / 网格）：本提交第一次 = 看一遍；之后补满，清单用完又连着缺 PSO_RESCAN 次再看一遍
+static void pso_ahead(void) {
+    if (g_pp_submit_mark != g_sub_serial) { g_pp_submit_mark = g_sub_serial; g_ahead_miss = 0; pso_predict_rest(); return; }
+    if (!pso_roll_on()) return;
+    g_ahead_miss++;
+    if (g_ahead_i >= g_ahead_n && !mtk_ahead_pump() && g_ahead_miss >= PSO_RESCAN) { g_ahead_miss = 0; pso_predict_rest(); return; }
+    pso_ahead_pump();
+}
 // 前瞻自己的账（审计 P1-91：首遇密集时它在提交线程上多花多少、其中 tex_mtl 几次）：次数 / 纳秒 / tex_mtl 调用，跟「parallel precompile」那行一起打
 static uint64_t g_ppr_n, g_ppr_ns, g_ppr_tex;
 static void pso_predict_rest_(void);
 static void pso_predict_rest(void) {
+    g_ahead_n = g_ahead_i = 0; mtk_ahead_reset();   // 上一次提交留下的（着色器可能已放掉）一并丢
     if (!g_exec_next) return;
     uint64_t t0 = bp_now(), x0 = g_tex_mtl_n;
     pso_predict_rest_();
@@ -16891,8 +16914,8 @@ static void pso_predict_rest_(void) {
     uint32_t cf[8]; memcpy(cf, g_pass.cfmt, sizeof cf); uint32_t df = g_pass.dfmt, sf = g_pass.sfmt, samples = g_pass.samples, dfull = df, sfull = sf; int kicked0 = (int)g_pp_kicked, draws = 0;
     fz_cursor cur = fz_cursor_from_exec();
     // Collect them all first, then dispatch: keys for "attachments attached as-is" go first (most likely to be used), the other attach modes after -- background concurrency is limited, and what is dispatched first is compiled first
-    enum { QN = 160 }; static struct { pso_key k; void *vs, *fs; } qa[QN]; int na = 0;
-    for (int guard = 0; guard < 200000 && na < QN; guard++) {
+    int mfull = 0;
+    for (int guard = 0; guard < 200000 && g_ahead_n < PSO_QN; guard++) {
         const uint8_t *q; op_hdr hq; const void *aq;
         if (!fz_next(&cur, &q, &hq, &aq)) break;
         if (hq.op == OP_SET_RT) {
@@ -16907,7 +16930,9 @@ static void pso_predict_rest_(void) {
         }
         if (hq.op == OP_DRAW || hq.op == OP_DRAW_IDX) {
             if (S.rast_discard) continue;   // rasterizes nothing: transform feedback capture or nothing (tf_draw)
-            if (hq.op == OP_DRAW) { p_draw mt; if (draw_rec(aq, hq.size, &mt)->prim == DM_PRIM_MESH_TASKS) continue; }   // a task / mesh draw: its own pipeline kind, built by mtk_pso (no vertex stage to predict)
+            if (hq.op == OP_DRAW) { p_draw mt; if (draw_rec(aq, hq.size, &mt)->prim == DM_PRIM_MESH_TASKS) {   // a task / mesh draw: its own pipeline kind, its own list (no vertex stage to predict)
+                if (!mfull && pso_roll_on()) { __unsafe_unretained NvProg *mp = prog_peek(S.prog); if (mp) mfull = mtk_ahead_add(mp, cf, dfull, sfull, samples); }
+                draws++; continue; } }
             draws++;
             __unsafe_unretained NvProg *pr = prog_peek(S.prog); if (!pr || !pr->sh[0] || !pr->sh[0]->fn || (pr->sh[1] && !pr->sh[1]->fn)) continue;
             __unsafe_unretained NvShader *vs = pr->sh[0], *fs = pr->sh[1];
@@ -16917,9 +16942,9 @@ static void pso_predict_rest_(void) {
                 if (v == 2 && !sfull) continue; if (v == 3 && (!dfull || !sfull)) continue;
                 pso_key k; pso_key_fill(&k, vs, fs, cf, dv[v], sv[v], samples, 0);
                 if (hm_get_id(&g_pso, &k)) continue;
-                int dup = 0; for (int i = 0; i < na && !dup; i++) dup = !memcmp(&qa[i].k, &k, sizeof k);
+                int dup = 0; for (int i = 0; i < g_ahead_n && !dup; i++) dup = !memcmp(&g_ahead[i].k, &k, sizeof k);
                 if (dup) continue;
-                if (na < QN) { qa[na].k = k; qa[na].vs = (__bridge void *)vs; qa[na].fs = (__bridge void *)fs; na++; }   // 只预测原样附件（v 恒 0）；原先另填一份不派发的 qb[160]，审计 P2-160 删
+                if (g_ahead_n < PSO_QN) { g_ahead[g_ahead_n].k = k; g_ahead[g_ahead_n].vs = (__bridge void *)vs; g_ahead[g_ahead_n].fs = (__bridge void *)fs; g_ahead_n++; }   // 只预测原样附件（v 恒 0）；原先另填一份不派发的 qb[160]，审计 P2-160 删
             }
             continue;
         }
@@ -16927,8 +16952,7 @@ static void pso_predict_rest_(void) {
         state_op(hq.op, aq, hq.size);
     }
     (void)df; (void)sf;
-    int busy = 0; pthread_mutex_lock(&g_pp_mu); for (int i = 0; i < PSO_PEND_MAX; i++) busy += g_pp[i].used && !g_pp[i].done; pthread_mutex_unlock(&g_pp_mu);
-    for (int i = 0; i < na && busy < PSO_AHEAD; i++) { uint64_t k0 = g_pp_kicked; pso_pend_kick(&qa[i].k, (__bridge NvShader *)qa[i].vs, (__bridge NvShader *)qa[i].fs); busy += g_pp_kicked != k0; }
+    pso_ahead_pump();
     memcpy(&S, &Ssave, sizeof S); R = Rsave; args_dirty_all(); g_pso_dirty = pso_dirty; g_dss_dirty = dss_dirty; prog_resolve();
     static uint64_t logged; if (g_pp_kicked > (uint64_t)kicked0 && (++logged <= 20 || !(logged & (logged - 1))))   // the first 20, then every power of two
         MLOG("parallel precompile #%llu: %d draws left in this submission, %d pipelines handed to the background (so far kicked %llu, taken by their draw %llu, dropped untaken %llu); "
