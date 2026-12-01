@@ -65,7 +65,16 @@ int main(void) {
           os_unfair_lock_lock(&g_cd_lock); long r2 = warm_od_take(&g_cd, 1); os_unfair_lock_unlock(&g_cd_lock);
           atomic_store(&g_fu_waiting, 0); for (int i = 0; i < 3000 && atomic_load(&g_cd_workers); i++) usleep(10000);
           ck(r2 == 0 && atomic_load(&g_cd_pend) == 0 && atomic_load(&g_cd_workers) == 0, "⑤ 领到登记的那行；没登记的 c|z 不排，道退净"); }
+        // ⑥ 计算行：登记 / 派发按「计算键 + 固定串」找行，和同名顶点对互不命中；派发用到的是急件
+        { warm_od_free(&g_cd); uint64_t keys[3] = {warm_od_hash("k_b", CLOUD_OD_CS), warm_od_hash("k_b", NULL), warm_od_hash("m_b", CLOUD_OD_CS)}; warm_od_build(&g_cd, keys, 3);
+          atomic_store(&g_cur_frame, 0); atomic_store(&g_fu_waiting, 1); atomic_store(&g_cd_pend, 0);
+          cloud_od_push("k_b", CLOUD_OD_CS, 0);
+          os_unfair_lock_lock(&g_cd_lock); long a = warm_od_take(&g_cd, 1), b = warm_od_take(&g_cd, 1); os_unfair_lock_unlock(&g_cd_lock);
+          ck(a == 0 && b == -1, "⑥ 登记计算程序 k：只排计算行 0，不动同名顶点对那行");
+          cloud_od_bump("m_b", CLOUD_OD_CS); os_unfair_lock_lock(&g_cd_lock); long c = warm_od_take(&g_cd, 0); os_unfair_lock_unlock(&g_cd_lock);
+          ck(c == 2, "⑥ 派发用到 m：急件领到它的计算行");
+          atomic_store(&g_fu_waiting, 0); for (int i = 0; i < 3000 && atomic_load(&g_cd_workers); i++) usleep(10000); }
     }
-    printf(bad ? "✗ t_nvn_warmbump：%d 项不通\n" : "✓ t_nvn_warmbump：15 项全过\n", bad);
+    printf(bad ? "✗ t_nvn_warmbump：%d 项不通\n" : "✓ t_nvn_warmbump：17 项全过\n", bad);
     return bad ? 1 : 0;
 }

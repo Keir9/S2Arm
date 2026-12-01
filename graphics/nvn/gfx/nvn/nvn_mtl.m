@@ -108,6 +108,7 @@ static void warm_start(void), warm_announce(void);
 static void warm_claim(void);
 static void warm_bump(const char *vk, const char *fk);   // 游戏登记着色器程序时把预热清单里这对着色器的管线提到队头（warm_pick）
 static void cloud_od_bump(const char *vk, const char *fk);   // 绘制那条线程用到一个程序：云端种子按需表里这一对的管线行提成急件（nvn_warm.h warm_od）
+#define CLOUD_OD_CS "\x01C"   // 计算行的键 = 「计算键|这一串」，不和任何顶点 / 片元对相同
 static void cloud_od_tick(void);   // 每次提交：第一帧之后有排着的行就叫起后台道
 
 static id<MTLDevice> g_dev;
@@ -10046,7 +10047,8 @@ static void *prog_get_ptr(const prog_t *cp) {   // Called only on the submit thr
         if (!sh && st == 2) strlcpy(o->gs_miss, k.UTF8String, sizeof o->gs_miss);
     }
     prog_fold_gs(o);   // a slice-writing geometry shader: the vertex shader's layer entry points instead
-    if (o->sh[0]) { warm_bump(o->sh[0]->key, o->sh[1] ? o->sh[1]->key : NULL); cloud_od_bump(o->sh[0]->key, o->sh[1] ? o->sh[1]->key : NULL); }   // 预热还在跑：这对着色器的管线插到队头（warm_pick）；云端种子按需表里这一对的行提成急件
+    if (o->sh[0]) { warm_bump(o->sh[0]->key, o->sh[1] ? o->sh[1]->key : NULL); cloud_od_bump(o->sh[0]->key, o->sh[1] ? o->sh[1]->key : NULL); }
+    else if (o->sh[5]) cloud_od_bump(o->sh[5]->key, CLOUD_OD_CS);   // 派发用到的计算程序   // 预热还在跑：这对着色器的管线插到队头（warm_pick）；云端种子按需表里这一对的行提成急件
     if (o->sh[4] && !o->sh[4]->mesh_kind) {   // S2Arm tessellation: 从domain shader解析曲面细分参数（NVN2 网格着色器也在 4 号位，不是域着色器）（prog_get时，首次使用该程序绘制前）
         uint32_t dm = o->sh[4]->tess_mode;
         o->tess_dom = dm & 3; o->tess_part = (dm >> 4) & 3;
@@ -13248,13 +13250,13 @@ static void pairpre_tick(void) {
 }
 static void cloud_od_register(NSArray<NSString *> *ks);   // 云端种子按需表：登记时就排（下面 cloud_od_load 一段）
 void nvn_be_pair_prefetch(const uint8_t (*keys)[8], int n) {
-    if (n < 2 || !shpre_on()) return;
+    if (n < 1 || !shpre_on()) return;
     NSMutableArray<NSString *> *ks = [NSMutableArray array];
     for (int i = 0; i < n; i++) { const uint8_t *m = keys[i]; static const uint8_t z[8]; if (!memcmp(m, z, 8)) continue;
         [ks addObject:[NSString stringWithFormat:@"%02x%02x%02x%02x%02x%02x%02x%02x", m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7]]]; }
-    if (ks.count < 2) return;
+    if (!ks.count) return;
     cloud_od_register(ks);
-    if (!hybrid_on()) return;
+    if (ks.count < 2 || !hybrid_on()) return;
     NSString *pk = [ks componentsJoinedByString:@"|"];
     os_unfair_lock_lock(&g_shpre_mu);
     if (atomic_load(&g_shpre_stopping) || !g_shpre.n) { os_unfair_lock_unlock(&g_shpre_mu); return; }
@@ -13860,8 +13862,9 @@ static void cloud_od_bump(const char *vk, const char *fk) {
 // 一对登记的键（不分阶段、不带 _b）→ 顶点 / 片元库名，排进普通栈。键还不在映射表里的（设备现编的）不排：首用时按急件走
 static void cloud_od_pair(NSArray<NSString *> *ks) {
     shmap_load();
-    NSString *vk = nil, *fk = nil;
-    for (NSString *k in ks) { NSString *st = shmap_stage(k); int s_ = st ? stage_of(st) : -1; if (s_ == 0 && !vk) vk = k; else if (s_ == 1 && !fk) fk = k; }
+    NSString *vk = nil, *fk = nil, *ck = nil;
+    for (NSString *k in ks) { NSString *st = shmap_stage(k); int s_ = st ? stage_of(st) : -1; if (s_ == 0 && !vk) vk = k; else if (s_ == 1 && !fk) fk = k; else if (s_ == 5 && !ck) ck = k; }
+    if (ck) { atomic_fetch_add(&g_cd_pairs, 1); cloud_od_push([ck stringByAppendingString:@"_b"].UTF8String, CLOUD_OD_CS, 0); }   // 计算程序（登记时只有一个阶段）
     if (!vk) return;
     atomic_fetch_add(&g_cd_pairs, 1);
     cloud_od_push([vk stringByAppendingString:@"_b"].UTF8String, fk ? [fk stringByAppendingString:@"_b"].UTF8String : NULL, 0);
@@ -13880,8 +13883,8 @@ static void cloud_od_load(NSString *path) {
     if (!path || atomic_exchange(&g_cd_loaded, 1)) return;
     long lines = 0; NSArray<WarmTask *> *ts = warm_parse(@[path], &lines);
     uint64_t *keys = calloc(ts.count ? ts.count : 1, sizeof *keys); long pairs = 0;
-    for (NSUInteger i = 0; i < ts.count; i++) { WarmTask *t = ts[i]; if (t->kind != 1 && t->kind != 4) continue;
-        keys[i] = warm_od_hash(t->vkey.UTF8String, t->fkey ? t->fkey.UTF8String : NULL); if (!keys[i]) keys[i] = 1; pairs++; }
+    for (NSUInteger i = 0; i < ts.count; i++) { WarmTask *t = ts[i]; if (t->kind != 1 && t->kind != 2 && t->kind != 4) continue;
+        keys[i] = t->kind == 2 ? warm_od_hash(t->key.UTF8String, CLOUD_OD_CS) : warm_od_hash(t->vkey.UTF8String, t->fkey ? t->fkey.UTF8String : NULL); if (!keys[i]) keys[i] = 1; pairs++; }
     warm_od o; memset(&o, 0, sizeof o); int ok = warm_od_build(&o, keys, (long)ts.count) == 0; free(keys);
     if (!ok) { warm_od_free(&o); MLOG("【红】 pipeline prewarm: the cloud seed's on-demand table could not be built (out of memory): %s unused this run", path.UTF8String); return; }
     os_unfair_lock_lock(&g_cd_lock); warm_od_free(&g_cd); g_cd = o; g_cd_tasks = ts; g_cd_ready = 1; NSArray *early = g_cd_early; g_cd_early = [NSMutableArray array]; os_unfair_lock_unlock(&g_cd_lock);
