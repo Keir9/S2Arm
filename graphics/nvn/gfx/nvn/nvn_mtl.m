@@ -13918,15 +13918,18 @@ int dm_thermal_now(void);   // 系统热状态，-1 = 不知道（hle_nvn.c 弱�
 static _Atomic int g_open_state;   // 0 没开，1 在跑，2 已结束
 static _Atomic long g_open_next, g_open_built; static _Atomic int g_open_why, g_open_left;
 static void open_prefix_run(NSArray<WarmTask *> *ts) {
-    uint64_t t0 = bp_now(), f0 = atomic_load(&g_cur_frame); long n = (long)ts.count; atomic_store(&g_open_left, 2); atomic_store(&g_open_built, 0);
-    for (int w = 0; w < 2; w++) dispatch_async(dispatch_get_global_queue(WARM_BG_QOS, 0), ^{ @autoreleasepool {   // WARM_BG_QOS：utility 会被排到能效核（见其注释）
+    uint64_t t0 = bp_now(), f0 = atomic_load(&g_cur_frame); long n = (long)ts.count; atomic_store(&g_open_built, 0);
+    const char *ew = getenv("DM_OPEN_WORKERS"), *eq = getenv("DM_OPEN_QOS"), *ewl = getenv("DM_OPEN_WALL_S"); int nw = ew && atoi(ew) > 0 ? atoi(ew) : 2; uint64_t wall = ewl && atoi(ewl) > 0 ? (uint64_t)atoi(ewl) * 1000000000ull : WARM_OPEN_WALL_NS;
+    long q_ = eq && !strcmp(eq, "utility") ? QOS_CLASS_UTILITY : WARM_BG_QOS; atomic_store(&g_open_left, nw);
+    fprintf(stderr, "[dm] 【前段】工人 %d、QoS %s、墙钟上限 %.0f s\n", nw, q_ == QOS_CLASS_UTILITY ? "utility" : "default", wall / 1e9);
+    for (int w = 0; w < nw; w++) dispatch_async(dispatch_get_global_queue((qos_class_t)q_, 0), ^{ @autoreleasepool {   // WARM_BG_QOS：utility 会被排到能效核（见其注释）
         for (;;) {
             warm_yield(); if (dm_gfx_session_stopping()) break;
-            uint64_t av = 0; int has = mem_avail(&av), why = warm_open_why(bp_now() - t0, dm_thermal_now(), has, av);
+            uint64_t av = 0; int has = mem_avail(&av), why = warm_open_why(bp_now() - t0, dm_thermal_now(), has, av); if (why == WARM_OPEN_WALL && bp_now() - t0 < wall) why = 0;
             if (why) { int z = 0; atomic_compare_exchange_strong(&g_open_why, &z, why); break; }
             if (atomic_load(&g_open_why)) break;
             long i = atomic_fetch_add(&g_open_next, 1); if (i >= n) break;
-            @autoreleasepool { warm_task(ts[(NSUInteger)i]); } atomic_fetch_add(&g_open_built, 1);
+            @autoreleasepool { warm_task(ts[(NSUInteger)i]); } { long b_ = atomic_fetch_add(&g_open_built, 1) + 1; if (b_ % 50 == 0 || b_ == n) fprintf(stderr, "[dm] 【前段】编完 %ld / %ld，开编后 %.1f s，帧 %llu\n", b_, n, (bp_now() - t0) / 1e9, (unsigned long long)atomic_load(&g_cur_frame)); }
         }
         if (atomic_fetch_sub(&g_open_left, 1) != 1) return;
         int why = atomic_load(&g_open_why); long did = atomic_load(&g_open_next); if (did > n) did = n;
