@@ -3,7 +3,13 @@
 //   ① 什么都不插：按清单顺序 0 1 2 3 4 5，之后 -1
 //   ② 先插 c|z → 先领 2 3，再顺序 0；此时再插 c|z 不重复入队（已领）；插 e|v → 下一个领 5；之后顺序 1 4，顺序路走到 5 时跳过（已领），然后 -1
 //   ③ 插一对清单里没有的、或片元为空的 → 不改顺序；收尾（warm_urgent_end）后再插 → 不入队
+@class WarmTask; static void bx_exact(WarmTask *t); static void bx_base(WarmTask *t);
+#define WARM_BASE_EXACT bx_exact
+#define WARM_BASE_R bx_base
 #include "../gfx/nvn/nvn_mtl.m"
+static int g_bx_exact, g_bx_base; static char g_bx_seq[64];
+static void bx_exact(WarmTask *t) { g_bx_seq[g_bx_exact++ + g_bx_base] = t->kind == 2 ? 'c' : t->kind == 4 ? 'm' : '?'; }
+static void bx_base(WarmTask *t) { g_bx_seq[g_bx_exact + g_bx_base++] = t->kind == 1 ? 'r' : 's'; }
 static int bad;
 static void ck(int ok, const char *what) { printf("%s %s\n", ok ? "  ✓" : "  ✗", what); if (!ok) bad++; }
 static NSArray<WarmTask *> *mk(void) {
@@ -15,6 +21,15 @@ static NSArray<WarmTask *> *mk(void) {
 static NSString *seq(_Atomic long *next, int k) { NSMutableArray *o = [NSMutableArray array]; for (int i = 0; i < k; i++) [o addObject:@(warm_pick(next, 6))]; return [o componentsJoinedByString:@" "]; }
 int main(void) {
     @autoreleasepool {
+        // 先建基础那一遍：清单 R C M S R（kind 1 2 4 0 1）→ 图形行与库行走基础（r / s），计算 / 网格当场编精确的（c / m），顺序照清单；精确的那遍（warm_pick）不再领 C、M
+        { NSMutableArray<WarmTask *> *l = [NSMutableArray array]; const int ks[5] = {1, 2, 4, 0, 1};
+          for (int i = 0; i < 5; i++) { WarmTask *t = [WarmTask new]; t->kind = ks[i]; t->vkey = @"a"; t->fkey = @"x"; [l addObject:t]; }
+          warm_urgent_index(l); for (int j = 0; j < 5; j++) warm_base_step(l, j);
+          ck(!strcmp(g_bx_seq, "rcmsr"), "先建基础遍：顺序 r c m s r（计算 / 网格当场编，不押后）");
+          _Atomic long nx = 0; NSMutableArray *got = [NSMutableArray array]; for (long i; (i = warm_pick(&nx, 5)) >= 0; ) [got addObject:@(i)];
+          ck([[got componentsJoinedByString:@" "] isEqualToString:@"0 3 4"], "下一遍只剩 0 3 4：C、M 已领，不重编");
+          g_bx_exact = g_bx_base = 0; memset(g_bx_seq, 0, sizeof g_bx_seq); warm_base_step(l, 1);
+          ck(g_bx_exact == 0, "同一计算行再来一次：已领过，不重编"); }
         _Atomic long next = 0; warm_urgent_index(mk());
         ck([seq(&next, 7) isEqualToString:@"0 1 2 3 4 5 -1"], "① 不插队：按清单顺序，领完回 -1");
 
