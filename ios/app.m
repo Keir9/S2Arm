@@ -868,7 +868,7 @@ void s2a_mic_notice(int reason) {
             a += sz; regions++; }
         task_vm_info_data_t v; mach_msg_type_number_t vc = TASK_VM_INFO_COUNT; task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&v, &vc);
         uint64_t sd = 0, ss = 0; for (int k = 0; k < 256; k++) { sd += tg[k].dirty; ss += tg[k].swap; }
-        LOG("[vmtag] 打点 %.0f 秒：实占 %llu 已压缩 %llu 匿名 %llu 图形账 %llu MB；区域 %u 个扫了 %.0f ms；区域合计 脏 %llu 已压缩 %llu MB，外部页脏 %llu 共享脏 %llu MB", at, (unsigned long long)v.phys_footprint >> 20, (unsigned long long)v.compressed >> 20, (unsigned long long)v.internal >> 20,
+        LOG("[vmtag] 打点 %.0f 秒，帧 %llu：实占 %llu 已压缩 %llu 匿名 %llu 图形账 %llu MB；区域 %u 个扫了 %.0f ms；区域合计 脏 %llu 已压缩 %llu MB，外部页脏 %llu 共享脏 %llu MB", at, (unsigned long long)s2a_ap_frames(), (unsigned long long)v.phys_footprint >> 20, (unsigned long long)v.compressed >> 20, (unsigned long long)v.internal >> 20,
             (unsigned long long)v.ledger_tag_graphics_footprint >> 20, regions, (now_ns() - t0) / 1e6, (unsigned long long)(sd >> 20), (unsigned long long)(ss >> 20), (unsigned long long)(ext_dirty >> 20), (unsigned long long)(sh_dirty >> 20));
         for (int r = 0; r < 18; r++) { int b = -1; for (int k = 0; k < 256; k++) if (tg[k].n && (b < 0 || tg[k].dirty + tg[k].swap > tg[b].dirty + tg[b].swap)) b = k; if (b < 0) break;
             LOG("[vmtag] 标签 %d：脏 %llu 已压缩 %llu 常驻 %llu 虚拟 %llu MB，%u 段", b, (unsigned long long)(tg[b].dirty >> 20), (unsigned long long)(tg[b].swap >> 20), (unsigned long long)(tg[b].res >> 20), (unsigned long long)(tg[b].virt >> 20), tg[b].n); tg[b].n = 0; }
