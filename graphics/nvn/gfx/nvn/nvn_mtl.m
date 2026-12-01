@@ -10048,7 +10048,7 @@ static void *prog_get_ptr(const prog_t *cp) {   // Called only on the submit thr
     }
     prog_fold_gs(o);   // a slice-writing geometry shader: the vertex shader's layer entry points instead
     if (o->sh[0]) { warm_bump(o->sh[0]->key, o->sh[1] ? o->sh[1]->key : NULL); cloud_od_bump(o->sh[0]->key, o->sh[1] ? o->sh[1]->key : NULL); }
-    else if (o->sh[5]) cloud_od_bump(o->sh[5]->key, CLOUD_OD_CS);   // 派发用到的计算程序   // 预热还在跑：这对着色器的管线插到队头（warm_pick）；云端种子按需表里这一对的行提成急件
+    else if (o->sh[5] && !arm_env("DM_ARM_NOODC")) cloud_od_bump(o->sh[5]->key, CLOUD_OD_CS);   // 派发用到的计算程序   // 预热还在跑：这对着色器的管线插到队头（warm_pick）；云端种子按需表里这一对的行提成急件
     if (o->sh[4] && !o->sh[4]->mesh_kind) {   // S2Arm tessellation: 从domain shader解析曲面细分参数（NVN2 网格着色器也在 4 号位，不是域着色器）（prog_get时，首次使用该程序绘制前）
         uint32_t dm = o->sh[4]->tess_mode;
         o->tess_dom = dm & 3; o->tess_part = (dm >> 4) & 3;
@@ -13864,7 +13864,7 @@ static void cloud_od_pair(NSArray<NSString *> *ks) {
     shmap_load();
     NSString *vk = nil, *fk = nil, *ck = nil;
     for (NSString *k in ks) { NSString *st = shmap_stage(k); int s_ = st ? stage_of(st) : -1; if (s_ == 0 && !vk) vk = k; else if (s_ == 1 && !fk) fk = k; else if (s_ == 5 && !ck) ck = k; }
-    if (ck) { atomic_fetch_add(&g_cd_pairs, 1); cloud_od_push([ck stringByAppendingString:@"_b"].UTF8String, CLOUD_OD_CS, 0); }   // 计算程序（登记时只有一个阶段）
+    if (ck && !arm_env("DM_ARM_NOODC")) { atomic_fetch_add(&g_cd_pairs, 1); cloud_od_push([ck stringByAppendingString:@"_b"].UTF8String, CLOUD_OD_CS, 0); }   // 计算程序（登记时只有一个阶段）
     if (!vk) return;
     atomic_fetch_add(&g_cd_pairs, 1);
     cloud_od_push([vk stringByAppendingString:@"_b"].UTF8String, fk ? [fk stringByAppendingString:@"_b"].UTF8String : NULL, 0);
