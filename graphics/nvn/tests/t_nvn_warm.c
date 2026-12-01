@@ -26,6 +26,16 @@ int main(void) {
       CHECK(claimed == 4 && !o.claimed[2] && !o.claimed[3] && !o.claimed[6] && !o.claimed[7] && !o.claimed[8] && !o.claimed[9], "本局 N = 10 行、碰到 2 对：共交出 4 行，B、D 与非管线行都没建（实得 %ld）", claimed);
       CHECK(warm_od_hash("va", "fa") != warm_od_hash("vaf", "a") && warm_od_hash("v", NULL) == warm_od_hash("v", ""), "指纹：分隔符分得开、片元空与空串同");
       warm_od_free(&o); }
+    // 开局前段：标记只认第一个数据行之前的注释；N 夹到 [0, 1000]。停因先热（≥ 2）、再内存（< 1 GB）、最后墙钟（120 s）；30 s 的起点不在这里
+    { CHECK(warm_open_marker("# a\n# open-prefix 700\nR\tx\n") == 700, "标记 700");
+      CHECK(warm_open_marker("# open-prefix 5000\n") == 1000 && warm_open_marker("# open-prefix -3\n") == 0, "夹到 1000 / 0");
+      CHECK(warm_open_marker("# a\nR\tx\n# open-prefix 700\n") == 0 && warm_open_marker("R\tx\n") == 0 && warm_open_marker("") == 0 && warm_open_marker(NULL) == 0, "数据行之后的不算 / 没有 = 0");
+      CHECK(warm_open_why(S(1), 1, 1, 1ull << 30) == WARM_OPEN_GO, "热 1、余量正好 1 GB：继续");
+      CHECK(warm_open_why(S(1), 2, 1, 8ull << 30) == WARM_OPEN_HOT, "热 2：停");
+      CHECK(warm_open_why(S(1), -1, 0, 0) == WARM_OPEN_GO, "不知道热状态、没有内存上限：继续");
+      CHECK(warm_open_why(S(1), 0, 1, (1ull << 30) - 1) == WARM_OPEN_MEM, "余量差 1 字节到 1 GB：停");
+      CHECK(warm_open_why(S(120), 0, 0, 0) == WARM_OPEN_WALL && warm_open_why(S(119.9), 0, 0, 0) == WARM_OPEN_GO, "墙钟 120 s 停、119.9 s 继续");
+      CHECK(warm_open_why(S(120), 2, 1, 0) == WARM_OPEN_HOT, "同时到：记热"); }
     CHECK(warm_hold_why(S(1), S(30), 1, S(600), S(20)) == WARM_WHY_PLAYER, "玩家点了先开始玩：优先于卡住");
     CHECK(warm_hold_why(S(30), S(20), 0, S(600), S(20)) == WARM_WHY_STALL, "20 秒没进展：交还（卡住）");
     CHECK(warm_hold_why(S(30), S(19.9), 0, S(600), S(20)) == WARM_WHY_NONE, "19.9 秒没进展：继续等");

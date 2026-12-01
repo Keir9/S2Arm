@@ -28,6 +28,7 @@ void s2a_warm_cloud_arrived(const char *path);  // ios/cloud_seed.m：云端管�
 //   游戏登记一对着色器（顶点 + 片元，prog 登记在首次用它绘制之前）时，表里这一对的管线行才交给后台建，每行只建一次；没登记过的一行都不建。
 //   这里只放下标：键 = 这一对的 64 位指纹（warm_od_hash），nvn_mtl.m 持 WarmTask 与锁
 #include <stdlib.h>
+#include <string.h>
 typedef struct { uint64_t *key; long *row; long n; uint8_t *claimed; long rows; } warm_od;
 static inline uint64_t warm_od_hash(const char *vk, const char *fk) {   // FNV-1a，「顶点键|片元键」
     uint64_t h = 1469598103934665603ull; const char *p;
@@ -59,6 +60,26 @@ static inline long warm_od_bump(warm_od *o, uint64_t key, long *out, long cap) {
     return got;
 }
 static inline void warm_od_free(warm_od *o) { free(o->key); free(o->row); free(o->claimed); o->key = NULL; o->row = NULL; o->claimed = NULL; o->n = o->rows = 0; }
+// 开局前段（首装后台提前编）：种子文件开头的注释里写一行「# open-prefix N」= 紧接着的前 N 个数据行是按首遇先后的开局前段。没有这行 = 没有前段，什么都不做。
+//   只编其中的管线行（R / C / M），最多 WARM_OPEN_PIPES 条；起局 WARM_OPEN_DELAY_NS 后才开，2 路；停因见 warm_open_why（停了本局不再开）
+enum { WARM_OPEN_ROWS = 1000, WARM_OPEN_PIPES = 500 };
+#define WARM_OPEN_DELAY_NS 30000000000ull
+#define WARM_OPEN_WALL_NS 120000000000ull
+#define WARM_OPEN_AVAIL_MIN (1ull << 30)
+enum { WARM_OPEN_GO, WARM_OPEN_HOT, WARM_OPEN_MEM, WARM_OPEN_WALL };
+static inline long warm_open_marker(const char *txt) {   // 行首注释里的 N，夹到 [0, WARM_OPEN_ROWS]；第一个数据行之后的不算
+    for (const char *p = txt; p && (*p == '#' || *p == '\n' || *p == '\r'); ) {
+        if (!strncmp(p, "# open-prefix ", 14)) { long n = strtol(p + 14, NULL, 10); return n < 0 ? 0 : n > WARM_OPEN_ROWS ? WARM_OPEN_ROWS : n; }
+        p = strchr(p, '\n'); if (p) p++;
+    }
+    return 0;
+}
+// el = 开编以来；thermal：系统热状态（-1 不知道）；has_avail = 0：本平台没有内存上限（不按内存停）
+static inline int warm_open_why(uint64_t el, int thermal, int has_avail, uint64_t avail) {
+    if (thermal >= 2) return WARM_OPEN_HOT;
+    if (has_avail && avail < WARM_OPEN_AVAIL_MIN) return WARM_OPEN_MEM;
+    return el >= WARM_OPEN_WALL_NS ? WARM_OPEN_WALL : WARM_OPEN_GO;
+}
 void s2a_warm_play_now(void);                // 玩家点了「先开始玩」：加载页结束，剩下的转后台
 
 // 加载页该不该交还宿主：优先玩家；其次长时间没进展（idle = 距上次完成数变化）；最后总时长。0 = 继续等

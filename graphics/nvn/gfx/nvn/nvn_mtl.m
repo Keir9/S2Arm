@@ -13277,14 +13277,22 @@ static void skey_canon(pso_skey *sk) {
     }
 }
 // The lists' lines as tasks; *lines: the lines they hold
+static NSArray<WarmTask *> *warm_parse_txt(NSArray<NSString *> *txts, long *lines);
 static NSArray<WarmTask *> *warm_parse(NSArray<NSString *> *paths, long *lines) {
-    NSMutableArray<WarmTask *> *tasks = [NSMutableArray array];
-    NSMutableSet<NSString *> *seen = [NSMutableSet set], *stale = [NSMutableSet set]; long n = 0;
+    NSMutableArray<NSString *> *txts = [NSMutableArray array];
     for (NSString *path in paths) {
         NSString *txt = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
         if (!txt) { MLOG("【红】 cannot read prewarm list: %s", path.UTF8String); continue; }
         { unsigned long nl = 0; for (NSString *l in [txt componentsSeparatedByString:@"\n"]) nl += l.length && ![l hasPrefix:@"#"];
           MLOG("pipeline prewarm list %s: %lu lines", path.UTF8String, nl); }   // Diagnostics: how many lines each manifest gave (when a device warms up 0, shows which one was missing)
+        [txts addObject:txt];
+    }
+    return warm_parse_txt(txts, lines);
+}
+static NSArray<WarmTask *> *warm_parse_txt(NSArray<NSString *> *txts, long *lines) {
+    NSMutableArray<WarmTask *> *tasks = [NSMutableArray array];
+    NSMutableSet<NSString *> *seen = [NSMutableSet set], *stale = [NSMutableSet set]; long n = 0;
+    for (NSString *txt in txts) {
         for (NSString *line in [txt componentsSeparatedByString:@"\n"]) {
             if (!line.length || [line hasPrefix:@"#"] || [seen containsObject:line]) continue;
             [seen addObject:line];
@@ -13712,7 +13720,7 @@ static int warm_prepare(NSArray<WarmTask *> *tasks, long lines) {
 // The prewarm lists: DM_PSO_MANIFEST (off = none), else the package's seed beside the shader map and this device's user list, each when it exists. nil = none. say: log why
 //   The cloud seed (pso_cloud.tsv) is not a prewarm list: it is the on-demand table (cloud_od_load, nvn_warm.h warm_od)
 static NSString *cloud_seed_path(void) { NSString *user = pso_user_path(); return user ? [user.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"pso_cloud.tsv"] : nil; }
-static void cloud_od_load(NSString *path);
+static void cloud_od_load(NSString *path), open_prefix_kick(void);
 static NSArray<NSString *> *warm_paths(int say) {
     const char *e = getenv("DM_PSO_MANIFEST");
     if (e && !strcmp(e, "off")) return nil;
@@ -13753,6 +13761,7 @@ static void warm_start(void) {
     if (@available(macOS 26.0, iOS 26.0, *)) if (hybrid_on()) dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ @autoreleasepool { if (@available(macOS 26.0, iOS 26.0, *)) hybrid_pkg_warm(); } });
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ pso_user_seen_load(); });   // the record's dedupe set, off the submit thread (pso_user_seen_load)
     { NSString *cloud = cloud_seed_path(); if (cloud && [NSFileManager.defaultManager fileExistsAtPath:cloud]) dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ @autoreleasepool { cloud_od_load(cloud); } }); }
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ open_prefix_kick(); });   // 开局前段：没有预热清单的包（下面 paths 为空）才真正开编，见 open_prefix_start
     NSArray<NSString *> *paths = warm_paths(1);
     if (!paths) return;
     if (!g_warm_items) g_warm_items = [NSMutableArray array];
@@ -13807,13 +13816,63 @@ static void cloud_od_bump(const char *vk, const char *fk) {
     for (long k = 0; k < n; k++) { WarmTask *t = ts[(NSUInteger)rows[k]]; dispatch_async(cloud_od_queue(), ^{ @autoreleasepool { if (!dm_gfx_session_stopping()) warm_task(t); } }); }
 }
 // ios/cloud_seed.m：云端种子写好时调（多款容器别的款不算）。开局前到的 warm_start 自己读；起局后才到的在这里读成按需表
+// 开局前段（nvn_warm.h WARM_OPEN_*）：云端种子开头标了「# open-prefix N」的，起局 30 秒后 2 路后台把前 N 行里的管线行编掉，换开场之后那一帧不干等。
+//   首遇路径照旧排在它前面（warm_yield），同键由 par_render / warm_claim 合并。有预热清单在跑的包不开：那张清单已经按首遇先后排着。停因到了就停，本局不再开
+int dm_thermal_now(void);   // 系统热状态，-1 = 不知道（hle_nvn.c 弱定义）
+static _Atomic int g_open_state;   // 0 没开，1 在跑，2 已结束
+static _Atomic long g_open_next; static _Atomic int g_open_why, g_open_left;
+static void open_prefix_run(NSArray<WarmTask *> *ts) {
+    uint64_t t0 = bp_now(); long n = (long)ts.count; atomic_store(&g_open_left, 2);
+    for (int w = 0; w < 2; w++) dispatch_async(dispatch_get_global_queue(WARM_BG_QOS, 0), ^{ @autoreleasepool {   // WARM_BG_QOS：utility 会被排到能效核（见其注释）
+        for (;;) {
+            warm_yield(); if (dm_gfx_session_stopping()) break;
+            uint64_t av = 0; int has = mem_avail(&av), why = warm_open_why(bp_now() - t0, dm_thermal_now(), has, av);
+            if (why) { int z = 0; atomic_compare_exchange_strong(&g_open_why, &z, why); break; }
+            if (atomic_load(&g_open_why)) break;
+            long i = atomic_fetch_add(&g_open_next, 1); if (i >= n) break;
+            @autoreleasepool { warm_task(ts[(NSUInteger)i]); }
+        }
+        if (atomic_fetch_sub(&g_open_left, 1) != 1) return;
+        int why = atomic_load(&g_open_why); long did = atomic_load(&g_open_next); if (did > n) did = n;
+        atomic_store(&g_open_state, 2);
+        MLOG("pipeline prewarm: opening prefix: %ld of %ld pipeline lines taken in %.1f s on 2 workers, ended because %s", did, n, (bp_now() - t0) / 1e9,
+             why == WARM_OPEN_HOT ? "the device got hot (thermal state 2)" : why == WARM_OPEN_MEM ? "memory headroom fell under 1 GB" : why == WARM_OPEN_WALL ? "its time limit" : "all taken (or the run is ending)");
+    } });
+}
+// 前 rows 个数据行里的管线行（R / C / M），最多 WARM_OPEN_PIPES 条
+static NSArray<NSString *> *open_prefix_rows(const char *buf, long rows) {
+    NSMutableArray<NSString *> *keep = [NSMutableArray array]; NSString *txt = rows > 0 ? @(buf) : nil; long seen = 0;
+    for (NSString *l in [txt componentsSeparatedByString:@"\n"]) {
+        if (!l.length || [l hasPrefix:@"#"]) continue;
+        if (seen++ >= rows || keep.count >= WARM_OPEN_PIPES) break;
+        unichar k = [l characterAtIndex:0]; if (k == 'R' || k == 'C' || k == 'M') [keep addObject:l];
+    }
+    return keep;
+}
+static void open_prefix_start(NSString *path) {
+    if (!path || atomic_exchange(&g_open_state, 1)) return;
+    @autoreleasepool {
+        FILE *f = fopen(path.fileSystemRepresentation, "r"); if (!f) return;
+        size_t cap = 1u << 20; char *buf = (char *)malloc(cap + 1); size_t got = buf ? fread(buf, 1, cap, f) : 0; fclose(f);   // 前 1000 行约 0.9 MB
+        if (!buf) return; buf[got] = 0; char *nl = got == cap ? strrchr(buf, '\n') : NULL; if (nl) *nl = 0;
+        long rows = warm_open_marker(buf); NSArray<NSString *> *keep = open_prefix_rows(buf, rows); free(buf);
+        if (!keep.count) return;
+        shmap_load(); long lines = 0; NSArray<WarmTask *> *ts = warm_parse_txt(@[[keep componentsJoinedByString:@"\n"]], &lines);
+        if (!ts.count) return;
+        MLOG("pipeline prewarm: opening prefix: %ld pipeline lines of the first %ld rows, built in the background from %.0f s", (long)ts.count, rows, WARM_OPEN_DELAY_NS / 1e9);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)WARM_OPEN_DELAY_NS), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            if (dm_gfx_session_stopping() || atomic_load(&g_warm_running)) { atomic_store(&g_open_state, 2); return; }
+            open_prefix_run(ts); });
+    }
+}
+static void open_prefix_kick(void) { NSString *c = cloud_seed_path(); const char *e = getenv("DM_PSO_OPEN"); if (e && *e) c = [@(e) hasPrefix:@"/"] ? @(e) : c; if (c && !(e && !strcmp(e, "0")) && [NSFileManager.defaultManager fileExistsAtPath:c]) open_prefix_start(c); }
 __attribute__((visibility("default"))) void s2a_warm_cloud_arrived(const char *path) {
     if (!path || !*path) return;
     NSString *got = @(path);
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ @autoreleasepool {
         NSString *mine = cloud_seed_path();
         if (!mine || ![mine.stringByStandardizingPath isEqualToString:got.stringByStandardizingPath] || !g_warm_started) return;
-        cloud_od_load(got);
+        cloud_od_load(got); open_prefix_kick();
     } });
 }
 // S2Arm pso harvest (S2A_PSO_HARVEST=<folder>, Mac only, shader line 10-26): the pack builds the package's pipeline archives without running the game ("no trial run at pack
