@@ -46,6 +46,7 @@ static int g_flag_spill = 1;    // 用例设：开关 nvk_spill（缺省同产�
 static int g_flag_sync_lag;     // 用例设：开关 nvk_sync_lag 的值（产品缺省 1＝允许一格在飞；用例固定 0，测的是「真等」这条契约）
 static int g_flag_binst_hoist = -1;   // 用例设：开关 nvk_binst_hoist（-1 = 缺省）
 static int g_flag_clear_only_attachments;
+static int g_flag_first_color_load;
 static int g_flag_state_keep = 1, g_flag_rt_cont = 1, g_flag_clear_park = 1, g_flag_pass_area = 1;   // 用例设：开关 nvk_state_keep / nvk_rt_cont / nvk_clear_park / nvk_pass_area 的值（缺省同产品：都开）
 static int g_flag_pool_memo = 1;   // 用例设：开关 nvk_pool_memo 的值（缺省同产品：开）；备忘每 4096 次查找才重读一次，换值后要用 pm_flag() 推一下
 static int g_flag_land_merge = 1;  // 用例设：开关 nvk_land_merge 的值（缺省同产品：开）；每 256 次登记才重读一次，换值后要用 rp_test_gw_merge_reload() 推一下
@@ -72,6 +73,7 @@ int nvn_plat_flag(const char *name, int dflt) {
     if (!strcmp(name, "nvk_rt_cont")) return g_flag_rt_cont;
     if (!strcmp(name, "nvk_clear_park")) return g_flag_clear_park;
     if (!strcmp(name, "nvk_clear_only_attachments")) return g_flag_clear_only_attachments;
+    if (!strcmp(name, "nvk_first_color_load")) return g_flag_first_color_load;
     if (!strcmp(name, "nvk_pass_area")) return g_flag_pass_area;
     if (!strcmp(name, "nvk_ub_fill_steal")) return g_flag_ub_steal < 0 ? dflt : g_flag_ub_steal;
     if (!strcmp(name, "nvk_split_pass")) return g_flag_split_pass < 0 ? dflt : g_flag_split_pass;
@@ -546,6 +548,12 @@ nvn_gpu_rc nvn_gpu_present(nvn_gpu_surface s, const nvn_gpu_drawable *dr, const 
 // 绘制替身：着色器来源给一份固定布局的程序；后端记下管线描述、绑定和绘制参数
 struct nvn_gpu_shader_s { int x; }; struct nvn_gpu_pipe_s { int x; };
 static struct nvn_gpu_shader_s g_fsh[5]; static struct nvn_gpu_pipe_s g_fpipe;
+static int g_first_color_pipe_ready;
+int nvn_gpu_pipe_lookup(const nvn_gpu_pipe_desc *desc, nvn_gpu_pipe *out) {
+    (void)desc;
+    *out = g_first_color_pipe_ready ? &g_fpipe : NULL;
+    return *out != NULL;
+}
 static struct rp_prog g_fprog, g_variant_prog; static struct nvn_gpu_shader_s g_variant_fs; static int g_rt_variant;
 static int g_resolves, g_resolve_rc; static struct rp_shader_req g_last_req;
 static struct rp_prog g_gprog2; static const struct rp_prog *g_gresolve_next;   // 图形出库回退用例：拒收后解析交「现编版」g_gprog2
@@ -2964,6 +2972,81 @@ static void put_draw_tex(stream *s, int tid, int sid, float x0, float y0, float 
     d->dst[0] = x0; d->dst[1] = y0; d->dst[2] = x1; d->dst[3] = y1; d->src[0] = s0; d->src[1] = t0; d->src[2] = s1; d->src[3] = t1;
 }
 static void put_state(stream *s, int kind, const void *v, size_t n) { p_bind_state *b = put(s, OP_BIND_STATE, sizeof *b); b->kind = kind; memcpy(b->bytes, v, n); }
+static void t_first_color_load(void) {
+    enum { FULL, FLIPPED, VIEWPORT, SCISSOR, BLEND, MASK, EMPTY, CLEAR, ALIAS, DEPTH, CONTINUE, OFF };
+    const int reasons[OFF + 1] = {
+        [FULL] = RP_PERF_FIRST_LOAD_SAVED, [FLIPPED] = RP_PERF_FIRST_LOAD_SAVED,
+        [VIEWPORT] = RP_PERF_FIRST_LOAD_COVERAGE, [SCISSOR] = RP_PERF_FIRST_LOAD_COVERAGE,
+        [BLEND] = RP_PERF_FIRST_LOAD_TARGET, [MASK] = RP_PERF_FIRST_LOAD_TARGET,
+        [EMPTY] = RP_PERF_FIRST_LOAD_COVERAGE, [ALIAS] = RP_PERF_FIRST_LOAD_ALIAS,
+        [DEPTH] = RP_PERF_FIRST_LOAD_TARGET, [CONTINUE] = RP_PERF_FIRST_LOAD_COVERAGE,
+    };
+    const int old_area = g_flag_pass_area;
+    const uint32_t old_caps = g_caps_extra;
+    g_caps_extra |= NVN_GPU_CAP_DRAW_TEX;
+    g_flag_pass_area = 1;
+    for (int kind = FULL; kind <= OFF; kind++) {
+        pass_fresh();
+        rp_state_reset();
+        g_flag_first_color_load = kind != OFF;
+        g_ndt = 0;
+        tex_t rt = mk_tex(71, 0, NVN_FORMAT_RGBA8, 64, 32, 1, 0);
+        tex_t src = mk_tex(72, kind == ALIAS ? 0x400 : 0x4000, NVN_FORMAT_RGBA8, 8, 4, 1, 0);
+        tex_t ds = mk_tex(73, 0x8000, NVN_FORMAT_DEPTH24_STENCIL8, 64, 32, 1, 0);
+        memset(rt.mem, 0x69, rt.L.size);
+        memset(src.mem, 0xd3, src.L.size);
+        nvn_be_tex_init(&rt);
+        nvn_be_tex_init(&src);
+        nvn_be_set_tex_pool_n(16);
+        nvn_be_reg_tex(7, &src, NULL);
+        samp_par samp = {0};
+        nvn_be_reg_samp(3, &samp);
+
+        stream a = {0};
+        if (kind == DEPTH) memset(ds.mem, 0x26, ds.L.size);
+        put_set_rt(&a, &rt, kind == DEPTH ? &ds : NULL);
+        if (kind == BLEND) {
+            const color_st color = {.blend_en = 1, .logic_op = NVN_LOGIC_OP_COPY};
+            put_state(&a, 1, &color, sizeof color);
+        }
+        if (kind == MASK) {
+            const chmask_st mask = {0x7};
+            put_state(&a, 2, &mask, sizeof mask);
+        }
+        if (kind == SCISSOR || kind == EMPTY || kind == FLIPPED) {
+            p_scissor *sc = put(&a, OP_SCISSOR, sizeof *sc);
+            *sc = (p_scissor){.x = kind == EMPTY ? 64 : 0, .w = kind == SCISSOR ? 63 : 64, .h = 32};
+        }
+        if (kind == CLEAR) {
+            p_clear_color *cl = put(&a, OP_CLEAR_COLOR, sizeof *cl);
+            cl->index = 0; cl->mask = 0xf; cl->rgba[0] = 1.0f;
+        }
+        put_draw_tex(&a, 7, 3, kind == FLIPPED ? 64 : 0, 0,
+                     kind == FLIPPED ? 0 : (kind == VIEWPORT || kind == CONTINUE) ? 63 : 64, 32, 0, 0, 8, 4);
+        if (kind == CONTINUE) put_draw_tex(&a, 7, 3, 0, 0, 64, 32, 0, 0, 8, 4);
+        end(&a);
+        uint64_t perf[RP_PERF_N];
+        rp_perf_take(perf);
+        submit1(&a);
+        fake_complete(NVN_GPU_DONE_OK);
+        const int expected = kind == FULL || kind == FLIPPED ? NVN_GPU_LOAD_DONTCARE :
+                             kind == CLEAR ? NVN_GPU_LOAD_CLEAR : NVN_GPU_LOAD_LOAD;
+        printf("first-color-load case=%d load=%u expected=%d\n", kind, g_pd[0].color[0].load, expected);
+        CHECK(g_npd == 1 && g_pd[0].color[0].load == expected);
+        CHECK(g_pd[0].color[0].store == NVN_GPU_STORE_STORE);
+        CHECK(g_ndt == (kind == EMPTY ? 0 : kind == CONTINUE ? 2 : 1) && nvn_unimpl_kinds() == 0);
+        rp_perf_take(perf);
+        CHECK(perf[RP_PERF_FIRST_LOAD_SAVED] == (uint64_t)(expected == NVN_GPU_LOAD_DONTCARE));
+        CHECK(perf[RP_PERF_FIRST_LOAD_PX] == (expected == NVN_GPU_LOAD_DONTCARE ? 64 * 32u : 0));
+        CHECK(perf[RP_PERF_P_LOADC] == (uint64_t)(expected == NVN_GPU_LOAD_LOAD));
+        if (reasons[kind]) CHECK(perf[reasons[kind]] == 1);
+    }
+    g_flag_first_color_load = 0;
+    g_flag_pass_area = old_area;
+    g_caps_extra = old_caps;
+    pass_fresh();
+}
+
 static void t_draw_tex(void) {
     tex_t rt = mk_tex(71, 0, NVN_FORMAT_RGBA8, 64, 32, 1, 0), src = mk_tex(72, 0x4000, NVN_FORMAT_RGBA8, 8, 4, 1, 0);
     tex_t isrc = mk_tex(73, 0x8000, NVN_FORMAT_R32UI, 8, 4, 1, 0), irt = mk_tex(74, 0xC000, NVN_FORMAT_RGBA8UI, 16, 16, 1, 0);
@@ -3249,6 +3332,57 @@ static void q_env(stream *s) {
     p_viewports *vp = put(s, OP_VIEWPORTS, sizeof *vp); vp->n = 1; vp->v[0][2] = 64; vp->v[0][3] = 36;
 }
 static void q_draw(stream *s) { p_draw *d = put(s, OP_DRAW, sizeof *d); d->prim = 4; d->count = 3; d->instances = 1; }
+
+static void t_first_color_ordinary(void) {
+    enum { FULL, COLD, NO_FRAG_PROOF, SMALL_TRIANGLE, GPU_VERTEX };
+    const int reasons[] = {RP_PERF_FIRST_LOAD_SAVED, RP_PERF_FIRST_LOAD_PREPARE, RP_PERF_FIRST_LOAD_UNPROVEN,
+                           RP_PERF_FIRST_LOAD_COVERAGE, RP_PERF_FIRST_LOAD_COVERAGE};
+    static float vertices[3][4];
+    const float full[3][4] = {{-1, -1, 0, 1}, {3, -1, 0, 1}, {-1, 3, 0, 1}};
+    for (int scenario = FULL; scenario <= GPU_VERTEX; scenario++) {
+        pass_fresh();
+        rp_state_reset();
+        stream s = {0};
+        q_env(&s);
+        memset(g_qrt.mem, 0x25, g_qrt.L.size);
+        g_fprog.attr_mask = 1;
+        g_fprog.first_color_pos = 1;
+        g_fprog.first_color_store = scenario != NO_FRAG_PROOF;
+        g_fprog.color_out_mask = 0xf;
+        g_first_color_pipe_ready = scenario != COLD;
+        g_flag_first_color_load = 1;
+        memcpy(vertices, full, sizeof vertices);
+        if (scenario == SMALL_TRIANGLE) vertices[1][0] = 0;
+
+        rp_S.nattr = rp_S.nstream = 1;
+        rp_S.attr[0].fmt = NVN_FORMAT_RGBA32F;
+        rp_S.stream[0].stride = 16;
+        const uint64_t address = (uint64_t)(uintptr_t)vertices;
+        rp_S.vbuf[0] = (NVNbufferRange){.address = address - 0x1000, .size = sizeof vertices};
+        nvn_be_pool_add(vertices, sizeof vertices);
+        uint64_t key = 0;
+        uint64_t pending = scenario == GPU_VERTEX ? rp_buf_gpu_write_note(address, sizeof vertices, &key) : 0;
+        if (scenario == GPU_VERTEX) CHECK(pending != 0);
+        q_draw(&s);
+        end(&s);
+        const int draws = g_gdraws;
+        uint64_t perf[RP_PERF_N];
+        rp_perf_take(perf);
+        submit1(&s);
+        fake_complete(NVN_GPU_DONE_OK);
+        const unsigned load = scenario == FULL ? NVN_GPU_LOAD_DONTCARE : NVN_GPU_LOAD_LOAD;
+        printf("ordinary-first-color fixture case=%d load=%u expected=%u\n", scenario, g_pd[0].color[0].load, load);
+        CHECK(g_npd == 1 && g_gdraws == draws + 1 && g_pd[0].color[0].load == load);
+        CHECK(g_pd[0].color[0].store == NVN_GPU_STORE_STORE);
+        rp_perf_take(perf);
+        CHECK(perf[reasons[scenario]] == 1);
+        CHECK(perf[RP_PERF_FIRST_LOAD_PX] == (scenario == FULL ? 64 * 36u : 0));
+        if (pending) rp_buf_gpu_write_land(key, pending, 1);
+        nvn_be_pool_del(vertices);
+    }
+    g_flag_first_color_load = g_first_color_pipe_ready = 0;
+    pass_fresh();
+}
 
 // #1581 H：合成输入，只验替身后端调用轨迹，不代表 GPU 像素/真机通过。
 static void t_pass_shared_extent(void) {
@@ -8727,6 +8861,8 @@ int main(int argc, char **argv) {
     t_pass_area_guards();
     t_pass_clear_fold();
     t_draw_tex();
+    t_first_color_load();
+    t_first_color_ordinary();
     t_pass_depth_shadow();
     t_pass_no_attachment();
     t_pass_bc_shadow();

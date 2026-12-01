@@ -59,6 +59,8 @@ void rp_pass_clear_ds(nvn_gpu_cmd c, const p_clear_ds *cd, const void *rec);
 void rp_pass_barrier(uint32_t bits);   // 游戏的屏障：记下位，下一个通道前交给后端；带「顺序」位、且开着的通道里已有着色器写的，下一笔绘制前结束该通道（见 rp_pass.c）
 uint32_t rp_pass_take_barrier(void);   // 通道外的计算派发前调：取走待发的游戏屏障位（取完清零），由调用方交给后端
 void rp_pass_prepare_draw(nvn_gpu_cmd c, uint32_t color_write_mask);   // 有效颜色写掩码（含片元输出映射）与像素区域；附件集合变了或区域超出时重开
+// 填充三角形可用视口证明续画边界。返回 1 时须把 clip 交给后端作该笔的 scissor。
+int rp_pass_prepare_draw_clipped(nvn_gpu_cmd c, uint32_t color_write_mask, int origin_ll, p_scissor *clip);
 void rp_pass_force_feedback(void);   // 下一笔的反馈快照必须重拍（高级混合每笔读本笔之前的附件，rp_pass_prepare_draw 告诉后端）
 // 各绘制路径和开遍用同一个半开矩形；先加宽，客体宽高或起点异常时也不会回绕。
 static inline int rp_clip_scissor(const p_scissor *in, uint32_t w, uint32_t h, p_scissor *out) {
@@ -71,9 +73,18 @@ static inline int rp_clip_scissor(const p_scissor *in, uint32_t w, uint32_t h, p
     return 1;
 }
 int rp_pass_begin(nvn_gpu_cmd c);     // 绘制前调：1 = 通道开着；0 = 开不了（已记账），跳过这笔
+int rp_pass_begin_draw_tex(nvn_gpu_cmd c, const nvn_gpu_draw_tex_desc *draw, const tex_t *source);
 void rp_pass_want_layered(nvn_gpu_cmd c, int layered);   // 绘制前调（prepare_draw 之前）：程序的顶点 / 几何阶段写层号 = 1，按分层通道开；与开着的通道不同就收掉重开
 // 开通道之前，落地实际绑定的贴图（含整池快照）上的待折清除。按宿主底图匹配，不限级 / 层。
 typedef struct rp_pass_read { nvn_gpu_tex tex; nvn_gpu_pool_table pool; } rp_pass_read;
+typedef struct {
+    int (*prepare)(nvn_gpu_cmd, void *);
+    void *data;
+    uint32_t area_w, area_h; // 非零时首笔覆盖 [0,w)×[0,h)，绘制裁剪也会限定到此区域
+} rp_first_color_preflight;
+// reason 为 RP_PERF_FIRST_LOAD_SAVED 时，物理附件也通过后，先准备实际绑定再决定是否丢弃旧颜色。
+int rp_pass_begin_first_draw(nvn_gpu_cmd c, uint32_t w, uint32_t h, const rp_pass_read *reads, int nreads,
+                            int reason, const rp_first_color_preflight *preflight, int *elided);
 void rp_pass_land_reads(nvn_gpu_cmd c, const rp_pass_read *reads, int n);
 int rp_pass_parked(void);   // 现在挂着几条待折清除（绘制路径的快路门：0 = 不必为读路径收集贴图）
 void rp_pass_end(nvn_gpu_cmd c);
@@ -179,6 +190,10 @@ enum { RP_PERF_SUBMIT_NS, RP_PERF_COMMIT_NS, RP_PERF_SUBS, RP_PERF_WAIT_NS, RP_P
        RP_PERF_TEX_BYTE_EQUAL, RP_PERF_TEX_BYTE_CHANGED, RP_PERF_TEX_BYTE_SKIPPED,
        RP_PERF_SEG_MAIN, RP_PERF_SEG_PRE, RP_PERF_SEG_CUT_DRAWS, RP_PERF_SEG_CUT_PASS, RP_PERF_SEG_CUT_OCC, RP_PERF_SEG_SIDE, RP_PERF_SEG_LIGHT,   // 命令段按种类计：每次提交的主段 / 前置传输段 / 中途交段（按笔数、超长通道、第一次遮挡复位）/ 旁路段 / 补点亮栅栏的空段
        RP_PERF_SUBMIT_CPU_NS, RP_PERF_WAIT_CPU_NS, RP_PERF_SUB_TID_SAME, RP_PERF_SUB_TID_OTHER,   // 三条时间线：提交里本线程 CPU / 等 GPU（同步 + Finish）时本线程 CPU / 提交线程与上屏线程同 / 不同的次数
+       RP_PERF_FIRST_LOAD_SAVED, RP_PERF_FIRST_LOAD_PX,
+       RP_PERF_FIRST_LOAD_AREA_SAVED, RP_PERF_FIRST_LOAD_AREA_PX, RP_PERF_FIRST_LOAD_AREA_REOPEN,
+       RP_PERF_FIRST_LOAD_UNPROVEN, RP_PERF_FIRST_LOAD_TARGET, RP_PERF_FIRST_LOAD_ALIAS,
+       RP_PERF_FIRST_LOAD_COVERAGE, RP_PERF_FIRST_LOAD_PREPARE,
        RP_PERF_N };   // P_CONT：同目标续接命中的 SET_RT 次数；P_CLEARONLY：一笔绘制都没有的通道数；P_PARK：记进挂起表的待折清除条数；BIND_FAST：整组绑定直接沿用没重建；TEX_EPOCH：贴图内容检查按纪元跳过的次数；PC_HIT/MISS：后端开通道缓存命中 / 新建   /* FX_*：做完时要写回游戏内存的提交数，和各类回写的个数（事件 / 计数器报告 / 遮挡事件 / 显卡写缓冲） */   // TEX_UP_*：贴图整张上传的次数与千字节；BUF_SYNC_KB：池镜像同步的千字节   // P_*：通道的构成（见 rp_pass.c rp_pass_end）   // D_*：一笔绘制里各步（见 rp_draw.c）
 void rp_perf_add(int i, uint64_t v);
 // 分时读数抽样（#1103）：一笔绘制取 10 次时钟 + 9 次原子加、一次贴图解析取 3 次、一个通道取 5 次，世界稳态每帧合计约 2.2 万次取时钟，占回放线程约 3%。

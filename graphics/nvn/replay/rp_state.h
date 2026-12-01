@@ -1,7 +1,8 @@
 // 回放状态：命令流里的状态类命令只改这里，绘制时才生效（对齐 nvn_mtl.m 的 S / R 与 state_op）。
 // 跨命令缓冲、跨提交都保留；只在首次回放和会话收尾时重置（nvn_mtl.m:14492、nvn_session.inc:141）。
 #pragma once
-#include "nvn_obj.h"
+#include <string.h>
+#include "nvn_backend.h"
 #include "nvn2_cmd.h"
 
 #define RP_NTEX 256
@@ -33,6 +34,18 @@ struct rp_target { p_scissor sc; int has_sc; };
 
 extern struct rp_state rp_S;
 extern struct rp_target rp_R;
+// NEGATIVE_Y 在回放中是视口上下翻转。覆盖证明与正式绘制使用同一重排编码。
+enum { RP_VIEWPORT_FLIP_Y = 0x100 };
+
+static inline uint32_t rp_draw_viewport(float vp[4], uint32_t tw, uint32_t th) {
+    if (rp_S.has_vp) memcpy(vp, rp_S.vp[0], 4 * sizeof(float));
+    else { vp[0] = vp[1] = 0.0f; vp[2] = (float)tw; vp[3] = (float)th; }
+    uint32_t sw;
+    memcpy(&sw, rp_S.vp_sw[0], sizeof sw);
+    if (sw == RP_VIEWPORT_FLIP_Y) nvn_gpu_flip_viewport_y(&vp[1], &vp[3]);
+    return sw;
+}
+
 // 脏位：只决定绘制时要不要重新取管线 / 深度模板状态 / 重发某阶段的绑定。值没变不标脏。
 extern uint8_t rp_pso_dirty, rp_dss_dirty, rp_args_dirty[6];
 extern uint64_t rp_tex_sep_gen[6];   // 各阶段分离贴图槽（rp_S.tex[阶段][128..]）的代号：有一格变了就加一；整份状态复位时也加

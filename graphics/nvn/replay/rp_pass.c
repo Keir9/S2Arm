@@ -37,9 +37,10 @@ static struct {
     int sw_pend, sw_split;    // 当前通道里有绘制的着色器写了存储缓冲 / 存储图像；其后游戏发过带顺序位的屏障 = 下一笔绘制前要结束通道（见 rp_pass_barrier）
     int has_ds, ds_used, ndraw;   // 当前通道：挂了深度模板附件、有绘制 / 清除用到它、绘制笔数（读数用）
     uint32_t cur_kpix;            // 当前通道的千像素（读数用：0–1 笔通道各吃掉多少像素）
-    // 渲染区域（开关 debug.s2a.nvk_pass_area）：附件只在区域内载入 / 保存。区域只按「裁剪矩形」收缩——后端把裁剪矩形原样交给
-    // Vulkan，光栅出来的像素一定在它里面，所以收缩一定安全；视口带原点翻转，先不参与（要按窗口原点翻 y，等有真机验证再加）。
+    // 普通缩区（debug.s2a.nvk_pass_area）按裁剪矩形。首笔局部覆写另用已经换算到
+    // 帧缓冲坐标的视口，并把实际裁剪矩形钉到同一区域。
     int area_on; int32_t ax, ay; uint32_t aw, ah;   // 当前通道的区域（帧缓冲坐标）
+    int area_exact, area_reopen; // 首笔局部覆写的精确区域，续画范围超出时回整面 LOAD
     int area_want; int32_t wx, wy; uint32_t ww, wh; // 下一笔绘制要求的区域（rp_pass_prepare_draw 设，rp_pass_begin 用）
     // 上一个通道的管线形状（各颜色槽的附件格式、深度 / 模板格式、采样数）：Vulkan 的管线对象与渲染通道的格式绑在一起，
     // 形状变了必须重取管线（见 rp_pass_begin 末尾）；形状没变、目标只是换了张同格式的图，管线与绑定都不用重发
@@ -108,7 +109,18 @@ static uint8_t select_colors(uint8_t wanted) {
         if ((wanted >> i & 1) && P.rt.color[i] && !dup_slot(i, selected)) selected |= (uint8_t)(1u << i);
     return selected;
 }
-static int pass_begin_colors(nvn_gpu_cmd c, uint8_t colors, int layered, int clear_only);
+typedef struct {
+    const nvn_gpu_draw_tex_desc *draw_tex;
+    const tex_t *source;
+    const rp_pass_read *reads;
+    int nreads, reason;
+    uint32_t w, h;
+    const rp_first_color_preflight *preflight;
+    int *elided;
+} first_color_draw;
+
+static int pass_begin_colors(nvn_gpu_cmd c, uint8_t colors, int layered, int clear_only,
+                             const first_color_draw *first);
 
 // ---------- 深度 / 块压缩贴图经颜色视图当渲染目标：影子 ----------
 // 对照 nvn_mtl.m shrt_block @4762 / bcrt_view @4778 / bcrt_attach @4801 / bcrt_flush @4792：深度格式的图不能当颜色附件，也建不了
@@ -612,7 +624,7 @@ static void park_land_group(nvn_gpu_cmd c, int g) {
         uint32_t sc[8], sd, ss, sm; memcpy(sc, P.shape_c, sizeof sc); sd = P.shape_d; ss = P.shape_s; sm = P.shape_smp;
         int sok = P.shape_ok; uint8_t pso = rp_pso_dirty, dss = rp_dss_dirty;
         P.rt = g_pkg[g].rt; P.has_rt = 1;
-        if (pass_begin_colors(c, 0xff, 0, 1)) rp_pass_end(c);   // 显式清除不受绘制写掩码影响
+        if (pass_begin_colors(c, 0xff, 0, 1, NULL)) rp_pass_end(c);   // 显式清除不受绘制写掩码影响
         P.rt = save_rt; memcpy(P.kept, save_kept, sizeof save_kept); P.has_rt = save_has;
         memcpy(P.shape_c, sc, sizeof sc); P.shape_d = sd; P.shape_s = ss; P.shape_smp = sm; P.shape_ok = sok;
         rp_pso_dirty = pso; rp_dss_dirty = dss;
@@ -699,7 +711,7 @@ static int pass_end_checked(nvn_gpu_cmd c) {
                       rp_perf_add(RP_PERF_P_TINY_KPIX, (uint64_t)P.cur_kpix);
                   } }   // 一笔绘制都没有的通道：只为落地待折清除（或一开就被别的操作截断）
     memset(g_shu, 0, sizeof g_shu);
-    P.open = 0; P.area_on = 0; P.area_want = 0; rp_occl_pass_closed();
+    P.open = 0; P.area_on = P.area_exact = P.area_want = 0; rp_occl_pass_closed();
     return copied;
 }
 void rp_pass_end(nvn_gpu_cmd c) { (void)pass_end_checked(c); }
@@ -711,13 +723,29 @@ static int pass_area_contains(int32_t x, int32_t y, uint32_t w, uint32_t h) {
     return x >= P.ax && y >= P.ay && (int64_t)x + w <= (int64_t)P.ax + P.aw &&
            (int64_t)y + h <= (int64_t)P.ay + P.ah;
 }
-// 局部遍只续接已知落在区域内的命令。扩大或失去范围证明时整面 LOAD 重开，
-// 既保留已经画出的内容，也限制同一遍因连续扩大剪裁而反复重开。
+// 取实际 VkViewport 的向外取整边界，再与同一笔 VkScissor 求交。
+static int pass_filled_viewport_clip(const p_scissor *sc, int origin_ll, p_scissor *clip) {
+    float vp[4];
+    uint32_t swizzle = rp_draw_viewport(vp, P.pass_w, P.pass_h);
+    if (swizzle && swizzle != RP_VIEWPORT_FLIP_Y) return 0;
+    if (!origin_ll) nvn_gpu_flip_viewport_y(&vp[1], &vp[3]);
+    if (!isfinite(vp[0]) || !isfinite(vp[1]) || !isfinite(vp[2]) || !isfinite(vp[3]) ||
+        vp[2] <= 0 || vp[3] == 0) return 0;
+    double right = (double)vp[0] + vp[2], bottom = (double)vp[1] + vp[3];
+    double x0 = fmax(sc->x, floor(vp[0]));
+    double x1 = fmin((double)sc->x + sc->w, ceil(right));
+    double y0 = fmax(sc->y, floor(fmin(vp[1], bottom)));
+    double y1 = fmin((double)sc->y + sc->h, ceil(fmax(vp[1], bottom)));
+    if (x0 >= x1 || y0 >= y1) return 0;
+    *clip = (p_scissor){(int32_t)x0, (int32_t)y0, (int32_t)(x1 - x0), (int32_t)(y1 - y0)};
+    return 1;
+}
+
 // 弱链接[replay]：nvn_gpu_note_texture_barrier
 void nvn_gpu_note_texture_barrier(nvn_gpu_cmd c) __attribute__((weak));
 // 这一笔的片元要读「本笔之前」的颜色附件（高级混合的目标快照 NVN_RB_FBC）：每笔都要重拍，不等游戏屏障（同一通道里连着几笔高级混合，后一笔要看到前一笔的结果）
 void rp_pass_force_feedback(void) { P.tex_bar_pend = 1; }
-void rp_pass_prepare_draw(nvn_gpu_cmd c, uint32_t color_write_mask) {
+int rp_pass_prepare_draw_clipped(nvn_gpu_cmd c, uint32_t color_write_mask, int origin_ll, p_scissor *clip) {
     if (P.tex_bar_pend) { P.tex_bar_pend = 0; if (nvn_gpu_note_texture_barrier) nvn_gpu_note_texture_barrier(c); }   // 屏障在这一笔之前：先告诉后端，这一笔的反馈快照就得重拍
     if (P.open && P.sw_split) { rp_perf_add(RP_PERF_P_CUT_BAR, 1); rp_pass_end(c); }   // 通道里的着色器写之后游戏发过屏障：这一笔另开通道（见 rp_pass_barrier）
     uint8_t wanted = 0;
@@ -729,17 +757,40 @@ void rp_pass_prepare_draw(nvn_gpu_cmd c, uint32_t color_write_mask) {
     if (P.open && P.colors != wanted) rp_pass_end(c);
     P.want_colors = wanted;
     P.area_want = 0;
+    P.area_reopen = 0;
     if (P.open && P.na_w && !P.na_from_rt) {   // 真无目标通道按视口定；零掩码留下的逻辑目标尺寸不能随视口扩大
         uint32_t w = 0, h = 0;
         if (noatt_extent(&w, &h) && (w > P.na_w || h > P.na_h)) rp_pass_end(c);
     }
+    if (P.open && P.area_exact) {
+        if (!rp_occl_want()) {
+            p_scissor sc = {0, 0, (int32_t)P.pass_w, (int32_t)P.pass_h};
+            // 空 scissor 的绘制会在提交到后端前被丢弃。
+            if (rp_R.has_sc && !rp_clip_scissor(&rp_R.sc, P.pass_w, P.pass_h, &sc)) return 0;
+            if (pass_area_contains(sc.x, sc.y, (uint32_t)sc.w, (uint32_t)sc.h)) return 0;
+            // 把已经证明的交集交给后端作实际 scissor，避免它因为原宽裁剪再切一次遍。
+            if (clip && pass_filled_viewport_clip(&sc, origin_ll, clip) &&
+                pass_area_contains(clip->x, clip->y, (uint32_t)clip->w, (uint32_t)clip->h)) return 1;
+        }
+        // 先 STORE 已证区域，再用整面 LOAD 继续。查询也需要重新声明。
+        rp_pass_end(c);
+        P.area_reopen = 1;
+        rp_perf_add(RP_PERF_FIRST_LOAD_AREA_REOPEN, 1);
+        return 0;
+    }
     p_scissor sc;
     const int known = nvn_plat_flag("nvk_pass_area", 0) && !rp_occl_want() && pass_area(&sc);
     if (P.open) {
-        if (P.area_on && (!known || !pass_area_contains(sc.x, sc.y, (uint32_t)sc.w, (uint32_t)sc.h))) rp_pass_end(c);
-        return;
+        if (P.area_on && (!known || !pass_area_contains(sc.x, sc.y, (uint32_t)sc.w, (uint32_t)sc.h)))
+            rp_pass_end(c);
+    } else if (known) {
+        P.area_want = 1; P.wx = sc.x; P.wy = sc.y; P.ww = (uint32_t)sc.w; P.wh = (uint32_t)sc.h;
     }
-    if (known) { P.area_want = 1; P.wx = sc.x; P.wy = sc.y; P.ww = (uint32_t)sc.w; P.wh = (uint32_t)sc.h; }
+    return 0;
+}
+
+void rp_pass_prepare_draw(nvn_gpu_cmd c, uint32_t color_write_mask) {
+    (void)rp_pass_prepare_draw_clipped(c, color_write_mask, 0, NULL);
 }
 // 大附件的整张清除不能折进较小公共区域：先用原视图单独清整张，再让公共通道 LOAD。
 // 不经 pass_begin_colors 递归，不换逻辑目标；影子附件沿用本次视图，最终由 rp_pass_end 拷回。
@@ -897,9 +948,57 @@ static int tex_clear_slot(const parked_tex_clear *p, const nvn_gpu_pass_desc *d)
     return found;
 }
 
-static int pass_begin_colors(nvn_gpu_cmd c, uint8_t colors, int layered, int clear_only) {
+// 内置 DrawTexture 用四个固定顶点铺满目的视口，片元无条件写颜色 0。
+// 管线固定不剔除、无深度模板测试、无 discard、无样本掩码与 alpha-to-coverage。
+// 普通 DRAW 的管线、绑定和覆盖证明由回放绘制路径提供。
+static int first_color_load_result(const nvn_gpu_pass_desc *d, uint32_t cw, uint32_t ch,
+                                   const first_color_draw *first, int area_reopen) {
+    if (!first) return RP_PERF_FIRST_LOAD_UNPROVEN;
+    if (first->reason != RP_PERF_FIRST_LOAD_SAVED) return first->reason;
+    const nvn_gpu_draw_tex_desc *draw = first->draw_tex;
+    const tex_t *target = P.rt.color[0];
+    if ((rp_S.color.blend_en & 1u) || (draw && draw->color_mask != 0xf) ||
+        d->ncolor != 1 || !d->color[0].view || d->color[0].resolve ||
+        d->color[0].load != NVN_GPU_LOAD_LOAD || d->depth.view || d->stencil.view ||
+        d->layers != 1 || d->occlusion || d->fb_fetch || g_shu[0].base ||
+        !area_attachment_safe(target, NULL, 0)) return RP_PERF_FIRST_LOAD_TARGET;
+    const nvn_gpu_tex image = nvn_gpu_view_texture(d->color[0].view);
+    if (draw) {
+        const tex_t *reads[] = {first->source};
+        if (!area_attachment_safe(first->source, NULL, 0)) return RP_PERF_FIRST_LOAD_TARGET;
+        if (!area_attachment_safe(target, reads, 1) || nvn_gpu_view_texture(draw->src) == image)
+            return RP_PERF_FIRST_LOAD_ALIAS;
+    } else {
+        for (int i = 0; i < first->nreads; i++)
+            if (first->reads[i].pool || first->reads[i].tex == image) return RP_PERF_FIRST_LOAD_ALIAS;
+    }
+    const rp_first_color_preflight *proof = first->preflight;
+    const int exact = !draw && proof && proof->area_w && proof->area_h;
+    if (area_reopen || (!exact && (d->area_w || d->area_h)) || d->w != cw || d->h != ch)
+        return RP_PERF_FIRST_LOAD_COVERAGE;
+    if (!draw) {
+        if (first->w != cw || first->h != ch ||
+            (exact && (proof->area_w > cw || proof->area_h > ch ||
+                       (proof->area_w == cw && proof->area_h == ch))))
+            return RP_PERF_FIRST_LOAD_COVERAGE;
+    } else {
+        if (draw->dst[0] != 0 || draw->dst[1] != 0 ||
+            (double)draw->dst[2] != d->w || (double)draw->dst[3] != d->h)
+            return RP_PERF_FIRST_LOAD_COVERAGE;
+        p_scissor sc;
+        if (rp_R.has_sc && (!rp_clip_scissor(&rp_R.sc, cw, ch, &sc) ||
+                            sc.x || sc.y || (uint32_t)sc.w != cw || (uint32_t)sc.h != ch))
+            return RP_PERF_FIRST_LOAD_COVERAGE;
+    }
+    return RP_PERF_FIRST_LOAD_SAVED;
+}
+
+static int pass_begin_colors(nvn_gpu_cmd c, uint8_t colors, int layered, int clear_only,
+                             const first_color_draw *first) {
     const int area_want = P.area_want;
+    const int area_reopen = P.area_reopen;
     P.area_want = 0;   // 只给下一次开遍，解析附件失败也不能遗留给独立清除。
+    P.area_reopen = 0;
     colors = select_colors(colors);
     layered = layered != 0;
     if (P.open && P.colors == colors && P.layered == layered) return 1;
@@ -1014,7 +1113,6 @@ static int pass_begin_colors(nvn_gpu_cmd c, uint8_t colors, int layered, int cle
         rp_tex_clear_active = 0;
     }
     P.has_ds = d.depth.view || d.stencil.view; P.ds_used = pcd || pcs; P.ndraw = 0; P.sw_pend = P.sw_split = 0;
-    if (!trimmed && color_loads) rp_perf_add(RP_PERF_P_LOADC, color_loads);
     for (int i = 0; i < P.rt.n && i < 8; i++)
         if (d.color[i].view && d.color[i].load == NVN_GPU_LOAD_CLEAR && (cw[i] > d.w || ch[i] > d.h))
             pass_land_full(c, &d, i, cw[i], ch[i], P.rt.color[i]);
@@ -1034,17 +1132,44 @@ static int pass_begin_colors(nvn_gpu_cmd c, uint8_t colors, int layered, int cle
     }
     // 渲染区域（开关 debug.s2a.nvk_pass_area）：本遍有清除负载（清除要覆盖整张附件）时不缩；否则用 rp_pass_prepare_draw 给的区域，
     // 没有就给整张。后端按它设 renderArea：附件只在区域内载入 / 保存，区域外保持原内容。
-    P.area_on = 0;
+    P.area_on = P.area_exact = 0;
     if (use_area && (uint32_t)P.wx < d.w && (uint32_t)P.wy < d.h) {
         const uint32_t w = P.ww < d.w - (uint32_t)P.wx ? P.ww : d.w - (uint32_t)P.wx;
         const uint32_t h = P.wh < d.h - (uint32_t)P.wy ? P.wh : d.h - (uint32_t)P.wy;
         if (P.wx || P.wy || w != d.w || h != d.h) {
             d.area_x = P.ax = P.wx; d.area_y = P.ay = P.wy;
             d.area_w = P.aw = w; d.area_h = P.ah = h; P.area_on = 1;
-            rp_perf_add(RP_PERF_P_AREA, 1);
-            rp_perf_add(RP_PERF_P_AREA_KPIX, (uint64_t)w * h / 1000);
         }
     }
+    // 等清零、待折清除与 renderArea 都结算后，再决定这次开遍是否可丢旧颜色。
+    if (color_loads && !clear_only && !diag_load && !diag_store &&
+        nvn_plat_flag("nvk_first_color_load", 0)) {
+        int result = first_color_load_result(&d, cw[0], ch[0], first, area_reopen);
+        if (result == RP_PERF_FIRST_LOAD_SAVED && first->preflight &&
+            !first->preflight->prepare(c, first->preflight->data)) result = RP_PERF_FIRST_LOAD_PREPARE;
+        if (result != RP_PERF_FIRST_LOAD_SAVED) rp_perf_add(result, 1);
+        else {
+            d.color[0].load = NVN_GPU_LOAD_DONTCARE;
+            if (first->elided) *first->elided = 1;
+            color_loads--;
+            if (first->preflight && first->preflight->area_w && first->preflight->area_h) {
+                d.area_x = P.ax = d.area_y = P.ay = 0;
+                d.area_w = P.aw = first->preflight->area_w;
+                d.area_h = P.ah = first->preflight->area_h;
+                d.area_exact = P.area_exact = P.area_on = 1;
+                rp_perf_add(RP_PERF_FIRST_LOAD_AREA_SAVED, 1);
+                rp_perf_add(RP_PERF_FIRST_LOAD_AREA_PX, (uint64_t)d.area_w * d.area_h);
+            } else {
+                rp_perf_add(RP_PERF_FIRST_LOAD_SAVED, 1);
+                rp_perf_add(RP_PERF_FIRST_LOAD_PX, (uint64_t)d.w * d.h);
+            }
+        }
+    }
+    if (P.area_on) {
+        rp_perf_add(RP_PERF_P_AREA, 1);
+        rp_perf_add(RP_PERF_P_AREA_KPIX, (uint64_t)P.aw * P.ah / 1000);
+    }
+    if (!trimmed && color_loads) rp_perf_add(RP_PERF_P_LOADC, color_loads);
     P.pass_w = d.w; P.pass_h = d.h;
     nvn_gpu_pass_begin(c, &d);
     // 大附件已单独落地；剩下的 CLEAR 尺寸等于公共范围，开通道后才可标 fresh。
@@ -1083,7 +1208,17 @@ static int pass_begin_colors(nvn_gpu_cmd c, uint8_t colors, int layered, int cle
     if (!nvn_plat_flag("nvk_state_keep", 1)) rp_dirty_all();   // 旧行为：通道边界 = 状态边界，已发给后端的管线 / 动态状态 / 绑定全部重发
     return 1;
 }
-int rp_pass_begin(nvn_gpu_cmd c) { return pass_begin_colors(c, P.want_colors, P.want_layered, 0); }
+int rp_pass_begin(nvn_gpu_cmd c) { return pass_begin_colors(c, P.want_colors, P.want_layered, 0, NULL); }
+int rp_pass_begin_draw_tex(nvn_gpu_cmd c, const nvn_gpu_draw_tex_desc *draw, const tex_t *source) {
+    const first_color_draw first = {.draw_tex = draw, .source = source, .reason = RP_PERF_FIRST_LOAD_SAVED};
+    return pass_begin_colors(c, P.want_colors, P.want_layered, 0, &first);
+}
+int rp_pass_begin_first_draw(nvn_gpu_cmd c, uint32_t w, uint32_t h, const rp_pass_read *reads, int nreads,
+                            int reason, const rp_first_color_preflight *preflight, int *elided) {
+    const first_color_draw first = {.w = w, .h = h, .reads = reads, .nreads = nreads, .reason = reason,
+                                    .preflight = preflight, .elided = elided};
+    return pass_begin_colors(c, P.want_colors, P.want_layered, 0, &first);
+}
 // 绘制前调（rp_pass_prepare_draw 之前）：这一笔的程序写不写层号。开着的通道分层与否和它不同就收掉重开
 // （同 iOS nvn_mtl.m draw：g_pass.layered != g_rp_layered 时 rp_end）。不写层号的绘制不进分层通道：
 // 分层通道里没写层号的图元一律落第 0 层，结果相同，但只为写层号的程序付多层帧缓冲的代价。
@@ -1170,8 +1305,9 @@ static void pass_clear_rect(nvn_gpu_cmd c, const nvn_gpu_clear *cl) {
     if (P.area_on && !pass_area_contains(cl->x, cl->y, cl->w, cl->h)) {
         const uint8_t colors = P.colors;
         const int layered = P.layered;
+        if (P.area_exact) rp_perf_add(RP_PERF_FIRST_LOAD_AREA_REOPEN, 1);
         rp_pass_end(c);
-        if (!pass_begin_colors(c, colors, layered, 0)) {
+        if (!pass_begin_colors(c, colors, layered, 0, NULL)) {
             clear_remainder_failed("clear_rect_reopen_failed", cl);
             return;
         }
@@ -1211,7 +1347,7 @@ static void pass_clear_rect(nvn_gpu_cmd c, const nvn_gpu_clear *cl) {
             P.rt.n = 0;
             memset(P.rt.color, 0, sizeof P.rt.color);
         }
-        if (pass_begin_colors(c, colors, 0, 0)) {
+        if (pass_begin_colors(c, colors, 0, 0, NULL)) {
             rp_occl_pause(c);
             for (int k = 0; k < no; k++) nvn_gpu_clear_rect(c, &outside[k]);
             // 影子再次拷回：这次包含余区，公共区域由辅助通道的 LOAD 保留
@@ -1231,7 +1367,7 @@ void rp_pass_clear_color(nvn_gpu_cmd c, const p_clear_color *cc, const void *rec
         nvn_gpu_clear cl; memset(&cl, 0, sizeof cl); cl.color = i; cl.color_mask = (uint8_t)(cc->mask & 0xf); cl.stencil_mask = 0xff;
         if (!scissor_rect(P.rt.color[i], &P.rt.cview[i], P.rt.has_cview[i], &cl)) return;
         // 与 iOS clear_color_tri 一样：目标没挂进当前通道时，为显式清除恢复附件；下一笔绘制再按自己的掩码筛。
-        if (!c || (!(P.open && rp_pass_slot_attached(i)) && !pass_begin_colors(c, (uint8_t)(1u << i), 0, 0))) { if (c) nvn_unimpl("pass", "clear_rect_pass_begin_failed", rec); return; }
+        if (!c || (!(P.open && rp_pass_slot_attached(i)) && !pass_begin_colors(c, (uint8_t)(1u << i), 0, 0, NULL))) { if (c) nvn_unimpl("pass", "clear_rect_pass_begin_failed", rec); return; }
         color_value(i, cc->rgba, &cl.value);
         pass_clear_rect(c, &cl);
         return;
@@ -1253,7 +1389,7 @@ void rp_pass_clear_ds(nvn_gpu_cmd c, const p_clear_ds *cd, const void *rec) {
     if (!scissor_full(P.rt.depth, &P.rt.dview, P.rt.has_dview) || (do_s && sm != 0xff)) {
         nvn_gpu_clear cl; memset(&cl, 0, sizeof cl); cl.color = -1; cl.color_mask = 0xf; cl.stencil_mask = (uint8_t)(do_s ? sm : 0xff);
         if (!scissor_rect(P.rt.depth, &P.rt.dview, P.rt.has_dview, &cl)) return;
-        if (!c || (!P.open && !pass_begin_colors(c, 0xff, 0, 0))) { if (c) nvn_unimpl("pass", "clear_rect_pass_begin_failed", rec); return; }
+        if (!c || (!P.open && !pass_begin_colors(c, 0xff, 0, 0, NULL))) { if (c) nvn_unimpl("pass", "clear_rect_pass_begin_failed", rec); return; }
         cl.depth = (uint8_t)do_d; cl.stencil = (uint8_t)do_s; cl.depth_value = depth_value(cd->depth); cl.stencil_value = (uint32_t)cd->stencil & 0xff;
         pass_clear_rect(c, &cl);
         return;

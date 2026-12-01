@@ -401,6 +401,16 @@ static uint64_t present_impl(const tex_t *t, double period_s, const int crop[4],
                 snprintf(b, sizeof b, "分时（通道，每帧）：%.1f 个，共 %.1f 百万像素；颜色附件载入 %.1f 个；挂深度模板的 %.1f 个，其中整个通道没用到它的 %.1f 个；只有 0–1 笔绘制的 %.1f 个（挂深度模板 %.1f / 不挂 %.1f，共 %.1f 百万像素；一笔都没画的 %.1f 个）；同目标续接 %.1f 次、挂起清除 %.1f 条、缩小区域 %.1f 个（共 %.1f 百万像素）、影子附件 %.1f 个；开着的通道被结束的原因：换目标 %.1f、通道中途的整屏清除 %.1f、同一提交里第二次同步 %.1f、超长通道中途先交 %.1f、着色器写之后的游戏屏障 %.1f",
                          (double)pf[RP_PERF_PASSES] / f, (double)pf[RP_PERF_P_KPIX] / 1e3 / f, (double)pf[RP_PERF_P_LOADC] / f, (double)pf[RP_PERF_P_DS] / f, (double)pf[RP_PERF_P_DS_IDLE] / f, (double)pf[RP_PERF_P_ONE] / f, (double)pf[RP_PERF_P_TINY_DS] / f, (double)pf[RP_PERF_P_TINY_NODS] / f, (double)pf[RP_PERF_P_TINY_KPIX] / 1e3 / f, (double)pf[RP_PERF_P_CLEARONLY] / f, (double)pf[RP_PERF_P_CONT] / f, (double)pf[RP_PERF_P_PARK] / f, (double)pf[RP_PERF_P_AREA] / f, (double)pf[RP_PERF_P_AREA_KPIX] / 1e3 / f, (double)pf[RP_PERF_P_SHADOW] / f, (double)pf[RP_PERF_P_CUT_RT] / f, (double)pf[RP_PERF_P_CUT_CLEAR] / f, (double)pf[RP_PERF_P_CUT_XFER] / f, (double)pf[RP_PERF_P_CUT_LONG] / f, (double)pf[RP_PERF_P_CUT_BAR] / f);
                 nvn_plat_log(NVN_PLAT_LOG_INFO, "present", b);
+                if (nvn_plat_flag("nvk_first_color_load", 0)) {
+                    snprintf(b, sizeof b, "首笔颜色载入（窗口合计）：全幅省 %llu 遍 / %llu 像素，局部省 %llu 遍 / %llu 像素，局部重开 %llu 遍；保留载入（遍）：没有证明 %llu、目标或状态 %llu、别名或反馈 %llu、覆盖 %llu、管线或绑定准备 %llu",
+                             (unsigned long long)pf[RP_PERF_FIRST_LOAD_SAVED], (unsigned long long)pf[RP_PERF_FIRST_LOAD_PX],
+                             (unsigned long long)pf[RP_PERF_FIRST_LOAD_AREA_SAVED], (unsigned long long)pf[RP_PERF_FIRST_LOAD_AREA_PX],
+                             (unsigned long long)pf[RP_PERF_FIRST_LOAD_AREA_REOPEN],
+                             (unsigned long long)pf[RP_PERF_FIRST_LOAD_UNPROVEN], (unsigned long long)pf[RP_PERF_FIRST_LOAD_TARGET],
+                             (unsigned long long)pf[RP_PERF_FIRST_LOAD_ALIAS], (unsigned long long)pf[RP_PERF_FIRST_LOAD_COVERAGE],
+                             (unsigned long long)pf[RP_PERF_FIRST_LOAD_PREPARE]);
+                    nvn_plat_log(NVN_PLAT_LOG_INFO, "present", b);
+                }
                 if (pf[RP_PERF_BINST_HZ] || pf[RP_PERF_BINST_ONE] || pf[RP_PERF_BINST_SCAN]) {
                     snprintf(b, sizeof b, "分时（间接绘制 base instance 拷贝，每帧）：批量前移拷贝 %.1f 笔、回退逐笔 %.1f 笔（其中为它收了开着的通道 %.1f 次）、前移扫描 %.1f 次、前移了没用上 %.1f 笔",
                              (double)pf[RP_PERF_BINST_HZ] / f, (double)pf[RP_PERF_BINST_ONE] / f, (double)pf[RP_PERF_BINST_CUT] / f, (double)pf[RP_PERF_BINST_SCAN] / f, (double)pf[RP_PERF_BINST_WASTE] / f);

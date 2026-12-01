@@ -11,42 +11,154 @@
 #include "nvn_refl.h"
 #include "vk_device.h"
 #include "nvn_plat_vk.h"
+#include "../../native/direct/spirv_first_color.h"
 #include <stdio.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdalign.h>
 #include <time.h>
+#include <pthread.h>
 extern uint64_t nvn_vk_dbg_dq_recs(void);
 static nvn_gpu_err err;
 static unsigned failures, cases;
-static int dq_mode;
+static int dq_mode, first_color_flag;
+static struct rp_prog prog;
 #define REQUIRE(x) do { if(!(x)){fprintf(stderr,"assertion failed line %d: %s rc=%d why=%s\n",__LINE__,#x,err.rc.code,err.why);exit(2);} } while(0)
 #define GPU(x) REQUIRE(nvn_gpu_ok(x))
 const char *const *nvn_plat_vk_instance_exts(uint32_t *n){*n=0;return NULL;}
 VkResult nvn_plat_vk_surface_create(VkInstance i,void *w,VkSurfaceKHR *s){(void)i;(void)w;*s=VK_NULL_HANDLE;return VK_ERROR_EXTENSION_NOT_PRESENT;}
 int nvn_plat_window_size(void *w,uint32_t *x,uint32_t *y){(void)w;(void)x;(void)y;return 0;}
 void nvn_plat_safepoint(void){}
-int nvn_plat_flag(const char *n,int d){return !strcmp(n,"nvk_dq")?dq_mode:d;}
+int nvn_plat_flag(const char *n,int d) {
+    if (!strcmp(n, "nvk_dq")) return dq_mode;
+    if (!strcmp(n, "nvk_first_color_load")) return first_color_flag;
+    return d;
+}
 void nvn_plat_log(int l,const char *c,const char *s){(void)l;fprintf(stderr,"[%s] %s\n",c?c:"",s?s:"");}
 static void done(void *u,const nvn_gpu_done *d){(void)u;(void)d;}
 void rp_buf_reset(void);
 static nvn_gpu_buf buffer(uint64_t bytes,const void *data){nvn_gpu_buf b=NULL;GPU(nvn_gpu_buf_create(bytes,NVN_GPU_MEM_SHARED,data,&b,&err));return b;}
-static nvn_gpu_shader shader(const char *dir,const char *name,nvn_gpu_stage stage,const nvn_gpu_layout *layout){
+static void *shader_blob(const char *dir, const char *name, size_t *bytes) {
  char path[1024];REQUIRE(snprintf(path,sizeof path,"%s/%s.spv",dir,name)<(int)sizeof path);
  FILE *f=fopen(path,"rb");REQUIRE(f);REQUIRE(!fseek(f,0,SEEK_END));long n=ftell(f);REQUIRE(n>0);rewind(f);
  void *data=malloc((size_t)n);REQUIRE(data);REQUIRE(fread(data,1,(size_t)n,f)==(size_t)n);fclose(f);
- nvn_gpu_shader_src s={0};s.stage=stage;s.kind=NVN_GPU_BLOB_SPIRV;s.entry="main";s.blob=data;s.bytes=(size_t)n;s.layout=layout;
+ *bytes = (size_t)n;
+ return data;
+}
+static nvn_gpu_shader shader(const char *dir,const char *name,nvn_gpu_stage stage,const nvn_gpu_layout *layout){
+ size_t n;
+ void *data = shader_blob(dir, name, &n);
+ nvn_gpu_shader_src s={0};s.stage=stage;s.kind=NVN_GPU_BLOB_SPIRV;s.entry="main";s.blob=data;s.bytes=n;s.layout=layout;
+ if (first_color_flag) {
+     if (stage == NVN_GPU_SH_VS) {
+         const int proof = s2a_spirv_first_color(data, n, 1);
+         prog.first_color_pos = (uint8_t)(proof & FIRST_COLOR_ATTR_MASK);
+         prog.first_color_pos_width = (uint8_t)(proof >> FIRST_COLOR_WIDTH_SHIFT);
+     }
+     if (stage == NVN_GPU_SH_FS) prog.first_color_store = (uint8_t)s2a_spirv_first_color(data, (size_t)n, 0);
+ }
  nvn_gpu_shader h=NULL;GPU(nvn_gpu_shader_load(&s,&h,&err));free(data);return h;
 }
 // A strict fixed registry supplies two color images, optional depth, and one guest pool.
 int g_s2a_logfd=2,s2a_nvn_rast_flip;
 static alignas(4096) unsigned char guest[4096];
-static struct rp_prog prog;static nvn_gpu_cmd active;
+static nvn_gpu_cmd active;
 static tex_t textures[3];static nvn_gpu_tex images[3];static nvn_gpu_view views[3];
 static nvn_gpu_pass_desc passes[32];static unsigned npass;
+// Vulkan 的 DONT_CARE 可能保留旧像素。先记生产决策，再用可见的恶意载入验全覆盖。
+static int probe_first_color, force_partial_elide, native_first_color;
+static uint64_t fail_arena_bytes;
+nvn_gpu_rc __real_nvn_gpu_arena_alloc(nvn_gpu_cmd, uint64_t, uint32_t, nvn_gpu_slice *, nvn_gpu_err *);
+nvn_gpu_rc __wrap_nvn_gpu_arena_alloc(nvn_gpu_cmd c, uint64_t bytes, uint32_t align,
+                                     nvn_gpu_slice *out, nvn_gpu_err *err) {
+    if (fail_arena_bytes && bytes == fail_arena_bytes) {
+        fail_arena_bytes = 0;
+        *out = (nvn_gpu_slice){0};
+        return (nvn_gpu_rc){.code = NVN_GPU_E_OOM};
+    }
+    return __real_nvn_gpu_arena_alloc(c, bytes, align, out, err);
+}
+static float actual_viewport_height;
+static PFN_vkCmdSetViewport original_viewport;
+static PFN_vkCmdBeginRenderPass original_pass_begin;
+static VkRect2D actual_areas[8];
+static VkAttachmentDescription actual_colors[8];
+static unsigned actual_area_count;
+static int capture_drs, capture_drs_begin;
+static struct { VkRenderPass pass; VkAttachmentDescription color; } captured_passes[32];
+static unsigned captured_pass_count;
+static pthread_mutex_t captured_pass_mu = PTHREAD_MUTEX_INITIALIZER;
+extern __typeof__(vkCreateRenderPass) __real_vkCreateRenderPass;
+extern __typeof__(vkGetDeviceProcAddr) __real_vkGetDeviceProcAddr;
+VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkCreateRenderPass(VkDevice dev, const VkRenderPassCreateInfo *info,
+                                                        const VkAllocationCallbacks *alloc, VkRenderPass *pass) {
+    const VkResult result = __real_vkCreateRenderPass(dev, info, alloc, pass);
+    if (result == VK_SUCCESS && capture_drs && info->attachmentCount) {
+        pthread_mutex_lock(&captured_pass_mu);
+        unsigned i = 0;
+        while (i < captured_pass_count && captured_passes[i].pass != *pass) i++;
+        REQUIRE(i < sizeof captured_passes / sizeof captured_passes[0]);
+        if (i == captured_pass_count) captured_pass_count++;
+        captured_passes[i].pass = *pass;
+        captured_passes[i].color = info->pAttachments[0];
+        pthread_mutex_unlock(&captured_pass_mu);
+    }
+    return result;
+}
+static VKAPI_ATTR void VKAPI_CALL observe_pass_begin(VkCommandBuffer cmd, const VkRenderPassBeginInfo *info,
+                                                    VkSubpassContents contents) {
+    if (capture_drs_begin) {
+        pthread_mutex_lock(&captured_pass_mu);
+        unsigned i = 0;
+        while (i < captured_pass_count && captured_passes[i].pass != info->renderPass) i++;
+        REQUIRE(i < captured_pass_count);
+        REQUIRE(actual_area_count < sizeof actual_areas / sizeof actual_areas[0]);
+        actual_colors[actual_area_count] = captured_passes[i].color;
+        actual_areas[actual_area_count++] = info->renderArea;
+        pthread_mutex_unlock(&captured_pass_mu);
+    }
+    original_pass_begin(cmd, info, contents);
+}
+static VKAPI_ATTR void VKAPI_CALL observe_viewport(VkCommandBuffer cmd, uint32_t first, uint32_t count,
+                                                  const VkViewport *viewports) {
+    if (!first && count) actual_viewport_height = viewports[0].height;
+    original_viewport(cmd, first, count, viewports);
+}
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL __wrap_vkGetDeviceProcAddr(VkDevice device, const char *name) {
+    PFN_vkVoidFunction fn = __real_vkGetDeviceProcAddr(device, name);
+    if (fn && !strcmp(name, "vkCmdSetViewport")) {
+        original_viewport = (PFN_vkCmdSetViewport)fn;
+        return (PFN_vkVoidFunction)observe_viewport;
+    }
+    if (fn && !strcmp(name, "vkCmdBeginRenderPass")) {
+        original_pass_begin = (PFN_vkCmdBeginRenderPass)fn;
+        return (PFN_vkVoidFunction)observe_pass_begin;
+    }
+    return fn;
+}
+static const uint8_t sentinel_pixel[4] = {255, 0, 255, 255};
+
 void __real_nvn_gpu_pass_begin(nvn_gpu_cmd c,const nvn_gpu_pass_desc *p);
-void __wrap_nvn_gpu_pass_begin(nvn_gpu_cmd c,const nvn_gpu_pass_desc *p){REQUIRE(npass<32);passes[npass++]=*p;__real_nvn_gpu_pass_begin(c,p);}
+void __wrap_nvn_gpu_pass_begin(nvn_gpu_cmd c, const nvn_gpu_pass_desc *p) {
+    REQUIRE(npass < 32);
+    passes[npass++] = *p;
+    if (probe_first_color && ((!native_first_color && p->color[0].load == NVN_GPU_LOAD_DONTCARE) ||
+                              force_partial_elide)) {
+        nvn_gpu_pass_desc hostile = *p;
+        hostile.color[0].load = NVN_GPU_LOAD_CLEAR;
+        for (int k = 0; k < 4; k++) hostile.color[0].clear.f[k] = sentinel_pixel[k] / 255.0f;
+        // 真实精确区域保持原样。强制扩大负控故意让恶意载入污染外侧。
+        if (!p->area_exact || getenv("S2A_TEST_FORCE_DRS_FULL_AREA")) {
+            hostile.area_exact = 0;
+            hostile.area_x = hostile.area_y = 0;
+            hostile.area_w = hostile.area_h = 0;
+        }
+        __real_nvn_gpu_pass_begin(c, &hostile);
+    } else {
+        __real_nvn_gpu_pass_begin(c, p);
+    }
+}
 static uint64_t serial=1;static unsigned emitted;static int completed;
 void __real_nvn_gpu_draw(nvn_gpu_cmd c,const nvn_gpu_draw_args *a);
 void __wrap_nvn_gpu_draw(nvn_gpu_cmd c,const nvn_gpu_draw_args *a){emitted++;__real_nvn_gpu_draw(c,a);}
@@ -57,7 +169,8 @@ int rp_shader_resolve(const struct rp_shader_req *q,const struct rp_prog **o){(v
 static int fixture_origin=1;
 int rp_depth_zero(void){return 0;}int rp_origin_lower_left(void){return fixture_origin;}
 uint64_t rp_frame(void) { return 1; }   // #996：rp_draw 首用策略按帧号判（rp_entry.c 的替身）
-void rp_perf_add(int i,uint64_t n){(void)i;(void)n;}uint64_t rp_seg_serial(void){return serial;}
+static uint64_t perf[RP_PERF_N];
+void rp_perf_add(int i,uint64_t n){perf[i]+=n;}uint64_t rp_seg_serial(void){return serial;}
 uint64_t rp_sub_serial(void){return serial;}uint64_t rp_sub_fence(void){return 1;}
 int rp_fence_done(uint64_t f){return !f || completed;}
 nvn_gpu_cmd rp_xfer_cmd(uint64_t *last){rp_pass_flush(active);*last=serial;return active;}
@@ -189,12 +302,416 @@ static void run_case(struct s2a_vk_device *device,const char *dir,int which) {
     for(int i=0;i<2+depth;i++){nvn_gpu_view_release(views[i]);nvn_gpu_tex_release(images[i]);}
     nvn_gpu_buf_release(readback,NULL,NULL);GPU(nvn_gpu_close(5000000000ull,&err));
 }
+enum { FULL, QUAD, VIEWPORT, SCISSOR, BLEND, MASK, DISCARD, COLD, POS2, POS3, POS4, EARLY_DS, ALWAYS_CULL, PHYS_POOL, BOUND_UBOS, UBO_ALIAS, UBO_PREP_FAIL };
+enum { STRIP_CORNERS, STRIP_FIRST_TRI, STRIP_SECOND_TRI, STRIP_HALF };
+enum { VP_DEFAULT, VP_WIDE_INTEGER, VP_WIDE_FRACTIONAL, VP_SHORT_FRACTIONAL, VP_NEGATIVE_HEIGHT, VP_DRS };
+enum { DRS_W = 9, DRS_H = 7, DRS_NEXT_X = 12, DRS_NEXT_Y = 11, DRS_NEXT_W = 3, DRS_NEXT_H = 2 };
+enum { DRS_END, DRS_DRAW, DRS_DRAW_VIEWPORT, DRS_CLEAR, DRS_CLEAR_FULL };
+typedef struct {
+    const char *name;
+    unsigned cull, front;
+    int strip, clockwise, origin_ll, queue_flip, visible;
+    int swizzle_y, viewport, strip_shape, drs_next;
+} winding_case;
+
+static const winding_case winding_cases[] = {
+    {.name = "back-ccw-negative", .cull = NVN_FACE_BACK, .front = NVN_FRONT_FACE_CCW, .visible = 1},
+    {.name = "back-cw-negative", .cull = NVN_FACE_BACK, .front = NVN_FRONT_FACE_CCW, .clockwise = 1},
+    {.name = "front-ccw-negative", .cull = NVN_FACE_FRONT, .front = NVN_FRONT_FACE_CCW},
+    {.name = "front-cw-negative", .cull = NVN_FACE_FRONT, .front = NVN_FRONT_FACE_CCW, .clockwise = 1, .visible = 1},
+    {.name = "cull-both", .cull = NVN_FACE_FRONT_AND_BACK, .front = NVN_FRONT_FACE_CCW},
+    {.name = "frontface-cw-reject", .cull = NVN_FACE_BACK, .front = NVN_FRONT_FACE_CW},
+    {.name = "frontface-cw-keep", .cull = NVN_FACE_BACK, .front = NVN_FRONT_FACE_CW, .clockwise = 1, .visible = 1},
+    {.name = "back-ccw-positive", .cull = NVN_FACE_BACK, .front = NVN_FRONT_FACE_CCW, .origin_ll = 1},
+    {.name = "back-cw-positive", .cull = NVN_FACE_BACK, .front = NVN_FRONT_FACE_CCW, .origin_ll = 1, .clockwise = 1, .visible = 1},
+    {.name = "queue-flip", .cull = NVN_FACE_BACK, .front = NVN_FRONT_FACE_CCW, .queue_flip = 1},
+    {.name = "strip-back-keep", .cull = NVN_FACE_BACK, .front = NVN_FRONT_FACE_CCW, .strip = 1, .visible = 1},
+    {.name = "strip-back-reject", .cull = NVN_FACE_BACK, .front = NVN_FRONT_FACE_CCW, .strip = 1, .clockwise = 1},
+    {.name = "strip-front-keep", .cull = NVN_FACE_FRONT, .front = NVN_FRONT_FACE_CCW, .strip = 1, .clockwise = 1, .visible = 1},
+    {.name = "viewport-encloses", .origin_ll = 1, .visible = 1, .viewport = VP_WIDE_INTEGER},
+    {.name = "viewport-fractional-encloses", .visible = 1, .viewport = VP_WIDE_FRACTIONAL},
+    {.name = "viewport-fractional-short", .viewport = VP_SHORT_FRACTIONAL},
+    {.name = "drs-area", .visible = 1, .viewport = VP_DRS},
+    {.name = "drs-next-draw", .visible = 1, .viewport = VP_DRS, .drs_next = DRS_DRAW},
+    {.name = "drs-next-viewport", .visible = 1, .viewport = VP_DRS, .drs_next = DRS_DRAW_VIEWPORT},
+    {.name = "drs-next-clear", .visible = 1, .viewport = VP_DRS, .drs_next = DRS_CLEAR},
+    {.name = "drs-next-full-masked-clear", .visible = 1, .viewport = VP_DRS, .drs_next = DRS_CLEAR_FULL},
+    {.name = "viewport-negative-keep", .cull = NVN_FACE_BACK, .front = NVN_FRONT_FACE_CCW,
+     .clockwise = 1, .visible = 1, .viewport = VP_NEGATIVE_HEIGHT},
+    {.name = "viewport-negative-cull", .cull = NVN_FACE_BACK, .front = NVN_FRONT_FACE_CCW,
+     .viewport = VP_NEGATIVE_HEIGHT},
+    {.name = "viewport-negative-swizzle-keep", .cull = NVN_FACE_BACK, .front = NVN_FRONT_FACE_CCW,
+     .visible = 1, .viewport = VP_NEGATIVE_HEIGHT, .swizzle_y = 1},
+    {.name = "swizzle-back-keep", .cull = NVN_FACE_BACK, .front = NVN_FRONT_FACE_CCW,
+     .clockwise = 1, .visible = 1, .swizzle_y = 1},
+    {.name = "swizzle-back-reject", .cull = NVN_FACE_BACK, .front = NVN_FRONT_FACE_CCW, .swizzle_y = 1},
+    {.name = "swizzle-origin-keep", .cull = NVN_FACE_BACK, .front = NVN_FRONT_FACE_CCW,
+     .origin_ll = 1, .visible = 1, .swizzle_y = 1},
+    {.name = "swizzle-origin-reject", .cull = NVN_FACE_BACK, .front = NVN_FRONT_FACE_CCW,
+     .origin_ll = 1, .clockwise = 1, .swizzle_y = 1},
+    {.name = "strip-enclosing-first", .cull = NVN_FACE_BACK, .front = NVN_FRONT_FACE_CCW,
+     .strip = 1, .visible = 1, .strip_shape = STRIP_FIRST_TRI},
+    {.name = "strip-enclosing-second", .cull = NVN_FACE_BACK, .front = NVN_FRONT_FACE_CCW,
+     .strip = 1, .visible = 1, .strip_shape = STRIP_SECOND_TRI},
+    {.name = "strip-enclosing-culled", .cull = NVN_FACE_FRONT, .front = NVN_FRONT_FACE_CCW,
+     .strip = 1, .strip_shape = STRIP_SECOND_TRI},
+    {.name = "strip-incomplete", .strip = 1, .strip_shape = STRIP_HALF},
+};
+
+static void run_first_color_case(struct s2a_vk_device *device, const char *dir, int which, const winding_case *winding) {
+    enum { W = 16, H = 16 };
+    const char *names[] = {"triangle", "quad", "viewport", "scissor", "blend", "mask", "discard", "cold-pipe",
+                           "cfg-float2", "cfg-float3", "cfg-float4", "cfg-early-depth", "depth-always-cull", "physical-pool",
+                           "bound-ubos", "ubo-alias", "ubo-prepare-failure"};
+    const int scenario = which;
+    const char *name = winding ? winding->name : names[which];
+    const int drs = winding && winding->viewport == VP_DRS;
+    capture_drs = drs;
+    captured_pass_count = 0;
+    fixture_origin = winding ? winding->origin_ll : 1;
+    s2a_nvn_rast_flip = winding ? winding->queue_flip : 0;
+    actual_viewport_height = 0;
+    const nvn_gpu_open_desc od = {.host_device = device, .app_label = "replay-first-color-draw"};
+    GPU(nvn_gpu_open(&od, &err));
+    rp_pass_reset(); rp_draw_reset(); rp_state_reset(); nvn_unimpl_reset();
+    memset(&prog, 0, sizeof prog);
+    prog.color_out_mask = 0xf;
+    prog.attr_mask = 1;
+    first_color_flag = 1;
+    const int component_position = scenario >= POS2;
+    const int bound_ubos = scenario >= BOUND_UBOS;
+    const int depth_test = scenario == EARLY_DS || scenario == ALWAYS_CULL;
+    const int cull_both = winding && winding->cull == NVN_FACE_FRONT_AND_BACK;
+    const int draw_guard = depth_test || cull_both;
+    const int target_reject = draw_guard || scenario == PHYS_POOL;
+    const unsigned format_width = scenario >= EARLY_DS ? 2 :
+                                  component_position ? (unsigned)(scenario - POS2 + 2) : 4;
+    const char *v2[] = {"first_color_pos2.vert", "first_color_pos3.vert", "first_color_pos4.vert"};
+    const char *vertex = component_position ? v2[format_width - 2] : "tri3.vert";
+    const char *fragment = scenario == DISCARD ? "draw_tex_discard.frag" :
+                           bound_ubos ? "first_color_bindings.frag" :
+                           component_position ? "first_color_cfg.frag" : "solid_green.frag";
+    prog.sh[0] = shader(dir, vertex, NVN_GPU_SH_VS, NULL);
+    nvn_gpu_layout layout = {0};
+    if (bound_ubos) {
+        const unsigned sources[] = {NVN_RB_SUPPORT, NVN_RB_DRV0, NVN_RB_CBUF, NVN_RB_C1, NVN_RB_DRV2};
+        static const float c1[64] = {1.0f};
+        prog.c1_ok = 1u << NVN_GPU_SH_FS;
+        prog.c1[NVN_GPU_SH_FS] = (const uint8_t *)c1;
+        prog.c1_len[NVN_GPU_SH_FS] = sizeof c1;
+        rp_S.samp[NVN_GPU_SH_FS][1] = 3u << 20;
+        prog.support_bytes = 2624;
+        prog.nent[NVN_GPU_SH_FS] = sizeof sources / sizeof *sources;
+        for (unsigned i = 0; i < prog.nent[NVN_GPU_SH_FS]; i++)
+            prog.ent[NVN_GPU_SH_FS][i] = (nvn_gpu_layout_ent){
+                .binding = i, .cls = NVN_GPU_RES_UBO, .src_kind = sources[i], .count = 1,
+                .access = NVN_GPU_ACC_R, .stages = 1u << NVN_GPU_SH_FS,
+            };
+        layout.ent = prog.ent[NVN_GPU_SH_FS];
+        layout.nent = prog.nent[NVN_GPU_SH_FS];
+        const float rgba[4] = {0, 1, 0, 1};
+        memcpy(guest + 256, rgba, sizeof rgba);
+        rp_S.ubo[NVN_GPU_SH_FS][0] = (p_bind_buf){.addr = (uintptr_t)(guest + 256), .size = sizeof rgba};
+    }
+    prog.sh[1] = shader(dir, fragment, NVN_GPU_SH_FS, bound_ubos ? &layout : NULL);
+    const unsigned proof_width = component_position ? (format_width == 2 ? 2 : 3) : 0;
+    printf("ordinary-first-color %s: proof=%u/%u/%u expected=1/%u/%d\n", names[which],
+           prog.first_color_pos, prog.first_color_pos_width, prog.first_color_store, proof_width, scenario != DISCARD);
+    REQUIRE(prog.first_color_pos == 1 && prog.first_color_pos_width == proof_width &&
+            prog.first_color_store == (scenario != DISCARD));
+    if (getenv("S2A_TEST_WITHDRAW_FIRST_COLOR")) first_color_flag = 0;
+    nvn_gpu_tex_desc td = {.d = {.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8,
+                                 .width = W, .height = H, .depth = 1, .levels = 1},
+                           .usage = NVN_GPU_TEX_RENDER};
+    GPU(nvn_gpu_tex_create(&td, &images[0], &err));
+    GPU(nvn_gpu_view_create(images[0], NULL, &views[0], &err));
+    static uint8_t color_storage[W * H * 4];
+    static pool_t texture_pool = {.mem = color_storage, .size = sizeof color_storage};
+    textures[0] = (tex_t){.d = td.d, .serial = 17, .mem = color_storage, .pool = &texture_pool,
+                          .L = {.size = sizeof color_storage}};
+    if (scenario == PHYS_POOL) textures[0].pool = NULL;
+    if (scenario == UBO_ALIAS) {
+        static pool_t guest_pool = {.mem = guest, .size = sizeof guest};
+        textures[0].pool = &guest_pool;
+        textures[0].mem = guest + 256;
+        textures[0].off = 256;
+    }
+    p_set_rt target = {.n = 1, .color = {&textures[0]}};
+    if (depth_test) {
+        td.d.format = NVN_FORMAT_DEPTH24_STENCIL8;
+        GPU(nvn_gpu_tex_create(&td, &images[2], &err));
+        GPU(nvn_gpu_view_create(images[2], NULL, &views[2], &err));
+        textures[2] = (tex_t){.d = td.d, .serial = 18};
+        target.depth = &textures[2];
+        rp_S.ds.dt = 1;
+        rp_S.ds.df = scenario == EARLY_DS ? NVN_DEPTH_FUNC_NEVER : NVN_DEPTH_FUNC_ALWAYS;
+        if (scenario == ALWAYS_CULL) rp_S.poly.cull = NVN_FACE_FRONT_AND_BACK;
+    }
+    if (winding) {
+        rp_S.poly.cull = winding->cull;
+        rp_S.poly.front = winding->front;
+        if (winding->swizzle_y) rp_S.vp_sw[0][1] = 1;
+        if (winding->viewport != VP_DEFAULT) {
+            const float viewports[][4] = {
+                [VP_WIDE_INTEGER] = {-4, -2, W + 8, H + 4},
+                // 左上原点翻 Y 后，起点向上取整、负跨度向零取整也必须覆盖顶行。
+                [VP_WIDE_FRACTIONAL] = {-0.25f, -1.25f, W + 2.5f, H + 2.5f},
+                [VP_SHORT_FRACTIONAL] = {0, 0, W - 0.75f, H},
+                [VP_NEGATIVE_HEIGHT] = {0, H, W, -H},
+                [VP_DRS] = {0, 0, DRS_W, DRS_H},
+            };
+            rp_S.has_vp = 1;
+            memcpy(rp_S.vp[0], viewports[winding->viewport], 4 * sizeof(float));
+        }
+    }
+    const float triangle[3][4] = {{-1, -1, 0, 1}, {3, -1, 0, 1}, {-1, 3, 0, 1}};
+    const float quads[][4][4] = {
+        [STRIP_CORNERS] = {{-1, -1, 0, 1}, {1, -1, 0, 1}, {-1, 1, 0, 1}, {1, 1, 0, 1}},
+        [STRIP_FIRST_TRI] = {{-1, -1, 0, 1}, {3, -1, 0, 1}, {-1, 3, 0, 1}, {-1, 3, 0, 1}},
+        [STRIP_SECOND_TRI] = {{-1, -1, 0, 1}, {-1, -1, 0, 1}, {-1, 3, 0, 1}, {3, -1, 0, 1}},
+        [STRIP_HALF] = {{-1, -1, 0, 1}, {0, -1, 0, 1}, {-1, 1, 0, 1}, {0, 1, 0, 1}},
+    };
+    const float (*quad)[4] = quads[winding ? winding->strip_shape : STRIP_CORNERS];
+    const unsigned count = scenario == QUAD ? 4 : 3;
+    const unsigned offset = component_position ? sizeof(float) : 0;
+    const unsigned stride = offset + format_width * sizeof(float);
+    const size_t bytes = count * stride;
+    memset(guest, 0xa5, bytes);
+    for (unsigned k = 0; k < count; k++) {
+        float attributes[4];
+        // 对调两种拓扑第 1、2 号顶点，范围不变，绕向相反。
+        const unsigned vertex_index = winding && winding->clockwise && (k == 1 || k == 2) ? 3 - k : k;
+        memcpy(attributes, scenario == QUAD ? quad[vertex_index] : triangle[vertex_index], sizeof attributes);
+        // 固定 W 的证明不能错误地从 Float4 载入 W。
+        if (scenario == POS4) attributes[3] = -2.0f;
+        memcpy(guest + k * stride + offset, attributes, format_width * sizeof(float));
+    }
+    rp_S.nattr = rp_S.nstream = 1;
+    rp_S.attr[0].fmt = format_width == 2 ? NVN_FORMAT_RG32F :
+                       format_width == 3 ? NVN_FORMAT_RGB32F : NVN_FORMAT_RGBA32F;
+    rp_S.attr[0].offset = offset;
+    rp_S.stream[0].stride = stride;
+    rp_S.vbuf[0] = (NVNbufferRange){.address = (uint64_t)(uintptr_t)guest, .size = bytes};
+    rp_S.chmask.mask = scenario == MASK ? 0x5 : 0xf;
+    if (scenario == VIEWPORT) {
+        rp_S.has_vp = 1;
+        rp_S.vp[0][0] = W / 2;
+        rp_S.vp[0][2] = W / 2;
+        rp_S.vp[0][3] = H;
+    }
+    if (scenario == SCISSOR) {
+        rp_R.has_sc = 1;
+        rp_R.sc = (p_scissor){.w = W / 2, .h = H};
+    }
+    if (scenario == BLEND) {
+        rp_S.color.blend_en = 1;
+        rp_S.blend[0].src_rgb = rp_S.blend[0].dst_rgb = rp_S.blend[0].src_a = rp_S.blend[0].dst_a = NVN_BLEND_FUNC_ONE;
+        rp_S.blend[0].eq_rgb = rp_S.blend[0].eq_a = NVN_BLEND_EQUATION_ADD;
+    }
+    const p_draw draw = {.prim = scenario == QUAD ? 5 : 4, .count = scenario == QUAD ? 4 : 3,
+                         .instances = 1, .base_instance = bound_ubos ? 7 : 0};
+    completed = 0; serial++;
+    GPU(nvn_gpu_cmd_begin(NULL, &active, &err));
+    rp_pass_set_rt(active, &target);
+    if (depth_test) {
+        const p_clear_ds ds = {.depth = 1.0f, .depth_mask = 1, .stencil_mask = 0xff};
+        rp_pass_clear_ds(active, &ds, &ds);
+    }
+    const float clear[4] = {0, 0, 1, 1};
+    nvn_gpu_clear_view(active, views[0], clear, NULL, 0);
+    if (scenario != COLD) {
+        // 正式管线已有缓存；之后重设已知蓝底，验开遍实际选择与像素。
+        rp_draw(active, &draw, NULL, &draw);
+        rp_pass_end(active);
+        nvn_gpu_clear_view(active, views[0], clear, NULL, 0);
+    }
+    if (drs) {
+        // DQ 在提交时才把 Vulkan 调用落到真实命令缓冲。先封存预热，实测记录跨到围栏完成。
+        GPU(nvn_gpu_cmd_commit(active, serial, done, NULL, &err));
+        GPU(nvn_gpu_fence_wait(serial, 5000000000ull, &err));
+        completed = 1;
+        serial++;
+        GPU(nvn_gpu_cmd_begin(NULL, &active, &err));
+        capture_drs_begin = 1;
+        completed = 0;
+    }
+    if (scenario == UBO_PREP_FAIL) {
+        // 绕过暖管线时填的 support 缓存，下一次实际暂存只失败一次。
+        prog.support_bytes += 16;
+        fail_arena_bytes = prog.support_bytes;
+    }
+    npass = 0;
+    actual_area_count = 0;
+    const unsigned before = emitted;
+    memset(perf, 0, sizeof perf);
+    probe_first_color = 1;
+    const char *force_gap = getenv("S2A_TEST_FORCE_COVERAGE_GAP");
+    force_partial_elide = (force_gap && !strcmp(name, force_gap)) ||
+        (scenario == SCISSOR && getenv("S2A_TEST_FORCE_PARTIAL_ELIDE")) ||
+        (winding && !strcmp(name, "back-cw-negative") && getenv("S2A_TEST_FORCE_CULLED_ELIDE"));
+    rp_draw(active, &draw, NULL, &draw);
+    probe_first_color = force_partial_elide = 0;
+    REQUIRE(emitted == before + 1 && npass == 1 && !nvn_unimpl_kinds());
+    const int elide = winding ? winding->visible : scenario == FULL || scenario == QUAD ||
+                      (component_position && !target_reject && scenario != UBO_ALIAS && scenario != UBO_PREP_FAIL);
+    const int expected = elide ? NVN_GPU_LOAD_DONTCARE : NVN_GPU_LOAD_LOAD;
+    printf("ordinary-first-color %s: load=%u expected=%d\n", name, passes[0].color[0].load, expected);
+    REQUIRE(passes[0].color[0].load == expected && passes[0].color[0].store == NVN_GPU_STORE_STORE);
+    REQUIRE(perf[RP_PERF_FIRST_LOAD_SAVED] == (unsigned)(elide && !drs));
+    REQUIRE(perf[RP_PERF_FIRST_LOAD_PX] == (unsigned)(elide && !drs ? W * H : 0));
+    REQUIRE(perf[RP_PERF_FIRST_LOAD_AREA_SAVED] == (unsigned)drs);
+    REQUIRE(perf[RP_PERF_FIRST_LOAD_AREA_PX] == (unsigned)(drs ? DRS_W * DRS_H : 0));
+    REQUIRE(perf[RP_PERF_FIRST_LOAD_ALIAS] == (unsigned)(scenario == UBO_ALIAS));
+    REQUIRE(!fail_arena_bytes && perf[RP_PERF_FIRST_LOAD_PREPARE] == (unsigned)(scenario == COLD || scenario == UBO_PREP_FAIL));
+    const int no_coverage = scenario == VIEWPORT || scenario == SCISSOR ||
+                            (winding && !elide && !target_reject);
+    REQUIRE(perf[RP_PERF_FIRST_LOAD_COVERAGE] == (unsigned)no_coverage);
+    REQUIRE(perf[RP_PERF_FIRST_LOAD_TARGET] == (unsigned)(target_reject || scenario == BLEND || scenario == MASK));
+    if (drs && winding->drs_next) {
+        const int next = winding->drs_next;
+        const int draw_next = next == DRS_DRAW || next == DRS_DRAW_VIEWPORT;
+        if (draw_next) {
+            const unsigned drawn = emitted;
+            if (next == DRS_DRAW_VIEWPORT) {
+                static const float inner_viewport[4] = {2, 1, 4, 3};
+                rp_R.has_sc = 0;
+                rp_S.has_vp = 1;
+                memcpy(rp_S.vp[0], inner_viewport, sizeof inner_viewport);
+            } else {
+                rp_R.has_sc = 1;
+                rp_R.sc = (p_scissor){.x = 2, .y = 1, .w = 4, .h = 3};
+                rp_S.has_vp = 0;
+            }
+            rp_draw(active, &draw, NULL, &draw);
+            printf("ordinary-first-color %s: inside second draw passes=%u reopens=%llu expected=1/0\n",
+                   name, npass, (unsigned long long)perf[RP_PERF_FIRST_LOAD_AREA_REOPEN]);
+            REQUIRE(emitted == drawn + 1 && npass == 1 && perf[RP_PERF_FIRST_LOAD_AREA_REOPEN] == 0);
+        }
+        rp_R.has_sc = next != DRS_CLEAR_FULL;
+        rp_R.sc = (p_scissor){.x = DRS_NEXT_X, .y = DRS_NEXT_Y, .w = DRS_NEXT_W, .h = DRS_NEXT_H};
+        rp_S.has_vp = 0;
+        probe_first_color = 1;
+        if (draw_next) rp_draw(active, &draw, NULL, &draw);
+        else {
+            const p_clear_color red = {.index = 0, .mask = next == DRS_CLEAR_FULL ? 1 : 0xf, .rgba = {1, 0, 0, 1}};
+            rp_pass_clear_color(active, &red, &red);
+        }
+        probe_first_color = 0;
+        REQUIRE(npass == 2 && !nvn_unimpl_kinds());
+        REQUIRE(passes[1].color[0].load == NVN_GPU_LOAD_LOAD && passes[1].color[0].store == NVN_GPU_STORE_STORE);
+        REQUIRE(perf[RP_PERF_FIRST_LOAD_AREA_REOPEN] == 1);
+    }
+    rp_pass_end(active);
+    nvn_gpu_buf readback = buffer(W * H * 4, NULL);
+    nvn_gpu_copy_tex_buf(active, images[0], 0, 0, NULL, readback, 0, W * 4, W * H * 4);
+    GPU(nvn_gpu_cmd_commit(active, serial, done, NULL, &err));
+    GPU(nvn_gpu_fence_wait(serial, 5000000000ull, &err));
+    completed = 1;
+    capture_drs_begin = 0;
+    if (drs) {
+        REQUIRE(actual_area_count == (winding->drs_next ? 2u : 1u));
+        REQUIRE(!actual_areas[0].offset.x && !actual_areas[0].offset.y);
+        const int force_full = getenv("S2A_TEST_FORCE_DRS_FULL_AREA") != NULL;
+        printf("ordinary-first-color %s: VkRenderArea=%ux%u VkLoad=%u\n", name,
+               actual_areas[0].extent.width, actual_areas[0].extent.height, actual_colors[0].loadOp);
+        REQUIRE(actual_areas[0].extent.width == (force_full ? W : DRS_W) &&
+                actual_areas[0].extent.height == (force_full ? H : DRS_H));
+        REQUIRE(actual_colors[0].loadOp == (native_first_color ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : VK_ATTACHMENT_LOAD_OP_CLEAR) &&
+                actual_colors[0].storeOp == VK_ATTACHMENT_STORE_OP_STORE);
+        if (winding->drs_next) {
+            printf("ordinary-first-color %s: reopened VkRenderArea=%ux%u VkLoad=%u\n", name,
+                   actual_areas[1].extent.width, actual_areas[1].extent.height, actual_colors[1].loadOp);
+            REQUIRE(actual_colors[1].loadOp == VK_ATTACHMENT_LOAD_OP_LOAD &&
+                    actual_colors[1].storeOp == VK_ATTACHMENT_STORE_OP_STORE);
+            REQUIRE(!actual_areas[1].offset.x && !actual_areas[1].offset.y);
+            REQUIRE(actual_areas[1].extent.width == W && actual_areas[1].extent.height == H);
+        }
+    }
+    const uint8_t *pixels = nvn_gpu_buf_cpu(readback);
+    REQUIRE(pixels != NULL);
+    if (winding) {
+        printf("ordinary-first-color %s: VkViewport.height=%.9g\n", name, actual_viewport_height);
+        const float height = winding->viewport == VP_DEFAULT ? H : rp_S.vp[0][3];
+        if (!drs || winding->drs_next == DRS_END)
+            REQUIRE(actual_viewport_height == (winding->origin_ll != winding->swizzle_y ? height : -height));
+    }
+    unsigned bad = 0, sentinels = 0, inside_bad = 0, outside_bad = 0;
+    for (unsigned y = 0; y < H; y++) for (unsigned x = 0; x < W; x++) {
+        uint8_t want[4] = {0, 255, 0, 255};
+        if ((scenario == VIEWPORT && x < W / 2) || (scenario == SCISSOR && x >= W / 2) ||
+            (scenario == DISCARD && x < W / 2) || depth_test ||
+            (winding && (winding->viewport == VP_SHORT_FRACTIONAL ? x == W - 1 :
+                         winding->strip_shape == STRIP_HALF ? x >= W / 2 : !winding->visible))) {
+            want[1] = 0;
+            want[2] = 255;
+        }
+        if (scenario == BLEND) want[2] = 255;
+        if (scenario == MASK) want[1] = 0;
+        const int inside = x < DRS_W && y < DRS_H;
+        if (drs && !inside) {
+            const int next_rect = x >= DRS_NEXT_X && x < DRS_NEXT_X + DRS_NEXT_W &&
+                                  y >= DRS_NEXT_Y && y < DRS_NEXT_Y + DRS_NEXT_H;
+            if (next_rect && winding->drs_next == DRS_CLEAR)
+                memcpy(want, (const uint8_t[]){255, 0, 0, 255}, 4);
+            else if (!next_rect || (winding->drs_next != DRS_DRAW && winding->drs_next != DRS_DRAW_VIEWPORT))
+                memcpy(want, (const uint8_t[]){0, 0, 255, 255}, 4);
+        }
+        if (drs && winding->drs_next == DRS_CLEAR_FULL) want[0] = 255;
+        const uint8_t *actual = pixels + ((y * W + x) * 4);
+        sentinels += memcmp(actual, sentinel_pixel, 4) == 0;
+        const unsigned mismatch = memcmp(actual, want, 4) != 0;
+        bad += mismatch;
+        if (inside) inside_bad += mismatch;
+        else outside_bad += mismatch;
+    }
+    printf("ordinary-first-color %s: sentinels=%u pixel-failures=%u\n", name, sentinels, bad);
+    if (drs)
+        printf("ordinary-first-color %s: inside=%u/%u outside=%u/%u\n", name,
+               DRS_W * DRS_H - inside_bad, DRS_W * DRS_H,
+               W * H - DRS_W * DRS_H - outside_bad, W * H - DRS_W * DRS_H);
+    REQUIRE(!bad);
+    rp_buf_reset();
+    nvn_gpu_buf_release(readback, NULL, NULL);
+    nvn_gpu_shader_release(prog.sh[0]); nvn_gpu_shader_release(prog.sh[1]);
+    nvn_gpu_view_release(views[0]); nvn_gpu_tex_release(images[0]);
+    if (depth_test) {
+        nvn_gpu_view_release(views[2]); nvn_gpu_tex_release(images[2]);
+    }
+    GPU(nvn_gpu_close(5000000000ull, &err));
+    capture_drs = 0;
+    first_color_flag = 0;
+    fixture_origin = 1;
+    s2a_nvn_rast_flip = 0;
+}
+
+static void first_color_reject(const char *dir, const char *name, int vertex) {
+    size_t bytes;
+    void *data = shader_blob(dir, name, &bytes);
+    const int proof = s2a_spirv_first_color(data, bytes, vertex);
+    free(data);
+    printf("ordinary-first-color rejects %s: proof=%d expected=0\n", name, proof);
+    REQUIRE(proof == 0);
+}
+
 int main(int argc,char **argv) {
     if(argc!=3)return 2;
     dq_mode=atoi(argv[2]);REQUIRE(dq_mode==0||dq_mode==1);
     struct s2a_vk_device device;char why[256];
     if(s2a_vk_device_create(&device,why,sizeof why)){fprintf(stderr,"%s\n",why);return 2;}
     for(int c=0;c<7;c++)run_case(&device,argv[1],c);
+    first_color_reject(argv[1], "first_color_dependent.vert", 1);
+    first_color_reject(argv[1], "MISSING_ALPHA.frag", 0);
+    first_color_reject(argv[1], "WRITE_SAMPLE_MASK.frag", 0);
+    first_color_reject(argv[1], "WRITE_DEPTH.frag", 0);
+    native_first_color = getenv("S2A_TEST_NATIVE_FIRST_COLOR") != NULL;
+    for (int c = FULL; c <= UBO_PREP_FAIL; c++) run_first_color_case(&device, argv[1], c, NULL);
+    printf("ordinary-first-color cases=17 pixel-failures=0\n");
+    for (unsigned i = 0; i < sizeof winding_cases / sizeof winding_cases[0]; i++) {
+        const winding_case *w = &winding_cases[i];
+        run_first_color_case(&device, argv[1], w->strip ? QUAD : FULL, w);
+    }
+    printf("ordinary-first-color winding cases=%zu native=%d pixel-failures=0\n",
+           sizeof winding_cases / sizeof winding_cases[0], native_first_color);
     uint64_t records=nvn_vk_dbg_dq_recs();REQUIRE(dq_mode?records>0:records==0);
     REQUIRE(!s2a_vk_device_destroy(&device,1));
     printf("zero-mask cases=%u pixel-failures=%u dq-records=%llu\n",cases,failures,(unsigned long long)records);

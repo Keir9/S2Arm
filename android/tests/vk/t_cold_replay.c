@@ -3,7 +3,9 @@
 // Real replay, with observations at the Vulkan-facing boundary. The real GPU
 // selector and MRT behavior are exercised separately by t_cold_guard.c.
 #define main nvn_replay_all_tests
+#define nvn_gpu_pipe_lookup fixture_pipe_lookup
 #include "../../../graphics/nvn/tests/t_nvn_replay.c"
+#undef nvn_gpu_pipe_lookup
 #undef main
 
 static struct nvn_gpu_pipe_s variant_pipe;

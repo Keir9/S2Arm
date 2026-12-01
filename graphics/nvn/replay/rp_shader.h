@@ -44,6 +44,10 @@ struct rp_prog {
     const uint8_t *c1[RP_PROG_STAGES]; uint32_t c1_len[RP_PROG_STAGES]; uint8_t c1_ok;   // NVN_RB_C1：着色器自带的常量段，整段（位 i = 阶段 i 有；长度至少 0x100，
                                                               //   着色器按 vec4 下标可读到整段末尾——八方旅人调色 LUT 读到 2304 字节；iOS nvn_mtl.m c1_store 同样整段，专用缓冲 64 KB）
                                                               //   存储至少有 c1_len 向上补齐到 16 字节那么长（补齐部分为 0），绑定按补齐后的长度
+    // 占 c1_ok 后的原有对齐填充，spill_bytes 及后续字段保持原布局。
+    uint8_t first_color_pos;  // 已证明直通到 Position 的浮点属性位置 + 1，0 = 未证
+    uint8_t first_color_pos_width; // 2/3：其余分量固定 z=0、w=1，0：直通四分量
+    uint8_t first_color_store; // 已证明片元无条件写满颜色 0 且不减覆盖
     uint32_t spill_bytes;                                     // 计算：共享内存溢出缓冲每个线程组的字节数（NVN_RB_SPILL 项）；0 = 没有
     uint8_t is_compute;                                       // 计算程序：只有 sh[0] / ent[0]，绑定取 NVN 阶段 5 的状态
     uint8_t binst_unread;                                     // 位 i = 阶段 i 已证不读 c0 + 0x644（编译器 c0Reads）：间接绘制不用把 GPU 侧的 base instance 拷进它的驱动段。0 = 读或未知（照旧拷）

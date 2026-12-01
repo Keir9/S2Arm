@@ -14,7 +14,9 @@
 #define nvn_gpu_set_pipe fixture_set_pipe
 #define nvn_plat_flag fixture_plat_flag
 #define nvn_gpu_draw fixture_draw
+#define nvn_gpu_pipe_lookup fixture_pipe_lookup
 #include "../../graphics/nvn/tests/t_nvn_replay.c"
+#undef nvn_gpu_pipe_lookup
 #undef nvn_gpu_draw
 #undef nvn_plat_flag
 #undef nvn_gpu_set_pipe

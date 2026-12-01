@@ -8,6 +8,30 @@
 enum { NVN_COVER_TRIANGLES = 4, NVN_COVER_TRIANGLE_STRIP = 5 };   // NVNdrawPrimitive
 enum { NVN_COVER_CULL_NONE = 0, NVN_COVER_CULL_FRONT = 1, NVN_COVER_CULL_BACK = 2, NVN_COVER_CULL_BOTH = 3 };   // NVNface
 
+// 有向面积使用 y 向上的 NDC。调用方按实际光栅状态换算出该空间中的正面绕序。
+static inline double nvn_cover_area(const float a[4], const float b[4], const float c[4]) {
+    return ((double)b[0] - a[0]) * ((double)c[1] - a[1]) -
+           ((double)b[1] - a[1]) * ((double)c[0] - a[0]);
+}
+
+static inline int nvn_cover_face_visible(double area, int cull, int front_ccw) {
+    if (area == 0 || cull == NVN_COVER_CULL_BOTH) return 0;
+    const int front = front_ccw ? area > 0 : area < 0;
+    return (cull != NVN_COVER_CULL_BACK || front) && (cull != NVN_COVER_CULL_FRONT || !front);
+}
+
+// Vulkan 允许视口精度低至整数。起点按最不利方向取整，跨度向零取整，
+// 两端仍须盖住完整附件，使单样本像素中心与裁剪边至少隔半个像素。
+// 高度可以为负，宽度须由调用方检查为正。
+static inline int nvn_cover_viewport_axis(float start, float size, long limit) {
+    const float exact_integer = 0x1p24f;
+    if (limit <= 0 || !(fabsf(start) <= exact_integer && fabsf(size) <= exact_integer)) return 0;
+    const double span = floor(fabs((double)size));
+    const double lo = ceil((double)start) - (size < 0 ? span : 0.0);
+    const double hi = floor((double)start) + (size > 0 ? span : 0.0);
+    return lo <= 0 && hi >= limit;
+}
+
 static inline int nvn_cover(const float (*v)[4], int n, int prim, int cull, int front_ccw,
                             int has_vp, const float vp[4], int has_sc, const int sc[4], long W, long H) {
     if (W <= 0 || H <= 0 || n < 3) return 0;
@@ -23,10 +47,8 @@ static inline int nvn_cover(const float (*v)[4], int n, int prim, int cull, int 
         int i0 = prim == NVN_COVER_TRIANGLES ? 3 * k : k, i1 = i0 + 1, i2 = i0 + 2;
         if (prim == NVN_COVER_TRIANGLE_STRIP && (k & 1)) { int x = i1; i1 = i2; i2 = x; }
         double A[2] = {v[i0][0], v[i0][1]}, B[2] = {v[i1][0], v[i1][1]}, D[2] = {v[i2][0], v[i2][1]};
-        double d = (B[0] - A[0]) * (D[1] - A[1]) - (B[1] - A[1]) * (D[0] - A[0]);
-        if (d == 0) continue;
-        int front = front_ccw ? d > 0 : d < 0;
-        if ((cull == NVN_COVER_CULL_BACK && !front) || (cull == NVN_COVER_CULL_FRONT && front)) continue;
+        const double d = nvn_cover_area(v[i0], v[i1], v[i2]);
+        if (!nvn_cover_face_visible(d, cull, front_ccw)) continue;
         int in = 1;
         for (int c = 0; c < 4 && in; c++) {
             const double *p = C[c];

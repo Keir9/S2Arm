@@ -22,6 +22,7 @@
 #include "direct/texture_facts.h"
 #include "spirv_sampler_use.h"
 #include "spirv_layer_out.h"
+#include "direct/spirv_first_color.h"
 #include "direct/offline_library.h"
 #include "direct/libpack_vk.h"
 #include "../../../graphics/nvn/gfx/nvn/dmsh_chain.h"   // b-<DMSH_CHAIN>-vk：出包预编库目录名（同 nvn_vk_draw.c）
@@ -1183,6 +1184,13 @@ static struct entry *build(const uint8_t *bytes, size_t len, const struct s2a_so
       } }
     e->prog.z_raw = depth_clip_cap() == 1;   // 同 fill_facts：有管线裁剪深度时所有图形程序都不改写 z（预编库的程序另在取用处置 1）
     e->prog.color_out_mask = nst >= 2 && fp.stage[1].present ? fp.stage[1].fragment_output_map : 0xffffffffu;
+    if (stages == 3 && nvn_plat_flag("nvk_first_color_load", 0)) {
+        const int proof = s2a_spirv_first_color(fp.stage[0].spirv, fp.stage[0].spirv_bytes, 1);
+        e->prog.first_color_pos = (uint8_t)(proof & FIRST_COLOR_ATTR_MASK);
+        e->prog.first_color_pos_width = (uint8_t)(proof >> FIRST_COLOR_WIDTH_SHIFT);
+        if (e->prog.first_color_pos)
+            e->prog.first_color_store = (uint8_t)s2a_spirv_first_color(fp.stage[1].spirv, fp.stage[1].spirv_bytes, 0);
+    }
     // 顶点 / 几何阶段写层号：回放核心按分层通道开（八方旅人的 32x32x32 调色 LUT 每个实例写一层，单层通道只剩第 0 层 → 整幅画面黑）
     for (int st = 0; st < nst && st < FD_MAX_STAGES; st += 2)
         if (fp.stage[st].present && s2a_spirv_writes_layer((const uint32_t *)fp.stage[st].spirv, fp.stage[st].spirv_bytes)) e->prog.layer_out = 1;

@@ -49,6 +49,26 @@ int main(void) {
     vp[0] = 0; vp[2] = 99;
     eq_i("viewport 尺寸不足", nvn_cover(BIG, 3, NVN_COVER_TRIANGLES, 0, 1, 1, vp, 0, NULL, 100, 100), 0);
 
+    // Vulkan 视口在保守取整后仍须包住附件。负高度从下边向上延伸。
+    eq_i("整数 viewport 左右超过", nvn_cover_viewport_axis(-4, 108, 100), 1);
+    eq_i("整数 viewport 恰到右边", nvn_cover_viewport_axis(-4, 104, 100), 1);
+    eq_i("整数 viewport 右端少一像素", nvn_cover_viewport_axis(-4, 103, 100), 0);
+    eq_i("整数 viewport 左端少一像素", nvn_cover_viewport_axis(1, 110, 100), 0);
+    eq_i("整数 viewport 完全相等", nvn_cover_viewport_axis(0, 100, 100), 1);
+    eq_i("viewport 小数起点", nvn_cover_viewport_axis(-0.25f, 104, 100), 1);
+    eq_i("viewport 小数尺寸", nvn_cover_viewport_axis(0, 104.25f, 100), 1);
+    eq_i("viewport 小数起点与尺寸分别取整后右端不足", nvn_cover_viewport_axis(-0.25f, 100.25f, 100), 0);
+    eq_i("viewport 小数起点下界不足", nvn_cover_viewport_axis(0.125f, 100, 100), 0);
+    eq_i("viewport 零尺寸", nvn_cover_viewport_axis(0, 0, 100), 0);
+    eq_i("viewport 负高从下边开始", nvn_cover_viewport_axis(100, -100, 100), 1);
+    eq_i("viewport 负高从上边开始", nvn_cover_viewport_axis(0, -128, 100), 0);
+    eq_i("viewport 负高从小数起点开始", nvn_cover_viewport_axis(100.25f, -101.25f, 100), 1);
+    eq_i("viewport 负高分别取整后上端不足", nvn_cover_viewport_axis(100.25f, -100.25f, 100), 0);
+    eq_i("viewport NaN 起点", nvn_cover_viewport_axis(NAN, 104, 100), 0);
+    eq_i("viewport 无穷尺寸", nvn_cover_viewport_axis(0, INFINITY, 100), 0);
+    eq_i("viewport 越出精确整数范围", nvn_cover_viewport_axis(0, 0x1p25f, 100), 0);
+    eq_i("viewport 无附件范围", nvn_cover_viewport_axis(0, 100, 0), 0);
+
     // scissor：覆盖整块即可（允许负起点 / 超出）
     int sc[4] = {0, 0, 100, 100};
     eq_i("scissor 精确", nvn_cover(BIG, 3, NVN_COVER_TRIANGLES, 0, 1, 0, NULL, 1, sc, 100, 100), 1);
