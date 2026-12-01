@@ -13821,16 +13821,20 @@ static void cloud_od_bump(const char *vk, const char *fk) {
 int dm_thermal_now(void);   // 系统热状态，-1 = 不知道（hle_nvn.c 弱定义）
 static _Atomic int g_open_state;   // 0 没开，1 在跑，2 已结束
 static _Atomic long g_open_next; static _Atomic int g_open_why, g_open_left;
+static uint64_t g_open_delay = WARM_OPEN_DELAY_NS, g_open_wall = WARM_OPEN_WALL_NS;   // 单测改短
+#ifndef OPEN_PREFIX_TASK
+#define OPEN_PREFIX_TASK warm_task   // 单测换成计数的
+#endif
 static void open_prefix_run(NSArray<WarmTask *> *ts) {
     uint64_t t0 = bp_now(); long n = (long)ts.count; atomic_store(&g_open_left, 2);
     for (int w = 0; w < 2; w++) dispatch_async(dispatch_get_global_queue(WARM_BG_QOS, 0), ^{ @autoreleasepool {   // WARM_BG_QOS：utility 会被排到能效核（见其注释）
         for (;;) {
             warm_yield(); if (dm_gfx_session_stopping()) break;
-            uint64_t av = 0; int has = mem_avail(&av), why = warm_open_why(bp_now() - t0, dm_thermal_now(), has, av);
+            uint64_t av = 0; int has = mem_avail(&av), why = warm_open_why(bp_now() - t0, dm_thermal_now(), has, av, g_open_wall);
             if (why) { int z = 0; atomic_compare_exchange_strong(&g_open_why, &z, why); break; }
             if (atomic_load(&g_open_why)) break;
             long i = atomic_fetch_add(&g_open_next, 1); if (i >= n) break;
-            @autoreleasepool { warm_task(ts[(NSUInteger)i]); }
+            @autoreleasepool { OPEN_PREFIX_TASK(ts[(NSUInteger)i]); }
         }
         if (atomic_fetch_sub(&g_open_left, 1) != 1) return;
         int why = atomic_load(&g_open_why); long did = atomic_load(&g_open_next); if (did > n) did = n;
@@ -13838,6 +13842,11 @@ static void open_prefix_run(NSArray<WarmTask *> *ts) {
         MLOG("pipeline prewarm: opening prefix: %ld of %ld pipeline lines taken in %.1f s on 2 workers, ended because %s", did, n, (bp_now() - t0) / 1e9,
              why == WARM_OPEN_HOT ? "the device got hot (thermal state 2)" : why == WARM_OPEN_MEM ? "memory headroom fell under 1 GB" : why == WARM_OPEN_WALL ? "its time limit" : "all taken (or the run is ending)");
     } });
+}
+static void open_prefix_arm(NSArray<WarmTask *> *ts) {   // 起局 g_open_delay 后才开；到点时预热清单在跑的不开
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)g_open_delay), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        if (dm_gfx_session_stopping() || atomic_load(&g_warm_running)) { atomic_store(&g_open_state, 2); return; }
+        open_prefix_run(ts); });
 }
 // 前 rows 个数据行里的管线行（R / C / M），最多 WARM_OPEN_PIPES 条
 static NSArray<NSString *> *open_prefix_rows(const char *buf, long rows) {
@@ -13860,9 +13869,7 @@ static void open_prefix_start(NSString *path) {
         shmap_load(); long lines = 0; NSArray<WarmTask *> *ts = warm_parse_txt(@[[keep componentsJoinedByString:@"\n"]], &lines);
         if (!ts.count) return;
         MLOG("pipeline prewarm: opening prefix: %ld pipeline lines of the first %ld rows, built in the background from %.0f s", (long)ts.count, rows, WARM_OPEN_DELAY_NS / 1e9);
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)WARM_OPEN_DELAY_NS), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-            if (dm_gfx_session_stopping() || atomic_load(&g_warm_running)) { atomic_store(&g_open_state, 2); return; }
-            open_prefix_run(ts); });
+        open_prefix_arm(ts);
     }
 }
 static void open_prefix_kick(void) { NSString *c = cloud_seed_path(); const char *e = getenv("DM_PSO_OPEN"); if (e && *e) c = [@(e) hasPrefix:@"/"] ? @(e) : c; if (c && !(e && !strcmp(e, "0")) && [NSFileManager.defaultManager fileExistsAtPath:c]) open_prefix_start(c); }

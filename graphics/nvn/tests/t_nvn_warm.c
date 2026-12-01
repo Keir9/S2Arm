@@ -30,12 +30,12 @@ int main(void) {
     { CHECK(warm_open_marker("# a\n# open-prefix 700\nR\tx\n") == 700, "标记 700");
       CHECK(warm_open_marker("# open-prefix 5000\n") == 1000 && warm_open_marker("# open-prefix -3\n") == 0, "夹到 1000 / 0");
       CHECK(warm_open_marker("# a\nR\tx\n# open-prefix 700\n") == 0 && warm_open_marker("R\tx\n") == 0 && warm_open_marker("") == 0 && warm_open_marker(NULL) == 0, "数据行之后的不算 / 没有 = 0");
-      CHECK(warm_open_why(S(1), 1, 1, 1ull << 30) == WARM_OPEN_GO, "热 1、余量正好 1 GB：继续");
-      CHECK(warm_open_why(S(1), 2, 1, 8ull << 30) == WARM_OPEN_HOT, "热 2：停");
-      CHECK(warm_open_why(S(1), -1, 0, 0) == WARM_OPEN_GO, "不知道热状态、没有内存上限：继续");
-      CHECK(warm_open_why(S(1), 0, 1, (1ull << 30) - 1) == WARM_OPEN_MEM, "余量差 1 字节到 1 GB：停");
-      CHECK(warm_open_why(S(120), 0, 0, 0) == WARM_OPEN_WALL && warm_open_why(S(119.9), 0, 0, 0) == WARM_OPEN_GO, "墙钟 120 s 停、119.9 s 继续");
-      CHECK(warm_open_why(S(120), 2, 1, 0) == WARM_OPEN_HOT, "同时到：记热"); }
+      CHECK(warm_open_why(S(1), 1, 1, 1ull << 30, WARM_OPEN_WALL_NS) == WARM_OPEN_GO, "热 1、余量正好 1 GB：继续");
+      CHECK(warm_open_why(S(1), 2, 1, 8ull << 30, WARM_OPEN_WALL_NS) == WARM_OPEN_HOT, "热 2：停");
+      CHECK(warm_open_why(S(1), -1, 0, 0, WARM_OPEN_WALL_NS) == WARM_OPEN_GO, "不知道热状态、没有内存上限：继续");
+      CHECK(warm_open_why(S(1), 0, 1, (1ull << 30) - 1, WARM_OPEN_WALL_NS) == WARM_OPEN_MEM, "余量差 1 字节到 1 GB：停");
+      CHECK(warm_open_why(S(120), 0, 0, 0, WARM_OPEN_WALL_NS) == WARM_OPEN_WALL && warm_open_why(S(119.9), 0, 0, 0, WARM_OPEN_WALL_NS) == WARM_OPEN_GO, "墙钟 120 s 停、119.9 s 继续");
+      CHECK(warm_open_why(S(120), 2, 1, 0, WARM_OPEN_WALL_NS) == WARM_OPEN_HOT, "同时到：记热"); }
     CHECK(warm_hold_why(S(1), S(30), 1, S(600), S(20)) == WARM_WHY_PLAYER, "玩家点了先开始玩：优先于卡住");
     CHECK(warm_hold_why(S(30), S(20), 0, S(600), S(20)) == WARM_WHY_STALL, "20 秒没进展：交还（卡住）");
     CHECK(warm_hold_why(S(30), S(19.9), 0, S(600), S(20)) == WARM_WHY_NONE, "19.9 秒没进展：继续等");

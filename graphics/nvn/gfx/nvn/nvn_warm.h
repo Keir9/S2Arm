@@ -75,10 +75,10 @@ static inline long warm_open_marker(const char *txt) {   // 行首注释里的 N
     return 0;
 }
 // el = 开编以来；thermal：系统热状态（-1 不知道）；has_avail = 0：本平台没有内存上限（不按内存停）
-static inline int warm_open_why(uint64_t el, int thermal, int has_avail, uint64_t avail) {
+static inline int warm_open_why(uint64_t el, int thermal, int has_avail, uint64_t avail, uint64_t wall) {
     if (thermal >= 2) return WARM_OPEN_HOT;
     if (has_avail && avail < WARM_OPEN_AVAIL_MIN) return WARM_OPEN_MEM;
-    return el >= WARM_OPEN_WALL_NS ? WARM_OPEN_WALL : WARM_OPEN_GO;
+    return el >= wall ? WARM_OPEN_WALL : WARM_OPEN_GO;
 }
 void s2a_warm_play_now(void);                // 玩家点了「先开始玩」：加载页结束，剩下的转后台
 
