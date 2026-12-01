@@ -30,6 +30,26 @@ with tempfile.TemporaryDirectory() as t:
     ck('R 行里片元不在库里、长度不对的不进；不在库里的 S 不进；目录里非 .tsv 不读', RAX not in ''.join(rows()) and f'{Z}_b' not in ''.join(rows()) and f'S\t{B}_b\t4' not in rows())
     ck(f'汇总行报来源与可用行数（{r.stdout.strip()[:160]}）', 'S 1 / R 2 / C 1' in r.stdout and '只收真跑见过的' in r.stdout and 'src1.tsv 3/7 行可用' in r.stdout and 'phone1.tsv 1/3 行可用' in r.stdout)
     ck('表头两行（注明生成器与「行序 = 首用序」）', open(p('out.tsv')).read().count('\n#') == 1 and 'pso_seed.py' in open(p('out.tsv')).read())
+    # 网格行（M）：只从 --m-rows / 环境变量来源取，放在头 M_AFTER 条图形 / 计算行之后；不补齐行被补齐行挤掉、键不在库里的不收
+    RM = lambda ms, fs, tag=0: rkey(ms, fs, tag=tag)
+    M1, M2, MX = f'M\t{RM(A, B, 1)}\t-\t0', f'M\t{RM(D, B, 2)}\t-\t0', f'M\t{RM(X, B)}\t-\t0'
+    env0 = {k: v for k, v in os.environ.items() if k not in ('S2A_PSO_SOURCES', 'S2A_PSO_SOURCES_EXTRA')}
+    many = [f'R\t{rkey(A, B, tag=i % 250)}\n' for i in range(250)]   # 250 条不同的 R
+    open(p('r.tsv'), 'w').write(''.join(many)); open(p('m.tsv'), 'w').write(''.join(f'{l}\n' for l in (M1, M2, MX)))
+    sub = lambda *src, **e: subprocess.run([sys.executable, PS, p('out.tsv'), p('keys.tsv'), p('shader_map.tsv'), '64', *src], capture_output=True, text=True, env={**env0, **e})
+    r = sub(p('r.tsv'), p('m.tsv'))
+    ck(f'网格行：250 条 R 不到 1000 → M 排在全部 R 之后（退出 {r.returncode}）', r.returncode == 0 and rows()[-2:] == [M1, M2] and rows()[:250] == [l.rstrip() for l in many])
+    open(p('r2.tsv'), 'w').write(''.join(f'R\t{rkey(A, B, tag=i % 256)}{i:02x}\n' if False else f'C\t{C}_b\t{i:x}\n' for i in range(1500)))   # 1500 条 C（采样位不同）
+    r = sub(p('r2.tsv'), p('m.tsv'))
+    ck(f'网格行：1500 条计算行 → M 排在第 1000 条之后（下标 1000、1001；得 {[rows().index(x) for x in (M1, M2)] if M1 in rows() else "无"}）', rows().index(M1) == 1000 and rows().index(M2) == 1001)
+    r = subprocess.run([sys.executable, PS, p('out.tsv'), p('keys.tsv'), p('shader_map.tsv'), '64', p('r.tsv')], capture_output=True, text=True, env={**env0, 'S2A_PSO_SOURCES': p('m.tsv')})
+    ck(f'环境变量来源只取 M 行（Windows 出包：direct_lib.py 只传快照）：R 照旧 250 条、M 2 条（{r.returncode}）', sum(l.startswith('R\t') for l in rows()) == 250 and sum(l.startswith('M\t') for l in rows()) == 2)
+    r = subprocess.run([sys.executable, PS, p('out.tsv'), p('keys.tsv'), p('shader_map.tsv'), '64', p('r.tsv')], capture_output=True, text=True, env={**env0, 'S2A_PSO_SOURCES_EXTRA': p('m.tsv')})
+    ck('环境变量只有 EXTRA 也取 M 行', sum(l.startswith('M\t') for l in rows()) == 2)
+    r = subprocess.run([sys.executable, PS, '--m-rows', p('mout.tsv'), 'X', p('m.tsv'), p('r.tsv')], capture_output=True, text=True, env=env0)
+    ck(f'--m-rows：只出 M 行、按来源先后去重（3 行；退出 {r.returncode}）', r.returncode == 0 and open(p('mout.tsv')).read().splitlines() == [M1, M2, MX])
+    r = sub(p('r.tsv'))
+    ck('反证：来源没有 M 行 → 一条 M 都没有', not any(l.startswith('M\t') for l in rows()))
     r = run()
     ck(f'反证：没有来源 → 种子表空（{rows()}）', r.returncode == 0 and rows() == [] and '没有真跑来源' in r.stdout)
     r = run(p('dev', 'phone2.tsv'))

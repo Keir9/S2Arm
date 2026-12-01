@@ -70,6 +70,12 @@ def generate(engine: Path, root: Path, extra: str | None, env: dict) -> bytes | 
         if r.returncode or not (t / "seen.tsv").is_file():
             print(f"【黄】预热表补跑：跑局知识快照出不来：{(r.stderr or r.stdout).strip()[-200:]}", file=sys.stderr)  # 非玩家句
             return None
+        mrows = t / "m.tsv"   # 网格行另取（pso_seed.py --m-rows，同出包的种子阶段）；取不出来不挡补跑
+        r = subprocess.run(py + [str(engine / "graphics/tools/direct/pso_seed.py"), "--m-rows", str(mrows), str(root)], cwd=engine, env=env,
+                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600)
+        if r.returncode or not mrows.is_file():
+            print(f"【黄】预热表补跑：网格行取不出来：{(r.stderr or r.stdout).strip()[-200:]}", file=sys.stderr)  # 非玩家句
+            mrows.write_text("", encoding="utf-8")
         r = subprocess.run(py + [str(engine / "graphics/tools/direct/pso_layout.py"), "skey-size"], cwd=engine, env=env,
                            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
         sk = r.stdout.strip()
@@ -77,7 +83,7 @@ def generate(engine: Path, root: Path, extra: str | None, env: dict) -> bytes | 
             return None
         out = Path(td) / "pso_manifest.tsv"
         r = subprocess.run(py + [str(engine / "graphics/tools/direct/pso_seed.py"), str(out), str(keys), str(root / "shaders/direct/shader_map.tsv"),
-                                 sk, str(t / "seen.tsv")], cwd=engine, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600)
+                                 sk, str(t / "seen.tsv"), str(mrows)], cwd=engine, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600)
         if r.returncode or not out.is_file():
             print(f"【黄】预热表补跑：pso_seed.py 失败：{(r.stderr or r.stdout).strip()[-200:]}", file=sys.stderr)  # 非玩家句
             return None

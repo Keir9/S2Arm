@@ -13339,13 +13339,8 @@ static NSArray<WarmTask *> *warm_parse(NSArray<NSString *> *paths, long *lines) 
           if (drop.count) { MLOG("pipeline prewarm: %lu unpadded task / mesh lines dropped (the same pair has a padded line: the unpadded one was refused)", (unsigned long)drop.count);
                             [tasks removeObjectsAtIndexes:drop]; n -= (long)drop.count; }
       } }
-    // Prioritize task/mesh pipelines (M rows) at the front of the prewarm queue so heavy mesh shaders warm before thousands of R rows.
-    { NSMutableArray<WarmTask *> *mfirst = [NSMutableArray arrayWithCapacity:tasks.count];
-      for (WarmTask *t in tasks) if (t->kind == 4) [mfirst addObject:t];
-      if (mfirst.count && mfirst.count < tasks.count) {
-          for (WarmTask *t in tasks) if (t->kind != 4) [mfirst addObject:t];
-          tasks = mfirst;
-      } }
+    // 顺序照清单（M 行由种子生成时放在头一千条图形 / 计算行之后，graphics/tools/direct/pso_seed.py M_AFTER），这里不再把 M 行提到队头：
+    //   提到队头时网格行占满头几十秒、开机即发热（测试设备一局：42 条两路 32 秒、热到 2）
     *lines = n; return tasks;
 }
 // 预热插队（11-06 卡顿线，异度3 测试设备1 冷装读档）：清单按录制局「首次用到的先后」排，读档直接进的场景，它的管线在 12796 行的清单里排第 12679–12744 行；
