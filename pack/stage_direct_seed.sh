@@ -41,7 +41,7 @@ SK=$("$PY" "$R/graphics/tools/direct/pso_layout.py" skey-size) || soft "量不�
 rm -rf "$W/knowledge/seed"; mkdir -p "$W/knowledge/seed" && cp "$KND/t/seen.tsv" "$KND/t/m.tsv" "$W/knowledge/seed/" || { echo "【红】$G 跑局知识快照拷不进工作根"; root_abort "$G" "$TAG"; exit 1; }
 D=$W/shaders/direct
 # pso_seed.py 的第三个参数（着色器表）只为调用口径保留、不读
-GEN=$("$PY" "$R/graphics/tools/direct/pso_seed.py" "$D/pso_manifest.tsv" "$D/keys.tsv" "$D/shader_map.tsv" "$SK" "$W/knowledge/seed/seen.tsv" "$W/knowledge/seed/m.tsv" 2>&1) || soft "pso_seed.py 失败：$(tail -1 <<< "$GEN" | cut -c1-200)"
+GEN=$("$PY" "$R/graphics/tools/direct/pso_seed.py" "$D/pso_manifest.tsv" "$D/keys.tsv" "$D/shader_map.tsv" "$SK" "$W/knowledge/seed/seen.tsv" 2>&1) || soft "pso_seed.py 失败：$(tail -1 <<< "$GEN" | cut -c1-200)"
 stage_deps_save "$W" direct_seed "$KB" "$SELF" > "$W/.stage_direct_seed" || { root_abort "$G" "$TAG"; exit 1; }
 ROOT_REPLAY='shaders/direct/pso_manifest.tsv knowledge/seed .stage_direct_seed .stage_direct_seed.deps' root_commit "$G" "$TAG" || exit 1
 echo "🟢 $G ${GEN%%；*}（现行 → $(basename "$(root_cur "$G")")）"
