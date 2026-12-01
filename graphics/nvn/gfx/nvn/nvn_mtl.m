@@ -13747,7 +13747,7 @@ static void cloud_od_load(NSString *path), open_prefix_kick(void);
 static NSArray<NSString *> *warm_paths(int say) {
     const char *e = getenv("DM_PSO_MANIFEST");
     if (e && !strcmp(e, "off")) return nil;
-    if (e && *e) return @[@(e)];
+    if (e && *e) { const char *dcs = getenv("S2A_DOCS"); return @[ *e == '/' || !dcs ? @(e) : [NSString stringWithFormat:@"%s/%s", dcs, e] ]; }   // 测量臂：相对路径按文档根
     // 两份清单各自独立：包里的种子表（出包时给的）与本机记下的 user 表（以前玩过建过的管线）。缺哪份就只用另一份。
     //   原先种子表一缺就整个返回 nil，本机 user 表跟着被丢：不预热 → 归档没有未命中可写（par_writer 只写预热的未命中）→ 每次进游戏都冷编
     //   （D-EPJ8 真人快打 5 局全是「256 compiled, 0 from the archive, 0 written」；保留诊断 821 份里 90 份带这句，含奥德赛、旷野之息，v0.1.0 起如此）
