@@ -13905,9 +13905,9 @@ static void cloud_od_load(NSString *path) {
 //   首遇路径照旧排在它前面（warm_yield），同键由 par_render / warm_claim 合并。有预热清单在跑的包不开：那张清单已经按首遇先后排着。停因到了就停，本局不再开
 int dm_thermal_now(void);   // 系统热状态，-1 = 不知道（hle_nvn.c 弱定义）
 static _Atomic int g_open_state;   // 0 没开，1 在跑，2 已结束
-static _Atomic long g_open_next; static _Atomic int g_open_why, g_open_left;
+static _Atomic long g_open_next, g_open_built; static _Atomic int g_open_why, g_open_left;
 static void open_prefix_run(NSArray<WarmTask *> *ts) {
-    uint64_t t0 = bp_now(); long n = (long)ts.count; atomic_store(&g_open_left, 2);
+    uint64_t t0 = bp_now(), f0 = atomic_load(&g_cur_frame); long n = (long)ts.count; atomic_store(&g_open_left, 2); atomic_store(&g_open_built, 0);
     for (int w = 0; w < 2; w++) dispatch_async(dispatch_get_global_queue(WARM_BG_QOS, 0), ^{ @autoreleasepool {   // WARM_BG_QOS：utility 会被排到能效核（见其注释）
         for (;;) {
             warm_yield(); if (dm_gfx_session_stopping()) break;
@@ -13915,12 +13915,12 @@ static void open_prefix_run(NSArray<WarmTask *> *ts) {
             if (why) { int z = 0; atomic_compare_exchange_strong(&g_open_why, &z, why); break; }
             if (atomic_load(&g_open_why)) break;
             long i = atomic_fetch_add(&g_open_next, 1); if (i >= n) break;
-            @autoreleasepool { warm_task(ts[(NSUInteger)i]); }
+            @autoreleasepool { warm_task(ts[(NSUInteger)i]); } atomic_fetch_add(&g_open_built, 1);
         }
         if (atomic_fetch_sub(&g_open_left, 1) != 1) return;
         int why = atomic_load(&g_open_why); long did = atomic_load(&g_open_next); if (did > n) did = n;
         atomic_store(&g_open_state, 2);
-        MLOG("pipeline prewarm: opening prefix: %ld of %ld pipeline lines taken in %.1f s on 2 workers, ended because %s", did, n, (bp_now() - t0) / 1e9,
+        MLOG("pipeline prewarm: opening prefix: %ld of %ld pipeline lines taken, %ld finished, in %.1f s on 2 workers (started at frame %llu), ended at frame %llu because %s", did, n, (long)atomic_load(&g_open_built), (bp_now() - t0) / 1e9, (unsigned long long)f0, (unsigned long long)atomic_load(&g_cur_frame),
              why == WARM_OPEN_HOT ? "the device got hot (thermal state 2)" : why == WARM_OPEN_MEM ? "memory headroom fell under 1 GB" : why == WARM_OPEN_WALL ? "its time limit" : "all taken (or the run is ending)");
     } });
 }
