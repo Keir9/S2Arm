@@ -293,6 +293,17 @@ namespace S2A.Services
 
             string baseDir = configuration?.StateDirectory ?? Environment.GetEnvironmentVariable("S2A_RYU_DATA")
                 ?? System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Personal), "S2A", "ryujinx");
+            // 测量臂（不合入）：DM_ARM_ISO=1 存档数据根指到临时目录的新目录、断开存档文件夹（S2A_SAVE_FOLDER 起局读入 / 退出写回），玩家存档不读不写；不在临时目录下就退出
+            if (Environment.GetEnvironmentVariable("DM_ARM_ISO") == "1")
+            {
+                string tmp = System.IO.Path.GetTempPath();
+                baseDir = Environment.GetEnvironmentVariable("DM_ARM_ISO_BAD") ?? System.IO.Path.Combine(tmp, "armiso-" + Environment.ProcessId, "ryujinx");
+                if (!baseDir.StartsWith(tmp, StringComparison.Ordinal)) { Console.Error.WriteLine("【红】【隔离】数据根 " + baseDir + " 不在临时目录，退出"); Environment.Exit(91); }
+                System.IO.Directory.CreateDirectory(baseDir);
+                foreach (string k in new[] { "S2A_SAVE_FOLDER", "S2A_SAVE_DIR", "S2A_LOCAL_PLAYERS" }) Environment.SetEnvironmentVariable(k, null);
+                Environment.SetEnvironmentVariable("S2A_RYU_DATA", baseDir);
+                Console.Error.WriteLine($"【隔离】存档数据根 {baseDir}；存档文件夹 {Environment.GetEnvironmentVariable("S2A_SAVE_FOLDER") ?? "断开"}");
+            }
             if (SnapSwitch.Any)   // 即时存档开着：服务层起来之前把开关转给音频两处（它们在 Ryujinx 里，不读环境变量、不另判）
             {
                 SnapLog.DataRoot = baseDir;

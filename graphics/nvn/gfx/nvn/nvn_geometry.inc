@@ -481,7 +481,9 @@ static id mtk_emu_get(NvShader *sh, int st, NSString *entry) {
     else MLOG("【黄】 task / mesh host stages: %s %s %s: %s; its draws stay on the driver's mesh pipeline (#770)", st == 4 ? "task" : "mesh", sh->key, entry.UTF8String, why);
     return r;
 }
-static int mtk_emu_ready(NvShader *ts, NvShader *ms) {   // the stages' pipelines (first use: built here, on the submit thread); ts nil: a mesh draw without a task stage (#1542)
+static int mtk_emu_ready_(NvShader *ts, NvShader *ms);
+static int mtk_emu_ready(NvShader *ts, NvShader *ms) { uint64_t t0 = bp_now(); int r = mtk_emu_ready_(ts, ms); uint64_t d = bp_now() - t0; if (d > 100000) wa_add(3, d); return r; }
+static int mtk_emu_ready_(NvShader *ts, NvShader *ms) {   // the stages' pipelines (first use: built here, on the submit thread); ts nil: a mesh draw without a task stage (#1542)
     if (!ms || !mtk_emu_on() || !mxe_scan_pso() || (ts && !mtk_emu_get(ts, 4, @"main0_tc"))) return 0;
     if (ms->mesh_relay && !ms->mesh_relay_sw) return 0;   // a relayed mesh without its slice size: its stage memory has nowhere to go
     int z = [ms->ventry hasSuffix:@"_z"];
@@ -1285,7 +1287,7 @@ static id mtk_wait(const mtk_key *mk, const char *why) {
         if (budget ? g_mtk_wait_frame_ns + (bp_now() - t0) >= budget : (cap && bp_now() - t0 >= cap)) break;
         usleep(200);
     }
-    uint64_t dt = bp_now() - t0; g_mtk_wait_frame_ns += dt; g_mtk_waits++; g_mtk_wait_ns += dt; if (dt > g_mtk_wait_max) g_mtk_wait_max = dt;
+    uint64_t dt = bp_now() - t0; wa_add(2, dt); g_mtk_wait_frame_ns += dt; g_mtk_waits++; g_mtk_wait_ns += dt; if (dt > g_mtk_wait_max) g_mtk_wait_max = dt;
     if (!done) g_mtk_wait_over++;
     if (!(g_mtk_waits & (g_mtk_waits - 1)) || !done) MLOG("%stask / mesh draw that cannot be skipped (%s) waited for its background pipeline %.1f ms (%s); %llu waits so far, %.1f ms in all, longest %.1f ms, %llu not ready in time (skipped; %s %d ms)",
         done ? "" : "【红】 ", why, dt / 1e6, done ? "ready" : "not ready: skipped this frame", (unsigned long long)g_mtk_waits, g_mtk_wait_ns / 1e6, g_mtk_wait_max / 1e6, (unsigned long long)g_mtk_wait_over,

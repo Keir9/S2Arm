@@ -83,6 +83,7 @@ static void docs_path(char *out, size_t n, const char *name) {
 int s2a_load_first_run(const char *pack) {
     snprintf(g_pack, sizeof g_pack, "%s", pack && *pack ? pack : "-");
     char p[1200], w[64] = ""; docs_path(p, sizeof p, "warm_done");
+    { const char *nm = getenv("DM_ARM_NOMARK"); if (nm && *nm == '1') { fprintf(stderr, "[dm] 【臂】忽略已完整预热标记：按真首装\n"); return 1; } }   // 测量臂：真首装
     FILE *f = fopen(p, "r"); if (!f) return 1;
     int ok = fgets(w, sizeof w, f) != NULL; fclose(f);
     w[strcspn(w, " \t\r\n")] = 0;

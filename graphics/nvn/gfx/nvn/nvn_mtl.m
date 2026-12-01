@@ -1975,6 +1975,36 @@ static void up_flush(void);
 // The upload batch belongs only to the submit thread (the thread that called nvn_be_sub_begin): the batch's encoder cannot be used across threads. Every entry point asserts current thread == submit thread,
 // and on mismatch prints the stack and aborts on the spot - so that 'another thread touched the batch' is exposed deterministically on Mac too, not by timing (real iOS device stuck at the main menu: the present thread flushed the submit thread's batch via q_cb).
 static pthread_t g_sub_thread; static _Atomic int g_sub_thread_set;
+// 测量臂（不合入）：提交线程等待按类分账。0 图形首遇 1 计算派发 2 网格管线 3 网格宿主库 4 上传提交 5 着色器库
+static uint64_t g_wa_ns[6], g_wa_n[6], g_wa_fns[6], g_wa_f = ~0ull; static _Atomic uint64_t g_cur_frame;
+static int on_sub_thread_wa(void) { return atomic_load(&g_sub_thread_set) && pthread_equal(pthread_self(), g_sub_thread); }
+static void wa_flush(uint64_t f) {
+    static const char *nm[6] = {"graphics", "compute", "mesh", "mesh host lib", "upload commit", "shader lib"}; uint64_t t = 0; for (int i = 0; i < 6; i++) t += g_wa_fns[i];
+    if (t > 300000000ull) { char b[300]; int o = 0; for (int i = 0; i < 6; i++) if (g_wa_fns[i]) o += snprintf(b + o, sizeof b - o, " %s %.0f", nm[i], g_wa_fns[i] / 1e6);
+        NSLog(@"[dm] 【分账】frame %llu submit-thread waits ms:%s", (unsigned long long)g_wa_f, b); fprintf(stderr, "[dm] 【分账】frame %llu submit-thread waits ms:%s; thermal %ld\n", (unsigned long long)g_wa_f, b, (long)NSProcessInfo.processInfo.thermalState); }
+    memset(g_wa_fns, 0, sizeof g_wa_fns); g_wa_f = f;
+    static uint64_t lp; if (f != ~0ull && f >= lp + 300) { lp = f; char b[400]; int o = 0; for (int i = 0; i < 6; i++) o += snprintf(b + o, sizeof b - o, " %s %llu/%.0f", nm[i], g_wa_n[i], g_wa_ns[i] / 1e6);
+        fprintf(stderr, "[dm] 【分账】up to frame %llu totals n/ms:%s\n", (unsigned long long)f, b); } }
+static void wa_add(int i, uint64_t ns) { if (!on_sub_thread_wa()) return; uint64_t f = atomic_load(&g_cur_frame); if (f != g_wa_f) wa_flush(f); g_wa_ns[i] += ns; g_wa_n[i]++; g_wa_fns[i] += ns; }
+// 测量臂（不合入）：DM_ARM_WIPE=1 起局最早处删两个白名单路径（Library/Caches/com.apple.metal 与 Library/Caches/<包名>/com.apple.metal），删前列清单；别的一律不碰
+__attribute__((constructor)) static void arm_wipe(void) {
+    const char *iso = getenv("DM_ARM_ISO");
+    if (iso && *iso == '1') { @autoreleasepool {   // 用户清单 / 管线归档 / 兜底现编指到临时目录的新目录
+        NSString *d = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"armiso-%d/wire", getpid()]];
+        [NSFileManager.defaultManager createDirectoryAtPath:[d stringByAppendingPathComponent:@"shaders"] withIntermediateDirectories:YES attributes:nil error:nil];
+        setenv("DM_PSO_USER", [d stringByAppendingPathComponent:@"pso_user.tsv"].fileSystemRepresentation, 1); setenv("DM_MSL_FALLBACK", [d stringByAppendingPathComponent:@"shaders"].fileSystemRepresentation, 1);
+        fprintf(stderr, "[dm] 【隔离】用户清单与归档目录 %s\n", d.UTF8String); } }
+#if TARGET_OS_IPHONE
+    const char *v = getenv("DM_ARM_WIPE"); if (!v || *v != '1') return;
+    @autoreleasepool { NSFileManager *fm = NSFileManager.defaultManager; NSString *c = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Caches"];
+        for (NSString *p in @[[c stringByAppendingPathComponent:@"com.apple.metal"], [[c stringByAppendingPathComponent:NSBundle.mainBundle.bundleIdentifier ?: @"-"] stringByAppendingPathComponent:@"com.apple.metal"]]) {
+            NSDirectoryEnumerator *en = [fm enumeratorAtPath:p]; NSString *f; unsigned n = 0; unsigned long long by = 0;
+            while ((f = en.nextObject)) if ([en.fileAttributes.fileType isEqual:NSFileTypeRegular]) { n++; by += en.fileAttributes.fileSize; if (n <= 40) fprintf(stderr, "[dm] 【清】将删 %s/%s %llu\n", p.UTF8String, f.UTF8String, (unsigned long long)en.fileAttributes.fileSize); }
+            BOOL had = [fm fileExistsAtPath:p]; NSError *e = nil; BOOL ok = !had || [fm removeItemAtPath:p error:&e];
+            fprintf(stderr, "[dm] 【清】%s：%s，%u 个文件 %llu KB\n", p.UTF8String, !had ? "本来没有" : ok ? "已删" : "删不掉", n, by >> 10); } }
+#endif
+}
+static int arm_env(const char *k) { const char *e = getenv(k); return e && *e == '1'; }
 static int on_sub_thread(void) { return atomic_load(&g_sub_thread_set) && pthread_equal(pthread_self(), g_sub_thread); }
 static void up_owner_check(const char *where) {
     if (!atomic_load(&g_sub_thread_set) || on_sub_thread()) return;
@@ -4868,7 +4898,9 @@ static void up_pool_trim(void) {   // submit thread (nvn_be_sub_begin): release 
         else MLOG("upload staging pool: %lu idle blocks released (%llu taken from the pool, %llu returned so far)", (unsigned long)drop.count, (unsigned long long)g_up_pool_hits, (unsigned long long)g_up_pool_puts);
         @autoreleasepool { for (id b in drop) res_remove((id<MTLResource>)b); } res_commit(); }
 }
-static void up_flush(void) {
+static void up_flush_(void);
+static void up_flush(void) { uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); up_flush_(); wa_add(4, clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0); }
+static void up_flush_(void) {
     up_owner_check("up_flush");
     if (!g_up_cb) return;
     uint64_t stl0 = stl_now(); atomic_fetch_add_explicit(&g_stl_flush_tex, 1, memory_order_relaxed);
@@ -13005,7 +13037,7 @@ static void *pso_get_vs_ptr(NvProg *pr, NvShader *vs) {   // borrowed: g_pso hol
     if (!ps && fs && !ms_fn && !g_pso_fsfn && pso_fout_variant(pr, fs, &k, g_pso_lmap != NULL)) {   // S2Arm: integer attachments the library's entry points do not match
         e = nil; ps = [g_dev newRenderPipelineStateWithDescriptor:pso_desc(&k, vs, fs, nil, g_pso_lmap != NULL) error:&e];
     }
-    { uint64_t d_ = bp_now() - bt; g_bp_pso_n++; g_bp_pso_ns += d_; fe_sync_note(d_);
+    { uint64_t d_ = bp_now() - bt; g_bp_pso_n++; g_bp_pso_ns += d_; fe_sync_note(d_); wa_add(0, d_);
       // 首遇等待诊断（11-02 怪猎真机第 63 / 65 秒整帧 180 ms：5 条管线不在归档、首遇跳过判不安全，提交线程等后台编完）：每次这样等过就记一行——
       //   着色器对、归档键、等了多久、能不能跳（不能的原因看各目标：fresh = 这一帧清过 / 不读旧内容，steady = 前两帧都画过；存储写 = 着色器写存储），
       //   据此分出「下一帧会被重画满」与「真正累积（历史 / 贴花 / 图集）」两类目标，再定跳过判据。前 64 次逐条，之后 2 的幂次
@@ -13711,12 +13743,12 @@ static int warm_prepare(NSArray<WarmTask *> *tasks, long lines) {
 }
 // The prewarm lists: DM_PSO_MANIFEST (off = none), else the package's seed beside the shader map and this device's user list, each when it exists. nil = none. say: log why
 //   The cloud seed (pso_cloud.tsv) is not a prewarm list: it is the on-demand table (cloud_od_load, nvn_warm.h warm_od)
-static NSString *cloud_seed_path(void) { NSString *user = pso_user_path(); return user ? [user.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"pso_cloud.tsv"] : nil; }
+static NSString *cloud_seed_path(void) { const char *cs_ = getenv("DM_ARM_CLOUD"); if (cs_ && *cs_) return @(cs_); if (arm_env("DM_ARM_ISO")) { const char *dc = getenv("S2A_DOCS"), *gi = getenv("S2A_LAUNCH_GAME_ID"); if (dc && *dc && gi && *gi) return [NSString stringWithFormat:@"%s/wire/%s/pso_cloud.tsv", dc, gi]; } NSString *user = pso_user_path(); return user ? [user.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"pso_cloud.tsv"] : nil; }
 static void cloud_od_load(NSString *path);
 static NSArray<NSString *> *warm_paths(int say) {
     const char *e = getenv("DM_PSO_MANIFEST");
     if (e && !strcmp(e, "off")) return nil;
-    if (e && *e) return @[@(e)];
+    if (e && *e) { const char *dcs = getenv("S2A_DOCS"); return @[ *e == '/' || !dcs ? @(e) : [NSString stringWithFormat:@"%s/%s", dcs, e] ]; }   // 测量臂：相对路径按文档根
     // 两份清单各自独立：包里的种子表（出包时给的）与本机记下的 user 表（以前玩过建过的管线）。缺哪份就只用另一份。
     //   原先种子表一缺就整个返回 nil，本机 user 表跟着被丢：不预热 → 归档没有未命中可写（par_writer 只写预热的未命中）→ 每次进游戏都冷编
     //   （D-EPJ8 真人快打 5 局全是「256 compiled, 0 from the archive, 0 written」；保留诊断 821 份里 90 份带这句，含奥德赛、旷野之息，v0.1.0 起如此）
@@ -20791,7 +20823,7 @@ static void dispatch(const p_dispatch *dp) {
         }
         ps = par_compute_wait(fc ? se_fn(cs, fc) : cs->fn, par_ckey(cs, fc), &e, cwait, &gave_up);
         t_par_msl_note = t_par_msl_src = NULL; t_par_race = nil;
-        { uint64_t d_ = bp_now() - bt; g_bp_pso_n++; g_bp_pso_ns += d_; fe_sync_note(d_); }
+        { uint64_t d_ = bp_now() - bt; g_bp_pso_n++; g_bp_pso_ns += d_; fe_sync_note(d_); wa_add(1, d_); }
         if (gave_up) { if (!(cs->logged & (1ull << 40))) { cs->logged |= 1ull << 40; MLOG("【红】 compute pipeline %s%s still compiling after %lld ms: this dispatch skipped (not recorded as failed; used once the background build returns)",
                                                     cs->key, fc ? " (sampler-emulation variant)" : "", (long long)(cwait / 1000000)); } return; }
         // A failure is remembered like a success: it was rebuilt at every dispatch (Monster Hunter Rise's 36,880-byte threadgroup memory, over Apple's 32,768: 2,472–6,450 builds in one
