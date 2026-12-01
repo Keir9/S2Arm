@@ -297,12 +297,12 @@ namespace S2A.Services
             if (Environment.GetEnvironmentVariable("DM_ARM_ISO") == "1")
             {
                 string tmp = System.IO.Path.GetTempPath();
-                baseDir = System.IO.Path.Combine(tmp, "armiso-" + Environment.ProcessId, "ryujinx");
+                baseDir = Environment.GetEnvironmentVariable("DM_ARM_ISO_BAD") ?? System.IO.Path.Combine(tmp, "armiso-" + Environment.ProcessId, "ryujinx");
+                if (!baseDir.StartsWith(tmp, StringComparison.Ordinal)) { Console.Error.WriteLine("【红】【隔离】数据根 " + baseDir + " 不在临时目录，退出"); Environment.Exit(91); }
                 System.IO.Directory.CreateDirectory(baseDir);
                 foreach (string k in new[] { "S2A_SAVE_FOLDER", "S2A_SAVE_DIR", "S2A_LOCAL_PLAYERS" }) Environment.SetEnvironmentVariable(k, null);
                 Environment.SetEnvironmentVariable("S2A_RYU_DATA", baseDir);
                 Console.Error.WriteLine($"【隔离】存档数据根 {baseDir}；存档文件夹 {Environment.GetEnvironmentVariable("S2A_SAVE_FOLDER") ?? "断开"}");
-                if (!baseDir.StartsWith(tmp, StringComparison.Ordinal)) { Console.Error.WriteLine("【红】【隔离】数据根不在临时目录，退出"); Environment.Exit(91); }
             }
             if (SnapSwitch.Any)   // 即时存档开着：服务层起来之前把开关转给音频两处（它们在 Ryujinx 里，不读环境变量、不另判）
             {
