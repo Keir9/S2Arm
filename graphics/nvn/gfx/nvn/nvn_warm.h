@@ -91,6 +91,22 @@ static inline int warm_open_why(uint64_t el, int thermal, int has_avail, uint64_
     if (has_avail && avail < WARM_OPEN_AVAIL_MIN) return WARM_OPEN_MEM;
     return el >= WARM_OPEN_WALL_NS ? WARM_OPEN_WALL : WARM_OPEN_GO;
 }
+// 首装放行后的后台顺序（真首装，后台一局里编不完整张清单）：截断（首帧前台等那一段）之后 WARM_WIN_ROWS 行是窗口，窗内先编精确的——头 WARM_WIN_MESH 条网格（开场就要、单条最重）、
+//   图形 / 计算照清单序、其余网格；着色器库行（kind 0）不进窗，和窗外的行一起排在窗口之后。窗外的先建基础那一遍（照旧）和它之后的精确遍，离内存上限余量 < WARM_ROLL_MIN 时不跑
+//   （那一遍会把几万行的着色器库装进来），余量回来再接着；没轮到的首遇照旧跳过 / 等精确、后台建基础（nvn_hybrid.inc）
+enum { WARM_WIN_ROWS = 1540, WARM_WIN_MESH = 42 };
+#define WARM_ROLL_MIN (1536ull << 20)
+// kind[i]：清单行种类（0 库 / 1 图形 / 2 计算 / 4 网格）；窗口 = [w0, w0 + WARM_WIN_ROWS) 截到 n。out 里按上面顺序放行号（至多 WARM_WIN_ROWS 个），返回个数
+static inline long warm_win_order(const uint8_t *kind, long n, long w0, long *out) {
+    long e = w0 + WARM_WIN_ROWS < n ? w0 + WARM_WIN_ROWS : n, m = 0, mesh = 0;
+    for (long i = w0; i < e && mesh < WARM_WIN_MESH; i++) if (kind[i] == 4) { out[m++] = i; mesh++; }
+    for (long i = w0; i < e; i++) if (kind[i] == 1 || kind[i] == 2) out[m++] = i;
+    mesh = 0;
+    for (long i = w0; i < e; i++) if (kind[i] == 4 && ++mesh > WARM_WIN_MESH) out[m++] = i;
+    return m;
+}
+// 窗外的后台活低余量不跑：1 = 可以跑
+static inline int warm_roll_ok(int has_avail, uint64_t avail) { return !has_avail || avail >= WARM_ROLL_MIN; }
 void s2a_warm_play_now(void);                // 玩家点了「先开始玩」：加载页结束，剩下的转后台
 
 // 加载页该不该交还宿主：优先玩家；其次长时间没进展（idle = 距上次完成数变化）；最后总时长。0 = 继续等
