@@ -98,6 +98,7 @@ public class IconEntryProbe {
 # the superclass are stubbed (stub dir precedes app sources on -sourcepath).
 EDGE_STUBS = {
 'org/s2arm/android/AndroidLdnSettings.java': '''package org.s2arm.android; final class AndroidLdnSettings { static void copyToLaunch(android.content.Context c, android.content.Intent i) {} }''',
+'org/s2arm/android/CommunityPatchSettings.java': '''package org.s2arm.android; final class CommunityPatchSettings { static void copyToLaunch(android.content.Context c, android.content.Intent i, String t) {} }''',
 'android/os/Bundle.java': '''package android.os; public class Bundle {}''',
 'android/content/Context.java': '''package android.content; public class Context {
  public <T> T getSystemService(Class<T> c){return null;} public String getPackageName(){return "fixture";}

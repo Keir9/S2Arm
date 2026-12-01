@@ -29,9 +29,22 @@ This README records the implemented bring-up and its verification scope.
 Android community patches follow the same policy as Apple: only internal packs
 built with `S2A_COMMUNITY_PATCHES=1` carry `modules/cpatch.tsv`; without
 `S2A_CPATCH_ON` each patch uses the table's default, `S2A_CPATCH_ON=<ids>` enables
-only those ids and `none` disables all. The Android app has no settings page for
-this yet; set `S2A_CPATCH_ON` through the debug environment channel. This
-source-level policy has not been verified on a device.
+only those ids and `none` disables all.
+
+The game library's More panel shows "Community patches…" when the selected
+game's pack carries `cpatch.tsv` (#528 item 13). The page lists the patches
+with the iOS grouping, titles and strings (`CommunityPatches`, same rules as
+`ios/cpatch_model.m`), except that every `gfx:` patch is listed (the maintainer
+chose not to block quality-raising ones on Android) and `fps:` / `wsauto:` /
+`cheat:` / `mod:` rows are not (they follow their own switches; `wsauto:`
+families are written into the list so touching another switch does not turn
+adaptive full screen off). Each game keeps its own choice in the `cpatch`
+preferences: not chosen (no `S2A_CPATCH_ON`, the runtime uses its defaults),
+only these ids, or `none`. The library puts the choice into the launch intent
+and the `:game` process sets `S2A_CPATCH_ON` once before the host starts; the
+debug environment channel is applied afterwards and can still override it.
+Changes take effect at the next launch. Whether a toggled patch really applies
+in a game has not been verified on a device.
 
 Shared shader-cache location, reset, write and periodic counter diagnostics are
 off by default on every platform. Set `S2A_SHADER_CACHE_DIAG=1` in the host

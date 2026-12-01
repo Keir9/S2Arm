@@ -144,6 +144,8 @@ if [ -z "${S2A_TEST_NO_NATIVE:-}" ]; then
 fi
 s2a_gate_step "$PY" "$android_dir/tests/ldn_settings_test.py"
 s2a_gate_step "$PY" "$android_dir/tests/ldn_dialog_test.py"
+# 游戏库「社区补丁…」安卓这一层（#528 第 13 项）：起局快照、:game 进程设 S2A_CPATCH_ON（只设一次、没选过不动）、开关写回、读表路径、接线；负对照 5 处
+s2a_gate_step "$PY" "$android_dir/tests/community_patch_settings_test.py"
 s2a_gate_step "$PY" "$android_dir/tests/debug_environment_test.py"
 s2a_gate_step "$PY" "$android_dir/tests/debug_gate_test.py"
 # 通用层零专用配置（#1357）：native / gfx 源码不得出现具体游戏包名
@@ -509,6 +511,12 @@ s2a_gate_step javac -encoding UTF-8 -d "$out/java" \
     "$android_dir/app/src/main/java/org/s2arm/android/GameStorage.java" \
     "$android_dir/tests/SaveExportTest.java"
 s2a_gate_step java -cp "$out/java" org.s2arm.android.SaveExportTest "$android_dir/app/src/main/res" "$android_dir/../ios/l10n"
+# 游戏库「社区补丁…」（CommunityPatches，#528 第 13 项）：iOS 同一组真表夹具读表分组、中文名、三态写回；页面开着的与运行时（cpatch.c 手抄口径）逐行一致；文案对 iOS
+s2a_gate_step javac -encoding UTF-8 -d "$out/java" \
+    "$android_dir/app/src/main/java/org/s2arm/android/CommunityPatches.java" \
+    "$android_dir/tests/CommunityPatchesTest.java"
+s2a_gate_step java -cp "$out/java" org.s2arm.android.CommunityPatchesTest "$android_dir/app/src/main/res" "$android_dir/../ios/l10n" \
+    "$android_dir/../runtime/tests/cpatch" "$android_dir/app/src/main/java/org/s2arm/android"
 s2a_gate_step "$PY" "$android_dir/tests/deploy_game_test.py"
 s2a_gate_step "$PY" "$android_dir/tests/test_app_id_test.py"
 s2a_gate_step "$PY" "$android_dir/tests/apk_assemble_test.py"   # 预编引擎 APK 组装：aapt2 造引擎，aapt2 dump / apksigner 判包名 / 显示名 / 图标 / 对齐 / v2 签名

@@ -405,6 +405,8 @@ public class MainActivity extends Activity
                 error = NativeBridge.configureHighQuality(highQuality);
                 if (error != 0) throw new IllegalStateException("Quality configuration failed: " + error);
                 Log.i("S2Arm", "Quality: " + (highQuality ? "high" : "saver"));
+                // 玩家在游戏库「社区补丁…」里的选择（库页起局时放进 intent）：选过才设 S2A_CPATCH_ON，没选过交运行时按表缺省
+                CommunityPatchSettings.apply(getIntent());
             }
             // Last configuration before host creation; the shared services read this
             // same process environment on their normal startup path.

@@ -51,6 +51,10 @@ public final class LibraryActivity extends Activity {
     private String pendingExportPath;
     private boolean pendingExportTemporary, pendingExportWhileRunning;
     private Button exportSaveButton, exportBackupButton;
+    // #528 第 13 项：社区补丁开关（CommunityPatchSettings）。面板打开时读正中那款的表，包里有补丁才显示
+    private Button patchesButton;
+    private String patchesTitle;
+    private CommunityPatches.Table patchesTable;
     private Button importSaveButton;
     // A caller opts in to consuming one direct child of files/import/.
     public static final String EXTRA_IMPORT_STAGING = "org.s2arm.android.IMPORT_STAGING";
@@ -159,6 +163,13 @@ public final class LibraryActivity extends Activity {
         exportBackupButton.setText(R.string.export_save_backup);
         exportBackupButton.setOnClickListener(v -> exportSave(true));
         more.addView(exportBackupButton);
+        patchesButton = new Button(this);
+        patchesButton.setText(R.string.cpatch_open);
+        patchesButton.setVisibility(android.view.View.GONE);
+        patchesButton.setOnClickListener(v -> {
+            if (patchesTable != null && patchesTitle != null) CommunityPatchSettings.show(this, patchesTitle, patchesTable);
+        });
+        more.addView(patchesButton);
         // 资源替换类 mod（口径同 pack/jobs/mods.py）：按游戏放，落到这款起局用的 state 目录 mods/（GameMods.modsDir），下次起局叠上
         TextView modsHeader = new TextView(this); modsHeader.setText(R.string.mods_title); modsHeader.setTextColor(0xFFFFFFFF);
         more.addView(modsHeader);
@@ -232,13 +243,44 @@ public final class LibraryActivity extends Activity {
         stallRow.setVisibility(titleId != null && StallOff.marked(getFilesDir(), titleId) ? android.view.View.VISIBLE : android.view.View.GONE);
         modsList.removeAllViews();
         if (titleId == null) {
+            patchesTitle = null;
+            patchesTable = null;
+            patchesButton.setVisibility(android.view.View.GONE);
             modsGame.setText(getString(R.string.mods_no_game));
             setModsEnabled(false);
             return;
         }
         modsGame.setText(getString(R.string.mods_for_game, label(titleId)));
+        loadPatches(titleId);
         setModsEnabled(!modsBusy);
         if (!modsBusy) mods(null);
+    }
+
+    /** 后台读这款包里的社区补丁表：有能开关的补丁才显示「社区补丁…」；没有表不显示，读坏了在状态行说原因。 */
+    private void loadPatches(String titleId) {
+        patchesTitle = titleId;
+        patchesTable = null;
+        patchesButton.setVisibility(android.view.View.GONE);
+        android.content.Context app = getApplicationContext();
+        new Thread(() -> {
+            CommunityPatches.Table table = null;
+            String failure = null;
+            try {
+                String text = CommunityPatchSettings.table(app, titleId);
+                if (text != null) table = CommunityPatches.parse(text);
+            } catch (java.io.IOException | BootContract.BadGame | RuntimeException error) {
+                android.util.Log.w("S2Arm", "Community patch table unreadable for " + titleId, error);
+                failure = error.getMessage() != null ? error.getMessage() : error.getClass().getSimpleName();
+            }
+            CommunityPatches.Table loaded = table;
+            String why = failure;
+            runOnUiThread(() -> {
+                if (isDestroyed() || !titleId.equals(patchesTitle)) return;
+                if (why != null) { show(getString(R.string.cpatch_load_failed, why)); return; }
+                patchesTable = loaded;
+                patchesButton.setVisibility(loaded != null && !loaded.isEmpty() ? android.view.View.VISIBLE : android.view.View.GONE);
+            });
+        }, "s2a-cpatch-table").start();
     }
 
     /** 重新打开停帧救场关掉的帧率补丁：删这款的标记，删不掉在状态行说真原因、这一行留着。 */

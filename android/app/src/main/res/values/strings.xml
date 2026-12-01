@@ -193,5 +193,42 @@
     <string name="touch_appearance_smaller">Smaller</string>
     <string name="touch_appearance_larger">Larger</string>
     <string name="touch_appearance_opacity_value">%1$d%%</string>
+    <!-- #528 第 13 项：游戏库「社区补丁…」（CommunityPatches / CommunityPatchSettings）。cpatch_* 逐字同 iOS ios/l10n 的 cpatch.*（%@ 写成 %1$s …）；cpatch_open / cpatch_load_failed 安卓自己的 -->
+    <string name="cpatch_title">Community patches</string>
+    <string name="cpatch_notice">Full screen and higher frame rates add load and use more power in exchange for a better experience; turn them on as you like on lower-end devices.</string>
+    <string name="cpatch_footer">Changes take effect the next time you start the game.</string>
+    <string name="cpatch_group_widescreen">Full screen</string>
+    <string name="cpatch_group_fps">Frame rate</string>
+    <string name="cpatch_group_gfx">Graphics</string>
+    <string name="cpatch_item_detail">%1$s\n%2$s · License %3$s%4$s</string>
+    <string name="cpatch_license_none">Not stated</string>
+    <string name="cpatch_tag_verified">Community · Verified by us</string>
+    <string name="cpatch_tag_unverified">Community · Unverified</string>
+    <string name="cpatch_title_split_screen">Force %1$s FPS (split screen)</string>
+    <string name="cpatch_title_swap_interval">%1$s FPS (swap interval 2→1)</string>
+    <string name="cpatch_title_enabler">%1$s FPS (enabler hook)</string>
+    <string name="cpatch_title_in_game">%1$s FPS in game (%2$s FPS in cutscenes)</string>
+    <string name="cpatch_title_fps">%1$s FPS</string>
+    <string name="cpatch_title_resolution">Resolution %1$s×%2$s%3$s</string>
+    <string name="cpatch_title_docked">\u0020(Docked mode)</string>
+    <string name="cpatch_title_handheld">\u0020(Handheld mode)</string>
+    <string name="cpatch_title_dof_remove">Remove depth of field</string>
+    <string name="cpatch_title_dof_improve">Improve depth of field</string>
+    <string name="cpatch_title_dof_tweak">Depth of field tweak</string>
+    <string name="cpatch_title_no_dynamic_res">Disable dynamic resolution</string>
+    <string name="cpatch_title_no_res_scaling">Disable resolution scaling (fixed resolution)</string>
+    <string name="cpatch_title_lod_bias">Improve LOD bias</string>
+    <string name="cpatch_title_no_motion_blur">Remove motion blur</string>
+    <string name="cpatch_title_no_outlines">Remove character outlines</string>
+    <string name="cpatch_title_shadow_res">Higher shadow resolution</string>
+    <string name="cpatch_title_no_cutscene_fx">Remove cutscene effects</string>
+    <string name="cpatch_title_ratio">Widescreen %1$s</string>
+    <string name="cpatch_title_ultrawide">Ultrawide</string>
+    <string name="cpatch_title_graphics">Graphics enhancement</string>
+    <string name="cpatch_title_widescreen_patch">Widescreen patch</string>
+    <string name="cpatch_title_fps_patch">Frame rate patch</string>
+    <string name="cpatch_title_gfx_patch">Graphics patch</string>
+    <string name="cpatch_title_auto_ratio">Full-screen patch (picked for your screen ratio)</string>
+    <string name="cpatch_open">Community patches…</string>
+    <string name="cpatch_load_failed">Couldn\'t read this game\'s community patch table (%1$s).</string>
 </resources>
-
