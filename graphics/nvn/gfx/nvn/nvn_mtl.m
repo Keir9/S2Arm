@@ -2023,6 +2023,22 @@ static void *sp_main(void *u) { (void)u;
 static void sp_begin(void) { if (!atomic_exchange(&g_sxp_on, 1)) { pthread_t t; pthread_create(&t, NULL, sp_main, NULL); pthread_detach(t); }
     g_sxp_frame = atomic_load(&g_cur_frame); atomic_store(&g_sxp_t0, clock_gettime_nsec_np(CLOCK_UPTIME_RAW)); }
 static void sp_end(void) { uint64_t t0 = atomic_exchange(&g_sxp_t0, 0); if (!t0) return; uint64_t ms = (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1000000; if (ms >= 300) { usleep(1000); sp_dump(ms); } else g_sxp_n = 0; }
+// 测量臂（不合入）：DM_ARM_WIPE=1 起局最早处删掉本 App 容器里的系统 Metal 缓存（App 的缓存 / 临时目录下名字带 metal / gpuarchiver 的项），代替重装几十分钟推送；删了什么逐项打印，冷不冷看首遇读数
+#include <dirent.h>
+static void arm_wipe_dir(const char *dir, int depth) {
+    DIR *d = opendir(dir); if (!d) return; struct dirent *e;
+    while ((e = readdir(d))) { if (e->d_name[0] == '.' && (!e->d_name[1] || e->d_name[1] == '.')) continue;
+        NSString *p = [NSString stringWithFormat:@"%s/%s", dir, e->d_name];
+        if (strcasestr(e->d_name, "com.apple.metal") || strcasestr(e->d_name, "gpuarchiver")) { NSError *err = nil; BOOL ok = [NSFileManager.defaultManager removeItemAtPath:p error:&err]; fprintf(stderr, "[dm] 【清】%s %s\n", ok ? "删" : "删不掉", p.UTF8String); }
+        else if (depth && e->d_type == DT_DIR) arm_wipe_dir(p.fileSystemRepresentation, depth - 1); }
+    closedir(d);
+}
+__attribute__((constructor)) static void arm_wipe(void) {
+#if TARGET_OS_IPHONE
+    const char *v = getenv("DM_ARM_WIPE"); if (!v || *v != '1') return;
+    @autoreleasepool { for (NSString *r in @[[NSHomeDirectory() stringByAppendingPathComponent:@"Library/Caches"], NSTemporaryDirectory()]) arm_wipe_dir(r.fileSystemRepresentation, 2); }
+#endif
+}
 static int arm_env(const char *k) { const char *e = getenv(k); return e && *e == '1'; }
 static int arm_od_old(void) { static int v = -1; if (v < 0) { v = arm_env("DM_ARM_OD_OLD"); fprintf(stderr, "[dm] 【臂】按需 %s\n", v ? "旧" : "新"); } return v; }
 static int arm_occl_free(void) { static int v = -1; if (v < 0) { v = arm_env("DM_ARM_OCCL_FREE"); fprintf(stderr, "[dm] 【臂】遮挡 %s\n", v ? "放开" : "原样"); } return v; }
