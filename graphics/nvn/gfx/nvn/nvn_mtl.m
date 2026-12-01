@@ -13038,7 +13038,7 @@ static void *pso_get_vs_ptr(NvProg *pr, NvShader *vs) {   // borrowed: g_pso hol
       // #1001：首遇等待按预热清单分类累计（fu_list_class，每 300 帧一行 fu_cls_report）；SetShaders 到这次绘制的间隔要开 DM_NVN_FU_SETAT=1（hle_nvn.c 记登记时刻）
       double set_ms = -1; { uint64_t at = nvn_prog_set_ns && pr->gp ? nvn_prog_set_ns(pr->gp->serial) : 0, now = now_ns(); if (at && at <= now) set_ms = (now - at) / 1e6; }
       fu_cls_note(fu_cls, d_, set_ms);
-      if (d_ >= 4000000ull && (k_ <= 64 || !(k_ & (k_ - 1)))) {
+      if (d_ >= 4000000ull && (k_ <= 64 || !(k_ & (k_ - 1)) || arm_env("DM_ARM_WAITALL"))) {
           char tg[400]; int o = 0; tg[0] = 0;
           for (int i = 0; i < R.rt.n && o < (int)sizeof tg - 80; i++) if (R.rt.color[i])
               o += snprintf(tg + o, sizeof tg - o, " c%d ser=%llu %ux%u fmt=%#x fresh=%d steady=%d", i, (unsigned long long)R.rt.color[i]->serial, R.rt.color[i]->d.width, R.rt.color[i]->d.height, R.rt.color[i]->d.format, rt_fresh_now(R.rt.color[i]), rt_seen_steady(R.rt.color[i]));
@@ -13736,7 +13736,7 @@ static int warm_prepare(NSArray<WarmTask *> *tasks, long lines) {
               if (base_first) {
                   for (;;) { warm_yield(); if (dm_gfx_session_stopping()) break;
                       long u = warm_pick_urgent(); if (u >= 0) { atomic_fetch_add(&g_warm_bg_after_cap, 1); warm_task(tasks[(NSUInteger)u]); continue; }
-                      long j = atomic_fetch_add(&bnext, 1); if (j >= n) break; warm_base_step(tasks, j); }
+                      long j = atomic_fetch_add(&bnext, 1); if (j >= n) break; if (j % 1000 == 0) fprintf(stderr, "[dm] 【基础遍】领到第 %ld / %ld 行，开遍后 %.1f s，帧 %llu，新建拉取基础 %llu\n", j, n, (bp_now() - bt0) / 1e9, (unsigned long long)atomic_load(&g_cur_frame), (unsigned long long)atomic_load(&g_hy_pb_built)); warm_base_step(tasks, j); }
                   if (atomic_fetch_sub(&base_left, 1) == 1) MLOG("pipeline prewarm: pulling bases ahead done in %.1f s: %llu from the package, %llu built (%.1f s of building), %llu failed; the exact pipelines follow",
                       (bp_now() - bt0) / 1e9, (unsigned long long)atomic_load(&g_hy_pb_pkg), (unsigned long long)atomic_load(&g_hy_pb_built), atomic_load(&g_hy_pb_ns) / 1e9, (unsigned long long)atomic_load(&g_hy_pb_fail));
               }
