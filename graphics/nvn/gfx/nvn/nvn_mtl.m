@@ -16906,9 +16906,10 @@ static int mtk_ahead_add(NvProg *pr, const uint32_t cf[8], uint32_t df, uint32_t
 static void mtk_ahead_reset(void); static int mtk_ahead_pump(void);   // 补满网格管线；返回还有几条没交
 static int g_pso_roll = -1;   // 单测置回 -1 重读
 static int pso_roll_on(void) { if (g_pso_roll < 0) { const char *e = getenv("DM_NVN_PSO_ROLL"); g_pso_roll = !(e && !strcmp(e, "0")); } return g_pso_roll; }
+static int arm_ahead(void) { static int v; if (!v) { const char *e = getenv("DM_ARM_AHEAD"); v = e && atoi(e) > 0 ? atoi(e) : PSO_AHEAD; fprintf(stderr, "[dm] 【臂】普通管线在编上限 %d\n", v); } return v; }
 static void pso_ahead_pump(void) {
     int busy = 0; pthread_mutex_lock(&g_pp_mu); for (int i = 0; i < PSO_PEND_MAX; i++) busy += g_pp[i].used && !g_pp[i].done; pthread_mutex_unlock(&g_pp_mu);
-    while (g_ahead_i < g_ahead_n && busy < PSO_AHEAD) { uint64_t k0 = g_pp_kicked; int i = g_ahead_i++; pso_pend_kick(&g_ahead[i].k, (__bridge NvShader *)g_ahead[i].vs, (__bridge NvShader *)g_ahead[i].fs); busy += g_pp_kicked != k0; }
+    while (g_ahead_i < g_ahead_n && busy < arm_ahead()) { uint64_t k0 = g_pp_kicked; int i = g_ahead_i++; pso_pend_kick(&g_ahead[i].k, (__bridge NvShader *)g_ahead[i].vs, (__bridge NvShader *)g_ahead[i].fs); busy += g_pp_kicked != k0; }
     mtk_ahead_pump();
 }
 // 每次首遇（普通 / 网格）：本提交第一次 = 看一遍；之后补满，清单用完又连着缺 PSO_RESCAN 次再看一遍
