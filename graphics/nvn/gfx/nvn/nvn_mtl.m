@@ -13737,7 +13737,7 @@ static int warm_prepare(NSArray<WarmTask *> *tasks, long lines) {
 }
 // The prewarm lists: DM_PSO_MANIFEST (off = none), else the package's seed beside the shader map and this device's user list, each when it exists. nil = none. say: log why
 //   The cloud seed (pso_cloud.tsv) is not a prewarm list: it is the on-demand table (cloud_od_load, nvn_warm.h warm_od)
-static NSString *cloud_seed_path(void) { const char *cs_ = getenv("DM_ARM_CLOUD"); if (cs_ && *cs_) return @(cs_); if (arm_env("DM_ARM_ISO") && s2a_npdm_program_id) { const char *dc = getenv("S2A_DOCS"); if (dc && *dc) return [NSString stringWithFormat:@"%s/wire/%016llX/pso_cloud.tsv", dc, (unsigned long long)s2a_npdm_program_id()]; } NSString *user = pso_user_path(); return user ? [user.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"pso_cloud.tsv"] : nil; }
+static NSString *cloud_seed_path(void) { const char *cs_ = getenv("DM_ARM_CLOUD"); if (cs_ && *cs_) return @(cs_); if (arm_env("DM_ARM_ISO")) { const char *dc = getenv("S2A_DOCS"), *gi = getenv("S2A_LAUNCH_GAME_ID"); if (dc && *dc && gi && *gi) return [NSString stringWithFormat:@"%s/wire/%s/pso_cloud.tsv", dc, gi]; } NSString *user = pso_user_path(); return user ? [user.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"pso_cloud.tsv"] : nil; }
 static void cloud_od_load(NSString *path);
 static NSArray<NSString *> *warm_paths(int say) {
     const char *e = getenv("DM_PSO_MANIFEST");
