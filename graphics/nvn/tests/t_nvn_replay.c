@@ -823,12 +823,53 @@ static void t_program_stages(void) {
     id = put(&a, OP_BIND_PROGRAM, sizeof *id); id->prog = &pb; id->serial = 22; id->stages = 0x20;   // 计算阶段单独一份，不顶掉图形阶段
     end(&a);
     nvn_be_exec(a.b);
-    CHECK(rp_S.bser[0] == 11 && rp_S.bser[1] == 11 && rp_S.bser[2] == 0 && rp_S.bst[0] == &pa);
-    CHECK(rp_S.cser == 22 && rp_S.cprog == &pb);
+    CHECK(rp_S.bser[0] == 11 && rp_S.bser[1] == 11 && rp_S.bser[2] == 0);
+    CHECK(rp_S.cser == 22);
     pa.serial = 99;   // 游戏复用了程序对象
     stream c = {0}; id = put(&c, OP_BIND_PROGRAM, sizeof *id); id->prog = &pb; id->serial = 22; id->stages = 0x20; end(&c);
     nvn_be_exec(c.b);
-    CHECK(rp_S.bser[0] == 11 && rp_S.bst[0] == NULL);   // 仍按绑定当时的序号，不再读那个对象
+    CHECK(rp_S.bser[0] == 11 && rp_S.bser[1] == 11 && rp_S.cser == 22);   // 仍按绑定当时的序号，不再读那个对象
+}
+
+static void t_program_snapshot_identity(void) {
+    rp_state_reset();
+    // 游戏可在录制后复用同一块程序内存。按 serial 取快照的替身与游戏对象分别存放。
+    prog_t guest = {.magic = MAGIC('P', 'R', 'O', 'G'), .serial = 99};
+    prog_t snapshot = {.serial = 11, .nstage = 2};
+    const uint8_t vs_key[8] = {11}, fs_key[8] = {12}, cs_key[8] = {22};
+    memset(g_snap_stage, 0xff, sizeof g_snap_stage);
+    g_snap_stage[0] = 0; g_snap_stage[1] = 1; g_snap_ok = 3;
+    memcpy(g_snap_keys[0], vs_key, 8); memcpy(g_snap_keys[1], fs_key, 8);
+    g_snap_prog = &snapshot;
+    stream graphics = {0};
+    p_bind_program_id *id = put(&graphics, OP_BIND_PROGRAM, sizeof *id);
+    *id = (p_bind_program_id){.prog = &guest, .serial = 11, .stages = 3};
+    end(&graphics); nvn_be_exec(graphics.b);
+
+    snapshot = (prog_t){.serial = 22, .nstage = 1};
+    g_snap_stage[0] = 5; g_snap_stage[1] = 0xff; g_snap_ok = 1;
+    memcpy(g_snap_keys[0], cs_key, 8);
+    stream compute = {0};
+    id = put(&compute, OP_BIND_PROGRAM, sizeof *id);
+    *id = (p_bind_program_id){.prog = &guest, .serial = 22, .stages = 32};
+    end(&compute); nvn_be_exec(compute.b);
+    g_snap_prog = NULL;
+
+    uint8_t key[8];
+    CHECK(rp_shader_graphics_stages() == 3 && rp_S.bser[0] == 11 && rp_S.bser[1] == 11);
+    CHECK(rp_shader_stage_key(0, key) && !memcmp(key, vs_key, sizeof key));
+    CHECK(rp_shader_stage_key(1, key) && !memcmp(key, fs_key, sizeof key));
+    CHECK(rp_S.cser == 22 && (rp_S.skey_ok & 32) && !memcmp(rp_S.skey[5], cs_key, sizeof key));
+
+    // 只解绑片元；计算与顶点的身份和键都要保留。
+    stream unbind = {0};
+    id = put(&unbind, OP_BIND_PROGRAM, sizeof *id);
+    *id = (p_bind_program_id){.stages = 2};
+    end(&unbind); nvn_be_exec(unbind.b);
+    CHECK(rp_S.bser[1] == 0 && !rp_shader_stage_key(1, key));
+    CHECK(rp_shader_graphics_stages() == 1 && rp_S.bser[0] == 11);
+    CHECK(rp_shader_stage_key(0, key) && !memcmp(key, vs_key, sizeof key));
+    CHECK(rp_S.cser == 22 && (rp_S.skey_ok & 32) && !memcmp(rp_S.skey[5], cs_key, sizeof key));
 }
 
 static tex_t mk_tex(uint64_t serial, int64_t off, int fmt, uint32_t w, uint32_t h, uint32_t levels, int flags);   // 定义在本文件后面
@@ -8695,6 +8736,13 @@ static void t_graphics_cbuf_prep_before_pass(void) {
 
 
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "--program-snapshot")) {
+        t_program_stages();
+        t_program_bind_stages();
+        t_program_snapshot_identity();
+        printf("program snapshot: %d checks, %d failures\n", g_checks, g_fail);
+        return g_fail != 0;
+    }
     if (argc > 1 && !strcmp(argv[1], "--dirtylog-off")) { g_dirtylog_dflt = g_flag_buf_dirtylog = 0; argc--; argv++; }   // 关那一档：整套用例走逐页退回路径
 #ifdef S2A_GPU_LAND_TEST
     if (argc > 1 && !strcmp(argv[1], "--land-noresync")) { t_land_noresync(); printf("land noresync: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
@@ -8720,6 +8768,7 @@ int main(int argc, char **argv) {
     t_deferred_bind();
     t_program_stages();
     t_program_bind_stages();
+    t_program_snapshot_identity();
     // 一行一个调用：外部各支都往这里加用例，挤在一行时每两支必冲突
     t_pools();
     t_pool_many();

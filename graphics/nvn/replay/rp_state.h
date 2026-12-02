@@ -7,9 +7,8 @@
 #define RP_NTEX 256
 
 struct rp_state {
-    const prog_t *bst[5];      // 各图形阶段绑定的程序（NVN 阶段位 1 顶点 2 片元 4 几何 8 / 16 细分）
-    uint64_t bser[5];          // 绑定当时的序号：之后对象被 Finalize 或复用时按序号取（见 rp_state.c stage_bind）
-    const prog_t *cprog; uint64_t cser;   // 计算阶段单独一份绑定
+    uint64_t bser[5];          // 各图形阶段绑定时的程序序号，0 表示未绑定
+    uint64_t cser;             // 计算阶段单独绑定
     uint8_t skey[6][8]; uint8_t skey_ok;   // 各 NVN 阶段（0 顶点 … 5 计算）绑定当时的着色器键；位 st = 该阶段的键有效
     p_prim_restart restart;
     blend_st blend[8]; color_st color; chmask_st chmask; ms_st ms; poly_st poly; ds_st ds;

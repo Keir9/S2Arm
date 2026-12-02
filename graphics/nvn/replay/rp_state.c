@@ -57,17 +57,6 @@ static void bh_fresh(const p_bind_handles *b, int is_samp) {
     }
 }
 
-static int prog_is(const prog_t *p, uint64_t serial) { return p && p->magic == MAGIC('P', 'R', 'O', 'G') && p->serial == serial; }
-
-// 程序对象在绑定之后可能被游戏 Finalize 或复用（nvn_mtl.m:7150 一带的两次崩溃）：之后只认绑定当时的序号 bser，
-// bst 只在对象仍是它时非空。bser 为 0 = 该阶段没有绑定。
-// iOS 还按「这个程序实际有哪些阶段的着色器」收窄顶点 / 片元位（nvn_mtl.m:7186）；那要等着色器解析接上（M1），
-// 在此之前阶段位照单全收。
-static void stage_sweep(void) {
-    for (int st = 0; st < 5; st++) if (rp_S.bst[st] && !prog_is(rp_S.bst[st], rp_S.bser[st])) rp_S.bst[st] = NULL;
-    if (rp_S.cprog && !prog_is(rp_S.cprog, rp_S.cser)) rp_S.cprog = NULL;
-}
-
 int rp_state_op(uint32_t op, const void *a, uint32_t size) {
     switch (op) {
         case OP_SCISSOR: rp_R.sc = *(const p_scissor *)a; rp_R.has_sc = 1; return 1;
@@ -83,7 +72,8 @@ int rp_state_op(uint32_t op, const void *a, uint32_t size) {
               if (tex) { if (rp_S.tex_pool_n != n) { rp_S.tex_pool_n = n; rp_pso_dirty = 1; } } else if (rp_S.samp_pool_n != n) { rp_S.samp_pool_n = n; rp_pso_dirty = 1; } }   // 池容量是着色器编译事实
             return 1; }
         case OP_BIND_PROGRAM: { p_bind_program t; const p_bind_program *bp = bind_program_rec(a, size, &t);
-            const prog_t *p = prog_is(bp->prog, bp->snap.serial) ? bp->prog : NULL; uint64_t ser = bp->prog ? bp->snap.serial : 0;
+            // 客体程序内存可在录制后释放，回放只保留录制时的序号和键。
+            uint64_t ser = bp->prog ? bp->snap.serial : 0;
             // 程序实际有哪些阶段的着色器：快照的 stage_of[]（同旧 vk_record.c 的取法），nstage 是着色器项数。
             // 取不到（快照缺 / 有认不出的阶段）时 known=0，沿用旧规则（本次掩码照单全收），留给绘制时按名字报。
             uint32_t prog_st = 0; int prog_known = 0;
@@ -100,7 +90,7 @@ int rp_state_op(uint32_t op, const void *a, uint32_t size) {
             for (int i = 0; i < 6; i++) { unsigned st = bp->stage_of[i]; if (st > 5 || !(bp->stages >> st & 1)) continue;
                 if (bp->kok >> i & 1) { memcpy(rp_S.skey[st], bp->keys[i], 8); rp_S.skey_ok |= (uint8_t)(1u << st); } else rp_S.skey_ok &= (uint8_t)~(1u << st); }
             for (int st = 0; st < 6; st++) if ((bp->stages >> st & 1) && !ser) rp_S.skey_ok &= (uint8_t)~(1u << st);   // 解绑
-            if (bp->stages & 0x20) { if (rp_S.cser != ser) args_dirty_all(); rp_S.cprog = p; rp_S.cser = ser; }
+            if (bp->stages & 0x20) { if (rp_S.cser != ser) args_dirty_all(); rp_S.cser = ser; }
             if (bp->stages & 0x1f) {
                 int ch = 0;
                 for (int st = 0; st < 5; st++) {
@@ -108,15 +98,14 @@ int rp_state_op(uint32_t op, const void *a, uint32_t size) {
                     if (prog_known && !(prog_st >> st & 1)) {
                         if (st < 2) continue;   // 顶点 / 片元不能被关：程序没有就保留原绑定（同 iOS bind_stages，太鼓达人）
                         if (rp_S.bser[st]) ch = 1;   // 几何 / 细分：程序没有就解绑旧程序（同 iOS，异度 3）
-                        rp_S.bst[st] = NULL; rp_S.bser[st] = 0; rp_S.skey_ok &= (uint8_t)~(1u << st);
+                        rp_S.bser[st] = 0; rp_S.skey_ok &= (uint8_t)~(1u << st);
                         continue;
                     }
                     if (rp_S.bser[st] != ser) ch = 1;
-                    rp_S.bst[st] = p; rp_S.bser[st] = ser;
+                    rp_S.bser[st] = ser;
                 }
                 if (ch) { rp_pso_dirty = 1; args_dirty_all(); }
             }
-            stage_sweep();
             return 1; }
         case OP_BIND_STATE: {
             p_bind_state rec; memcpy(&rec, a, sizeof rec); nvn_state_canon(rec.kind, rec.bytes);   // 不是状态的位不进 rp_S / 管线描述
