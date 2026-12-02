@@ -90,6 +90,20 @@
     <string name="pad_face_auto">自动（按键帽字母）</string>
     <string name="pad_face_switch">Switch 布局（右键确认）</string>
     <string name="pad_face_xbox">Xbox 布局（下键确认）</string>
+    <!-- #528 第 10 项：四键自定义布局。pad_face_custom / editor_title / direction / shared_* 逐字同 Mac launchers/macos/frontend/l10n 的 s2arm.controller.faceMap.*；其余安卓自己的 -->
+    <string name="pad_face_custom">自定义布局</string>
+    <string name="pad_face_editor_title">四键布局</string>
+    <string name="pad_face_direction">实体按键 → Switch</string>
+    <string name="pad_face_shared_nintendo">所有 Switch Pro / Joy-Con 手柄共用</string>
+    <string name="pad_face_shared_other">所有非 Switch Pro / Joy-Con 手柄共用</string>
+    <string name="pad_face_custom_edit">自定义…</string>
+    <string name="pad_face_row">%1$s（%2$s）→ Switch %3$s</string>
+    <string name="pad_face_pick">%1$s（%2$s）按出</string>
+    <string name="pad_face_target">Switch %1$s</string>
+    <string name="pad_face_pos_top">上</string>
+    <string name="pad_face_pos_bottom">下</string>
+    <string name="pad_face_pos_left">左</string>
+    <string name="pad_face_pos_right">右</string>
     <string name="console_mode_switched">运行模式已切换。</string>
     <string name="console_mode_saved">运行模式已保存，下次启动游戏时生效。</string>
 

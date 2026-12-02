@@ -38,10 +38,11 @@ public final class GamepadStateTest {
         expect(pad, A, B, X, Y);
         pad.setNintendo(true);
         expect(pad, A, B, X, Y);
-        // Older Android values keep their meaning.
-        pad.setMapping("position"); check(pad.face() == GamepadState.FACE_SWITCH);
-        pad.setMapping("label"); check(pad.face() == GamepadState.FACE_XBOX);
-        pad.setMapping("auto"); check(pad.face() == GamepadState.FACE_AUTO);
+        // Older Android values keep their meaning; a preset sets both groups (Mac switchPosition / xboxPosition):
+        //   switch = other pads 0xb1, Nintendo pads 0xe4; xbox = other 0xe4, Nintendo 0xb1; auto = both 0xe4.
+        pad.setMapping("position"); check(pad.faceMap(false) == 0xb1 && pad.faceMap(true) == 0xe4);
+        pad.setMapping("label"); check(pad.faceMap(false) == 0xe4 && pad.faceMap(true) == 0xb1);
+        pad.setMapping("auto"); check(pad.faceMap(false) == 0xe4 && pad.faceMap(true) == 0xe4);
         // Negative control: same pad, auto vs switch differ on a non-Nintendo pad (the test can see a wrong default).
         pad.setNintendo(false);
         check(press(pad, BOTTOM_RIGHT_LEFT_TOP[0]) == A);
@@ -63,6 +64,50 @@ public final class GamepadStateTest {
         for (String bad : new String[] {null, "", "Switch", "XBOX", "letter", "auto "}) check(GamepadState.parseFace(bad) == -1);
         check(GamepadState.faceName(GamepadState.parseFace("position")).equals("switch"));
         check(GamepadState.faceName(GamepadState.parseFace("label")).equals("xbox"));
+        customLayout();
+    }
+
+    /**
+     * #528 item 10: a custom layout is any permutation byte (runtime/include/s2a_pad_face.h), one per group, as Mac.
+     * Expectations worked out by hand from where the buttons sit: 0x4e = Switch A from source 2, B from 3, X from 0, Y from 1.
+     * Other pads' sources are the system A / B / X / Y (bottom / right / left / top); Nintendo pads' are the printed
+     * A / B / X / Y (right / bottom / top / left).
+     */
+    private static void customLayout() {
+        GamepadState pad = new GamepadState();
+        pad.setNintendo(false);
+        // Layout names follow the group of the pad in hand.
+        check(pad.face() == GamepadState.FACE_AUTO);
+        pad.setMapping("switch"); check(pad.face() == GamepadState.FACE_SWITCH);
+        pad.setNintendo(true); check(pad.face() == GamepadState.FACE_AUTO);   // on a Nintendo pad Switch layout is its printed letters
+        pad.setMapping("xbox"); check(pad.face() == GamepadState.FACE_XBOX);
+        pad.setNintendo(false); check(pad.face() == GamepadState.FACE_AUTO);
+        pad.setMapping("auto");
+        // Other pads, 0x4e: bottom (system A, source 0) → X, right (B, 1) → Y, left (X, 2) → A, top (Y, 3) → B.
+        pad.setFaceMap(false, 0x4e);
+        check(pad.face() == GamepadState.FACE_CUSTOM);
+        expect(pad, X, Y, A, B);
+        // The Nintendo group keeps its own layout (printed letters).
+        pad.setNintendo(true);
+        expect(pad, B, A, Y, X);
+        // Nintendo pads, 0x4e: right (A, 0) → X, bottom (B, 1) → Y, top (X, 2) → A, left (Y, 3) → B.
+        pad.setFaceMap(true, 0x4e);
+        expect(pad, Y, X, B, A);
+        pad.setNintendo(false);
+        expect(pad, X, Y, A, B);   // and setting the Nintendo group left the other one alone
+        // Shoulders / sticks / hat / triggers are not touched by a face layout.
+        for (int bit = 4; bit < 16; bit++) check(press(pad, bit) == 1 << bit);
+        // Not a permutation: refused, layout unchanged.
+        for (int bad : new int[]{0x00, 0xff, 0x100, -1, 0xe0}) {
+            try { pad.setFaceMap(false, bad); throw new AssertionError("bad face map accepted: " + bad); }
+            catch (IllegalArgumentException expected) { check(pad.faceMap(false) == 0x4e); }
+        }
+        // Changing the layout while a face key is held must not leave a mapped bit stuck on release.
+        pad.button(1, true); check(pad.buttons() == X);   // bottom under 0x4e
+        pad.setFaceMap(false, 0xe4); check(pad.buttons() == A);
+        pad.button(1, false); check(pad.buttons() == 0);
+        pad.setFaceMap(false, 0x4e); pad.button(1, true); pad.setNintendo(true); check(pad.buttons() == Y);
+        pad.button(1, false); check(pad.buttons() == 0);
     }
 
     public static void main(String[] args) {
@@ -122,6 +167,6 @@ public final class GamepadStateTest {
         pad.setMapping("position");
         pad.button(1, false); check(pad.buttons() == 0);
         faceLayout();
-        System.out.println("Android gamepad: Npad mapping, padFace auto/switch/xbox, axis direction, clamping, independent sources, reset passed");
+        System.out.println("Android gamepad: Npad mapping, padFace auto/switch/xbox, custom face layouts per group, axis direction, clamping, independent sources, reset passed");
     }
 }

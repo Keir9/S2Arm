@@ -222,8 +222,15 @@ s2a_gate_step "$out/gs-path-test-debug"
 s2a_gate_step "$out/gs-path-test-release"
 s2a_gate_step javac -encoding UTF-8 -d "$out/java" \
     "$android_dir/app/src/main/java/org/s2arm/android/GamepadState.java" \
+    "$android_dir/app/src/main/java/org/s2arm/android/PadFace.java" \
     "$android_dir/tests/GamepadStateTest.java"
 s2a_gate_step java -cp "$out/java" org.s2arm.android.GamepadStateTest
+# 手柄四键布局（PadFace，#528 第 10 项）：预设同 Mac、改键对调、位置、文案对 Mac l10n；逐值对共用头 s2a_pad_face.h（C 程序当参照，含负对照）
+s2a_gate_step javac -encoding UTF-8 -d "$out/java" \
+    "$android_dir/app/src/main/java/org/s2arm/android/PadFace.java" \
+    "$android_dir/tests/PadFaceTest.java"
+s2a_gate_step java -cp "$out/java" org.s2arm.android.PadFaceTest "$android_dir/app/src/main/res" "$android_dir/../launchers/macos/frontend/l10n"
+s2a_gate_step "$PY" "$android_dir/tests/pad_face_reference_test.py"
 # Vulkan 款直连三态（#274）：intent 取值、缺省不是手动直连、与 native direct_choice.h 同值
 s2a_gate_step javac -encoding UTF-8 -d "$out/java" \
     "$android_dir/app/src/main/java/org/s2arm/android/VulkanDirectChoice.java" \

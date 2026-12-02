@@ -9,9 +9,12 @@ final class GamepadState {
      * layouts map a Nintendo pad's bottom "B" to BUTTON_A), so auto means Switch layout on Nintendo pads and Xbox
      * layout on everything else (Xbox, PlayStation where x confirms, unknown). Older Android values stay accepted:
      * position = switch, label = xbox.
+     * #528 item 10: the layout is now a PadFace permutation byte (runtime/include/s2a_pad_face.h, the Mac custom
+     * layout), one for Nintendo pads and one for every other pad, as Mac. auto / switch / xbox are presets of it
+     * (setMapping sets both groups, as before); a custom layout is any other permutation (setFaceMap, one group).
      */
-    static final int FACE_AUTO = 0, FACE_SWITCH = 1, FACE_XBOX = 2;
-    private int face = FACE_AUTO;
+    static final int FACE_AUTO = PadFace.AUTO, FACE_SWITCH = PadFace.SWITCH, FACE_XBOX = PadFace.XBOX, FACE_CUSTOM = PadFace.CUSTOM;
+    private int faceMap = PadFace.IDENTITY, faceMapNintendo = PadFace.IDENTITY;
     private boolean nintendo;
     private int keys;
     private int hat;
@@ -27,15 +30,27 @@ final class GamepadState {
     }
     static String faceName(int face) { return face == FACE_SWITCH ? "switch" : face == FACE_XBOX ? "xbox" : "auto"; }
 
+    /** A preset for both groups (intent extra, older saved padFace). */
     void setMapping(String mode) {
         int parsed = parseFace(mode);
         if (parsed < 0) throw new IllegalArgumentException("s2arm.gamemap must be auto, switch or xbox (or position / label): " + mode);
-        face = parsed;
+        faceMap = PadFace.preset(parsed, false);
+        faceMapNintendo = PadFace.preset(parsed, true);
     }
-    int face() { return face; }
 
-    /** The controller now driving input is a Nintendo pad (decides what auto means). */
+    /** One group's permutation (in-game layout menu, saved maps). */
+    void setFaceMap(boolean forNintendo, int map) {
+        if (!PadFace.valid(map)) throw new IllegalArgumentException("not a face-button permutation: " + map);
+        if (forNintendo) faceMapNintendo = map; else faceMap = map;
+    }
+    int faceMap(boolean forNintendo) { return forNintendo ? faceMapNintendo : faceMap; }
+
+    /** Layout name of the group of the pad now driving input: auto / switch / xbox / custom. */
+    int face() { return PadFace.layoutOf(faceMap(nintendo), nintendo); }
+
+    /** The controller now driving input is a Nintendo pad (decides which group's layout applies). */
     void setNintendo(boolean value) { nintendo = value; }
+    boolean nintendo() { return nintendo; }
 
     /**
      * Same test as pad.c s2a_pad_kind for Nintendo: Nintendo's USB vendor id (also used by Switch-mode third-party
@@ -72,8 +87,7 @@ final class GamepadState {
     int buttons() {
         // Keep physical key state in positional order so changing modes while held cannot
         // leave the old mapped button stuck when its key-up event arrives.
-        boolean xbox = face == FACE_XBOX || (face == FACE_AUTO && !nintendo);
-        int mapped = xbox ? (keys & ~15) | ((keys & 5) << 1) | ((keys & 10) >> 1) : keys;
+        int mapped = (keys & ~15) | PadFace.apply(PadFace.sources(keys, nintendo), faceMap(nintendo));
         return mapped | hat | triggers;
     }
     int leftX() { return lx; }

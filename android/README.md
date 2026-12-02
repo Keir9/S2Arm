@@ -554,6 +554,18 @@ later launch restores the saved one. Unknown values are rejected with an error m
 they are saved; the previous layout remains active. The option is also a running-session
 control when a development runtime is loaded. Focus loss clears input but keeps the layout.
 
+Custom layouts (#528 item 10, same model as the Mac "Button layout" editor): the layout is a
+permutation byte from the shared `runtime/include/s2a_pad_face.h` (`PadFace`), one for
+Switch Pro / Joy-Con pads and one for every other pad (`padFaceMap` / `padFaceMapNintendo`
+in the same preferences; before either is saved, the `padFace` preset applies to both). The
+four-finger menu's "Controller button layout" shows the group of the pad in hand: Automatic,
+the other common layout (Switch layout for other pads, Xbox layout for Nintendo pads), or
+"Customize…", which lists the four physical buttons ("A (bottom) → Switch A") and lets each
+pick the Switch button it presses; picking one swaps it with the button that pressed it, so
+all four stay usable. Changes apply at once and are saved for that group only. The adb extra
+above still sets a preset for both groups. The Mac's in-game L3 + R3 overlay is not done here.
+Only host tests cover this; it has not been tried with a physical controller.
+
 `GamepadStateTest` covers all three layouts on Nintendo and other pads, the older values,
 kind detection, release after switching while held, reset, and independent hat/trigger input.
 These are host tests of the production state implementation; physical-controller validation

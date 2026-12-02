@@ -59,6 +59,8 @@ public class MainActivity extends Activity
     private static final String PREF_CONSOLE = "consoleMode";
     private static final String PREF_PAD_FACE = "padFace";              // auto / switch / xbox, as iOS / Mac padFace
     private static final String PREF_GAMEPAD_MAPPING = "gamepadMapping";   // before padFace: position / label
+    // #528 第 10 项：四键布局按组各存一个排列字节（PadFace，同 Mac pad-order.face.json 的 mapping / nintendo）；没存过按 padFace 换算
+    private static final String PREF_FACE_MAP = "padFaceMap", PREF_FACE_MAP_NINTENDO = "padFaceMapNintendo";
     private static final String GAMEPAD_MAPPING_EXTRA = "s2arm.gamemap";
     /** The resumed shell, for native-side UI requests (software keyboard) that arrive on a guest thread. */
     static volatile MainActivity current;
@@ -1058,9 +1060,17 @@ public class MainActivity extends Activity
         int parsed = GamepadState.parseFace(face);
         return parsed < 0 ? GamepadState.FACE_AUTO : parsed;
     }
-    private void setFace(int face) {
-        getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(PREF_PAD_FACE, GamepadState.faceName(face)).apply();
-        gamepad.setMapping(GamepadState.faceName(face));
+    /** 两组的排列：存过就用（不合法的当没存过）；没存过按 padFace / 更早的 gamepadMapping 换算（两组同一个预设）。 */
+    private static int[] storedFaceMaps(android.content.SharedPreferences prefs) {
+        return PadFace.stored(prefs.getInt(PREF_FACE_MAP, -1), prefs.getInt(PREF_FACE_MAP_NINTENDO, -1), storedFace(prefs));
+    }
+    /** 游戏内菜单改了当前这组手柄的四键布局：只改这一组（同 Mac），两组都存下；启动 intent 里调试用的 gamemap 去掉，重建时按存的来。 */
+    private void setFaceMap(boolean nintendo, int map) {
+        gamepad.setFaceMap(nintendo, map);
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+            .putInt(PREF_FACE_MAP, gamepad.faceMap(false)).putInt(PREF_FACE_MAP_NINTENDO, gamepad.faceMap(true)).apply();
+        android.content.Intent launchIntent = getIntent();
+        if (launchIntent != null) launchIntent.removeExtra(GAMEPAD_MAPPING_EXTRA);
         publishInput();
     }
     @SuppressWarnings("deprecation")
@@ -1076,13 +1086,17 @@ public class MainActivity extends Activity
                 android.widget.Toast.makeText(this, why, android.widget.Toast.LENGTH_LONG).show();
             } else {
                 mode = GamepadState.faceName(GamepadState.parseFace((String) value));
-                prefs.edit().putString(PREF_PAD_FACE, mode).apply();
+                int preset = GamepadState.parseFace(mode);   // 调试 intent：两组都设成这个预设
+                prefs.edit().putString(PREF_PAD_FACE, mode).putInt(PREF_FACE_MAP, PadFace.preset(preset, false))
+                    .putInt(PREF_FACE_MAP_NINTENDO, PadFace.preset(preset, true)).apply();
                 // Recreation must not reapply an older choice from the original launch intent.
                 android.content.Intent launchIntent = getIntent();
                 if (launchIntent != null) launchIntent.putExtra(GAMEPAD_MAPPING_EXTRA, mode);
             }
         }
-        gamepad.setMapping(mode);
+        int[] maps = storedFaceMaps(prefs);
+        gamepad.setFaceMap(false, maps[0]);
+        gamepad.setFaceMap(true, maps[1]);
         publishInput();
     }
     @Override protected void onDestroy() {
@@ -1232,8 +1246,8 @@ public class MainActivity extends Activity
             labels.add(getString(on ? R.string.pad_rumble_on : R.string.pad_rumble_off));
             actions.add(() -> feedback.setRumble(!on));
         }
-        if (gamepadConnected()) {   // 手柄按键布局（同 iOS / Mac 设置 padFace，所有游戏共用）
-            int[] faceNames = {R.string.pad_face_auto, R.string.pad_face_switch, R.string.pad_face_xbox};
+        if (gamepadConnected()) {   // 手柄按键布局（同 iOS / Mac 设置 padFace，所有游戏共用；#528 第 10 项起按组、可自定义，同 Mac）
+            int[] faceNames = {R.string.pad_face_auto, R.string.pad_face_switch, R.string.pad_face_xbox, R.string.pad_face_custom};
             labels.add(getString(R.string.pad_face_item, getString(faceNames[gamepad.face()])));
             actions.add(this::showPadFace);
         }
@@ -1244,12 +1258,70 @@ public class MainActivity extends Activity
             .show();
     }
 
+    // 四键布局（同 Mac 四键布局选单）：这一组手柄的「自动」、另一种常见布局（其余手柄 Switch 布局；任天堂手柄 Xbox 布局）、自定义…
     private void showPadFace() {
-        String[] names = {getString(R.string.pad_face_auto), getString(R.string.pad_face_switch), getString(R.string.pad_face_xbox)};
+        boolean nintendo = gamepad.nintendo();
+        int[] presets = PadFace.presets(nintendo);
+        String[] names = {getString(R.string.pad_face_auto), getString(nintendo ? R.string.pad_face_xbox : R.string.pad_face_switch),
+                          getString(R.string.pad_face_custom_edit)};
+        int face = gamepad.face();
         new android.app.AlertDialog.Builder(this)
             .setTitle(R.string.pad_face_title)
-            .setSingleChoiceItems(names, gamepad.face(), (dialog, which) -> { setFace(which); dialog.dismiss(); })
+            .setSingleChoiceItems(names, face == presets[0] ? 0 : face == presets[1] ? 1 : 2, (dialog, which) -> {
+                dialog.dismiss();
+                if (which < 2) setFaceMap(nintendo, PadFace.preset(presets[which], nintendo));
+                else showPadFaceEditor(nintendo);
+            })
             .setNegativeButton(android.R.string.cancel, null)
+            .show();
+    }
+
+    private static final String[] FACE_LABELS = {"A", "B", "X", "Y"};
+    private static final int[] FACE_POSITIONS = {R.string.pad_face_pos_top, R.string.pad_face_pos_bottom, R.string.pad_face_pos_left, R.string.pad_face_pos_right};
+
+    /** 自定义：四个实体键各一行「A（下）→ Switch A」，点一行选它按出哪个 Switch 键（和原来按出那个的对调，同 Mac）。 */
+    private void showPadFaceEditor(boolean nintendo) {
+        int map = gamepad.faceMap(nintendo);
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        int pad = Math.round(16 * getResources().getDisplayMetrics().density);
+        content.setPadding(pad, pad / 2, pad, 0);
+        android.app.AlertDialog[] shown = new android.app.AlertDialog[1];
+        for (int source = 0; source < 4; source++) {
+            int s = source;
+            android.widget.Button row = new android.widget.Button(this);
+            row.setAllCaps(false);
+            row.setText(getString(R.string.pad_face_row, FACE_LABELS[s], getString(FACE_POSITIONS[PadFace.position(s, nintendo)]),
+                FACE_LABELS[PadFace.target(map, s)]));
+            row.setOnClickListener(v -> { if (shown[0] != null) shown[0].dismiss(); showPadFaceTarget(nintendo, s); });
+            content.addView(row);
+        }
+        android.widget.TextView direction = new android.widget.TextView(this);
+        direction.setText(R.string.pad_face_direction);
+        direction.setPadding(0, pad / 2, 0, 0);
+        content.addView(direction);
+        android.widget.TextView shared = new android.widget.TextView(this);
+        shared.setText(nintendo ? R.string.pad_face_shared_nintendo : R.string.pad_face_shared_other);
+        content.addView(shared);
+        shown[0] = new android.app.AlertDialog.Builder(this)
+            .setTitle(R.string.pad_face_editor_title)
+            .setView(content)
+            .setPositiveButton(android.R.string.ok, null)
+            .show();
+    }
+
+    private void showPadFaceTarget(boolean nintendo, int source) {
+        int map = gamepad.faceMap(nintendo);
+        String[] targets = new String[4];
+        for (int t = 0; t < 4; t++) targets[t] = getString(R.string.pad_face_target, FACE_LABELS[t]);
+        new android.app.AlertDialog.Builder(this)
+            .setTitle(getString(R.string.pad_face_pick, FACE_LABELS[source], getString(FACE_POSITIONS[PadFace.position(source, nintendo)])))
+            .setSingleChoiceItems(targets, PadFace.target(map, source), (dialog, which) -> {
+                dialog.dismiss();
+                setFaceMap(nintendo, PadFace.assigning(map, source, which));
+                showPadFaceEditor(nintendo);
+            })
+            .setNegativeButton(android.R.string.cancel, (dialog, which) -> showPadFaceEditor(nintendo))
             .show();
     }
 

@@ -95,6 +95,20 @@
     <string name="pad_face_auto">Automatic (follow the button labels)</string>
     <string name="pad_face_switch">Switch layout (right button confirms)</string>
     <string name="pad_face_xbox">Xbox layout (bottom button confirms)</string>
+    <!-- #528 第 10 项：四键自定义布局。pad_face_custom / editor_title / direction / shared_* 逐字同 Mac launchers/macos/frontend/l10n 的 s2arm.controller.faceMap.*；其余安卓自己的 -->
+    <string name="pad_face_custom">Custom layout</string>
+    <string name="pad_face_editor_title">Button layout</string>
+    <string name="pad_face_direction">Physical button → Switch</string>
+    <string name="pad_face_shared_nintendo">Shared by all Switch Pro / Joy-Con controllers</string>
+    <string name="pad_face_shared_other">Shared by all controllers except Switch Pro / Joy-Con</string>
+    <string name="pad_face_custom_edit">Customize…</string>
+    <string name="pad_face_row">%1$s (%2$s) → Switch %3$s</string>
+    <string name="pad_face_pick">%1$s (%2$s) presses</string>
+    <string name="pad_face_target">Switch %1$s</string>
+    <string name="pad_face_pos_top">top</string>
+    <string name="pad_face_pos_bottom">bottom</string>
+    <string name="pad_face_pos_left">left</string>
+    <string name="pad_face_pos_right">right</string>
     <string name="console_mode_switched">Console mode switched.</string>
     <string name="console_mode_saved">Console mode saved. It applies the next time the game starts.</string>
 
