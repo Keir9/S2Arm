@@ -43,9 +43,10 @@ int main(int argc, char **av) {
     pass_fresh();
     tex_t rt = mk_tex(86001, 0, NVN_FORMAT_RGBA8, 64, 64, 1, 0);
     nvn_be_tex_init(&rt);
-    if (!strcmp(mode, "nocut")) g_flag_split_adapt = 1000000;          // 大门限：不切
-    else if (!strcmp(mode, "cut")) { g_flag_split_adapt = 1; g_flag_split_adapt_draws = 100; }   // 墙钟门过 + 笔数 300：切一段（第 310 笔边界）
-    else if (!strcmp(mode, "drawgate")) { g_flag_split_adapt = 1; g_flag_split_adapt_draws = 100000; }   // 笔数下限抬高：不切
+    if (!strcmp(mode, "nocut")) { g_flag_split_adapt = 1000000; g_flag_split_adapt_lat = 0; }   // 大门限：不切（积压门关，让墙钟变异看得见）
+    else if (!strcmp(mode, "cut")) { g_flag_split_adapt = 1; g_flag_split_adapt_draws = 100; g_flag_split_adapt_lat = 0; }   // 墙钟+笔数门过、积压门关：切一段
+    else if (!strcmp(mode, "latgate")) { g_flag_split_adapt = 1; g_flag_split_adapt_draws = 100; g_flag_split_adapt_lat = 1000000; }   // 积压门抬高：不切
+    else if (!strcmp(mode, "drawgate")) { g_flag_split_adapt = 1; g_flag_split_adapt_draws = 100000; g_flag_split_adapt_lat = 0; }   // 笔数下限抬高：不切（积压门关）
     else { printf("RED A0-mode：未知模式 %s\n", mode); return 2; }
     const int segs = run_submits(4, &rt);
     CHECK(segs >= 4 && segs <= 6);

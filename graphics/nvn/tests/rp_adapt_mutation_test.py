@@ -16,13 +16,15 @@ TEST = ['graphics/nvn/tests/t_rp_adapt.c', 'graphics/nvn/tests/nvn_clear_view_un
 FLAGS = ['-O1', '-g', '-std=c11', '-D_DEFAULT_SOURCE', '-DS2A_RP_ADAPT_TEST', '-DS2A_TEST_TS_ALLOC', '-DS2A_GPU_LAND_TEST', '-DS2A_TEST_TREG_SCRUB',
          '-Wall', '-Wextra', '-Wno-unused-parameter',
          '-I.', '-Igraphics/nvn/gfx/nvn', '-Igraphics/nvn/gfx/nvn/include', '-Igraphics/nvn/gfx/tex', '-Igraphics/nvn/replay']
-MODES = ('nocut', 'cut', 'drawgate')
+MODES = ('nocut', 'cut', 'drawgate', 'latgate')
 
 MUTANTS = [
     ('撤掉墙钟门限（大门限档也切段）', 'if (now_ns() - g_cut_wall < (uint64_t)adapt_ms * 1000000ull) return;', 'if (0) return;',
      lambda s: s['nocut'] == s['cut'], 'RED M1-wallgate：撤墙钟门限后 nocut 应等于 cut'),
     ('撤掉笔数下限门（几笔慢绘制也切）', 'if (nd - g_cut_draws < ymin) return;', 'if (0) return;',
      lambda s: s['drawgate'] == s['cut'], 'RED M2-drawgate：撤笔数门后 drawgate 应等于 cut'),
+    ('撤掉积压门（GPU 没积压也切）', 'if (lmin > 0 && __atomic_load_n(&g_seg_lat_ewma, __ATOMIC_RELAXED) < lmin * 1000000ull) return;', 'if (0) return;',
+     lambda s: s['latgate'] == s['cut'], 'RED M3-latgate：撤积压门后 latgate 应等于 cut'),
 ]
 
 
@@ -56,8 +58,8 @@ def main() -> int:
             print('RED 本体链接失败')
             return 1
         base = segs(bin_base)
-        if base != {'nocut': 4, 'cut': 5, 'drawgate': 4}:
-            print('RED 本体段数模式不是 4/5/4：', base)
+        if base != {'nocut': 4, 'cut': 5, 'drawgate': 4, 'latgate': 4}:
+            print('RED 本体段数模式不是 4/5/4/4：', base)
             return 1
         print('本体全绿：段数模式', base)
         for i, (why, old, new, pred, redline) in enumerate(MUTANTS):

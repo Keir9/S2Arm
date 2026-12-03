@@ -153,6 +153,11 @@ static uint64_t g_efx_ring[EFX_RING]; static uint32_t g_efx_head;
 enum { SUB_STEP = 64 };       // 一次提交在时间线上占 64 个值：最后一段（带回写）取 g_fence + 64，它前面的前置段 / 中途先交的段依次取 +1、+2…
 static _Atomic uint32_t g_mid;         // 这次提交已经用掉几个中间值（并行 chunk 同提交共用时间线，原子取号）
 static __thread uint64_t g_split_base;  // 上次中途交段时的累计绘制笔数
+static _Atomic uint64_t g_seg_lat_ewma;   // 段「提交→完成」时延的 EWMA（纳秒）：GPU 积压的代理量，完成回调写、提交线程读
+void rp_seg_lat_note(uint64_t lat_ns) {   //  races 无害：EWMA 是平滑量，偶丢一次不影响门限判断
+    uint64_t e = __atomic_load_n(&g_seg_lat_ewma, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_seg_lat_ewma, e - e / 8 + lat_ns / 8, __ATOMIC_RELAXED);
+}
 static __thread uint64_t g_cut_wall;   // 上次中途交段的墙钟（跨提交累计门限的起点）
 static __thread uint64_t g_cut_draws;  // 上次中途交段时的累计绘制笔数（跨提交）
 static __thread int g_ret_n;            // OP_CALL 嵌套深度
@@ -439,7 +444,7 @@ static void mid_done(void *user, const nvn_gpu_done *d) {   // 中途交的段�
         if (rp_res_byte_upload_failed) rp_res_byte_upload_failed();
         red("中途交的段失败：%s", d->why ? d->why : "?");
     }
-    else { if (m) busy_done(m->t_commit, now_ns());
+    else { if (m) { busy_done(m->t_commit, now_ns()); rp_seg_lat_note(now_ns() - m->t_commit); }
         if (m && m->s->oc && d->occlusion) { for (uint32_t i = 0; i < d->nocclusion && m->base + i < 2048; i++) m->s->oc[m->base + i] = d->occlusion[i];
             uint32_t end = m->base + d->nocclusion < 2048 ? m->base + d->nocclusion : 2048; if (end > m->s->noc) m->s->noc = end; } }
     if (m && m->counted) sub_release(m->s);
@@ -469,6 +474,11 @@ static void sub_split(void) {
         // 重场景单提交 10–70 毫秒、跨提交更快攒够 → 切。笔数下限挡「几笔慢绘制」的假门。
         const uint64_t ymin = (uint64_t)nvn_plat_flag("nvk_split_adapt_draws", 100);
         if (nd - g_cut_draws < ymin) return;
+        // 积压门（nvk_split_adapt_lat 毫秒，缺省 12）：段提交→完成时延的 EWMA 不够高 = GPU 没积压 =
+        // CPU 回放是瓶颈、切段只加固定成本（轮 6 真机：轻场景 nocut 全赢 miss0/回放 24.4 vs 切段 30.4）；
+        // 够高 = GPU 排队、切段拿 CPU/GPU 重叠（重雾场景 nocut miss58/围栏 p90 27.7ms vs 切段 miss5-11/3.7-8.1ms）。
+        const uint64_t lmin = (uint64_t)nvn_plat_flag("nvk_split_adapt_lat", 12);
+        if (lmin > 0 && __atomic_load_n(&g_seg_lat_ewma, __ATOMIC_RELAXED) < lmin * 1000000ull) return;
         if (now_ns() - g_cut_wall < (uint64_t)adapt_ms * 1000000ull) return;
         g_cut_draws = nd;
     } else {

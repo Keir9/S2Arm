@@ -65,7 +65,7 @@ static int g_flag_vf_key = 1;      // 用例设：开关 nvk_vf_key 的值（缺
 static int g_flag_ub_steal = -1;   // 用例设：开关 nvk_ub_fill_steal（-1 = 缺省）；rp_draw 缓存它，换值后要 pass_fresh（会话重开清缓存）
 static int g_flag_split_pass = -1, g_flag_diag_load_dc, g_flag_diag_store_dc;   // 用例设：开关 nvk_split_pass（-1 = 缺省）、诊断开关 nvk_diag_load_dontcare / nvk_diag_store_dontcare
 static int g_flag_pool_stats;
-static int g_flag_split_adapt = -1, g_flag_split_adapt_draws = -1;   // 自适应中途交段单测桩开关   // 用例设：开关 pool_stats（缺省同产品：关）
+static int g_flag_split_adapt = -1, g_flag_split_adapt_draws = -1, g_flag_split_adapt_lat = -1;   // 自适应中途交段单测桩开关   // 用例设：开关 pool_stats（缺省同产品：关）
 static int g_diag_frames;
 void s2a_direct_diag_frame(void) { g_diag_frames++; }
 #ifdef S2A_TEST_TREG_SCRUB
@@ -86,6 +86,7 @@ int nvn_plat_flag(const char *name, int dflt) {
     if (!strcmp(name, "pool_stats")) return g_flag_pool_stats;
     if (!strcmp(name, "nvk_split_adapt")) return g_flag_split_adapt < 0 ? dflt : g_flag_split_adapt;
     if (!strcmp(name, "nvk_split_adapt_draws")) return g_flag_split_adapt_draws < 0 ? dflt : g_flag_split_adapt_draws;
+    if (!strcmp(name, "nvk_split_adapt_lat")) return g_flag_split_adapt_lat < 0 ? dflt : g_flag_split_adapt_lat;
     if (!strcmp(name, "nvk_spill")) return g_flag_spill;
     if (!strcmp(name, "nvk_pool_memo")) return g_flag_pool_memo;
     if (!strcmp(name, "nvk_land_merge")) return g_flag_land_merge;
