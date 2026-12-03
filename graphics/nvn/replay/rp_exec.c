@@ -468,7 +468,7 @@ int rp_split_draws = 300;   // 每段的笔数（用例改小了测）
 static void sub_split(void) {
     if (!g_cmd || !g_sub || g_mid >= SUB_STEP - 4 || rp_pass_is_open()) return;
     uint64_t nd = 0, ns = 0; rp_draw_stats(&nd, &ns);
-    const int adapt_ms = nvn_plat_flag("nvk_split_adapt", 3);   // 缺省开（轮 10 水下真机读数后翻）：水下 thr150 形态 >100ms 0/围栏 p90 0.6/GPU p90 25.8 全赢缺省 300；重雾 adapt3 形态 miss5/>100ms 0；轻场景积压门（12ms）不开门≈nocut 全赢形态。0 = 关回旧笔数模式
+    const int adapt_ms = nvn_plat_flag("nvk_split_adapt", 0);   // 缺省关：轮 10 真机首跑缺省开时局内崩一次（ tombstone 不可得、归因未证），按疑罪从无回关；水下赢臂改用现网属性 nvk_split=150（main 既有机制、零新代码）。读数：水下 thr150 >100ms 0/围栏 p90 0.6/GPU p90 25.8 全赢缺省 300；重雾 adapt3 形态 miss5/>100ms 0；轻场景积压门不开门≈nocut。崩溃归因清楚后再议翻缺省
     if (adapt_ms > 0) {
         // 墙钟与笔数都跨提交累计、只在切点重置：轻场景每提交 2–3 毫秒攒不到门限就不切；
         // 重场景单提交 10–70 毫秒、跨提交更快攒够 → 切。笔数下限挡「几笔慢绘制」的假门。
