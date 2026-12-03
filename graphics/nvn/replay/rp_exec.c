@@ -492,7 +492,7 @@ static void sub_split(void) {
 int rp_split_pass_draws = 600;   // 每段笔数（用例改小了测）
 int rp_split_pass_max = 8;       // 每次提交里通道中途最多切几次（防退化）
 static void pass_split(void) {
-    if (!g_cmd || !g_sub || __atomic_load_n(&g_mid, __ATOMIC_RELAXED) >= SUB_STEP - 4 || g_pass_cuts >= rp_split_pass_max || g_occ_used || g_occ_seg) return;
+    if (!g_cmd || !g_sub || g_mid >= SUB_STEP - 4 || g_pass_cuts >= rp_split_pass_max || g_occ_used || g_occ_seg) return;   // g_mid 是 _Atomic：普通读即原子读（clang 不收 __atomic_load_n 作用于 _Atomic）
     int thr = nvn_plat_flag("nvk_split_pass", rp_split_pass_draws);
     if (thr <= 0 || rp_pass_draws() < thr || !rp_pass_split_ok()) return;
     rp_pass_end(g_cmd);
