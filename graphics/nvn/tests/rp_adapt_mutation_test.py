@@ -62,6 +62,8 @@ def main() -> int:
             print('RED 本体段数模式不是 4/5/4/4：', base)
             return 1
         print('本体全绿：段数模式', base)
+        print('【负对照开始】')
+
         for i, (why, old, new, pred, redline) in enumerate(MUTANTS):
             text = (REPO / 'graphics/nvn/replay/rp_exec.c').read_text(encoding='utf-8')
             if text.count(old) != 1:
@@ -89,6 +91,7 @@ def main() -> int:
         for f in fails:
             print('RED', f)
         return 1
+    print('【负对照结束】')
     print(f'rp_adapt_mutation：{len(MUTANTS)} 个变异体全部被段数模式判红')
     return 0
 
