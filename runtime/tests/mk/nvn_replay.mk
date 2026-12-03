@@ -90,6 +90,17 @@ native-test-nvn_split:
 	@echo '✓ t_rp_split：切 chunk 规划器 分区 / hazard / 下限 / 上限 / 分类表'
 TEST_TARGETS += native-test-nvn_split
 
+# native-test-nvn_adapt：自适应中途交段（nvk_split_adapt）宿主单测；rp_exec.c 单独带虚拟钟宏编。
+.PHONY: native-test-nvn_adapt
+native-test-nvn_adapt:
+	@mkdir -p $(BUILD)/tests
+	$(CC) $(CFLAGS) -DS2A_RP_ADAPT_TEST -DS2A_RP_EXEC_TEST_CLOCK -DS2A_TEST_TS_ALLOC -DS2A_GPU_LAND_TEST -DS2A_TEST_TREG_SCRUB -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -I. -Igraphics/nvn/gfx/nvn -Igraphics/nvn/gfx/nvn/include -Igraphics/nvn/gfx/tex -I$(NVN_REPLAY_DIR) -c graphics/nvn/replay/rp_exec.c -o $(BUILD)/tests/rp_exec_adapt.o
+	$(CC) $(CFLAGS) -DS2A_TEST_TS_ALLOC -DS2A_GPU_LAND_TEST -DS2A_TEST_TREG_SCRUB -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -I. -Igraphics/nvn/gfx/nvn -Igraphics/nvn/gfx/nvn/include -Igraphics/nvn/gfx/tex -I$(NVN_REPLAY_DIR) \
+	  -DS2A_RP_ADAPT_TEST -o $(BUILD)/tests/t_rp_adapt graphics/nvn/tests/t_rp_adapt.c graphics/nvn/tests/nvn_clear_view_unused.c $(BUILD)/tests/rp_exec_adapt.o $(filter-out $(NVN_REPLAY_DIR)/rp_exec.c,$(NVN_REPLAY_CORE)) $(NVN_REPLAY_WEAK) -lm
+	timeout 30 $(BUILD)/tests/t_rp_adapt
+	@echo '✓ t_rp_adapt：自适应中途交段 大门限不切 / 墙钟+笔数切在门后 / 笔数不够不切'
+TEST_TARGETS += native-test-nvn_adapt
+
 # native-test-nvn_prefix：前缀走等价性（串行全量 vs 前缀走+skip_defer）；mutation 负对照见 graphics/nvn/tests/rp_prefix_mutation_test.py。
 .PHONY: native-test-nvn_prefix
 native-test-nvn_prefix:

@@ -64,7 +64,8 @@ static int g_flag_land_noresync = -1;
 static int g_flag_vf_key = 1;      // 用例设：开关 nvk_vf_key 的值（缺省同产品：视图表按存储认视图）；每 256 次取视图重读一次，换值后要用 vf_push() 推一下
 static int g_flag_ub_steal = -1;   // 用例设：开关 nvk_ub_fill_steal（-1 = 缺省）；rp_draw 缓存它，换值后要 pass_fresh（会话重开清缓存）
 static int g_flag_split_pass = -1, g_flag_diag_load_dc, g_flag_diag_store_dc;   // 用例设：开关 nvk_split_pass（-1 = 缺省）、诊断开关 nvk_diag_load_dontcare / nvk_diag_store_dontcare
-static int g_flag_pool_stats;   // 用例设：开关 pool_stats（缺省同产品：关）
+static int g_flag_pool_stats;
+static int g_flag_split_adapt = -1, g_flag_split_adapt_draws = -1;   // 自适应中途交段单测桩开关   // 用例设：开关 pool_stats（缺省同产品：关）
 static int g_diag_frames;
 void s2a_direct_diag_frame(void) { g_diag_frames++; }
 #ifdef S2A_TEST_TREG_SCRUB
@@ -83,6 +84,8 @@ int nvn_plat_flag(const char *name, int dflt) {
     if (!strcmp(name, "nvk_buf_dirtylog")) return g_flag_buf_dirtylog < 0 ? dflt : g_flag_buf_dirtylog;
     if (!strcmp(name, "nvk_land_noresync")) return g_flag_land_noresync < 0 ? dflt : g_flag_land_noresync;
     if (!strcmp(name, "pool_stats")) return g_flag_pool_stats;
+    if (!strcmp(name, "nvk_split_adapt")) return g_flag_split_adapt < 0 ? dflt : g_flag_split_adapt;
+    if (!strcmp(name, "nvk_split_adapt_draws")) return g_flag_split_adapt_draws < 0 ? dflt : g_flag_split_adapt_draws;
     if (!strcmp(name, "nvk_spill")) return g_flag_spill;
     if (!strcmp(name, "nvk_pool_memo")) return g_flag_pool_memo;
     if (!strcmp(name, "nvk_land_merge")) return g_flag_land_merge;
@@ -146,6 +149,10 @@ static uint8_t gpu_byte(uint32_t layer, uint32_t level, int yo, int xo, uint64_t
 static void fake_complete(uint32_t status);   // 定义在本文件后面
 static struct { nvn_gpu_done_fn fn; void *user; uint64_t signal; uint32_t nts; nvn_gpu_timestamp_result ts[64]; } g_pend[72]; static int g_npend, g_main_commits;
 static int g_gdraws, g_ncd, g_cd[16];   // g_cd：每个主段提交时累计画了几笔（超长通道中途先交的用例看每段的笔数）   // g_pend：一次提交最多 64 个中间值 + 主段；g_main_commits：不算前置段
+#ifdef S2A_RP_ADAPT_TEST
+void g_cd_reset(void) { g_ncd = 0; }
+uint64_t g_cd_at(int i) { return i >= 0 && (size_t)i < (size_t)g_ncd ? (uint64_t)g_cd[i] : (uint64_t)0; }
+#endif
 static uint64_t g_fdone;
 static uint32_t g_occ_slots_decl; static int g_occ_log[32], g_nocc_log; static int g_rcond;
 int s2a_nvn_render_cond(void) { return g_rcond; }
@@ -640,6 +647,9 @@ void nvn_gpu_bind(nvn_gpu_cmd c, nvn_gpu_stage st, const nvn_gpu_binding *b, uin
     if (!g_pass_open) g_bind_outside++;
     int i = (int)st; g_bind_calls[i]++; g_nfb[i] = n; memcpy(g_fb[i], b, (n < 16 ? n : 16) * sizeof *b); }
 void nvn_gpu_draw(nvn_gpu_cmd c, const nvn_gpu_draw_args *a) {
+#ifdef S2A_RP_ADAPT_TEST
+    { extern uint64_t rp_adapt_clk; rp_adapt_clk += 1000000ull; }   // 每笔绘制推进虚拟钟 1ms：自适应门限在流中间可触发
+#endif
 #ifdef S2A_TEST_TREG_SCRUB
     if (g_prebind_observe_draw) g_prebind_observe_draw();
 #endif

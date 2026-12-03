@@ -153,6 +153,8 @@ static uint64_t g_efx_ring[EFX_RING]; static uint32_t g_efx_head;
 enum { SUB_STEP = 64 };       // 一次提交在时间线上占 64 个值：最后一段（带回写）取 g_fence + 64，它前面的前置段 / 中途先交的段依次取 +1、+2…
 static _Atomic uint32_t g_mid;         // 这次提交已经用掉几个中间值（并行 chunk 同提交共用时间线，原子取号）
 static __thread uint64_t g_split_base;  // 上次中途交段时的累计绘制笔数
+static __thread uint64_t g_cut_wall;   // 上次中途交段的墙钟（跨提交累计门限的起点）
+static __thread uint64_t g_cut_draws;  // 上次中途交段时的累计绘制笔数（跨提交）
 static __thread int g_ret_n;            // OP_CALL 嵌套深度
 static __thread int g_exec_skip_defer;   // 并行录制者模式：defer 类命令的 CPU 侧已由前缀走做过
 void rp_exec_set_skip_defer(int on) { g_exec_skip_defer = on; }
@@ -424,7 +426,7 @@ void nvn_be_sub_begin(void) {
     rc_retire(); g_rc_npend = 0; g_rc_skip = g_rc_active = 0;
     g_occ_seg = g_occ_used; g_occ_next = 0; g_occ_base = 0; g_occ_cur = -1; g_occ_pass = 0;
     nvn_gpu_err err = {0}; nvn_gpu_cmd_desc d = {g_occ_seg ? OCC_SLOTS : 0, "nvn submit"};
-    g_cmd = NULL; g_pre = NULL; g_sub_serial++; g_seg_serial++; g_mid = 0; g_pass_cuts = 0; { uint64_t nd = 0, ns = 0; rp_draw_stats(&nd, &ns); g_split_base = nd; }
+    g_cmd = NULL; g_pre = NULL; g_sub_serial++; g_seg_serial++; g_mid = 0; g_pass_cuts = 0; { uint64_t nd = 0, ns = 0; rp_draw_stats(&nd, &ns); g_split_base = nd; }   // g_cut_draws 不在提交起点重置（自适应门限跨提交累计）
     if (!nvn_gpu_ok(nvn_gpu_cmd_begin(&d, &g_cmd, &err))) { g_cmd = NULL; static int said; if (!said++) red("开提交段失败（之后同样的失败不再逐条报）：%s", err.why); }
     rp_dirty_all();   // 新段：已发给后端的状态全部重发；rp_S / rp_R 不动
 }
@@ -453,12 +455,28 @@ static void mid_done(void *user, const nvn_gpu_done *d) {   // 中途交的段�
 // 按笔数、只在换渲染目标处交，是真机上量过有效的形态（3D 那款场景每帧约 2000 笔、交 7 段：12.6 → 20–23 帧）。
 // 调试开关 nvk_split 改每段的笔数，0 = 不交（整次提交只交一段）。
 int rp_split_draws = 300;   // 每段的笔数（用例改小了测）
+// 自适应中途交段（开关 nvk_split_adapt = 墙钟门限毫秒，0 = 关、走旧笔数模式 nvk_split）：
+//   本段录制墙钟攒够门限且笔数够下限时才切。轻场景一次提交回放只 2–3 毫秒、永不触门 → 不切
+//   （轮 4 真机 A/B：轻场景固定笔数阈值纯亏，每段固定成本约 1.5–2 毫秒状态重发）；重场景一次提交
+//   回放 10–70 毫秒、自动触门切 1–3 段 → 拿到 CPU/GPU 重叠（11 月末 framesplit 实验的赢面形态）。
+//   笔数下限 nvk_split_adapt_draws（缺省 100）挡「几笔慢绘制」的假门（同 pass_split 按笔数不按时长的理由）。
 static void sub_split(void) {
-    int thr = nvn_plat_flag("nvk_split", rp_split_draws);
-    if (thr <= 0 || !g_cmd || !g_sub || g_mid >= SUB_STEP - 4 || rp_pass_is_open()) return;
+    if (!g_cmd || !g_sub || g_mid >= SUB_STEP - 4 || rp_pass_is_open()) return;
     uint64_t nd = 0, ns = 0; rp_draw_stats(&nd, &ns);
-    if (nd - g_split_base < (uint64_t)thr) return;
-    g_split_base = nd;
+    const int adapt_ms = nvn_plat_flag("nvk_split_adapt", 0);
+    if (adapt_ms > 0) {
+        // 墙钟与笔数都跨提交累计、只在切点重置：轻场景每提交 2–3 毫秒攒不到门限就不切；
+        // 重场景单提交 10–70 毫秒、跨提交更快攒够 → 切。笔数下限挡「几笔慢绘制」的假门。
+        const uint64_t ymin = (uint64_t)nvn_plat_flag("nvk_split_adapt_draws", 100);
+        if (nd - g_cut_draws < ymin) return;
+        if (now_ns() - g_cut_wall < (uint64_t)adapt_ms * 1000000ull) return;
+        g_cut_draws = nd;
+    } else {
+        const int thr = nvn_plat_flag("nvk_split", rp_split_draws);
+        if (thr <= 0 || nd - g_split_base < (uint64_t)thr) return;
+        g_split_base = nd;
+    }
+    g_cut_wall = now_ns();
     pf_add(RP_PERF_SEG_CUT_DRAWS, 1);
     seg_cut(g_occ_seg);
 }
@@ -479,7 +497,11 @@ static void pass_split(void) {
     if (thr <= 0 || rp_pass_draws() < thr || !rp_pass_split_ok()) return;
     rp_pass_end(g_cmd);
     pf_add(RP_PERF_P_CUT_LONG, 1); g_pass_cuts++;
-    { uint64_t nd = 0, ns = 0; rp_draw_stats(&nd, &ns); g_split_base = nd; }
+#ifdef S2A_RP_ADAPT_TRACE
+    printf("TRACE pass_split cut\n");
+#endif
+    { uint64_t nd = 0, ns = 0; rp_draw_stats(&nd, &ns); g_split_base = nd; g_cut_draws = nd; }
+    g_cut_wall = now_ns();
     pf_add(RP_PERF_SEG_CUT_PASS, 1);
     seg_cut(0);
 }
