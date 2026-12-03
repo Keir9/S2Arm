@@ -136,12 +136,12 @@ static uint64_t g_bad_readback_fence;   // 后端违背借用契约时，不发�
 static uint64_t g_done_fence;  // 已完成的最大围栏值（完成回调写，提交线程读）
 static uint64_t g_occ_acc;     // 遮挡计数：自上次复位以来已完成的各槽之和（只在完成回调里动）
 int s2a_nvn_render_cond(void);  // 宿主：这一款的条件渲染开没开（每款参数 render_cond）
-static struct sub *g_sub;      // 当前段挂着的完成后副作用
-static nvn_gpu_cmd g_cmd;      // 当前段（NULL = 后端没给出段：本次提交只走状态，不编码）
-static nvn_gpu_cmd g_pre;      // 前置段：本次提交里资源同步用的传输（池镜像、贴图上传），先于 g_cmd 提交。用到才开
-static uint64_t g_sub_serial;  // 第几次提交（资源按它判断「本次提交里已经用过」）
+static __thread struct sub *g_sub;      // 当前段挂着的完成后副作用
+static __thread nvn_gpu_cmd g_cmd;      // 当前段（NULL = 后端没给出段：本次提交只走状态，不编码）
+static __thread nvn_gpu_cmd g_pre;      // 前置段：本次提交里资源同步用的传输（池镜像、贴图上传），先于 g_cmd 提交。用到才开
+static __thread uint64_t g_sub_serial;  // 第几次提交（资源按它判断「本次提交里已经用过」）
 uint64_t rp_sub_serial(void) { return g_sub_serial; }
-static uint64_t g_seg_serial;  // 第几个后端段（一次提交中途交过段就不止一个）。段里的暂存内容随段回收，按它判能不能复用
+static __thread uint64_t g_seg_serial;  // 第几个后端段（一次提交中途交过段就不止一个）。段里的暂存内容随段回收，按它判能不能复用
 uint64_t rp_seg_serial(void) { return g_seg_serial; }
 static uint64_t g_fence;       // 最近一次提交的栅栏值
 static uint64_t g_wait_effect_fence;   // SyncWait：包括时间戳在内，所有完成回调对游戏内存的写。
@@ -151,11 +151,14 @@ static uint64_t g_effect_fence, g_finish_prev;   // 见 nvn_be_finish_publish
 enum { EFX_RING = 32, EFX_TS = 1, EFX_FX = 2, EFX_GW = 4 };
 static uint64_t g_efx_ring[EFX_RING]; static uint32_t g_efx_head;
 enum { SUB_STEP = 64 };       // 一次提交在时间线上占 64 个值：最后一段（带回写）取 g_fence + 64，它前面的前置段 / 中途先交的段依次取 +1、+2…
-static uint32_t g_mid;         // 这次提交已经用掉几个中间值
-static uint64_t g_split_base;  // 上次中途交段时的累计绘制笔数
-static int g_ret_n;            // OP_CALL 嵌套深度
+static _Atomic uint32_t g_mid;         // 这次提交已经用掉几个中间值（并行 chunk 同提交共用时间线，原子取号）
+static __thread uint64_t g_split_base;  // 上次中途交段时的累计绘制笔数
+static __thread int g_ret_n;            // OP_CALL 嵌套深度
 static __thread int g_exec_skip_defer;   // 并行录制者模式：defer 类命令的 CPU 侧已由前缀走做过
 void rp_exec_set_skip_defer(int on) { g_exec_skip_defer = on; }
+// 并行录制线程入口初始化：TLS 的执行期状态是新线程零值，必须落到会话基线（rp_S 缺省 + 全脏），
+// 否则绑定/绘制按「干净」零状态走错路。exec_list 里的 inited 静态是跨线程共享的，不能替新线程做这件事。
+void rp_replay_thread_init(void) { rp_state_reset(); }
 int rp_exec_skip_defer(void) { return g_exec_skip_defer; }
 int nvn_cmd_call_resolve(uint64_t h, uint64_t *to);   // hle_nvn.c：CALL 目标解析（0 照执行，2 跳到同设备地址的新录制，1 隔离中，-1 块已复用）
 
@@ -341,7 +344,7 @@ void rp_occl_draw(nvn_gpu_cmd c) {                                              
     g_occ_cur = (int)g_occ_next++; nvn_gpu_occlusion(c, g_occ_cur - (int)g_occ_base);
 }
 static void seg_cut(int next_occ);
-static int g_pass_cuts;   // 这次提交里已在通道中途切过几次（pass_split）
+static __thread int g_pass_cuts;   // 这次提交里已在通道中途切过几次（pass_split）
 // 第一次复位落在没声明槽的段里（开段时还不知道游戏用这个计数器）：就地交段，后半段开成带槽的新段，复位之后的绘制照计
 // （同 iOS nvn_mtl.m 第一次复位就地拆通道）。前半段没有槽，不进 mids。中间值用完交不了时具名记账，这一段复位后不计。
 static nvn_gpu_cmd occ_first_reset_cut(nvn_gpu_cmd c) {
@@ -471,7 +474,7 @@ static void sub_split(void) {
 int rp_split_pass_draws = 600;   // 每段笔数（用例改小了测）
 int rp_split_pass_max = 8;       // 每次提交里通道中途最多切几次（防退化）
 static void pass_split(void) {
-    if (!g_cmd || !g_sub || g_mid >= SUB_STEP - 4 || g_pass_cuts >= rp_split_pass_max || g_occ_used || g_occ_seg) return;
+    if (!g_cmd || !g_sub || __atomic_load_n(&g_mid, __ATOMIC_RELAXED) >= SUB_STEP - 4 || g_pass_cuts >= rp_split_pass_max || g_occ_used || g_occ_seg) return;
     int thr = nvn_plat_flag("nvk_split_pass", rp_split_pass_draws);
     if (thr <= 0 || rp_pass_draws() < thr || !rp_pass_split_ok()) return;
     rp_pass_end(g_cmd);

@@ -89,7 +89,7 @@ void rp_pass_land_reads(nvn_gpu_cmd c, const rp_pass_read *reads, int n);
 int rp_pass_parked(void);   // 现在挂着几条待折清除（绘制路径的快路门：0 = 不必为读路径收集贴图）
 void rp_pass_end(nvn_gpu_cmd c);
 void rp_pass_flush(nvn_gpu_cmd c);    // 提交前 / 通道外操作前：落地待折清除并结束通道
-extern int rp_tex_clear_active;
+extern __thread int rp_tex_clear_active;
 void rp_pass_prepare_tex_clear(nvn_gpu_cmd c, const tex_t *t, int can_park);
 // 每条通过原清除校验的指令只记一个终局：未入表、折叠或在某个边界兑现。
 // 清除可能跨统计窗等到终局，按终局所属窗口计数。
@@ -279,6 +279,7 @@ void rp_debug_dump_poll(uint64_t *fence);
 // 并行回放（rp_split / nvk_split）：前缀走做 defer 类命令的 CPU 侧；skip_defer = 并行录制者模式（跳过 defer 类 CPU 侧）。
 void rp_prefix_walk(const uint8_t *q);
 void rp_exec_set_skip_defer(int on);
+void rp_replay_thread_init(void);   // 并行录制线程入口：TLS 执行期状态落到会话基线
 struct rp_split_plan;
 const struct rp_split_plan *rp_split_current_plan(void);
 

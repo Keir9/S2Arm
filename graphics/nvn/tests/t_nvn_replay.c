@@ -5565,7 +5565,7 @@ static void t_dispatch_barrier(void) {
 
 // 着色器来源快路径用的两个代号（分离贴图槽摘要的缓存靠它们判失效）：
 // 分离槽（128 起）被改写才动 rp_tex_sep_gen[阶段]，组合槽不动；贴图登记 / 注销各动一次 rp_tex_reg_gen。
-uint64_t rp_tex_reg_gen(void); extern uint64_t rp_tex_sep_gen[6];
+uint64_t rp_tex_reg_gen(void);   // rp_tex_sep_gen 的声明在 rp_state.h（已 TLS 化）
 static void t_tex_fact_gens(void) {
     pass_fresh();
     uint64_t s1 = rp_tex_sep_gen[1], s0 = rp_tex_sep_gen[0];

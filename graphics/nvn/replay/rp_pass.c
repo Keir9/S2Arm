@@ -32,7 +32,7 @@ int nvn_vk_pipe_demand_on(void) __attribute__((weak));
 int nvk_fu_reflect_on(void) __attribute__((weak));
 static int rp_pass_fu_enabled(void) { return nvn_vk_pipe_demand_on && nvn_vk_pipe_demand_on(); }
 
-static struct {
+static __thread struct {
     p_set_rt rt; tex_t kept[9]; int has_rt;
     int open;                 // 后端通道开着
     uint8_t colors, want_colors;   // 当前通道 / 下一笔绘制要挂的颜色槽；清除可独立恢复目标
@@ -132,8 +132,8 @@ static int pass_begin_colors(nvn_gpu_cmd c, uint8_t colors, int layered, int cle
 // 层号在三维贴图上是深度切片，原样当基底拷贝的 layer——后端 nvn_gpu_copy_tex_buf / copy_buf_tex 在三维贴图上把它转成 zoffset、depth 1
 // （越界回 E_ARG）；影子仍是二维的块宽 x 块高，不建三维视图（附件视图见下面的 att_view，不经这条路）。
 typedef struct { nvn_gpu_tex g; nvn_gpu_view v; uint32_t fmt, w, h; } shadow_t;
-static shadow_t g_sh[8];
-static struct { nvn_gpu_tex base; uint32_t level, layer, w, h, bytes, bw, bh; } g_shu[8];   // 当前通道里各槽用着的影子（base 为空 = 没用）；w、h 是影子的尺寸，bw、bh 是基底那一级的像素尺寸
+static __thread shadow_t g_sh[8];
+static __thread struct { nvn_gpu_tex base; uint32_t level, layer, w, h, bytes, bw, bh; } g_shu[8];   // 当前通道里各槽用着的影子（base 为空 = 没用）；w、h 是影子的尺寸，bw、bh 是基底那一级的像素尺寸
 
 // 块压缩基底配「一块当一个像素」的非压缩视图：回 1 并给块的宽高。只看格式，不看能不能挂（slot_kind 判）
 static int bc_view(const tex_t *t, const view_t *v, int has_v, uint32_t *bw, uint32_t *bh) {
@@ -318,7 +318,7 @@ static void pipe_shape(uint32_t cf[8], uint32_t *dfmt, uint32_t *sfmt, uint32_t 
 // 绘制前按宿主底图落地采样和图像依赖（rp_pass_land_reads）；通道外操作通过 rp_pass_flush 兑现剩余项。
 enum { PK_COLOR = 0, PK_DEPTH = 1 };   // 类别：颜色槽 / 深度模板
 enum { PK_ENT = 16, PK_GRP = 8 };      // 挂起项 / 目标组（一组 = 一次 SET_RT 的附件表；落地时一组开一个只做清除的通道）
-static struct {                        // 挂起项
+static __thread struct {                        // 挂起项
     uint8_t used, kind, slot, grp;     // kind 见 PK_*；slot 颜色槽号；grp 属于哪一组目标
     uint8_t has_view; view_t view;     // 挂起时的视图记录（级 / 层 / 格式原样用）
     uint8_t cd, cs; float dv; uint32_t sv;   // 深度 / 模板两面与各自的清除值
@@ -345,7 +345,7 @@ typedef struct {
 } parked_tex_clear;
 static parked_tex_clear g_tex_clear[TEX_CLEAR_SLOTS];
 static nvn_gpu_cmd g_tex_clear_cmd;
-int rp_tex_clear_active;   // 表中项数，仅回放线程读写
+__thread int rp_tex_clear_active;   // 表中项数，回放线程各一份（并行录制后每线程自己的待折清除表）
 
 // 前置段先于主段执行。已折叠或兑现的清除也要留到本段结束，避免后续传输越过它。
 enum { TEX_CLEAR_HISTORY = 128 };

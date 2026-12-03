@@ -5,17 +5,17 @@
 #include "nvn_unimpl.h"
 #include <string.h>
 
-struct rp_state rp_S;
-uint64_t rp_tex_sep_gen[6];
+__thread struct rp_state rp_S;
+__thread uint64_t rp_tex_sep_gen[6];
 struct rp_target rp_R;
-uint8_t rp_pso_dirty, rp_dss_dirty, rp_args_dirty[6], rp_args_ubo[6];
+__thread uint8_t rp_pso_dirty, rp_dss_dirty, rp_args_dirty[6], rp_args_ubo[6];
 static int ubo_dirty_split = -1;
 
 int rp_ubo_dirty_split_on(void) {
     if (ubo_dirty_split < 0) ubo_dirty_split = nvn_plat_flag("nvk_ubo_dirty_split", 1) == 1;
     return ubo_dirty_split;
 }
-static uint64_t g_push_seq;
+static __thread uint64_t g_push_seq;
 
 int nvn_dpool_base(const void *pool, int tex);   // hle_nvn.c：描述符池的编号在宿主表里的起点
 
