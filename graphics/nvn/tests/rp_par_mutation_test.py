@@ -45,6 +45,7 @@ def main() -> int:
             print('RED 本体未全绿：', r.stdout.strip()[-200:])
             return 1
         print('本体全绿：', [l for l in r.stdout.splitlines() if '项检查' in l][-1])
+        print('【负对照开始】')
         for i, (why, edits, expect) in enumerate(MUTANTS):
             overrides = {}
             ok = True
@@ -74,6 +75,7 @@ def main() -> int:
         for f in fails:
             print('RED', f)
         return 1
+    print('【负对照结束】')
     print(f'rp_par_mutation：{len(MUTANTS)} 个变异体全部红在指定断言')
     return 0
 

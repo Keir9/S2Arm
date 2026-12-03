@@ -392,6 +392,8 @@ s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/cbuf_prep_mutation_test.py"
 s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/rp_split_mutation_test.py"
 # 前缀走 + skip_defer 与串行全量等价契约：漏条件渲染注记 / 漏跳事件登记 / 漏段栅栏发布，各撤一处必红（纯宿主 C）
 s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/rp_prefix_mutation_test.py"
+# 双线程并发回放不串扰门禁的判据观察点变异必红（执行期全局 TLS 化的守门负对照）
+s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/rp_par_mutation_test.py"
 # 原创 Maxwell 经生产请求、真实编译器与生产结果解析；GPU 像素由 Vulkan 门禁另验。
 s2a_gate_step "$PY" "$android_dir/tests/gs_compiler_chain_test.py"
 # 细分请求保留 GS 空槽，用真实统一编译器生成并装载 TCS/TES。
