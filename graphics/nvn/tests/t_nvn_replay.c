@@ -84,7 +84,7 @@ int nvn_plat_flag(const char *name, int dflt) {
     if (!strcmp(name, "nvk_buf_dirtylog")) return g_flag_buf_dirtylog < 0 ? dflt : g_flag_buf_dirtylog;
     if (!strcmp(name, "nvk_land_noresync")) return g_flag_land_noresync < 0 ? dflt : g_flag_land_noresync;
     if (!strcmp(name, "pool_stats")) return g_flag_pool_stats;
-    if (!strcmp(name, "nvk_split_adapt")) return g_flag_split_adapt < 0 ? dflt : g_flag_split_adapt;
+    if (!strcmp(name, "nvk_split_adapt")) return g_flag_split_adapt < 0 ? 0 : g_flag_split_adapt;   // 测试基线 = 旧笔数模式（生产缺省开在 t_rp_adapt 里显式开；旧用例的 rp_split_draws 旋钮走旧分支）
     if (!strcmp(name, "nvk_split_adapt_draws")) return g_flag_split_adapt_draws < 0 ? dflt : g_flag_split_adapt_draws;
     if (!strcmp(name, "nvk_split_adapt_lat")) return g_flag_split_adapt_lat < 0 ? dflt : g_flag_split_adapt_lat;
     if (!strcmp(name, "nvk_spill")) return g_flag_spill;
