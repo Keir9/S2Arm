@@ -399,6 +399,8 @@ s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/cbuf_prep_mutation_test.py"
 s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/rp_split_mutation_test.py"
 # 前缀走 + skip_defer 与串行全量等价契约：漏条件渲染注记 / 漏跳事件登记 / 漏段栅栏发布，各撤一处必红（纯宿主 C）
 s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/rp_prefix_mutation_test.py"
+# 录制上下文隔离（并行执行器每个 worker 一份）：install 忽略传入上下文必红（纯宿主 C）
+s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/rp_rec_mutation_test.py"
 # 回放长期状态跨线程延续守卫（游戏两队列两线程交替提交）：提交起点清状态（模拟每线程一份）必红（纯宿主 C + pthread）
 s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/rp_state_thread_mutation_test.py"
 # 原创 Maxwell 经生产请求、真实编译器与生产结果解析；GPU 像素由 Vulkan 门禁另验。

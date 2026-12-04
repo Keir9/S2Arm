@@ -100,6 +100,16 @@ native-test-rp_prefix:
 	@echo '✓ t_rp_prefix：前缀走+skip_defer 与串行全量等价（状态/条件渲染账/回写账/同步校验）'
 TEST_TARGETS += native-test-rp_prefix
 
+# native-test-rp_rec：录制上下文隔离（并行执行器每个 worker 一份，私有量互不覆盖）。
+.PHONY: native-test-rp_rec
+native-test-rp_rec:
+	@mkdir -p $(BUILD)/tests
+	$(CC) $(CFLAGS) -DS2A_TEST_TS_ALLOC -DS2A_GPU_LAND_TEST -DS2A_TEST_TREG_SCRUB -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -I. -Igraphics/nvn/gfx/nvn -Igraphics/nvn/gfx/nvn/include -Igraphics/nvn/gfx/tex -I$(NVN_REPLAY_DIR) \
+	  -o $(BUILD)/tests/t_rp_rec graphics/nvn/tests/t_rp_rec.c graphics/nvn/tests/nvn_clear_view_unused.c $(NVN_REPLAY_CORE) $(NVN_REPLAY_WEAK) -lm
+	timeout 30 $(BUILD)/tests/t_rp_rec
+	@echo '✓ t_rp_rec：录制上下文隔离（worker 各一份，私有量互不覆盖；install 返回原上下文）'
+TEST_TARGETS += native-test-rp_rec
+
 
 # native-test-rp_state：回放长期状态跨线程延续守卫（游戏两队列两线程交替提交时，绑定/计数必须延续）。
 .PHONY: native-test-rp_state

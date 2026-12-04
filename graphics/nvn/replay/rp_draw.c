@@ -9,6 +9,7 @@
 #define _GNU_SOURCE 1   // process_vm_readv（逐笔日志经内核读游戏内存）；编译参数已定义的不重复
 #endif
 #include "rp_exec.h"
+#include "rp_rec.h"
 #include "rp_state.h"
 #include "rp_res.h"
 // 弱链接[replay]：rp_tex_ensure_storage
@@ -167,10 +168,15 @@ static int samp2_shape_ok(uint16_t r) {
     return r < 128;
 }
 
-static const struct rp_prog *g_prog; static nvn_gpu_pipe g_pipe; static nvn_gpu_cmd g_pipe_cmd;
-static uint64_t g_pipe_seg;
-static uint64_t g_draws, g_skips, g_dispatches; static uint32_t g_prim = ~0u; static int g_quads = -1, g_raster = -1;   // g_quads：这笔的索引展开方式（EXP_*）
-static int g_ms_off;   // #1015：当前管线是「多重采样目标上关了多重采样」（游戏 ms.enable = 0、目标样本数 > 1）
+#define g_prog     (rp_rec_cur->prog)
+#define g_pipe     (rp_rec_cur->pipe)
+#define g_pipe_cmd (rp_rec_cur->pipe_cmd)
+#define g_pipe_seg (rp_rec_cur->pipe_seg)
+static uint64_t g_draws, g_skips, g_dispatches;   // 计数：上屏线程也读，保持全局
+#define g_prim   (rp_rec_cur->prim)
+#define g_quads  (rp_rec_cur->quads)
+#define g_raster (rp_rec_cur->raster)   // g_quads：这笔的索引展开方式（EXP_*）
+#define g_ms_off (rp_rec_cur->ms_off)   // #1015：当前管线是「多重采样目标上关了多重采样」（游戏 ms.enable = 0、目标样本数 > 1）
 
 // ---- 首用管线异步：后台建 + 可恢复的首次缺画（iOS pso_pend / first_skip_ok 的 Vulkan 新回放版）----
 // 弱引用安卓 demand 层与三档上限读数：iOS / 鸿蒙 / 宿主单测没有这份实现 → rp_fu_enabled()=0，行为原样退回 SYNC。
@@ -202,8 +208,11 @@ uint32_t nvk_fu_unsafe_ms(void) __attribute__((weak));
 int nvk_fu_reflect_on(void) __attribute__((weak));
 static int rp_fu_enabled(void) { return nvn_vk_pipe_demand_on && nvn_vk_pipe_demand_on(); }
 static uint64_t rp_fu_now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; }
-static struct s2a_fu_budget g_fu_budget;   // 本帧首用等待总账（iOS g_pp_bud_*）；只提交线程碰
-static uint64_t g_fu_skip_n, g_fu_skip_budget, g_fu_skip_late, g_fu_skip_stuck;
+#define g_fu_budget (rp_rec_cur->fu_budget)   // 本帧首用等待总账（iOS g_pp_bud_*）；只提交线程碰
+#define g_fu_skip_n      (rp_rec_cur->fu_skip_n)
+#define g_fu_skip_budget (rp_rec_cur->fu_skip_budget)
+#define g_fu_skip_late   (rp_rec_cur->fu_skip_late)
+#define g_fu_skip_stuck  (rp_rec_cur->fu_skip_stuck)
 static void rp_fu_skip_note(int kind) {
     uint64_t n = ++g_fu_skip_n;
     if (kind == S2A_FU_T_BUDGET) g_fu_skip_budget++;
@@ -232,8 +241,12 @@ static int rp_fu_storage_write(void) {
 // 本笔访问的存储缓冲 / 顶点流地址段，以及前光栅阶段（顶点 / 几何 / 细分）会写哪些段（rp_pass.c rp_pass_sb_hit 的说明）。
 //   地址段说不清的前光栅写（全局内存指针、存储图像）记 g_sbo_wany：与本通道已有的任何绘制都算相交。
 //   开通道之前取（pass_store_order），开通道之后记账（rp_pass_sb_note）：账在开通道时清空。
-enum { SBO_MAX = 48 };
-static uint64_t g_sbo_lo[SBO_MAX], g_sbo_hi[SBO_MAX]; static uint8_t g_sbo_w[SBO_MAX]; static int g_sbo_n, g_sbo_wany;
+#define SBO_MAX RP_SBO_MAX
+#define g_sbo_lo   (rp_rec_cur->sbo_lo)
+#define g_sbo_hi   (rp_rec_cur->sbo_hi)
+#define g_sbo_w    (rp_rec_cur->sbo_w)
+#define g_sbo_n    (rp_rec_cur->sbo_n)
+#define g_sbo_wany (rp_rec_cur->sbo_wany)
 static uint64_t sb_len(const p_bind_buf *sb, int ssbo);
 static void sbo_add(uint64_t lo, uint64_t n, int w) {
     if (!n) return;
@@ -857,7 +870,7 @@ static int slc_get_x(nvn_gpu_cmd c, uint64_t k0, uint64_t k1, const void *src, n
     return 1;
 }
 static int slc_get(nvn_gpu_cmd c, uint64_t k0, uint64_t k1, const void *src, nvn_gpu_slice *sl) { return slc_get_x(c, k0, k1, src, sl, 0); }
-static struct { nvn_gpu_cmd c; uint64_t seg, gen, reg_gen; const struct rp_prog *pg; uint32_t base_instance, n; int ok; uint16_t bof[RP_PROG_ENT_MAX]; nvn_gpu_binding b[RP_PROG_ENT_MAX]; } g_lb[RP_PROG_STAGES];
+#define g_lb (rp_rec_cur->lb)
 
 // B3：驱动段暂存的按内容缓存。DRV0（2.5 KB）/ DRV2（0.29 KB）的整段内容只由下面这些输入决定，
 // 同一段里内容相同就复用同一片 slice，省掉每笔每阶段的 memset + 拷贝。段号（rp_seg_serial）进键：段内暂存随段回收，跨段不能复用。
@@ -917,7 +930,8 @@ static void drv2_store(const drv2_key *k, const nvn_gpu_slice *sl) {
     uint32_t i = (uint32_t)(g_drv2c_next++ % DRV_CACHE_N);
     g_drv2c[i].k = *k; g_drv2c[i].h = h; g_drv2c[i].ok = 1; g_drv2c[i].sl = *sl;
 }
-static int g_bind_keep[RP_PROG_STAGES], g_pipe_set;   // 这一笔：阶段的绑定状态没变（rp_draw 在换管线之前取）；这一笔重设过管线
+#define g_bind_keep (rp_rec_cur->bind_keep)
+#define g_pipe_set  (rp_rec_cur->pipe_set)   // 这一笔：阶段的绑定状态没变（rp_draw 在换管线之前取）；这一笔重设过管线
 // 读数（随 nvk_diag 的 GPUTIME 位）：整组重建分两块——[0] 含暂存与构造的总时间、[1] 其中交给后端 nvn_gpu_bind 的时间、[2] 重建次数
 static uint64_t dt_now(void);   // 计时器（定义在文件后部）
 static uint64_t g_bt[8];   // [0] 总 [1] 交后端 [2] 次数 [3] 驱动段 DRV0/DRV2 [4] 常量缓冲 [5] 其它 [6] 暂存申请 [7] 内容拷贝
@@ -1153,7 +1167,7 @@ static int sb_unmapped(const p_bind_buf *sb) { return !sb_len(sb, 1); }
 // Per-draw GPU-populated driver slices. Never retained by the binding cache.
 static nvn_gpu_slice g_cold_drv;   // 只在本笔：归约预录和片元绑定共用的 CPU DRV0
 static nvn_gpu_slice g_ind_drv[RP_PROG_STAGES];
-static uint8_t g_ind_drv_ok[RP_PROG_STAGES];
+#define g_ind_drv_ok (rp_rec_cur->ind_drv_ok)
 static void fill_graphics_drv(nvn_gpu_slice *sl, int st, uint32_t base_instance) {
     for (int r = 0; r < 16; r++) { const p_bind_buf *sb = &rp_S.ssbo[st][r]; if (!sb->addr) continue;
         uint64_t a = sb->addr; uint32_t sz = (uint32_t)sb->size;
@@ -1421,7 +1435,8 @@ static const char *pool_table_resolve(nvn_gpu_cmd c, const struct rp_prog *pg, i
     return g_ptd[row][i] ? NULL : why ? why : "pool_table_unresolved";
 }
 static int bind_stage_at(nvn_gpu_cmd c, const struct rp_prog *pg, int pi, int st, uint32_t base_instance, const nvn_gpu_view *tv, const nvn_gpu_samp *ts, const void *rec);
-static nvn_gpu_slice g_spill; static uint64_t g_spill_len;   // 本次派发的共享内存溢出缓冲（rp_dispatch 分配，绑定时用；0 = 没有）
+#define g_spill     (rp_rec_cur->spill)
+#define g_spill_len (rp_rec_cur->spill_len)   // 本次派发的共享内存溢出缓冲（rp_dispatch 分配，绑定时用；0 = 没有）
 static int g_spill_on = -1, g_spill_said;   // 平台开关 nvk_spill（缺省开；关时 spill 程序的派发报名跳过，真机 A/B 用）；会话内前 64 次 spill 派发各记一行
 static int bind_stage(nvn_gpu_cmd c, const struct rp_prog *pg, int st, uint32_t base_instance, const nvn_gpu_view *tv, const nvn_gpu_samp *ts, const void *rec) { return bind_stage_at(c, pg, st, st, base_instance, tv, ts, rec); }
 static int bind_stage_at(nvn_gpu_cmd c, const struct rp_prog *pg, int pi, int st, uint32_t base_instance, const nvn_gpu_view *tv, const nvn_gpu_samp *ts, const void *rec) {

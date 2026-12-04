@@ -10,6 +10,7 @@
 #include "nvn_mtl.h"   // 上沿声明（nvn_be_* 与 NVN_EV_WAIT；文件名是历史名，内容与 Metal 无关）
 #include "rp_gpu_time.h"   // 逐帧 GPU 时间：各交段处经 rp_gt_commit 记帧号，完成回调的时长累计到那一帧（nvn_be_gpu_ms）
 #include "rp_split.h"   // 并行回放切 chunk 规划（nvk_par_chunks 开关，缺省关）
+#include "rp_rec.h"   // 录制上下文（并行录制每个 worker 一份）
 #include <limits.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -137,9 +138,20 @@ static uint64_t g_bad_readback_fence;   // 后端违背借用契约时，不发�
 static uint64_t g_done_fence;  // 已完成的最大围栏值（完成回调写，提交线程读）
 static uint64_t g_occ_acc;     // 遮挡计数：自上次复位以来已完成的各槽之和（只在完成回调里动）
 int s2a_nvn_render_cond(void);  // 宿主：这一款的条件渲染开没开（每款参数 render_cond）
-static struct sub *g_sub;      // 当前段挂着的完成后副作用
-static nvn_gpu_cmd g_cmd;      // 当前段（NULL = 后端没给出段：本次提交只走状态，不编码）
-static nvn_gpu_cmd g_pre;      // 前置段：本次提交里资源同步用的传输（池镜像、贴图上传），先于 g_cmd 提交。用到才开
+// 录制上下文（并行录制时每个 worker 一份；缺省 = 串行路径）。边界见 rp_rec.h。
+static struct rp_rec g_rec_def = { .prim = ~0u, .quads = -1, .raster = -1 };
+__thread struct rp_rec *rp_rec_cur = &g_rec_def;
+void rp_rec_init(struct rp_rec *r) { if (!r) return; memset(r, 0, sizeof *r); r->prim = ~0u; r->quads = -1; r->raster = -1; }
+struct rp_rec *rp_rec_current(void) { return rp_rec_cur; }
+struct rp_rec *rp_rec_install(struct rp_rec *r) { struct rp_rec *o = rp_rec_cur; rp_rec_cur = r ? r : &g_rec_def; return o; }
+#define g_sub      (rp_rec_cur->sub)
+#define g_cmd      (rp_rec_cur->cmd)
+#define g_pre      (rp_rec_cur->pre)
+#define g_mid      (rp_rec_cur->mid)
+#define g_split_base (rp_rec_cur->split_base)
+#define g_ret_n    (rp_rec_cur->ret_n)
+#define g_pass_cuts (rp_rec_cur->pass_cuts)
+#define g_exec_skip_defer (rp_rec_cur->skip_defer)
 static uint64_t g_sub_serial;  // 第几次提交（资源按它判断「本次提交里已经用过」）
 uint64_t rp_sub_serial(void) { return g_sub_serial; }
 static uint64_t g_seg_serial;  // 第几个后端段（一次提交中途交过段就不止一个）。段里的暂存内容随段回收，按它判能不能复用
@@ -152,10 +164,6 @@ static uint64_t g_effect_fence, g_finish_prev;   // 见 nvn_be_finish_publish
 enum { EFX_RING = 32, EFX_TS = 1, EFX_FX = 2, EFX_GW = 4 };
 static uint64_t g_efx_ring[EFX_RING]; static uint32_t g_efx_head;
 enum { SUB_STEP = 64 };       // 一次提交在时间线上占 64 个值：最后一段（带回写）取 g_fence + 64，它前面的前置段 / 中途先交的段依次取 +1、+2…
-static uint32_t g_mid;         // 这次提交已经用掉几个中间值
-static uint64_t g_split_base;  // 上次中途交段时的累计绘制笔数
-static int g_ret_n;            // OP_CALL 嵌套深度
-static __thread int g_exec_skip_defer;   // 并行录制者模式：defer 类命令的 CPU 侧已由前缀走做过
 void rp_exec_set_skip_defer(int on) { g_exec_skip_defer = on; }
 int rp_exec_skip_defer(void) { return g_exec_skip_defer; }
 int nvn_cmd_call_resolve(uint64_t h, uint64_t *to);   // hle_nvn.c：CALL 目标解析（0 照执行，2 跳到同设备地址的新录制，1 隔离中，-1 块已复用）
@@ -365,7 +373,6 @@ void rp_occl_draw(nvn_gpu_cmd c) {                                              
     g_occ_cur = (int)g_occ_next++; nvn_gpu_occlusion(c, g_occ_cur - (int)g_occ_base);
 }
 static void seg_cut(int next_occ);
-static int g_pass_cuts;   // 这次提交里已在通道中途切过几次（pass_split）
 // 第一次复位落在没声明槽的段里（开段时还不知道游戏用这个计数器）：就地交段，后半段开成带槽的新段，复位之后的绘制照计
 // （同 iOS nvn_mtl.m 第一次复位就地拆通道）。前半段没有槽，不进 mids。中间值用完交不了时具名记账，这一段复位后不计。
 static nvn_gpu_cmd occ_first_reset_cut(nvn_gpu_cmd c) {
@@ -1063,17 +1070,19 @@ out:
 //   计数器报告的条件渲染注记）与状态类命令（rp_state_op）在主线程按流序做掉，供后续轮并行录制者以
 //   skip_defer 模式从快照起跑；录制侧命令（绘制 / 通道 / 时间戳查询 / 回写表项）一律不碰。
 static struct rp_split_stat { uint64_t subs, split, hazard, capped, passes, chunks, defer, calls; } g_spst;
-static __thread rp_split_bound g_sp_b[RP_SPLIT_MAX_BOUNDS];
-static __thread unsigned g_sp_nb, g_sp_passes, g_sp_steps;
-static __thread int g_sp_stop, g_sp_defer;
-static __thread uint64_t g_sp_seen;
-static __thread uint32_t g_sp_hz[64];   // 含该 hazard 命令的提交数（归因用）
-static rp_split_plan g_sp_plan;
-static unsigned g_sp_plan_n;   // 本提交规划出的 chunk 数；0/1 = 没规划 / 串行
+#define g_sp_b      (rp_rec_cur->sp_b)
+#define g_sp_nb     (rp_rec_cur->sp_nb)
+#define g_sp_passes (rp_rec_cur->sp_passes)
+#define g_sp_steps  (rp_rec_cur->sp_steps)
+#define g_sp_stop   (rp_rec_cur->sp_stop)
+#define g_sp_defer  (rp_rec_cur->sp_defer)
+#define g_sp_seen   (rp_rec_cur->sp_seen)
+#define g_sp_hz     (rp_rec_cur->sp_hz)   // 含该 hazard 命令的提交数（归因用）
+#define g_sp_plan   (rp_rec_cur->sp_plan)
+#define g_sp_plan_n (rp_rec_cur->sp_plan_n)
+#define g_sp_last_bound (rp_rec_cur->sp_last_bound)   // 上一个边界记到的累计通道数
+#define g_sp_depth  (rp_rec_cur->sp_depth)            // 当前递归深度（切点只记顶层）
 const rp_split_plan *rp_split_current_plan(void) { return g_sp_plan_n > 1 ? &g_sp_plan : NULL; }
-
-static __thread unsigned g_sp_last_bound;   // 上一个边界记到的累计通道数
-static __thread unsigned g_sp_depth;        // 当前递归深度（切点只记顶层）
 static void rp_split_bound_at(const uint8_t *next);
 static void rp_split_walk(const uint8_t *q, unsigned depth) {
     g_sp_depth = depth;
