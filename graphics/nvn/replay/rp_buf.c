@@ -103,6 +103,19 @@ int rp_pool_find(uint64_t addr, uint64_t len, const uint8_t **mem, uint64_t *siz
 // 命令已经 cmd_ref 的缓冲由后端引用计数保活到段完成。窗口外、或销毁来自开窗口的那个线程（同线程不会在回放中途销毁池）：原样当场放。
 // 窗口只记「开了没有」不计层数：漏了配对的 end 时，下一次完整的 begin / end 自愈。
 static int g_hold; static pthread_t g_hold_tid;   // 开着的回放窗口及开它的线程（持 g_bmu 读写）
+static uint64_t g_buf_fast_gen = 1;
+static inline void buf_fast_bump(void) { __atomic_add_fetch(&g_buf_fast_gen, 1, __ATOMIC_RELEASE); }
+static _Thread_local int g_buf_hold_tls;
+static uint64_t g_buf_fast_hits;
+enum { BUF_FAST_N = 64 };
+static _Thread_local struct {
+    uint64_t guest, len, off, gen, dirty, map, sub, seg;
+    nvn_gpu_buf buf;
+} g_buf_fast[BUF_FAST_N];
+static inline unsigned buf_fast_idx(uint64_t guest, uint64_t len) {
+    uint64_t h = (guest ^ (guest >> 17)) ^ (len * UINT64_C(0x9e3779b97f4a7c15));
+    return (unsigned)((h ^ (h >> 23)) & (BUF_FAST_N - 1));
+}
 static nvn_gpu_buf *g_limbo; static int g_nlimbo, g_climbo; static uint64_t g_limbo_total;   // 待放的镜像缓冲、累计延后放掉的个数（日志限流用）
 static int limbo_push(nvn_gpu_buf b) {   // 调用方持 g_bmu；0 = 记不下（内存不足），调用方当场放
     if (g_nlimbo == g_climbo) {
@@ -245,7 +258,7 @@ static struct mirror *mirror_pick(struct shadow *s, uint64_t off, uint64_t len, 
     return m;
 }
 
-void rp_buf_frame_flip(void) { pthread_mutex_lock(&g_bmu); g_mirror_cur ^= 1; pthread_mutex_unlock(&g_bmu); }
+void rp_buf_frame_flip(void) { buf_fast_bump(); pthread_mutex_lock(&g_bmu); g_mirror_cur ^= 1; pthread_mutex_unlock(&g_bmu); }
 
 // 第 i 页在镜像里还是新的吗（新的 = 这次使用不用再传）。
 //   · 受写跟踪的池：同步之后页代号没有超过同步时取的那个值，就是没人写过；
@@ -278,6 +291,7 @@ static void pages_invalidate_locked(struct shadow *s, uint64_t off, uint64_t len
 // 回放在 CPU 上改了游戏内存 [addr, addr + n)（rp_write_note 调）：落在不受写跟踪的池里就作废镜像里的对应页。
 // 受跟踪的池靠写跟踪发现这些写，不需要；没有任何不受跟踪的池时（原子读）一步都不走。
 static void buf_invalidate_written(uint64_t addr, uint64_t n) {
+    if (n) buf_fast_bump();
     if (!n || (!__atomic_load_n(&g_untracked_shadows, __ATOMIC_ACQUIRE) && !__atomic_load_n(&aliases_live, __ATOMIC_ACQUIRE))) return;
     const uint8_t *mem; uint64_t size;
     if (!rp_pool_find(addr, n, &mem, &size)) return;
@@ -345,6 +359,7 @@ static uint64_t sync_write(nvn_gpu_cmd xc, uint8_t *direct, struct shadow *s, st
 // 只并「相交 / 首尾相接」的：并集里没有任何没被写过的字节。中间有空隙的不桥接——空隙里的镜像字节可能比游戏内存里的旧，落地会把新内容盖掉。
 static uint64_t gpu_write_note(uint64_t addr, uint64_t len, uint64_t copy_len, uint64_t *pool_key,
                                int *merged, unsigned source, nvn_gpu_buf mirror, uint64_t mirror_off) {
+    buf_fast_bump();
     static uint64_t next_id;
     const uint8_t *mem; uint64_t size;
     if (merged) *merged = 0;
@@ -543,6 +558,7 @@ void rp_buf_gpu_write_land_from(uint64_t pool_key, uint64_t id, int ok, const ui
 }
 void rp_buf_gpu_write_land_masked(uint64_t pool_key, uint64_t id, int ok, const uint8_t *staged,
                                   const nvn_gpu_readback_mask *mask) {   // 线程：[完成回调]
+    buf_fast_bump();
     // 登记保留到锁外拷贝结束：同步和镜像选择都必须避开尚未完整落地的区间。
     // 锁内只标记正在拷，13 MB 的拷贝放到锁外做：这一段原来持锁拷贝，
     // 与提交线程的缓冲解析抢同一把锁，重叠档实测「锁等待」11.1–21.2 毫秒/帧（见坑记录续 25）。
@@ -592,6 +608,7 @@ void rp_buf_gpu_write_land_masked(uint64_t pool_key, uint64_t id, int ok, const 
     land_restale(s, wmi, off, len);
     s->landing--;
     __atomic_sub_fetch(&g_gw_live, 1, __ATOMIC_RELEASE);   // 锁内撤登记与计数保持一致
+    buf_fast_bump();
     if (!s->landing) pthread_cond_broadcast(&g_land_cv);   // 池销毁 / 会话收尾可安全解除目标映射
     pthread_mutex_unlock(&g_bmu);
 }
@@ -698,6 +715,7 @@ static int resolve_log(uint64_t addr, uint64_t len, const uint8_t *mem, uint64_t
     const uint64_t p = ((uintptr_t)addr - s->page0) / ps, q = ((uintptr_t)addr + len - 1 - s->page0) / ps;
     struct gw_cursor cursor = {0};
     uint64_t words = 0, pages = 0;
+    int unarmed = 0;
     for (uint64_t w = p >> 6; w <= q >> 6;) {   // 每次跳到下一个非零字：汇总字为 0 的整 4096 页一步跨过
         const uint64_t sw = w >> 6, sbits = m->stale_sum[sw] >> (w & 63);
         words++;
@@ -714,15 +732,17 @@ static int resolve_log(uint64_t addr, uint64_t len, const uint8_t *mem, uint64_t
             pages += j - i + 1;
             for (uint64_t k = i; k <= j; k++) {   // 此刻只读的页才清：之后的写必然进日志；被并发解保护挡住的页留着，下次再同步
                 bits &= ~(1ull << (k & 63));
-                if ((m->stale[w] >> (k & 63) & 1) &&
-                    nvn_dirty_page_armed(s->span, (const void *)(s->page0 + (uintptr_t)(k * ps)))) stale_clear(m, k);
+                if (m->stale[w] >> (k & 63) & 1) {
+                    if (nvn_dirty_page_armed(s->span, (const void *)(s->page0 + (uintptr_t)(k * ps)))) stale_clear(m, k);
+                    else unarmed = 1;
+                }
             }
         }
         w++;
     }
     rp_perf_add(RP_PERF_BUF_LOG_WORDS, words);
     if (pages) { rp_perf_add(RP_PERF_BUF_SLOW_N, 1); rp_perf_add(RP_PERF_BUF_PAGES_N, pages); } else rp_perf_add(RP_PERF_BUF_FAST_N, 1);
-    return 1;
+    return unarmed ? 2 : 1;
 }
 static int g_res_tm = -1; static unsigned g_res_tmk;
 static uint64_t res_now(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec; }
@@ -768,7 +788,8 @@ static int resolve_inner(uint64_t addr, uint64_t len, const uint8_t *mem, uint64
     if (m->path == MP_LOG) return resolve_log(addr, len, mem, size, s, m);
     return resolve_part_locked(addr, len, mem, size, s, m, 1);   // 日志不可用（不受写跟踪 / 重叠池 / 跟踪不可靠 / 开关关）
 }
-static struct mirror *resolve_locked(uint64_t addr, uint64_t len, const uint8_t *mem, uint64_t size) {
+static struct mirror *resolve_locked(uint64_t addr, uint64_t len, const uint8_t *mem, uint64_t size, int *cacheable) {
+    if (cacheable) *cacheable = 0;
     struct shadow *s = shadow_get(mem, size);
     if (!s) return NULL;
     // 整段只选一次，调用方绑定这次同步的镜像。第二份分配失败时已回退，重新选择可能拿到尚未同步的新镜像。
@@ -787,6 +808,7 @@ static struct mirror *resolve_locked(uint64_t addr, uint64_t len, const uint8_t 
         const size_t ps = nvn_dirty_page_size();
         uint64_t lo = ((uintptr_t)addr - s->page0) / ps, hi = ((uintptr_t)addr + len - 1 - s->page0) / ps;
         mirror_note_read(m, lo, hi);   // 按整个绑定范围记读，着色器实际用了其中哪些字节不用猜
+        if (cacheable && ok == 1 && !s->untracked && (m->path == MP_LOG || m->seen_ok)) *cacheable = 1;
     }
     return ok ? m : NULL;
 }
@@ -794,8 +816,32 @@ static struct mirror *resolve_locked(uint64_t addr, uint64_t len, const uint8_t 
 // 用来构造「准备阶段给不出镜像」这条只能靠故障注入覆盖的路径。
 int rp_test_buf_resolve_block(void) __attribute__((weak));
 
+static inline int buf_fast_allowed(void) {
+    return g_buf_hold_tls &&
+           !(&rp_tex_clear_active && rp_tex_clear_active) &&
+           !__atomic_load_n(&g_gw_live, __ATOMIC_ACQUIRE) &&
+           !__atomic_load_n(&aliases_live, __ATOMIC_ACQUIRE) &&
+           !nvn_dirty_tracking_unreliable() &&
+           !(rp_test_buf_resolve_block && rp_test_buf_resolve_block());
+}
 int rp_buf_resolve(nvn_gpu_cmd c, uint64_t addr, uint64_t len, nvn_gpu_buf *buf, uint64_t *off) {
     if (rp_test_buf_resolve_block && rp_test_buf_resolve_block()) return 0;
+    const uint64_t guest = addr;
+    const int fast_ok = len && buf_fast_allowed();
+    if (fast_ok) {
+        const uint64_t fgen = __atomic_load_n(&g_buf_fast_gen, __ATOMIC_ACQUIRE);
+        const uint64_t fdirty = nvn_dirty_now(), fmap = nvn_dirty_mapping_generation();
+        const uint64_t fsub = rp_sub_serial(), fseg = rp_seg_serial();
+        const unsigned fi = buf_fast_idx(guest, len);
+        if (g_buf_fast[fi].buf && g_buf_fast[fi].guest == guest && g_buf_fast[fi].len == len &&
+            g_buf_fast[fi].gen == fgen && g_buf_fast[fi].dirty == fdirty && g_buf_fast[fi].map == fmap &&
+            g_buf_fast[fi].sub == fsub && g_buf_fast[fi].seg == fseg) {
+            __atomic_add_fetch(&g_buf_fast_hits, 1, __ATOMIC_RELAXED);
+            if (buf) *buf = g_buf_fast[fi].buf;
+            if (off) *off = g_buf_fast[fi].off;
+            return 1;
+        }
+    }
     addr = buf_address(addr, len);
     if (&rp_tex_clear_active && rp_tex_clear_active && rp_pass_tex_clear_before_buf)
         rp_pass_tex_clear_before_buf(c, addr, len);
@@ -805,35 +851,89 @@ int rp_buf_resolve(nvn_gpu_cmd c, uint64_t addr, uint64_t len, nvn_gpu_buf *buf,
         return 0;
     }
     pthread_mutex_lock(&g_bmu);
-    struct mirror *m = resolve_locked(addr, len, mem, size);
+    int cacheable = 0;
+    struct mirror *m = resolve_locked(addr, len, mem, size, &cacheable);
     const int ok = m != NULL;
+    nvn_gpu_buf out_b = NULL;
+    uint64_t out_o = 0;
     if (ok) {
-        if (buf) *buf = m->buf;
-        if (off) *off = addr - (uint64_t)(uintptr_t)mem;
+        out_b = m->buf;
+        out_o = addr - (uint64_t)(uintptr_t)mem;
+        if (buf) *buf = out_b;
+        if (off) *off = out_o;
     }
+    const uint64_t agen = (fast_ok && cacheable) ? __atomic_load_n(&g_buf_fast_gen, __ATOMIC_ACQUIRE) : 0;
     pthread_mutex_unlock(&g_bmu);
+    if (ok && agen) {
+        const unsigned fi = buf_fast_idx(guest, len);
+        g_buf_fast[fi].guest = guest; g_buf_fast[fi].len = len; g_buf_fast[fi].off = out_o; g_buf_fast[fi].buf = out_b;
+        g_buf_fast[fi].gen = agen; g_buf_fast[fi].dirty = nvn_dirty_now(); g_buf_fast[fi].map = nvn_dirty_mapping_generation();
+        g_buf_fast[fi].sub = rp_sub_serial(); g_buf_fast[fi].seg = rp_seg_serial();
+    }
     return ok;
 }
 // 批量：一次抢锁解析多段（顶点流 / 存储缓冲），成功写 1、失败写 0。
 static void resolve_multi_chunk(int n, const uint64_t *guest, const uint64_t *len, nvn_gpu_buf *buf, uint64_t *off, unsigned char *ok) {
+    const int fast_ok = buf_fast_allowed();
+    int misses = 0;
+    if (fast_ok) {
+        const uint64_t fgen = __atomic_load_n(&g_buf_fast_gen, __ATOMIC_ACQUIRE);
+        const uint64_t fdirty = nvn_dirty_now(), fmap = nvn_dirty_mapping_generation();
+        const uint64_t fsub = rp_sub_serial(), fseg = rp_seg_serial();
+        for (int i = 0; i < n; i++) {
+            ok[i] = 0;
+            if (!len[i]) continue;
+            const unsigned fi = buf_fast_idx(guest[i], len[i]);
+            if (g_buf_fast[fi].buf && g_buf_fast[fi].guest == guest[i] && g_buf_fast[fi].len == len[i] &&
+                g_buf_fast[fi].gen == fgen && g_buf_fast[fi].dirty == fdirty && g_buf_fast[fi].map == fmap &&
+                g_buf_fast[fi].sub == fsub && g_buf_fast[fi].seg == fseg) {
+                __atomic_add_fetch(&g_buf_fast_hits, 1, __ATOMIC_RELAXED);
+                buf[i] = g_buf_fast[fi].buf; off[i] = g_buf_fast[fi].off; ok[i] = 1;
+            } else misses++;
+        }
+        if (!misses) return;
+    } else {
+        for (int i = 0; i < n; i++) ok[i] = 0;
+        misses = n;
+    }
     uint64_t addr[16];
-    for (int i = 0; i < n; i++) addr[i] = buf_address(guest[i], len[i]);
     const uint8_t *mem[16]; uint64_t size[16];
-    for (int i = 0; i < n; i++) { mem[i] = NULL; size[i] = 0; ok[i] = 0; if (len[i]) rp_pool_find(addr[i], len[i], &mem[i], &size[i]); }
+    int any_mem = 0;
+    for (int i = 0; i < n; i++) {
+        mem[i] = NULL; size[i] = 0;
+        if (ok[i] || !len[i]) continue;
+        addr[i] = buf_address(guest[i], len[i]);
+        if (rp_pool_find(addr[i], len[i], &mem[i], &size[i])) any_mem = 1;
+    }
+    if (!any_mem) return;
     if (&rp_tex_clear_active && rp_tex_clear_active && rp_pass_tex_clear_before_buf)
         for (int i = 0; i < n; i++)
             if (mem[i]) rp_pass_tex_clear_before_buf(NULL, addr[i], len[i]);
     const uint64_t w0 = (g_res_tm && n) ? res_now() : 0;
     pthread_mutex_lock(&g_bmu);
     if (w0) rp_perf_add(RP_PERF_RES_LW_NS, res_now() - w0);
+    unsigned char m_trk[16] = {0};
     for (int i = 0; i < n; i++) {
         if (!mem[i]) continue;
-        struct mirror *m = resolve_locked(addr[i], len[i], mem[i], size[i]);
+        int cacheable = 0;
+        struct mirror *m = resolve_locked(addr[i], len[i], mem[i], size[i], &cacheable);
         if (!m) continue;
         buf[i] = m->buf; off[i] = addr[i] - (uint64_t)(uintptr_t)mem[i]; ok[i] = 1;
+        m_trk[i] = (unsigned char)cacheable;
     }
+    const uint64_t agen = fast_ok ? __atomic_load_n(&g_buf_fast_gen, __ATOMIC_ACQUIRE) : 0;
     pthread_mutex_unlock(&g_bmu);
+    if (fast_ok && agen) {
+        const uint64_t adirty = nvn_dirty_now(), amap = nvn_dirty_mapping_generation();
+        const uint64_t asub = rp_sub_serial(), aseg = rp_seg_serial();
+        for (int i = 0; i < n; i++) if (mem[i] && ok[i] && m_trk[i]) {
+            const unsigned fi = buf_fast_idx(guest[i], len[i]);
+            g_buf_fast[fi].guest = guest[i]; g_buf_fast[fi].len = len[i]; g_buf_fast[fi].off = off[i]; g_buf_fast[fi].buf = buf[i];
+            g_buf_fast[fi].gen = agen; g_buf_fast[fi].dirty = adirty; g_buf_fast[fi].map = amap; g_buf_fast[fi].sub = asub; g_buf_fast[fi].seg = aseg;
+        }
+    }
 }
+uint64_t rp_buf_fast_hits(void) { return __atomic_load_n(&g_buf_fast_hits, __ATOMIC_RELAXED); }
 int rp_buf_resolve_multi(int n, const uint64_t *addr, const uint64_t *len, nvn_gpu_buf *buf, uint64_t *off, unsigned char *ok) {
     // Storage bindings can exceed the 16 vertex streams. Resolve every item;
     // the fixed scratch arrays bound each lock acquisition, not the request.
@@ -846,6 +946,7 @@ int rp_buf_resolve_multi(int n, const uint64_t *addr, const uint64_t *len, nvn_g
 }
 
 void rp_buf_pool_gone(const void *mem) {
+    buf_fast_bump();
     uint64_t k = (uint64_t)(uintptr_t)mem;
     char said[192]; said[0] = 0;
     pthread_mutex_lock(&g_bmu);
@@ -875,13 +976,15 @@ void rp_buf_pool_gone(const void *mem) {
 }
 void rp_buf_hold_begin(void) {
     pthread_mutex_lock(&g_bmu);
-    g_hold = 1; g_hold_tid = pthread_self();
+    g_hold = 1; g_hold_tid = pthread_self(); buf_fast_bump();
     pthread_mutex_unlock(&g_bmu);
+    g_buf_hold_tls = 1;
 }
 void rp_buf_hold_end(void) {
+    g_buf_hold_tls = 0;
     nvn_gpu_buf *take = NULL; int n = 0;
     pthread_mutex_lock(&g_bmu);
-    g_hold = 0;
+    g_hold = 0; buf_fast_bump();
     if (g_nlimbo) { take = g_limbo; n = g_nlimbo; g_limbo = NULL; g_nlimbo = g_climbo = 0; }
     pthread_mutex_unlock(&g_bmu);
     for (int i = 0; i < n; i++) nvn_gpu_buf_release(take[i], NULL, NULL);   // 后端按引用计数退役：已被命令登记的缓冲留到段完成
@@ -905,6 +1008,9 @@ nvn_gpu_buf rp_buf_for_null_storage(void) {
 }
 
 void rp_buf_reset(void) {
+    buf_fast_bump();
+    g_buf_hold_tls = 0;
+    memset(g_buf_fast, 0, sizeof g_buf_fast);
     pthread_mutex_lock(&g_bmu);
     // 收尾也不能释放正在被锁外拷贝引用的镜像；等待期间表可能变化，醒来重新扫描。
     for (;;) {

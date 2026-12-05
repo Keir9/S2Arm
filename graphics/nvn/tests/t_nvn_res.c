@@ -959,6 +959,156 @@ static void t_linear_in_render_pool(void) {
     pass_fresh();
 }
 
+
+// 256 槽 pin 窗口 0 锁 rp_view_by_id 快表：命中、256 槽同余碰撞防串、写脏失效、反登记与销毁失效
+static void t_res_vid_fast_table(void) {
+    pass_fresh(); res_fresh();
+    g_pg_tracked = 1; g_dirty_now = 500; g_dirty_written = 0; g_block_unreliable = 0; g_nup = 0;
+    memset(g_pmem, 0, sizeof g_pmem);
+    memset(g_pg_gen, 0, sizeof g_pg_gen);
+    tex_t t1 = mk_tex(7101, 0x0, NVN_FORMAT_RGBA8, 8, 8, 1, 0);
+    tex_t t2 = mk_tex(7102, 0x2000, NVN_FORMAT_RGBA8, 8, 8, 1, 0);
+    t1.mem = g_pmem;
+    t2.mem = g_pmem + 2 * PG;
+    memset(t1.mem, 0x21, t1.L.size);
+    memset(t2.mem, 0x42, t2.L.size);
+    nvn_be_reg_tex(5, &t1, NULL);
+    nvn_be_reg_tex(5 + 256, &t2, NULL);
+    nvn_be_sub_begin();
+    rp_view_pin_begin();
+    tex_t out = {0};
+    const uint64_t h0 = rp_res_vid_fast_hits();
+    nvn_gpu_view v1 = rp_view_by_id(5, &g_fake_cmd, &out);
+    CHECK(v1 != NULL && out.serial == t1.serial);
+    const int up1 = g_nup;
+    // 二次查询：pin 窗口内命中 0 锁快表（不再上传、快表命中 +1）
+    nvn_gpu_view v1b = rp_view_by_id(5, &g_fake_cmd, &out);
+    CHECK(v1b == v1 && out.serial == t1.serial && g_nup == up1);
+    CHECK(rp_res_vid_fast_hits() == h0 + 1);
+    // 256 槽同余碰撞（id = 5 + 256）：按 tag id 区分，不得串视图
+    nvn_gpu_view v2 = rp_view_by_id(5 + 256, &g_fake_cmd, &out);
+    CHECK(v2 != NULL && v2 != v1 && out.serial == t2.serial);
+    // 重新预热 id = 5 并验证命中
+    CHECK(rp_view_by_id(5, &g_fake_cmd, &out) == v1);
+    const uint64_t h1 = rp_res_vid_fast_hits();
+    CHECK(rp_view_by_id(5, &g_fake_cmd, &out) == v1 && rp_res_vid_fast_hits() == h1 + 1);
+    // CPU 写脏：dirty epoch 递增，快表必失效并触发重传
+    memset(t1.mem, 0x99, t1.L.size);
+    g_dirty_written = g_dirty_now + 1; g_dirty_now += 2; g_pg_gen[0] = g_dirty_written;
+    const int up_before_dirty = g_nup;
+    const uint64_t h2 = rp_res_vid_fast_hits();
+    CHECK(rp_view_by_id(5, &g_fake_cmd, &out) == v1);
+    CHECK(rp_res_vid_fast_hits() == h2 && g_nup == up_before_dirty + 1);
+    // 反登记失效：nvn_be_unreg_tex_range 递增 g_vid_ver，快表必失效并返回 NULL
+    CHECK(rp_view_by_id(5, &g_fake_cmd, &out) == v1);
+    nvn_be_unreg_tex_range(5, 1);
+    CHECK(rp_view_by_id(5, &g_fake_cmd, &out) == NULL);
+    // 销毁贴图失效：重新登记并预热后销毁，快表必 miss（不得误命中旧视图）
+    nvn_be_reg_tex(5, &t1, NULL);
+    CHECK(rp_view_by_id(5, &g_fake_cmd, &out) != NULL);
+    const uint64_t h3 = rp_res_vid_fast_hits();
+    CHECK(rp_view_by_id(5, &g_fake_cmd, &out) != NULL && rp_res_vid_fast_hits() == h3 + 1);
+    nvn_be_tex_release(&t1);
+    const uint64_t h4 = rp_res_vid_fast_hits();
+    (void)rp_view_by_id(5, &g_fake_cmd, &out);
+    CHECK(rp_res_vid_fast_hits() == h4);
+    rp_view_pin_end();
+    nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+    nvn_be_unreg_tex_range(5, 1);
+    nvn_be_unreg_tex_range(5 + 256, 1);
+    nvn_be_tex_release(&t2);
+    pass_fresh();
+}
+
+// 64 槽 (guest, len) 无锁缓冲微缓存：提交窗口内命中免锁、脏写失效、池销毁失效
+static void t_res_buf_micro_cache(void) {
+    pass_fresh(); res_fresh();
+    g_pg_tracked = 1; g_dirty_now = 600; g_dirty_written = 0; g_block_unreliable = 0;
+    memset(g_pmem, 0x33, sizeof g_pmem);
+    nvn_be_pool_add(g_pmem, sizeof g_pmem);
+    nvn_be_sub_begin();
+    rp_buf_hold_begin();
+    const uint64_t base = (uint64_t)(uintptr_t)g_pmem;
+    const uint64_t addrs[2] = { base + 64, base + PG + 128 };
+    const uint64_t lens[2]  = { 128, 256 };
+    nvn_gpu_buf b1[2] = {0}, b2[2] = {0}, b3[2] = {0};
+    uint64_t o1[2] = {0}, o2[2] = {0}, o3[2] = {0};
+    unsigned char ok1[2] = {0}, ok2[2] = {0}, ok3[2] = {0};
+    const uint64_t h0 = rp_buf_fast_hits();
+    CHECK(rp_buf_resolve_multi(2, addrs, lens, b1, o1, ok1) && ok1[0] && ok1[1] && b1[0] && b1[1]);
+    // 二次解析同 (guest, len)：命中 64 槽无锁微缓存（+2 命中，句柄与偏移一致）
+    CHECK(rp_buf_resolve_multi(2, addrs, lens, b2, o2, ok2) && ok2[0] && ok2[1]);
+    CHECK(b2[0] == b1[0] && b2[1] == b1[1] && o2[0] == o1[0] && o2[1] == o1[1]);
+    CHECK(rp_buf_fast_hits() == h0 + 2);
+    // 脏失效：改写内存并推进 dirty epoch，微缓存必 miss 并重新同步镜像内容
+    memset(g_pmem + 64, 0x7a, 128);
+    g_dirty_written = g_dirty_now + 1; g_dirty_now += 2; g_pg_gen[0] = g_dirty_written;
+    const uint64_t h1 = rp_buf_fast_hits();
+    CHECK(rp_buf_resolve_multi(2, addrs, lens, b3, o3, ok3) && ok3[0] && ok3[1]);
+    CHECK(rp_buf_fast_hits() == h1);
+    if (b3[0] && b3[0]->cpu) CHECK(((const uint8_t *)b3[0]->cpu)[o3[0]] == 0x7a);
+    // 再次解析应重新命中微缓存
+    CHECK(rp_buf_resolve_multi(2, addrs, lens, b2, o2, ok2) && ok2[0] && ok2[1]);
+    CHECK(rp_buf_fast_hits() == h1 + 2);
+    // 结束窗口 + 销毁池后必失效（不得返回悬垂镜像）
+    rp_buf_hold_end();
+    nvn_be_pool_del(g_pmem);
+    memset(ok3, 1, sizeof ok3);
+    CHECK(rp_buf_resolve_multi(2, addrs, lens, b3, o3, ok3) && !ok3[0] && !ok3[1]);
+    nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+    pass_fresh();
+}
+
+// rp_dyn_dirty 门控：动态状态不变时跳过 fill_dyn 与 nvn_gpu_set_dyn，变更状态立即刷新
+static void t_res_dyn_dirty_gate(void) {
+    pass_fresh(); res_fresh();
+    g_resolve_rc = g_cresolve_rc = 0; g_gdraws = 0; g_set_dyns = 0;
+    g_pg_tracked = 1; g_dirty_now = 700; g_dirty_written = 0;
+    memset(g_pmem, 0, sizeof g_pmem); g_arena_used = 0;
+    nvn_be_pool_add(g_pmem, sizeof g_pmem);
+    res_prog_min();
+    tex_t rtt = mk_tex(7201, 0, NVN_FORMAT_RGBA8, 64, 36, 1, 0);
+    stream s = {0};
+    put_set_rt(&s, &rtt, NULL);
+    p_scissor *sc = put(&s, OP_SCISSOR, sizeof *sc); sc->x = 0; sc->y = 0; sc->w = 64; sc->h = 36;
+    p_draw *dn = put(&s, OP_DRAW, sizeof *dn); dn->prim = 4; dn->count = 3; dn->instances = 1;   // ① 首笔：必发 set_dyn
+    size_t o1 = s.n;
+    dn = put(&s, OP_DRAW, sizeof *dn); dn->prim = 4; dn->count = 3; dn->instances = 1;           // ② 动态状态未变：跳过 set_dyn
+    size_t o2 = s.n;
+    sc = put(&s, OP_SCISSOR, sizeof *sc); sc->x = 4; sc->y = 2; sc->w = 32; sc->h = 16;          // ③ 改裁剪：立脏并重发
+    dn = put(&s, OP_DRAW, sizeof *dn); dn->prim = 4; dn->count = 3; dn->instances = 1;
+    size_t o3 = s.n;
+    p_blend_color *bc = put(&s, OP_BLEND_COLOR, sizeof *bc); bc->rgba[0] = 0.25f; bc->rgba[3] = 1.0f; // ④ 改混合色：立脏并重发
+    dn = put(&s, OP_DRAW, sizeof *dn); dn->prim = 4; dn->count = 3; dn->instances = 1;
+    size_t o4 = s.n;
+    dn = put(&s, OP_DRAW, sizeof *dn); dn->prim = 4; dn->count = 3; dn->instances = 1;           // ⑤ 再次未变：跳过 set_dyn
+    end(&s);
+    nvn_be_sub_begin();
+    const op_hdr eh = {OP_END, 8}; uint8_t sv[8];
+    memcpy(sv, s.b + o1, 8); memcpy(s.b + o1, &eh, 8);
+    nvn_be_exec(s.b);
+    CHECK(g_gdraws == 1 && g_set_dyns == 1 && g_last_dyn.has_sc && g_last_dyn.sc[2] == 64);
+    memcpy(s.b + o1, sv, 8);
+    memcpy(sv, s.b + o2, 8); memcpy(s.b + o2, &eh, 8);
+    nvn_be_exec(s.b + o1);
+    CHECK(g_gdraws == 2 && g_set_dyns == 1);   // 动态状态不变：未重发 nvn_gpu_set_dyn
+    memcpy(s.b + o2, sv, 8);
+    memcpy(sv, s.b + o3, 8); memcpy(s.b + o3, &eh, 8);
+    nvn_be_exec(s.b + o2);
+    CHECK(g_gdraws == 3 && g_set_dyns == 2 && g_last_dyn.sc[0] == 4 && g_last_dyn.sc[2] == 32);
+    memcpy(s.b + o3, sv, 8);
+    memcpy(sv, s.b + o4, 8); memcpy(s.b + o4, &eh, 8);
+    nvn_be_exec(s.b + o3);
+    CHECK(g_gdraws == 4 && g_set_dyns == 3 && g_last_dyn.blend_color[0] == 0.25f);
+    memcpy(s.b + o4, sv, 8);
+    nvn_be_exec(s.b + o4);
+    CHECK(g_gdraws == 5 && g_set_dyns == 3);   // 再次不变：跳过 nvn_gpu_set_dyn
+    nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+    nvn_be_tex_release(&rtt);
+    nvn_be_pool_del(g_pmem);
+    pass_fresh();
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && (!strcmp(argv[1], "--bc-byte-equal") || !strcmp(argv[1], "--bc-byte-equal-negative"))) {
         t_res_bc_byte_equal(!strcmp(argv[1], "--bc-byte-equal"));
@@ -983,6 +1133,9 @@ int main(int argc, char **argv) {
     t_res_pipe_layout();
     t_res_tex_before_pool();
     t_res_tex_window_gpu();
+    t_res_vid_fast_table();
+    t_res_buf_micro_cache();
+    t_res_dyn_dirty_gate();
     printf("t_nvn_res：%d 项检查，%d 项红\n", g_checks, g_fail);
     return g_fail ? 1 : 0;
 }

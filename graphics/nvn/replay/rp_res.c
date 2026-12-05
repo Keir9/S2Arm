@@ -146,6 +146,18 @@ static uint32_t afbc_key_usage(const alias_key *key, uint32_t add) {
 
 static nvn_hmap g_pool_gpu = {.klen = 8};                   // GPU 写过的内存池
 static uint64_t g_ser_gen = 1;                              // 任何「序号 → 存储」映射变了就 +1：各贴图号缓存的视图据此重验
+static uint64_t g_vid_ver = 1;                              // 任何贴图登记/存储/内容变化递增，驱动 pin 窗口 0 锁快表
+static inline void vid_ver_bump(void) { __atomic_add_fetch(&g_vid_ver, 1, __ATOMIC_RELEASE); }
+static _Thread_local int g_pin_depth_tls;
+static uint64_t g_vid_fast_hits;
+enum { VID_FAST_N = 256 };
+static _Thread_local struct {
+    int id;
+    uint8_t cpu_check;
+    uint64_t ver, epoch, seg, map;
+    nvn_gpu_view view;
+    tex_t t;
+} g_vid_fast[VID_FAST_N];
 static uint64_t g_bc1_upload_sub;                         // 最近一次完整 BC1 快照所录制的提交序号
 static uint64_t g_tex_uid;                                  // rp_tex 创建序号（只增、会话重置也不清）
 static int g_built; static uint64_t g_uploads, g_alias_taken, g_alias_dead;   // g_alias_taken：被新贴图占了存储而出表的共用存储数；g_alias_dead：其中还有对象指着的
@@ -248,6 +260,7 @@ static int mismatch_pair_new(int want, int have, const tex_t *t) {
 
 // ---------- 登记 ----------
 static void treg_drop_view(treg_t *r) {
+    vid_ver_bump();
     if (r->owned) {
         if (g_pin_depth) { r->owned->next = g_pinned_registered_views; g_pinned_registered_views = r->owned; }
         else { nvn_gpu_view_release(r->owned->view); free(r->owned); }
@@ -260,7 +273,7 @@ void nvn_be_set_tex_pool_n(int n) {
     pthread_mutex_lock(&g_rmu);
     if (g_tpool_n != n) {
         const int old = g_tpool_n;
-        g_tpool_n = n; g_sample_content++;
+        g_tpool_n = n; g_sample_content++; vid_ver_bump();
         if (g_pool_delta_on == 1) {
             const uint64_t gen = __atomic_add_fetch(&g_treg_gen, 1, __ATOMIC_RELEASE);
             // 池分配只改变新旧上界之间的槽。零容量时空槽语义未知，保留整表核对。
@@ -291,12 +304,14 @@ void nvn_be_reg_tex(int id, const tex_t *t, const view_t *v) {
     int same = r->ok && r->t.serial == t->serial && r->has_v == (v != NULL) && (!v || !memcmp(&r->v, v, sizeof *v));
     if (!same) treg_drop_view(r);
     r->t = *t; r->has_v = v != NULL; if (v) r->v = *v; else memset(&r->v, 0, sizeof r->v); r->ok = 1;   // 只存快照：不建图、不建视图
+    vid_ver_bump();
     pool_change_locked(__atomic_add_fetch(&g_treg_gen, 1, __ATOMIC_RELEASE), NVN_GPU_POOL_IMAGE, id, 1);
     pthread_mutex_unlock(&g_rmu);
 }
 void nvn_be_unreg_tex_range(int base, int n) {
     pthread_mutex_lock(&g_rmu);
     for (int i = base < 0 ? 0 : base; i < base + n && i < g_ntreg; i++) { treg_drop_view(&g_treg[i]); g_treg[i].ok = 0; }
+    vid_ver_bump();
     pool_change_locked(__atomic_add_fetch(&g_treg_gen, 1, __ATOMIC_RELEASE), NVN_GPU_POOL_IMAGE, base, n);
     pthread_mutex_unlock(&g_rmu);
 }
@@ -594,7 +609,7 @@ static void gland_land(struct gland_st *s);
 // 持 g_rmu：落回改了 [mem, mem + size) 的游戏内存。整池数组快照（rp_pool_table，增量模式）命中时不逐槽解析，读这段的 CPU 贴图不会自己核对脏页：
 //   同 mark_cpu 按实际图像唤醒覆盖它们的槽，下次取表走原有上传流程（落回前已经 dm_guest_write_prepare 记脏，核对会判脏重传）
 static void gland_wake(const struct gland_st *s) {
-    g_sample_content++;
+    g_sample_content++; vid_ver_bump();
     if (g_pool_delta_on != 1) return;
     const uintptr_t a = (uintptr_t)s->t.mem, e = a + s->t.L.size;
     for (uint32_t i = 0; i < g_by_serial.cap; i++) {
@@ -762,7 +777,7 @@ static void mark_cpu(const tex_t *t, int inferred) {
     }
     if (!inferred || !nvn_hm_get(&g_cpu_ser, &t->serial)) nvn_hm_put(&g_cpu_ser, &t->serial, (void *)(uintptr_t)(inferred ? 1 : 2));   // 显式的不被之后的推断降级
     if (!inferred) gland_cpu_explicit(t);   // 显式写：重叠的待落回项作废（见 gland_cpu_explicit）
-    g_sample_content++;
+    g_sample_content++; vid_ver_bump();
     if (!x) x = live_storage(t);
     if (x) {
         // 整池缓存命中会跳过逐视图解析，按实际图像唤醒覆盖它的槽，下次取表走原有上传流程。
@@ -805,7 +820,7 @@ void rp_tex_mark_gpu_written(const tex_t *t) {
         if (!x->gpu_written) x->gw_ok = (uint8_t)guest_hash(t, &x->gw_hash);   // 转为 GPU 写过：记下游戏内存这段此刻的字节（mark_cpu 比对）
         gland_note(t, x, !x->gpu_written);   // 按需落回：记「GPU 写过、未落回」（已记着就直接返回，见 gland_*）
         if (!x->gpu_written && g_pool_delta_on == 1) pool_image_wake_locked(x->g);
-        tex_bytes_drop(x); x->gpu_written = 1; x->cpu = 0; x->wrote = rp_sub_serial() + 1;
+        tex_bytes_drop(x); x->gpu_written = 1; x->cpu = 0; x->wrote = rp_sub_serial() + 1; vid_ver_bump();
     }
     if (g_nlinear_wb || linear_wb_on()) linear_wb_note(t, x);   // 线性小渲染目标：提交末尾回写游戏内存（见 linear_wb_*）
     pthread_mutex_unlock(&g_rmu);
@@ -1088,7 +1103,7 @@ static void tex_replace_storage(struct rp_tex *x, nvn_gpu_tex next) {
     nvn_gpu_tex old = x->g;
     x->g = next;
     x->uid = ++g_tex_uid;
-    g_ser_gen++;
+    g_ser_gen++; vid_ver_bump();
     g_pool_backing_gen++;
     pool_change_locked(__atomic_add_fetch(&g_treg_gen, 1, __ATOMIC_RELEASE), 0, 0, 0);
     rp_dirty_all();
@@ -1111,7 +1126,7 @@ static int bc1_replay_format(int format) {
 void rp_res_xfer_aborted(uint64_t sub) {
     if (g_bc1_upload_sub != sub && g_tex_bytes_upload_sub != sub) return;
     pthread_mutex_lock(&g_rmu);
-    g_sample_content++;
+    g_sample_content++; vid_ver_bump();
     atomic_fetch_add_explicit(&g_pool_backing_gen, 1, memory_order_relaxed);
     for (size_t i = 0; i < g_by_serial.cap; i++) {
         struct rp_tex *x = g_by_serial.vals[i];
@@ -1460,7 +1475,7 @@ static void alias_take_over(const alias_key *nk, uint64_t nsize) {
                 x->users = 0; g_alias_dead++;
             }
             nvn_hm_del(&g_alias, &k);   // 删除会挪动别的格：从头再扫
-            tex_free(x); g_ser_gen++; g_alias_taken++;
+            tex_free(x); g_ser_gen++; vid_ver_bump(); g_alias_taken++;
             again = 1; break;
         }
     }
@@ -1599,7 +1614,7 @@ static nvn_gpu_tex tex_resolve(const tex_t *t, nvn_gpu_cmd c, int plain) {
         if (x->in_alias) x->seen = rp_sub_serial() + 1;
         x->users++;
         if (track_linear) x->cpu = 1;
-        nvn_hm_put(&g_by_serial, &t->serial, x); g_ser_gen++;
+        nvn_hm_put(&g_by_serial, &t->serial, x); g_ser_gen++; vid_ver_bump();
     }
     if (plain && c && bc1_replay_format(t->d.format) && nvn_gpu_tex_bc1_unwrap) {
         x->prefer_plain = 1;
@@ -1787,6 +1802,7 @@ void rp_view_pin_begin(void) {
     pthread_mutex_lock(&g_rmu);
     view_pin_begin_locked();
     pthread_mutex_unlock(&g_rmu);
+    g_pin_depth_tls++;
 }
 static void view_pin_end_locked(void) {
     if (g_pin_depth > 0 && --g_pin_depth == 0) {
@@ -1805,6 +1821,7 @@ static void view_pin_end_locked(void) {
     }
 }
 void rp_view_pin_end(void) {
+    if (g_pin_depth_tls > 0) g_pin_depth_tls--;
     pthread_mutex_lock(&g_rmu);
     view_pin_end_locked();
     pthread_mutex_unlock(&g_rmu);
@@ -1825,6 +1842,7 @@ void rp_sample_pin_begin(struct rp_sample_stamp *stamp) {
     view_pin_begin_locked();
     *stamp = sample_stamp_locked();
     pthread_mutex_unlock(&g_rmu);
+    g_pin_depth_tls++;
 }
 int rp_sample_pin_end(const struct rp_sample_stamp *stamp, struct rp_sample_slot *const *slots, size_t count) {
     pthread_mutex_lock(&g_rmu);
@@ -1847,6 +1865,7 @@ int rp_sample_pin_end(const struct rp_sample_stamp *stamp, struct rp_sample_slot
     }
     view_pin_end_locked();
     pthread_mutex_unlock(&g_rmu);
+    if (g_pin_depth_tls > 0) g_pin_depth_tls--;
     return valid;
 }
 static void vf_drop(int i) {   // Hold g_rmu; invalidation must preserve handed-out views too.
@@ -1937,7 +1956,7 @@ void rp_res_tex_gone(uint64_t serial) {
     vf_drop_serial(serial);
     struct rp_tex *x = nvn_hm_del(&g_by_serial, &serial);
     nvn_hm_del(&g_cpu_ser, &serial);
-    if (x) { tex_unref(x); g_ser_gen++; g_pool_backing_gen++; }
+    if (x) { tex_unref(x); g_ser_gen++; vid_ver_bump(); g_pool_backing_gen++; }
     pthread_mutex_unlock(&g_rmu);
 }
 
@@ -1964,7 +1983,7 @@ void nvn_be_alias_drop_pool(const void *pool) {
             struct rp_tex *x = nvn_hm_del(&g_alias, &k); x->in_alias = 0;
             if (x->users <= 0) tex_free(x);
             again = 1; break; } }   // 删除会挪表项：从头再扫
-    g_ser_gen++;
+    g_ser_gen++; vid_ver_bump();
     g_pool_backing_gen++;
     pthread_mutex_unlock(&g_rmu);
 }
@@ -1983,11 +2002,68 @@ static const view_t *sample_view_rec(const tex_t *t, const view_t *v, int has_v,
     return tmp;
 }
 
+uint64_t rp_res_vid_fast_hits(void) { return __atomic_load_n(&g_vid_fast_hits, __ATOMIC_RELAXED); }
 nvn_gpu_view rp_view_by_id(int id, nvn_gpu_cmd c, tex_t *t_out) {
     if (t_out) memset(t_out, 0, sizeof *t_out);
+    const int clear_active = &rp_tex_clear_active && rp_tex_clear_active;
+    // 0 锁快表（pin 窗口内旧视图延迟释放安全 + 单条原子 g_vid_ver 校验）
+    if (g_pin_depth_tls > 0 && c && id >= 0 && !clear_active) {
+        const uint64_t ver = __atomic_load_n(&g_vid_ver, __ATOMIC_ACQUIRE);
+        const unsigned fi = (unsigned)id & (VID_FAST_N - 1);
+        if (g_vid_fast[fi].view && g_vid_fast[fi].id == id && g_vid_fast[fi].ver == ver) {
+            int hit = 1;
+            if (g_vid_fast[fi].cpu_check) {
+                hit = tex_epoch_on() && !nvn_dirty_tracking_unreliable() &&
+                      g_vid_fast[fi].epoch == nvn_dirty_now() &&
+                      g_vid_fast[fi].seg == rp_seg_serial() &&
+                      g_vid_fast[fi].map == nvn_dirty_mapping_generation();
+            }
+            if (hit) {
+                __atomic_add_fetch(&g_vid_fast_hits, 1, __ATOMIC_RELAXED);
+                if (g_vid_fast[fi].cpu_check) rp_perf_add(RP_PERF_TEX_EPOCH, 1);
+                if (t_out) *t_out = g_vid_fast[fi].t;
+                return g_vid_fast[fi].view;
+            }
+        }
+    }
     pthread_mutex_lock(&g_rmu);
     if (id < 0 || id >= g_ntreg || !g_treg[id].ok || (g_tpool_n && id >= g_tpool_n)) { pthread_mutex_unlock(&g_rmu); return NULL; }
-    tex_t t = g_treg[id].t; view_t v = g_treg[id].v; int has_v = g_treg[id].has_v;
+    treg_t *r0 = &g_treg[id];
+    // 1 锁热路径（视图已建、代号一致、无初始化/稀疏/AFBC换底/待清且非 CPU 脏图时，免掉其余 2-3 次锁与哈希查找）
+    if (!clear_active && r0->view && r0->of && r0->gen == g_ser_gen) {
+        struct rp_tex *x0 = r0->of;
+        const int afbc_fmt = r0->has_v && r0->v.set_format && r0->v.format != r0->t.d.format && x0->afbc_rt;
+        if (!x0->need_init && !x0->zero_pending && !x0->sparse && !afbc_fmt) {
+            const int cpu_chk = x0->cpu && !x0->gpu_written && c && r0->t.mem != NULL;
+            int clean = !cpu_chk;
+            uint64_t now0 = 0, map0 = 0, seg0 = 0;
+            if (cpu_chk) {
+                const int lin_alias = x0->in_alias && (r0->t.d.flags & NVN_TEXTURE_FLAGS_LINEAR);
+                const int byte_ok = !x0->byte_upload_sub || x0->byte_upload_epoch == tex_bytes_failure_epoch();
+                if (!lin_alias && byte_ok && tex_epoch_on() && x0->uploaded && x0->span && !x0->check_dirty && !nvn_dirty_tracking_unreliable()) {
+                    now0 = nvn_dirty_now(); map0 = nvn_dirty_mapping_generation(); seg0 = rp_seg_serial();
+                    clean = x0->check_epoch == now0 && x0->check_seg == seg0 && x0->check_map == map0 && x0->check_vgen == 0;
+                }
+            }
+            if (clean) {
+                nvn_gpu_view fast_v = r0->view;
+                const uint64_t fver = __atomic_load_n(&g_vid_ver, __ATOMIC_ACQUIRE);
+                tex_t ft = r0->t;
+                pthread_mutex_unlock(&g_rmu);
+                if (cpu_chk) rp_perf_add(RP_PERF_TEX_EPOCH, 1);
+                if (g_pin_depth_tls > 0 && c) {
+                    const unsigned fi = (unsigned)id & (VID_FAST_N - 1);
+                    g_vid_fast[fi].id = id; g_vid_fast[fi].cpu_check = (uint8_t)cpu_chk;
+                    g_vid_fast[fi].ver = fver; g_vid_fast[fi].epoch = now0;
+                    g_vid_fast[fi].seg = seg0; g_vid_fast[fi].map = map0;
+                    g_vid_fast[fi].view = fast_v; g_vid_fast[fi].t = ft;
+                }
+                if (t_out) *t_out = ft;
+                return fast_v;
+            }
+        }
+    }
+    tex_t t = r0->t; view_t v = r0->v; int has_v = r0->has_v;
     if (t_out) *t_out = t;   // 锁内拷给调用方：登记表会被客体线程扩容换地址，不能把表内地址交出去
     pthread_mutex_unlock(&g_rmu);
     nvn_gpu_tex g = rp_tex_resolve(&t, c);   // 每次都过一遍：CPU 内容脏了要在这一段里重传
@@ -2008,6 +2084,29 @@ nvn_gpu_view rp_view_by_id(int id, nvn_gpu_cmd c, tex_t *t_out) {
             } else { free(owned); nvn_unimpl("gpu", "view_create", r); }
         }
         r->gen = g_ser_gen; out = r->view;
+        if (out && x && g_pin_depth_tls > 0 && c && !clear_active && !x->need_init && !x->zero_pending && !x->sparse) {
+            const int afbc_fmt = r->has_v && r->v.set_format && r->v.format != r->t.d.format && x->afbc_rt;
+            if (!afbc_fmt) {
+                const int cpu_chk = x->cpu && !x->gpu_written && r->t.mem != NULL;
+                int clean = !cpu_chk;
+                uint64_t now0 = 0, map0 = 0, seg0 = 0;
+                if (cpu_chk) {
+                    const int lin_alias = x->in_alias && (r->t.d.flags & NVN_TEXTURE_FLAGS_LINEAR);
+                    const int byte_ok = !x->byte_upload_sub || x->byte_upload_epoch == tex_bytes_failure_epoch();
+                    if (!lin_alias && byte_ok && tex_epoch_on() && x->uploaded && x->span && !x->check_dirty && !nvn_dirty_tracking_unreliable()) {
+                        now0 = nvn_dirty_now(); map0 = nvn_dirty_mapping_generation(); seg0 = rp_seg_serial();
+                        clean = x->check_epoch == now0 && x->check_seg == seg0 && x->check_map == map0 && x->check_vgen == 0;
+                    }
+                }
+                if (clean) {
+                    const unsigned fi = (unsigned)id & (VID_FAST_N - 1);
+                    g_vid_fast[fi].id = id; g_vid_fast[fi].cpu_check = (uint8_t)cpu_chk;
+                    g_vid_fast[fi].ver = __atomic_load_n(&g_vid_ver, __ATOMIC_ACQUIRE);
+                    g_vid_fast[fi].epoch = now0; g_vid_fast[fi].seg = seg0; g_vid_fast[fi].map = map0;
+                    g_vid_fast[fi].view = out; g_vid_fast[fi].t = r->t;
+                }
+            }
+        }
     }
     pthread_mutex_unlock(&g_rmu);
     return out;
@@ -2636,7 +2735,7 @@ void rp_res_reset(void) {
     }
     g_texdiag_events = g_texdiag_first = g_texdiag_same = g_texdiag_changed = g_texdiag_initial = g_texdiag_unknown = 0;
     g_tex_auto = (struct rp_auto_window){0};
-    g_built = 0; g_bc1_upload_sub = 0; g_tex_bytes_upload_sub = 0; g_tex_bytes_on = -1; g_ser_gen++; g_texdiag_on = -1;
+    g_built = 0; g_bc1_upload_sub = 0; g_tex_bytes_upload_sub = 0; g_tex_bytes_on = -1; g_ser_gen++; vid_ver_bump(); g_pin_depth_tls = 0; memset(g_vid_fast, 0, sizeof g_vid_fast); g_texdiag_on = -1;
     g_pool_delta_on = -1;
     pthread_mutex_unlock(&g_rmu);
 }

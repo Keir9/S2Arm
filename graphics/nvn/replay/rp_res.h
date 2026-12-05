@@ -23,6 +23,7 @@ const uint8_t *rp_tex_src(const tex_t *t, uint8_t **part);
 // t_out 可为 NULL；非 NULL 时取到登记就在锁内把登记快照拷进调用方的 *t_out，没取到清零（serial 为 0）。
 //   不交出登记表内地址：客体线程登记更大的号会让表扩容换地址（#1581）。
 nvn_gpu_view rp_view_by_id(int id, nvn_gpu_cmd c, tex_t *t_out);
+uint64_t rp_res_vid_fast_hits(void);
 // 按着色器声明取兼容视图；dtt = NVN 目标 + 1，0 沿用原样。elem 表示句柄数组元素。
 // 返回视图由核心持有；调用方在 pin 窗口内取用并交给后端。t_out 同 rp_view_by_id（调用方持有的快照）。线程：[提交]。
 nvn_gpu_view rp_view_by_id_decl(int id, uint8_t dtt, uint8_t dcls, int elem, nvn_gpu_cmd c, tex_t *t_out);

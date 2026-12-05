@@ -34,7 +34,7 @@ struct rp_target { p_scissor sc; int has_sc; };
 extern struct rp_state rp_S;
 extern struct rp_target rp_R;
 // 脏位：只决定绘制时要不要重新取管线 / 深度模板状态 / 重发某阶段的绑定。值没变不标脏。
-extern uint8_t rp_pso_dirty, rp_dss_dirty, rp_args_dirty[6], rp_args_ubo[6];
+extern uint8_t rp_pso_dirty, rp_dss_dirty, rp_dyn_dirty, rp_args_dirty[6], rp_args_ubo[6];
 int rp_ubo_dirty_split_on(void);
 extern uint64_t rp_tex_sep_gen[6];   // 各阶段分离贴图槽（rp_S.tex[阶段][128..]）的代号：有一格变了就加一；整份状态复位时也加
 

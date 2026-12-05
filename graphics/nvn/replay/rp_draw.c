@@ -939,6 +939,13 @@ void rp_bind_tm_take3(uint64_t *alloc, uint64_t *copy) { *alloc = g_bt[6]; *copy
 // 调试读回用的绘制历史（见文件后部 dump_chain）
 enum { HIST_N = 4096, HIST_TEX = 12, DUMP_MAX = 48 };
 static struct { uint64_t target, tex[HIST_TEX]; } g_hist[HIST_N]; static uint32_t g_hist_n;
+static uint64_t g_dump_serial, g_dump_frame;
+static int dump_hist_on(void) {
+    static int on = -1; static uint32_t k;
+    if (__atomic_load_n(&g_dump_serial, __ATOMIC_RELAXED)) return 1;
+    if (on < 0 || !(++k & 255u)) on = nvn_plat_flag("nvk_dump", 0) != 0;
+    return on;
+}
 static void hist_note(uint64_t target, const uint64_t *tex, int ntex) {
     uint32_t i = g_hist_n++ % HIST_N; g_hist[i].target = target; memset(g_hist[i].tex, 0, sizeof g_hist[i].tex);
     for (int k = 0; k < ntex && k < HIST_TEX; k++) g_hist[i].tex[k] = tex[k];
@@ -2710,8 +2717,13 @@ afbc_draw_rebind:;
       if (!tw) tw = 1;
       if (!th) th = 1; }
     DT(RP_PERF_D_PIPE);
-    nvn_gpu_dyn dyn; if (!fill_dyn(&dyn, tw, th, rec)) goto draw_done;
-    nvn_gpu_set_dyn(c, &dyn);
+    const int orig_ll = rp_origin_lower_left() != 0;
+    if (rp_dyn_dirty || !R->dyn_ok || R->dyn_cmd != c || R->dyn_w != tw || R->dyn_h != th || R->dyn_orig != orig_ll) {
+        if (!fill_dyn(&R->dyn_cache, tw, th, rec)) { R->dyn_ok = 0; goto draw_done; }
+        nvn_gpu_set_dyn(c, &R->dyn_cache);
+        R->dyn_cmd = c; R->dyn_w = tw; R->dyn_h = th; R->dyn_orig = orig_ll; R->dyn_ok = 1; rp_dyn_dirty = 0;
+    }
+    const nvn_gpu_dyn dyn = R->dyn_cache;
     for (int i = 0; i < 16; i++) if (streams >> i & 1) nvn_gpu_set_vbuf(c, (uint32_t)i, vb_buf[i], vb_off[i]);
     for (int i = 0; i < 16 && decoded.mask; i++) if (decoded.mask >> i & 1)
         nvn_gpu_set_vbuf(c, decoded.stream[i], decoded.slice[i].buf, decoded.slice[i].off);
@@ -2764,7 +2776,7 @@ afbc_draw_rebind:;
             snprintf(b, sizeof b, "  片元自带常量：[%.3g %.3g %.3g %.3g][%.3g %.3g %.3g %.3g]", (double)f[0], (double)f[1], (double)f[2], (double)f[3], (double)f[4], (double)f[5], (double)f[6], (double)f[7]);
             nvn_plat_log(NVN_PLAT_LOG_INFO, "draw", b); } }
     }
-    { uint64_t ts4[HIST_TEX]; int nt = 0;
+    if (dump_hist_on()) { uint64_t ts4[HIST_TEX]; int nt = 0;
       for (int st = 0; st < RP_PROG_STAGES; st++) for (uint32_t i = 0; i < g_prog->nent[st] && nt < HIST_TEX; i++) { const nvn_gpu_layout_ent *e = &rp_prog_ent(g_prog, st)[i];
           if (e->src_kind != NVN_RB_TEX || e->count > 1) continue;
           if (reuse && e->count == 1 && e->cls == NVN_GPU_RES_TEX_SAMP && e->src_reg2 == UINT16_MAX &&
@@ -2817,7 +2829,6 @@ static void dump_done(void *user, const nvn_gpu_done *d) {
     nvn_gpu_buf_release(j->buf, NULL, NULL); free(j);
 }
 // 上屏线程只登记「要读回」；真正的读回在提交线程上、一次提交收尾时做（时间线的值只有提交线程能发）
-static uint64_t g_dump_serial, g_dump_frame;
 void rp_debug_dump_request(uint64_t present_serial, uint64_t frame) { __atomic_store_n(&g_dump_frame, frame, __ATOMIC_RELEASE); __atomic_store_n(&g_dump_serial, present_serial, __ATOMIC_RELEASE); }
 static void dump_chain(uint64_t present_serial, uint64_t frame, uint64_t *fence);
 void rp_debug_dump_poll(uint64_t *fence) {

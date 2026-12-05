@@ -66,6 +66,10 @@ struct rp_rec {
     int bind_keep[RP_PROG_STAGES], pipe_set;
     uint8_t ind_drv_ok[RP_PROG_STAGES];
     nvn_gpu_slice spill; uint64_t spill_len;   // 本次派发的共享内存溢出缓冲
+    nvn_gpu_dyn dyn_cache;                     // 本次录制最近下发给后端的动态状态缓存
+    nvn_gpu_cmd dyn_cmd;
+    uint32_t dyn_w, dyn_h;
+    int dyn_orig, dyn_ok;
 };
 
 // 当前线程的录制上下文（缺省 = 串行路径的缺省实例）。

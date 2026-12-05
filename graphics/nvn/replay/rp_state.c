@@ -8,7 +8,7 @@
 struct rp_state rp_S;
 uint64_t rp_tex_sep_gen[6];
 struct rp_target rp_R;
-uint8_t rp_pso_dirty, rp_dss_dirty, rp_args_dirty[6], rp_args_ubo[6];
+uint8_t rp_pso_dirty, rp_dss_dirty, rp_dyn_dirty, rp_args_dirty[6], rp_args_ubo[6];
 static int ubo_dirty_split = -1;
 
 int rp_ubo_dirty_split_on(void) {
@@ -20,7 +20,7 @@ static uint64_t g_push_seq;
 int nvn_dpool_base(const void *pool, int tex);   // hle_nvn.c：描述符池的编号在宿主表里的起点
 
 static void args_dirty_all(void) { memset(rp_args_dirty, 1, sizeof rp_args_dirty); }
-void rp_dirty_all(void) { rp_pso_dirty = rp_dss_dirty = 1; args_dirty_all(); }
+void rp_dirty_all(void) { rp_pso_dirty = rp_dss_dirty = rp_dyn_dirty = 1; args_dirty_all(); }
 
 // 着色器来源消费的「当前有效图形阶段」与各阶段的键：OP_BIND_PROGRAM 按阶段窄化后的结果。
 uint32_t rp_shader_graphics_stages(void) {
@@ -70,7 +70,7 @@ static void bh_fresh(const p_bind_handles *b, int is_samp) {
 
 int rp_state_op(uint32_t op, const void *a, uint32_t size) {
     switch (op) {
-        case OP_SCISSOR: rp_R.sc = *(const p_scissor *)a; rp_R.has_sc = 1; return 1;
+        case OP_SCISSOR: rp_R.sc = *(const p_scissor *)a; rp_R.has_sc = 1; rp_dyn_dirty = 1; return 1;
         case OP_PUSH_CONST: case OP_PUSH_CONST_PTR: { const p_push_const *pc = a; int c = pc->compute ? 1 : 0;
             const void *src = op == OP_PUSH_CONST ? (const void *)(pc + 1) : (const void *)(uintptr_t)((const p_push_const_ptr *)a)->data;
             if (pc->offset + pc->size > NVN2_PUSH_BYTES || !src) return 1;
@@ -129,7 +129,7 @@ int rp_state_op(uint32_t op, const void *a, uint32_t size) {
                 case 4: dst = &rp_S.poly; n = sizeof rp_S.poly; break;
                 case 5: dst = &rp_S.ds; n = sizeof rp_S.ds; break;
             }
-            if (dst && memcmp(dst, b->bytes, n)) { memcpy(dst, b->bytes, n); if (b->kind == 5) rp_dss_dirty = 1; else rp_pso_dirty = 1; }
+            if (dst && memcmp(dst, b->bytes, n)) { memcpy(dst, b->bytes, n); if (b->kind == 5) { rp_dss_dirty = 1; rp_dyn_dirty = 1; } else { rp_pso_dirty = 1; if (b->kind == 4) rp_dyn_dirty = 1; } }
             return 1; }
         case OP_BIND_VATTR: {
             const p_bind_vattr *b = a; va_st at[16]; if (b->n < 0 || b->n > 16) return 1;
@@ -176,18 +176,19 @@ int rp_state_op(uint32_t op, const void *a, uint32_t size) {
             return 1; }
         case OP_STENCIL: { const p_stencil *b = a;
             if (b->which != 2) rp_dss_dirty = 1;
+            rp_dyn_dirty = 1;
             for (int f = 0; f < 2; f++) if (b->face & (1 << f)) { if (b->which == 0) rp_S.st_vmask[f] = (uint32_t)b->value_mask; else if (b->which == 1) rp_S.st_wmask[f] = (uint32_t)b->mask; else rp_S.st_ref[f] = (uint32_t)b->ref; }
             return 1; }
-        case OP_POLY_OFFSET: rp_S.po = *(const p_poly_offset *)a; return 1;
+        case OP_POLY_OFFSET: rp_S.po = *(const p_poly_offset *)a; rp_dyn_dirty = 1; return 1;
         case OP_VIEWPORTS: { const p_viewports *b = a; if (b->first < 0 || b->n < 0 || b->first + b->n > 16) return 1;
             for (int i = 0; i < b->n; i++) { memcpy(rp_S.vp[b->first + i], b->v[i], 16); }
-            rp_S.has_vp = 1; return 1; }
-        case OP_DEPTH_RANGE: { const p_depth_range *b = a; rp_S.dr[0] = b->n; rp_S.dr[1] = b->f; return 1; }
-        case OP_DEPTH_CLAMP: { int on = ((const p_depth_clamp *)a)->on; if ((on != 0) != (rp_S.depth_clamp != 0)) rp_pso_dirty = 1;   // 原生接口里深度夹取是管线状态
+            rp_S.has_vp = 1; rp_dyn_dirty = 1; return 1; }
+        case OP_DEPTH_RANGE: { const p_depth_range *b = a; rp_S.dr[0] = b->n; rp_S.dr[1] = b->f; rp_dyn_dirty = 1; return 1; }
+        case OP_DEPTH_CLAMP: { int on = ((const p_depth_clamp *)a)->on; if ((on != 0) != (rp_S.depth_clamp != 0)) { rp_pso_dirty = 1; rp_dyn_dirty = 1; }   // 原生接口里深度夹取是管线状态
             rp_S.depth_clamp = on; return 1; }
         case OP_VP_SWIZZLE: { const p_vp_swizzle *b = a; if (b->first < 0 || b->n < 0 || b->first + b->n > 16) return 1;
-            memcpy(rp_S.vp_sw[b->first], b->sw, 4 * (size_t)b->n); return 1; }
-        case OP_BLEND_COLOR: memcpy(rp_S.blend_color, ((const p_blend_color *)a)->rgba, 16); return 1;
+            memcpy(rp_S.vp_sw[b->first], b->sw, 4 * (size_t)b->n); rp_dyn_dirty = 1; return 1; }
+        case OP_BLEND_COLOR: memcpy(rp_S.blend_color, ((const p_blend_color *)a)->rgba, 16); rp_dyn_dirty = 1; return 1;
         case OP_TF_BIND: { const p_tf_bind *b = a; if (b->index >= 0 && b->index < 4) { rp_S.tf[b->index] = *b; rp_S.tf_reset |= 1u << b->index; rp_S.tf_gen = ++g_tf_gen_ctr; } return 1; }
         case OP_TF_STATE: { const p_tf_state *b = a;
             if (b->what == 0) { rp_S.tf_on = 1; rp_S.tf_ctl = b->ctl; memset(rp_S.tf_off, 0, sizeof rp_S.tf_off); rp_S.tf_reset = 0xF; } else rp_S.tf_on = b->what == 3;
