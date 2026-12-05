@@ -2427,7 +2427,7 @@ afbc_draw_rebind:;
             // 立即数采样器池下标（#1594 片 3）：号没登记 = Ryujinx 的空采样器，绑默认采样器、整笔照画（片 6，不拿别的已登记采样器顶替）；
             //   登记了但后端建不出的仍具名跳过。samp_pool = 0（离线库登记号）口径不变
             const int const_samp = g_prog->usrc[e->src_reg2].samp_pool;
-            ts[st][i] = const_samp ? rp_samp_for_const_handle(sid, tid, rp_S.samp_base, rp_S.samp_pool_n) : rp_samp_for_tex(sid, tid);
+            ts[st][i] = const_samp ? rp_samp_for_const_handle(sid, tid, rp_S.samp_base, rp_S.samp_pool_n) : rp_samp_or_default(sid, tid);
             if (!ts[st][i] && const_samp) { skip("const_sampler_unresolved", rec); goto draw_done; }
             if (g_log_left && tn < sizeof tl - 40) tn += (size_t)snprintf(tl + tn, sizeof tl - tn, " u%d.%u+%#x=#%d/s%d", st, (unsigned)e->src_reg, (unsigned)e->src_off, tid, sid);
             continue;
@@ -2468,7 +2468,7 @@ afbc_draw_rebind:;
                     if (np) { g_prog = np; rp_pso_dirty = 1; goto draw_rebind; }
                     g_av[st][k] = rp_view_by_id_decl(hk ? (int)(hk & 0xFFFFF) : rp_S.tex_base, rp_prog_dtt(g_prog, st)[i], rp_prog_dcls(g_prog, st)[i], 1, c, NULL);
                 }
-                g_as[st][k] = rp_samp_for_tex(hk ? (int)(hk >> 20) : rp_S.samp_base, hk ? (int)(hk & 0xFFFFF) : rp_S.tex_base);
+                g_as[st][k] = rp_samp_or_default(hk ? (int)(hk >> 20) : rp_S.samp_base, hk ? (int)(hk & 0xFFFFF) : rp_S.tex_base);
                 if (hk && !g_as[st][k]) { skip("sampler_slot_unresolved", rec); goto draw_done; }
             }
             // 已知声明的空元素直接取同类型零贴图；未知声明沿用首个有效视图。采样器仍共用首个有效项。
@@ -2515,9 +2515,9 @@ afbc_draw_rebind:;
         } else if (e->src_reg2 != UINT16_MAX) {
             if (!rp_S.samp_bound[st][e->src_reg2]) { skip("separate_sampler_unbound", rec); goto draw_done; }
             uint64_t sh = rp_S.samp[st][e->src_reg2];
-            ts[st][i] = rp_samp_for_tex((int)(sh >> 20), h ? (int)(h & 0xFFFFF) : rp_S.tex_base);
+            ts[st][i] = rp_samp_or_default((int)(sh >> 20), h ? (int)(h & 0xFFFFF) : rp_S.tex_base);
             if (!ts[st][i]) { skip("separate_sampler_unresolved", rec); goto draw_done; }
-        } else ts[st][i] = rp_samp_for_tex(h ? (int)(h >> 20) : rp_S.samp_base, h ? (int)(h & 0xFFFFF) : rp_S.tex_base);
+        } else ts[st][i] = rp_samp_or_default(h ? (int)(h >> 20) : rp_S.samp_base, h ? (int)(h & 0xFFFFF) : rp_S.tex_base);
         if (slot && !prebind_stamp.blocked && h && tv[st][i] && ts[st][i]) {
             *slot = (struct rp_sample_slot){.view = tv[st][i], .sampler = ts[st][i],
                 .tex_id = (int)(h & 0xFFFFF), .samp_id = (int)(h >> 20)};
@@ -3015,7 +3015,7 @@ cs_rebind:
             if (bad) { skip(bad, rec); goto done; }
             tv[i] = rp_view_by_ubo_handle_decl(tid, pg->dtt[0][i], pg->dcls[0][i], c, NULL);   // 没登记的号绑零贴图（Ryujinx null 贴图），不跳整次派发
             const int const_samp = pg->usrc[e->src_reg2].samp_pool;
-            ts[i] = const_samp ? rp_samp_for_const_handle(sid, tid, rp_S.samp_base, rp_S.samp_pool_n) : rp_samp_for_tex(sid, tid);
+            ts[i] = const_samp ? rp_samp_for_const_handle(sid, tid, rp_S.samp_base, rp_S.samp_pool_n) : rp_samp_or_default(sid, tid);
             if (!ts[i] && const_samp) { skip("const_sampler_unresolved", rec); goto done; }   // 号没登记 = 默认采样器（片 6）；登记了但后端建不出才具名跳过
             continue;
         }
@@ -3041,10 +3041,10 @@ cs_rebind:
             if (!ts[i]) { skip("const_sampler_unresolved", rec); goto done; }
         } else if (e->src_reg2 != UINT16_MAX) {
             if (!rp_S.samp_bound[5][e->src_reg2]) { skip("separate_sampler_unbound", rec); goto done; }
-            ts[i] = rp_samp_for_tex((int)(rp_S.samp[5][e->src_reg2] >> 20), h ? (int)(h & 0xFFFFF) : rp_S.tex_base);
+            ts[i] = rp_samp_or_default((int)(rp_S.samp[5][e->src_reg2] >> 20), h ? (int)(h & 0xFFFFF) : rp_S.tex_base);
             if (!ts[i]) { skip("separate_sampler_unresolved", rec); goto done; }
         } else {
-            ts[i] = rp_samp_for_tex(h ? (int)(h >> 20) : rp_S.samp_base, h ? (int)(h & 0xFFFFF) : rp_S.tex_base);
+            ts[i] = rp_samp_or_default(h ? (int)(h >> 20) : rp_S.samp_base, h ? (int)(h & 0xFFFFF) : rp_S.tex_base);
             if (tv[i] && !ts[i] && pg->sampler_unused[0][i]) ts[i] = rp_sampler_for_query();
         }
     }

@@ -2321,13 +2321,33 @@ nvn_gpu_samp rp_sampler_for_query(void) {
 //   采样器槽 / 分离采样器 / 整池数组不走这里（口径另议）。
 static _Atomic uint64_t g_cs_default;   // 类型 3 句柄的采样器号没登记、绑了默认采样器的次数（信息计数；换局清零）
 uint64_t rp_const_samp_default_count(void) { return atomic_load(&g_cs_default); }
-nvn_gpu_samp rp_samp_for_const_handle(int sid, int tid, int pool_base, int pool_n) {
+// 采样器号没登记（号越过登记表 / 槽空，例如句柄高 12 位全 1 的 4095）：同 Ryujinx（SamplerPool.Get 越界给 null →
+//   Vulkan DescriptorSetUpdater 绑 _dummySampler：最近点 / Repeat），绑同参数的默认采样器、整笔照画，不跳笔、不拿别的已登记采样器顶替。
+//   登记了但后端建不出的、默认采样器也建不出的仍返回 NULL，由调用方具名跳过。组合句柄、分离采样器、贴图数组与类型 3 句柄同一口径。
+static _Atomic uint64_t g_samp_default;   // 各口径合计：号没登记、绑了默认采样器的次数（信息计数；换局清零）
+uint64_t rp_samp_default_count(void) { return atomic_load(&g_samp_default); }
+static nvn_gpu_samp samp_or_default(int sid, int tid, int *defaulted) {
     nvn_gpu_samp s = rp_samp_for_tex(sid, tid);
+    *defaulted = 0;
     if (s) return s;
     pthread_mutex_lock(&g_rmu);
     const int unregistered = sid < 0 || sid >= g_nsreg || !g_sreg[sid].ok;
+    const int nreg = g_nsreg;
     pthread_mutex_unlock(&g_rmu);
     if (!unregistered || !(s = rp_sampler_for_query())) return NULL;
+    *defaulted = 1;
+    if (atomic_fetch_add(&g_samp_default, 1) == 0) {
+        char b[200];
+        snprintf(b, sizeof b, "采样器号 %d 没登记（登记表 %d 项）：同 Ryujinx，绑最近点 / Repeat 的默认采样器，不跳整笔", sid, nreg);
+        nvn_plat_log(NVN_PLAT_LOG_INFO, "tex", b);
+    }
+    return s;
+}
+nvn_gpu_samp rp_samp_or_default(int sid, int tid) { int d; return samp_or_default(sid, tid, &d); }
+nvn_gpu_samp rp_samp_for_const_handle(int sid, int tid, int pool_base, int pool_n) {
+    int defaulted;
+    nvn_gpu_samp s = samp_or_default(sid, tid, &defaulted);
+    if (!s || !defaulted) return s;
     if (atomic_fetch_add(&g_cs_default, 1) == 0) {
         char b[240];
         snprintf(b, sizeof b, "类型 3 句柄的采样器号 %d（登记号 %d，采样器池起点 %d、容量 %d）没登记：同 Ryujinx，绑最近点 / Repeat 的默认采样器，不跳整笔",
@@ -2590,7 +2610,7 @@ void rp_res_reset(void) {
         if (g_zero[target][cls].view) nvn_gpu_view_release(g_zero[target][cls].view);
         if (g_zero[target][cls].tex) nvn_gpu_tex_release(g_zero[target][cls].tex);
     }
-    memset(g_zero, 0, sizeof g_zero); g_zero_cube_logged = 0; g_mm_n = 0; atomic_store(&g_cs_default, 0); atomic_store(&g_ubo_zero, 0);
+    memset(g_zero, 0, sizeof g_zero); g_zero_cube_logged = 0; g_mm_n = 0; atomic_store(&g_cs_default, 0); atomic_store(&g_samp_default, 0); atomic_store(&g_ubo_zero, 0);
     for (int i = 0; i < g_nsreg; i++) { if (g_sreg[i].s) nvn_gpu_samp_release(g_sreg[i].s); if (g_sreg[i].sn) nvn_gpu_samp_release(g_sreg[i].sn); }
     memset(g_fmt_caps, 0, sizeof g_fmt_caps);
     if (g_query_sampler) nvn_gpu_samp_release(g_query_sampler);

@@ -138,6 +138,9 @@ nvn_gpu_samp rp_samp_for_tex(int sid, int tid);
 // 默认采样器（rp_sampler_for_query）、不跳整笔；其余同 rp_samp_for_tex。登记了但后端建不出 / 默认采样器也建不出 → NULL（调用方具名跳过）。
 // pool_base / pool_n（采样器池起点、容量）只给每局首行日志用。信息计数 rp_const_samp_default_count（换局清零）。线程：[提交]。
 nvn_gpu_samp rp_samp_for_const_handle(int sid, int tid, int pool_base, int pool_n);
+// 组合句柄 / 分离采样器 / 贴图数组：采样器号没登记时绑默认采样器（同 Ryujinx 的 dummy sampler），整笔照画；登记了但建不出返回 NULL
+nvn_gpu_samp rp_samp_or_default(int sid, int tid);
+uint64_t rp_samp_default_count(void);   // 号没登记、绑默认采样器的次数（各口径合计）
 uint64_t rp_const_samp_default_count(void);   // 类型 3 句柄的采样器号没登记、绑默认采样器的次数（#1594 片 6；信息计数，换局清零）
 // 格式能力（nvn_gpu_format_caps）按格式缓存，会话重开时清。
 uint32_t rp_fmt_caps(uint32_t f);

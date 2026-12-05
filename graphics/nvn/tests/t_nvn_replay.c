@@ -7230,7 +7230,10 @@ static void t_compute_query_sampler(void) {
     rp_dispatch(&g_fake_cmd, &dp, NULL);
     CHECK(g_ndisp == n + 2 && g_cb[0].u.ts.samp == query && g_samp_creates == creates + 1);
     g_cprog.sampler_unused[0][0] = 0;
-    rp_dispatch(&g_fake_cmd, &dp, NULL); CHECK(g_ndisp == n + 2); // 真实采样/未证用途仍要求绑定采样器。
+    // 真实采样 / 未证用途：句柄 0 的采样器号 0 没登记 → 同 Ryujinx 的 dummy sampler，绑默认采样器（与上面同一个对象、不另建）照派发，合计计数 +1
+    const uint64_t sd0 = rp_samp_default_count();
+    rp_dispatch(&g_fake_cmd, &dp, NULL);
+    CHECK(g_ndisp == n + 3 && g_cb[0].u.ts.samp == query && g_samp_creates == creates + 1 && rp_samp_default_count() == sd0 + 1);
     nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK); pass_fresh(); res_fresh();
     CHECK(g_samp_releases == releases + 1);
 }
@@ -8626,13 +8629,17 @@ static void t_separate_sampler(void) {
     sp.ws = 6; nvn_be_reg_samp(3, &sp);
     stream again = {0}; q_draw(&again); end(&again); submit1(&again); fake_complete(NVN_GPU_DONE_OK);
     CHECK(g_gdraws == 2 && g_fb[1][0].u.ts.samp && g_fb[1][0].u.ts.samp->x == 6);
+    // 分离采样器槽里的号 31 没登记：同 Ryujinx 的 dummy sampler，绑默认采样器（rp_sampler_for_query）、整笔照画，不拿登记着的 3 顶替；
+    //   默认采样器计数 +1，不记 separate_sampler_unresolved
+    const uint64_t sd0 = rp_samp_default_count();
     stream missing = {0}; b = put(&missing, OP_BIND_SAMP, sizeof *b); b->stage = 1; b->first = 4; b->n = 1; b->h[0] = (uint64_t)31 << 20;
     q_draw(&missing); end(&missing); submit1(&missing); fake_complete(NVN_GPU_DONE_OK);
-    CHECK(g_gdraws == 2 && nvn_unimpl_count("draw", "separate_sampler_unresolved") == 1);
+    CHECK(g_gdraws == 3 && g_fb[1][0].u.ts.samp && g_fb[1][0].u.ts.samp == rp_sampler_for_query() && g_fb[1][0].u.ts.samp != rp_samp_by_id(3));
+    CHECK(nvn_unimpl_count("draw", "separate_sampler_unresolved") == 0 && rp_samp_default_count() == sd0 + 1);
     sp.ws = 7; nvn_be_reg_samp(0, &sp);
     stream zero = {0}; b = put(&zero, OP_BIND_SAMP, sizeof *b); b->stage = 1; b->first = 4; b->n = 1; b->h[0] = 0;
     q_draw(&zero); end(&zero); submit1(&zero); fake_complete(NVN_GPU_DONE_OK);
-    CHECK(g_gdraws == 3 && g_fb[1][0].u.ts.samp && g_fb[1][0].u.ts.samp->x == 7);
+    CHECK(g_gdraws == 4 && g_fb[1][0].u.ts.samp && g_fb[1][0].u.ts.samp->x == 7 && rp_samp_default_count() == sd0 + 1);
     memset(&g_cprog, 0, sizeof g_cprog); g_cprog.is_compute = 1; g_cprog.sh[0] = &g_fsh[0];
     g_cprog.nent[0] = 1; g_cprog.ent[0][0].cls = NVN_GPU_RES_TEX_SAMP;
     g_cprog.ent[0][0].src_kind = NVN_RB_TEX; g_cprog.ent[0][0].src_reg = 130;
@@ -8849,7 +8856,7 @@ static void t_ubo_texture(void) {
 //   贴图字在编码这一刻从游戏内存读（常量槽 2 +0x10，同 t_ubo_texture）；采样器号 = 贴图字高 12 位 | 池下标（同 c2 常量采样器、Ryujinx ReadPackedId，
 //   字高位为 0 时就是池下标），登记号 = 采样器号 + 当前采样器池起点；下标 0 是真下标；没登记的号（片 6）绑默认采样器、整笔照画，
 //   不拿别的采样器（含只取池下标 / 只取字高位的那个）顶替；
-//   samp_pool = 0 的 SAMPI（离线库写法，登记号原值）口径不变：不或字高位、不加池起点，没登记照旧走 sampler_slot_unresolved。
+//   samp_pool = 0 的 SAMPI（离线库写法，登记号原值）口径不变：不或字高位、不加池起点，没登记同组合句柄口径绑默认采样器、整笔照画（只记合计的默认采样器计数）。
 //   字高 12 位取 9（0b1001）、池下标取 3（0b0011）：或 = 11，与「只取池下标」3、「只取字高位」9、「相加」12、「异或」10 都不同。
 static void t_ubo_const_sampler(void) {
     pass_fresh(); g_resolve_rc = 0; g_gdraws = 0; nvn_unimpl_reset();
@@ -8910,10 +8917,14 @@ static void t_ubo_const_sampler(void) {
     g_fprog.usrc[0].samp_pool = 0; rp_dirty_all();
     stream raw = {0}; q_draw(&raw); end(&raw); submit1(&raw); fake_complete(NVN_GPU_DONE_OK);
     CHECK(g_gdraws == 8 && g_fb[1][0].u.ts.samp && g_fb[1][0].u.ts.samp->x == 1);
-    // 对照：samp_pool = 0 且没登记：老口径的具名跳过（sampler_slot_unresolved）——不绑默认采样器（片 6 只管池下标形态）、不记成常量采样器的跳过 / 默认采样器计数
+    // 对照：samp_pool = 0 且没登记：同组合句柄口径（不走类型 3 句柄那条）——绑默认采样器、整笔照画，不记 sampler_slot_unresolved；
+    //   合计的默认采样器计数 +1，类型 3 句柄的默认采样器计数不动（不算成常量采样器）
+    const uint64_t raw_sd0 = rp_samp_default_count();
     g_fprog.usrc[0].samp_reg = 31; rp_dirty_all();
     stream raw_missing = {0}; q_draw(&raw_missing); end(&raw_missing); submit1(&raw_missing); fake_complete(NVN_GPU_DONE_OK);
-    CHECK(g_gdraws == 8 && nvn_unimpl_count("draw", "sampler_slot_unresolved") == 1 && nvn_unimpl_count("draw", "const_sampler_unresolved") == 0 && rp_const_samp_default_count() == csd0 + 1);
+    CHECK(g_gdraws == 9 && g_fb[1][0].u.ts.samp && g_fb[1][0].u.ts.samp == rp_sampler_for_query() && g_fb[1][0].u.ts.samp != rp_samp_by_id(3));
+    CHECK(nvn_unimpl_count("draw", "sampler_slot_unresolved") == 0 && nvn_unimpl_count("draw", "const_sampler_unresolved") == 0 &&
+          rp_const_samp_default_count() == csd0 + 1 && rp_samp_default_count() == raw_sd0 + 1);
     // 字高 12 位非零（片 5，Ryujinx ReadPackedId：采样器号 = 字高位 | 池下标）。贴图字写回高 12 位 = 9，样式回到 samp_pool = 1
     g_fprog.usrc[0].samp_pool = 1; g_fprog.usrc[0].samp_reg = 3;
     tw = 7 | (uint32_t)9 << 20; memcpy(g_pmem + PG + 0x10, &tw, 4);
@@ -8921,27 +8932,27 @@ static void t_ubo_const_sampler(void) {
     sp.ws = 7; nvn_be_reg_samp(14, &sp); sp.ws = 1; nvn_be_reg_samp(16, &sp);
     rp_dirty_all();
     stream hi_based = {0}; q_draw(&hi_based); end(&hi_based); submit1(&hi_based); fake_complete(NVN_GPU_DONE_OK);
-    CHECK(g_gdraws == 9 && g_fb[1][0].u.ts.samp && g_fb[1][0].u.ts.samp->x == 1);
+    CHECK(g_gdraws == 10 && g_fb[1][0].u.ts.samp && g_fb[1][0].u.ts.samp->x == 1);
     // 池起点 0、池下标 0：9 | 0 = 9（标记 7）——下标 0 或上字高位仍是 9，不是号 0（标记 6）
     rp_S.samp_base = 0; g_fprog.usrc[0].samp_reg = 0; rp_dirty_all();
     stream hi_zero = {0}; q_draw(&hi_zero); end(&hi_zero); submit1(&hi_zero); fake_complete(NVN_GPU_DONE_OK);
-    CHECK(g_gdraws == 10 && g_fb[1][0].u.ts.samp && g_fb[1][0].u.ts.samp->x == 7);
+    CHECK(g_gdraws == 11 && g_fb[1][0].u.ts.samp && g_fb[1][0].u.ts.samp->x == 7);
     // 字高 12 位全 1、池下标 0：号 4095（整 12 位都取，不只低几位）
     tw = 7 | (uint32_t)NVN_GPU_SAMP2_ID_MASK << 20; memcpy(g_pmem + PG + 0x10, &tw, 4);
     rp_dirty_all();
     stream hi_top = {0}; q_draw(&hi_top); end(&hi_top); submit1(&hi_top); fake_complete(NVN_GPU_DONE_OK);
-    CHECK(g_gdraws == 11 && g_fb[1][0].u.ts.samp && g_fb[1][0].u.ts.samp->x == 5);
+    CHECK(g_gdraws == 12 && g_fb[1][0].u.ts.samp && g_fb[1][0].u.ts.samp->x == 5);
     // 或出来的号没登记（片 6）：绑默认采样器、整笔照画（9 | 31 = 31 没登记；号 9 登记着，只取字高位的会取到它，不许顶替）；第二次计数 +1、首行不再打
     tw = 7 | (uint32_t)9 << 20; memcpy(g_pmem + PG + 0x10, &tw, 4);
     g_fprog.usrc[0].samp_reg = 31; rp_dirty_all();
     stream hi_missing = {0}; q_draw(&hi_missing); end(&hi_missing); submit1(&hi_missing); fake_complete(NVN_GPU_DONE_OK);
-    CHECK(g_gdraws == 12 && g_fb[1][0].u.ts.samp && g_fb[1][0].u.ts.samp == rp_sampler_for_query() && g_fb[1][0].u.ts.samp != rp_samp_by_id(9));
+    CHECK(g_gdraws == 13 && g_fb[1][0].u.ts.samp && g_fb[1][0].u.ts.samp == rp_sampler_for_query() && g_fb[1][0].u.ts.samp != rp_samp_by_id(9));
     CHECK(nvn_unimpl_count("draw", "const_sampler_unresolved") == 0 && rp_const_samp_default_count() == csd0 + 2 && g_csd_lines == 1);
     // 对照：samp_pool = 0 的 SAMPI 不或字高位（登记号原值 3 = 标记 1；或了字高位 9 会取到 11 = 标记 5）
     g_fprog.usrc[0].samp_pool = 0; g_fprog.usrc[0].samp_reg = 3; rp_dirty_all();
     stream hi_raw = {0}; q_draw(&hi_raw); end(&hi_raw); submit1(&hi_raw); fake_complete(NVN_GPU_DONE_OK);
-    CHECK(g_gdraws == 13 && g_fb[1][0].u.ts.samp && g_fb[1][0].u.ts.samp->x == 1);
-    CHECK(nvn_unimpl_count("draw", "sampler_slot_unresolved") == 1 && nvn_unimpl_count("draw", "const_sampler_unresolved") == 0 && rp_const_samp_default_count() == csd0 + 2);
+    CHECK(g_gdraws == 14 && g_fb[1][0].u.ts.samp && g_fb[1][0].u.ts.samp->x == 1);
+    CHECK(nvn_unimpl_count("draw", "sampler_slot_unresolved") == 0 && nvn_unimpl_count("draw", "const_sampler_unresolved") == 0 && rp_const_samp_default_count() == csd0 + 2);
     // 登记了、但后端建不出（模拟内存不足）：不是「没登记」，不拿默认采样器顶替，照旧具名跳笔（const_sampler_unresolved），不记默认采样器计数；
     //   后端恢复后同一笔照画，取到登记的那个（标记 5），不是默认采样器
     sp.ws = 5; nvn_be_reg_samp(40, &sp); g_samp_fail_nearest = 1;
@@ -9014,18 +9025,22 @@ static void t_cs_ubo_const_sampler(void) {
     g_cprog.usrc[0].samp_pool = 0; g_cprog.usrc[0].samp_reg = 3; rp_dirty_all();
     stream raw = {0}; put_dispatch1(&raw); end(&raw); submit1(&raw); fake_complete(NVN_GPU_DONE_OK);
     CHECK(g_ndisp == d0 + 7 && g_cb[0].u.ts.samp && g_cb[0].u.ts.samp->x == 1);
-    // 对照：samp_pool = 0 且没登记：老口径的具名跳过（sampler_slot_unresolved）——不绑默认采样器（片 6 只管池下标形态）、不记成常量采样器的跳过 / 默认采样器计数
+    // 对照：samp_pool = 0 且没登记：同组合句柄口径（不走类型 3 句柄那条）——绑默认采样器、整次照派发，不记 sampler_slot_unresolved；
+    //   合计的默认采样器计数 +1，类型 3 句柄的默认采样器计数不动
+    const uint64_t raw_sd0 = rp_samp_default_count();
     g_cprog.usrc[0].samp_reg = 31; rp_dirty_all();
     stream raw_missing = {0}; put_dispatch1(&raw_missing); end(&raw_missing); submit1(&raw_missing); fake_complete(NVN_GPU_DONE_OK);
-    CHECK(g_ndisp == d0 + 7 && nvn_unimpl_count("draw", "sampler_slot_unresolved") == 1 && nvn_unimpl_count("draw", "const_sampler_unresolved") == 0 && rp_const_samp_default_count() == csd0 + 1);
+    CHECK(g_ndisp == d0 + 8 && g_cb[0].u.ts.samp && g_cb[0].u.ts.samp == rp_sampler_for_query() && g_cb[0].u.ts.samp != rp_samp_by_id(3));
+    CHECK(nvn_unimpl_count("draw", "sampler_slot_unresolved") == 0 && nvn_unimpl_count("draw", "const_sampler_unresolved") == 0 &&
+          rp_const_samp_default_count() == csd0 + 1 && rp_samp_default_count() == raw_sd0 + 1);
     rp_S.samp_base = 0; g_cprog.usrc[0].samp_pool = 1; g_cprog.usrc[0].samp_reg = 3;
     // 字高 12 位非零：贴图字写回 7 | 9 << 20，池下标 3 → 号 11（标记 5）；字高 12 位全 1、池下标 0 → 号 4095（整 12 位都取）
     tw = 7 | (uint32_t)9 << 20; memcpy(g_pmem + PG + 0x10, &tw, 4); rp_dirty_all();
     stream hi = {0}; put_dispatch1(&hi); end(&hi); submit1(&hi); fake_complete(NVN_GPU_DONE_OK);
-    CHECK(g_ndisp == d0 + 8 && g_cb[0].u.ts.view && g_cb[0].u.ts.view->of->d.d.width == 4 && g_cb[0].u.ts.samp && g_cb[0].u.ts.samp->x == 5);
+    CHECK(g_ndisp == d0 + 9 && g_cb[0].u.ts.view && g_cb[0].u.ts.view->of->d.d.width == 4 && g_cb[0].u.ts.samp && g_cb[0].u.ts.samp->x == 5);
     tw = 7 | (uint32_t)NVN_GPU_SAMP2_ID_MASK << 20; memcpy(g_pmem + PG + 0x10, &tw, 4); g_cprog.usrc[0].samp_reg = 0; rp_dirty_all();
     stream hif = {0}; put_dispatch1(&hif); end(&hif); submit1(&hif); fake_complete(NVN_GPU_DONE_OK);
-    CHECK(g_ndisp == d0 + 9 && g_cb[0].u.ts.samp && g_cb[0].u.ts.samp->x == 5);
+    CHECK(g_ndisp == d0 + 10 && g_cb[0].u.ts.samp && g_cb[0].u.ts.samp->x == 5);
     // 登记了、但后端建不出（模拟内存不足）：不是「没登记」，不拿默认采样器顶替，具名跳过（const_sampler_unresolved）、不派发、不记默认采样器计数；
     //   后端恢复后同一次照派发，取到登记的那个（标记 5）。号 40 是新登记的，还没建过对象
     sp.ws = 5; nvn_be_reg_samp(40, &sp); g_samp_fail_nearest = 1;
@@ -9033,24 +9048,24 @@ static void t_cs_ubo_const_sampler(void) {
     g_cprog.usrc[0].samp_reg = 40; rp_dirty_all();
     const uint64_t fail_csd0 = rp_const_samp_default_count();
     stream failed = {0}; put_dispatch1(&failed); end(&failed); submit1(&failed); fake_complete(NVN_GPU_DONE_OK);
-    CHECK(g_ndisp == d0 + 9 && nvn_unimpl_count("draw", "const_sampler_unresolved") == 1 && rp_const_samp_default_count() == fail_csd0);
+    CHECK(g_ndisp == d0 + 10 && nvn_unimpl_count("draw", "const_sampler_unresolved") == 1 && rp_const_samp_default_count() == fail_csd0);
     g_samp_fail_nearest = 0;
     stream recovered = {0}; put_dispatch1(&recovered); end(&recovered); submit1(&recovered); fake_complete(NVN_GPU_DONE_OK);
-    CHECK(g_ndisp == d0 + 10 && g_cb[0].u.ts.samp && g_cb[0].u.ts.samp->x == 5 && g_cb[0].u.ts.samp != rp_sampler_for_query() && rp_const_samp_default_count() == fail_csd0);
+    CHECK(g_ndisp == d0 + 11 && g_cb[0].u.ts.samp && g_cb[0].u.ts.samp->x == 5 && g_cb[0].u.ts.samp != rp_sampler_for_query() && rp_const_samp_default_count() == fail_csd0);
     // 形状不对：数组 / 句柄来源表下标越界 → 具名跳过（uniform_handle_shape），不派发
     e->count = 2; rp_dirty_all();
     stream arr = {0}; put_dispatch1(&arr); end(&arr); submit1(&arr); fake_complete(NVN_GPU_DONE_OK);
-    CHECK(g_ndisp == d0 + 10 && nvn_unimpl_count("draw", "uniform_handle_shape") == 1);
+    CHECK(g_ndisp == d0 + 11 && nvn_unimpl_count("draw", "uniform_handle_shape") == 1);
     e->count = 1; e->src_reg2 = 5; rp_dirty_all();
     stream oob = {0}; put_dispatch1(&oob); end(&oob); submit1(&oob); fake_complete(NVN_GPU_DONE_OK);
-    CHECK(g_ndisp == d0 + 10 && nvn_unimpl_count("draw", "uniform_handle_shape") == 2);
+    CHECK(g_ndisp == d0 + 11 && nvn_unimpl_count("draw", "uniform_handle_shape") == 2);
     e->src_reg2 = 0;
     // 贴图字取计算阶段（5）绑的常量缓冲，不是图形阶段（1）绑的那一份：同一个槽号，图形阶段指向写着 7 的那块（4x4），计算阶段指向写着 8 的另一块（2x2）→ 取 2x2
     g_cprog.usrc[0].samp_reg = 3; tw = 7; memcpy(g_pmem + PG + 0x10, &tw, 4); tw = 8; memcpy(g_pmem + PG + 0x110, &tw, 4); rp_dirty_all();
     stream split = {0}; ub = put(&split, OP_BIND_UBO, sizeof *ub); ub->stage = 1; ub->index = 2; ub->addr = base + PG; ub->size = 64;
     ub = put(&split, OP_BIND_UBO, sizeof *ub); ub->stage = 5; ub->index = 2; ub->addr = base + PG + 0x100; ub->size = 64;
     put_dispatch1(&split); end(&split); submit1(&split); fake_complete(NVN_GPU_DONE_OK);
-    CHECK(g_ndisp == d0 + 11 && g_cb[0].u.ts.view && g_cb[0].u.ts.view->of->d.d.width == 2 && g_cb[0].u.ts.samp && g_cb[0].u.ts.samp->x == 1);
+    CHECK(g_ndisp == d0 + 12 && g_cb[0].u.ts.view && g_cb[0].u.ts.view->of->d.d.width == 2 && g_cb[0].u.ts.samp && g_cb[0].u.ts.samp->x == 1);
     // 计算阶段这个槽解绑、只剩图形阶段（1）绑着写着 7 的那块：计算读到的是空槽（字 0），不是图形阶段那份的 7——4x4 那张不许被绑上；
     //   号 0 没登记、着色器又没声明目标（建不出零贴图）→ 具名跳过（texture_slot_unresolved），不派发
     const int nd_unb = g_ndisp;
@@ -9169,9 +9184,10 @@ static void t_const_sampler_default_sites(void) {
     nvn_be_tex_release(&t7); pass_fresh();
 }
 
-// 片 6 的射程对照：Ryujinx 的「空采样器」口径这一片只给类型 3 句柄；别的采样器来源的号没登记，照旧具名跳笔，不绑默认采样器、不记默认采样器计数——
-//   组合句柄（句柄高 12 位 = 采样器号，图形）→ sampler_slot_unresolved；纹理数组（图形）→ sampler_slot_unresolved；
-//   NVN 采样器槽的分离采样器（计算）→ separate_sampler_unresolved。每一种都先画一笔「采样器号登记着」的当对照（照常画）。
+// 片 6 的射程：Ryujinx 的「空采样器」口径（号没登记 → 绑默认采样器、整笔照画）各采样器来源同一口径——组合句柄（句柄高 12 位 = 采样器号，图形）、
+//   纹理数组（图形）、NVN 采样器槽的分离采样器（计算）号没登记都绑默认采样器（rp_sampler_for_query）照画 / 照派发，不记 sampler_slot_unresolved /
+//   separate_sampler_unresolved；合计计数 rp_samp_default_count 每笔 +1，类型 3 句柄的计数 rp_const_samp_default_count 不动（不算成常量采样器）。
+//   每一种都先画一笔「采样器号登记着」的当对照（照常画、取登记的那个、不记默认采样器计数）。
 static void t_const_sampler_scope(void) {
     // 图形：组合句柄
     pass_fresh(); g_resolve_rc = g_cresolve_rc = 0; g_gdraws = 0; nvn_unimpl_reset();
@@ -9181,20 +9197,22 @@ static void t_const_sampler_scope(void) {
     g_fprog.nent[1] = 1; nvn_gpu_layout_ent *e = &g_fprog.ent[1][0];
     e->cls = NVN_GPU_RES_TEX_SAMP; e->src_kind = NVN_RB_TEX; e->src_reg = 130; e->count = 1; e->src_reg2 = UINT16_MAX;
     p_bind_handles *b = put(&init, OP_BIND_TEX, sizeof *b); b->stage = 1; b->first = 130; b->n = 1; b->h[0] = 7 | (uint64_t)3 << 20;
+    const uint64_t sd0 = rp_samp_default_count();
     q_draw(&init); end(&init); submit1(&init); fake_complete(NVN_GPU_DONE_OK);
-    CHECK(g_gdraws == 1 && g_fb[1][0].u.ts.samp && g_fb[1][0].u.ts.samp->x == 6);   // 采样器号 3 登记着：照常画
+    CHECK(g_gdraws == 1 && g_fb[1][0].u.ts.samp && g_fb[1][0].u.ts.samp->x == 6 && rp_samp_default_count() == sd0);   // 采样器号 3 登记着：照常画、不记默认采样器
     stream comb = {0}; b = put(&comb, OP_BIND_TEX, sizeof *b); b->stage = 1; b->first = 130; b->n = 1; b->h[0] = 7 | (uint64_t)777 << 20;
     q_draw(&comb); end(&comb); submit1(&comb); fake_complete(NVN_GPU_DONE_OK);
-    CHECK(g_gdraws == 1 && nvn_unimpl_count("draw", "sampler_slot_unresolved") == 1);   // 号 777 没登记：具名跳笔
+    CHECK(g_gdraws == 2 && g_fb[1][0].u.ts.samp && g_fb[1][0].u.ts.samp == rp_sampler_for_query() && g_fb[1][0].u.ts.samp != rp_samp_by_id(3));   // 号 777 没登记：默认采样器照画
+    CHECK(nvn_unimpl_count("draw", "sampler_slot_unresolved") == 0 && rp_samp_default_count() == sd0 + 1);
     CHECK(rp_const_samp_default_count() == 0 && nvn_unimpl_count("draw", "const_sampler_unresolved") == 0);
     // 图形：纹理数组（两项，元素 k 取句柄槽 src_reg + k - 4）
     e->src_reg = 4; e->count = 2; rp_dirty_all();
     stream arr_ok = {0}; b = put(&arr_ok, OP_BIND_TEX, sizeof *b); b->stage = 1; b->first = 0; b->n = 2; b->h[0] = 7 | (uint64_t)3 << 20; b->h[1] = 7 | (uint64_t)3 << 20;
     q_draw(&arr_ok); end(&arr_ok); submit1(&arr_ok); fake_complete(NVN_GPU_DONE_OK);
-    CHECK(g_gdraws == 2);   // 两项的采样器号都登记着：照常画
+    CHECK(g_gdraws == 3 && rp_samp_default_count() == sd0 + 1);   // 两项的采样器号都登记着：照常画、不记默认采样器
     stream arr_bad = {0}; b = put(&arr_bad, OP_BIND_TEX, sizeof *b); b->stage = 1; b->first = 0; b->n = 2; b->h[0] = 7 | (uint64_t)3 << 20; b->h[1] = 7 | (uint64_t)777 << 20;
     q_draw(&arr_bad); end(&arr_bad); submit1(&arr_bad); fake_complete(NVN_GPU_DONE_OK);
-    CHECK(g_gdraws == 2 && nvn_unimpl_count("draw", "sampler_slot_unresolved") == 2);   // 第二项的号 777 没登记：具名跳笔
+    CHECK(g_gdraws == 4 && nvn_unimpl_count("draw", "sampler_slot_unresolved") == 0 && rp_samp_default_count() == sd0 + 2);   // 第二项的号 777 没登记：该项绑默认采样器、整笔照画
     CHECK(rp_const_samp_default_count() == 0 && nvn_unimpl_count("draw", "const_sampler_unresolved") == 0);
     // 计算：NVN 采样器槽的分离采样器
     memset(&g_cprog, 0, sizeof g_cprog); g_cprog.is_compute = 1; g_cprog.sh[0] = &g_fsh[0];
@@ -9204,11 +9222,39 @@ static void t_const_sampler_scope(void) {
     stream cs_ok = {0}; b = put(&cs_ok, OP_BIND_TEX, sizeof *b); b->stage = 5; b->first = 130; b->n = 1; b->h[0] = 7;
     b = put(&cs_ok, OP_BIND_SAMP, sizeof *b); b->stage = 5; b->first = 4; b->n = 1; b->h[0] = (uint64_t)3 << 20;
     put_dispatch1(&cs_ok); end(&cs_ok); submit1(&cs_ok); fake_complete(NVN_GPU_DONE_OK);
-    CHECK(g_ndisp == dispatch_before + 1);   // 采样器号 3 登记着：照常分发
+    CHECK(g_ndisp == dispatch_before + 1 && g_cb[0].u.ts.samp && g_cb[0].u.ts.samp->x == 6 && rp_samp_default_count() == sd0 + 2);   // 采样器号 3 登记着：照常分发
     stream cs_bad = {0}; b = put(&cs_bad, OP_BIND_SAMP, sizeof *b); b->stage = 5; b->first = 4; b->n = 1; b->h[0] = (uint64_t)777 << 20;
     put_dispatch1(&cs_bad); end(&cs_bad); submit1(&cs_bad); fake_complete(NVN_GPU_DONE_OK);
-    CHECK(g_ndisp == dispatch_before + 1 && nvn_unimpl_count("draw", "separate_sampler_unresolved") == 1);   // 号 777 没登记：具名跳笔
+    CHECK(g_ndisp == dispatch_before + 2 && g_cb[0].u.ts.samp && g_cb[0].u.ts.samp == rp_sampler_for_query() && g_cb[0].u.ts.samp != rp_samp_by_id(3));   // 号 777 没登记：默认采样器照派发
+    CHECK(nvn_unimpl_count("draw", "separate_sampler_unresolved") == 0 && rp_samp_default_count() == sd0 + 3);
     CHECK(rp_const_samp_default_count() == 0 && nvn_unimpl_count("draw", "const_sampler_unresolved") == 0);
+    nvn_be_tex_release(&t); pass_fresh();
+}
+
+// 组合句柄的采样器号 4095（句柄高 12 位全 1）、登记表只有 512 项（号越过登记表）：同 Ryujinx 的 dummy sampler，这一笔照画、绑默认采样器
+//   （rp_sampler_for_query，不拿登记着的 3 顶替），合计计数恰 +1，不记 sampler_slot_unresolved。对照：同一笔把 4095 登记上，绑的就是登记的那个
+//   （标记 7），不是默认采样器，计数不再涨。
+static void t_comb_sampler_unregistered_4095(void) {
+    pass_fresh(); g_resolve_rc = 0; g_gdraws = 0; nvn_unimpl_reset();
+    stream init = {0}; q_env(&init);
+    tex_t t = mk_tex(7054, 0x4000, NVN_FORMAT_RGBA8, 4, 4, 1, 0);
+    samp_par sp = {0}; nvn_be_reg_tex(7, &t, NULL);
+    sp.ws = 5; nvn_be_reg_samp(256, &sp);   // 先登记号 256：登记表长到 256 + 256 = 512 项（号 0..511）
+    sp.ws = 6; nvn_be_reg_samp(3, &sp);     // 号 3：标记 6（不许被拿来顶替）
+    g_fprog.nent[1] = 1; nvn_gpu_layout_ent *e = &g_fprog.ent[1][0];
+    e->cls = NVN_GPU_RES_TEX_SAMP; e->src_kind = NVN_RB_TEX; e->src_reg = 130; e->count = 1; e->src_reg2 = UINT16_MAX;
+    p_bind_handles *b = put(&init, OP_BIND_TEX, sizeof *b); b->stage = 1; b->first = 130; b->n = 1; b->h[0] = 7 | (uint64_t)NVN_GPU_SAMP2_ID_MASK << 20;
+    const uint64_t sd0 = rp_samp_default_count(); const uint64_t ss0 = nvn_unimpl_count("draw", "sampler_slot_unresolved");
+    memset(g_fb, 0, sizeof g_fb); memset(g_nfb, 0, sizeof g_nfb);   // 清掉上一个用例留下的绑定：下面读到的只能是这一笔绑的
+    q_draw(&init); end(&init); submit1(&init); fake_complete(NVN_GPU_DONE_OK);
+    CHECK(g_gdraws == 1 && g_nfb[1] == 1 && g_fb[1][0].u.ts.view && g_fb[1][0].u.ts.view->of->d.d.width == 4);
+    CHECK(g_fb[1][0].u.ts.samp && g_fb[1][0].u.ts.samp == rp_sampler_for_query() && g_fb[1][0].u.ts.samp != rp_samp_by_id(3) && g_fb[1][0].u.ts.samp != rp_samp_by_id(256));
+    CHECK(rp_samp_default_count() == sd0 + 1 && nvn_unimpl_count("draw", "sampler_slot_unresolved") == ss0 && nvn_unimpl_kinds() == 0);
+    // 对照：号 4095 登记上（标记 7），同一笔绑的是登记的那个，不是默认采样器；默认采样器计数不再涨
+    sp.ws = 7; nvn_be_reg_samp(4095, &sp); rp_dirty_all(); memset(g_fb, 0, sizeof g_fb); memset(g_nfb, 0, sizeof g_nfb);
+    stream reg = {0}; q_draw(&reg); end(&reg); submit1(&reg); fake_complete(NVN_GPU_DONE_OK);
+    CHECK(g_gdraws == 2 && g_fb[1][0].u.ts.samp && g_fb[1][0].u.ts.samp->x == 7 && g_fb[1][0].u.ts.samp != rp_sampler_for_query());
+    CHECK(rp_samp_default_count() == sd0 + 1 && nvn_unimpl_count("draw", "sampler_slot_unresolved") == ss0);
     nvn_be_tex_release(&t); pass_fresh();
 }
 
@@ -9872,6 +9918,7 @@ int main(int argc, char **argv) {
     t_const_sampler_default();
     t_const_sampler_default_sites();
     t_const_sampler_scope();
+    t_comb_sampler_unregistered_4095();
     t_ubo_texture_unregistered();
     t_present_thread_cpu();
     t_present(); t_present_adpf();
