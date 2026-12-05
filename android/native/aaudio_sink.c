@@ -142,21 +142,24 @@ int s2a_aaudio_open(int format, int sample_rate, int channels, int ring_ms, s2a_
     return AAUDIO_OK;
 }
 
+static aaudio_result_t request_output(s2a_aaudio *a, int start) {
+    aaudio_result_t r = start ? AAudioStream_requestStart(a->stream) : AAudioStream_requestPause(a->stream);
+    if (r == AAUDIO_OK) a->output_started = start;
+    else if (start || r == AAUDIO_ERROR_DISCONNECTED) atomic_store(&a->disconnected, 1);
+    return r;
+}
+
 int s2a_aaudio_start(s2a_aaudio *a) {
     a->running = 1;
     if (!a->stream) return AAUDIO_ERROR_DISCONNECTED;
     if (!atomic_load(&app_foreground)) return AAUDIO_OK; /* deferred until foreground */
-    int r = AAudioStream_requestStart(a->stream);
-    if (r == AAUDIO_OK) a->output_started = 1;
-    return r;
+    return request_output(a, 1);
 }
 
 int s2a_aaudio_pause(s2a_aaudio *a) {
     a->running = 0;
     if (!a->stream || !a->output_started) return AAUDIO_OK;
-    int r = AAudioStream_requestPause(a->stream);
-    if (r == AAUDIO_OK) a->output_started = 0;
-    return r;
+    return request_output(a, 0);
 }
 
 void s2a_aaudio_service(s2a_aaudio *a) {
@@ -171,9 +174,8 @@ void s2a_aaudio_service(s2a_aaudio *a) {
     }
     const int want = a->running && atomic_load(&app_foreground);
     if (want != a->output_started) {
-        int r = want ? AAudioStream_requestStart(a->stream) : AAudioStream_requestPause(a->stream);
-        if (r == AAUDIO_OK) a->output_started = want;
-        else __android_log_print(ANDROID_LOG_ERROR, "S2Arm", "AAudio focus transition failed: %d", r);
+        int r = request_output(a, want);
+        if (r != AAUDIO_OK) __android_log_print(ANDROID_LOG_ERROR, "S2Arm", "AAudio focus transition failed: %d", r);
     }
 }
 
