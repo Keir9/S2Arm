@@ -30,6 +30,10 @@ f=$(ls $R/compat/tree/src/Ryujinx.Common/*.cs | head -1); echo '// t' >> "$f"; B
 echo '// t' >> $R/graphics/nvn/gfx/nvn/dmsh_chain.h; B; ck "⑦ 改属性引用的 dmsh_chain.h → 全量" 'full'
 echo '// t' >> $R/graphics/dsx/gal_spvx.c; B; ck "⑧ 改单列的 DshXfpInput gal_spvx.c → 全量" 'full'
 echo '// u' >> $R/graphics/tools/direct/dsh/Dsh.cs; B 1; B; ck "⑨ 改源后编失败不记戳 → 下次仍全量" 'full'
+DG() { python3 -c "import sys, os; sys.path.insert(0, '$R/translator'); import dsh_batch; print(dsh_batch.src_digest(os.path.join(dsh_batch.DSH, 'batch', 'dsh_batch.csproj')))"; }
+d0=$(DG); mkdir -p $R/graphics/tools/direct/dsh/batch/__pycache__; echo pyc > $R/graphics/tools/direct/dsh/batch/__pycache__/x.cpython-312.pyc; echo pyc > $R/graphics/tools/direct/dsh/batch/y.pyc
+ck "⑨b 工程目录里多出 __pycache__/ 与 .pyc（python 不带 -B 跑生成，不是源码）→ 摘要不变（12-04 0.7.0 候选 Mac App 内置 dsh_vklib 因此判不符）" '[ "$(DG)" = "$d0" ]'
+rm -rf $R/graphics/tools/direct/dsh/batch/__pycache__ $R/graphics/tools/direct/dsh/batch/y.pyc
 # 启动器内置件（S2A_PREBUILT_TOOLS/dsh_batch，bundle_engine.py 发版时以 NativeAOT 单文件编好并写源码摘要，11-06）：摘要相同 → 用内置件单文件直接执行、不调 dotnet build；
 #   摘要不同 / 缺件（App 装坏）→ 报红重装、不回落现编（玩家机没有 SDK，同 services/prebuilt_lib.sh 的口径；开发机要现编就不设 S2A_PREBUILT_TOOLS）
 P=$T/pre
