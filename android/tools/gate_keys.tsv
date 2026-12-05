@@ -72,6 +72,7 @@ rule	runtime-host	--build $out --parallel
 rule	runtime-host	--output-on-failure --timeout 30
 rule	runtime-host	android/tests/threaded_host_suites.sh
 rule	runtime-host	android/tools/nvn_vk_
+rule	runtime-host	android/tests/aaudio_power_save_test.sh
 rule	runtime-host	android/tools/vk_poolahb_alias_test.sh
 rule	runtime-host	android/tests/vk_dev_ext_test.sh
 rule	runtime-host	android/tests/vk_api_floor_test.sh

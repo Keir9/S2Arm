@@ -27,7 +27,7 @@ void AAudioStreamBuilder_setErrorCallback(AAudioStreamBuilder *b, void (*cb)(AAu
 int AAudioStreamBuilder_openStream(AAudioStreamBuilder *b, AAudioStream **s) { (void)b; *s=&stream; return 0; }
 void AAudioStreamBuilder_delete(AAudioStreamBuilder *b) { (void)b; }
 #define GETTER(name, value) int AAudioStream_get##name(AAudioStream *s) { (void)s; return (value); }
-GETTER(Format, actual_format) GETTER(SampleRate, actual_rate) GETTER(ChannelCount, actual_channels) GETTER(FramesPerBurst, 128) GETTER(XRunCount, 0) GETTER(BufferSizeInFrames, 256) GETTER(SharingMode, 0)
+GETTER(Format, actual_format) GETTER(SampleRate, actual_rate) GETTER(ChannelCount, actual_channels) GETTER(FramesPerBurst, 128) GETTER(XRunCount, 0) GETTER(BufferSizeInFrames, 256) GETTER(BufferCapacityInFrames, 2048) GETTER(SharingMode, 0)
 int AAudioStream_close(AAudioStream *s) { (void)s; closed++; return 0; }
 int AAudioStream_setBufferSizeInFrames(AAudioStream *s, int n) { (void)s; return n; }
 int AAudioStream_requestStart(AAudioStream *s) { (void)s; starts++; return 0; }

@@ -75,6 +75,8 @@ s2a_gate_step bash "$android_dir/tools/nvn_vk_desc_cache_test.sh"
 # 纹理子分配：块归属（释放 B 不能回填到 A）、对齐（512 请求不能返回 256）、切分余量、跨块不串、满块失败。
 # 第一版生产代码在这里错过：先搬末条覆盖本条、再读本条偏移 → 两张在用的纹理落到同一段内存。
 s2a_gate_step bash "$android_dir/tools/nvn_vk_tex_suballoc_test.sh"
+# AAudio 省电模式（deep_buffer 路由 + 回退 + 缓冲钳位）：power_save=1/0 双档与容量上限校验。
+s2a_gate_step bash "$android_dir/tests/aaudio_power_save_test.sh"
 # 程序结果里 bindings 超出容量必须准确失败（F1：绝不静默截断）；含撤守卫的反例说明。
 s2a_gate_step bash "$android_dir/tools/nvn_vk_program_binding_cap.sh"
 s2a_gate_step bash "$android_dir/tools/vk_poolahb_alias_test.sh"
