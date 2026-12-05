@@ -9488,7 +9488,7 @@ nvn_gpu_rc nvn_gpu_tex_create(const nvn_gpu_tex_desc *d, nvn_gpu_tex *out, nvn_g
     }
     // 显式关闭只禁用偏好。驱动强制专用时不可用普通池代替。
     if (type != UINT32_MAX && !t->memory && !required) {
-        if (!preferred && texsub_on() && req.size <= TEX_SUB_MAX_ALLOC && req.alignment <= TEX_SUB_MAX_ALIGN) {
+        if (!preferred && texmem_on() && texsub_on() && req.size <= TEX_SUB_MAX_ALLOC && req.alignment <= TEX_SUB_MAX_ALIGN) {
             VkDeviceMemory sub_mem = VK_NULL_HANDLE;
             VkDeviceSize sub_off = 0;
             int sub_blk = -1;

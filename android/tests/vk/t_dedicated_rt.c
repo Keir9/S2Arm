@@ -21,6 +21,7 @@ static PFN_vkGetImageMemoryRequirements2 real_requirements2;
 int __real_nvn_plat_flag(const char *, int);
 int __wrap_nvn_plat_flag(const char *name, int fallback) {
     if (!strcmp(name, "nvk_texmem")) return 1;
+    if (!strcmp(name, "nvk_tex_suballoc")) return 0;
     if (!strcmp(name, "nvk_dedicated_rt_alloc") && force_off) return 0;
     return __real_nvn_plat_flag(name, fallback);
 }
