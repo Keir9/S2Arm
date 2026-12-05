@@ -65,8 +65,11 @@ VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkCreateRenderPass(VkDevice dev, const VkR
         ci->pAttachments[0].loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) {
         const VkAttachmentDescription *a = ci->pAttachments;
         clear_passes++;
-        if (a->initialLayout != VK_IMAGE_LAYOUT_GENERAL || a->finalLayout != VK_IMAGE_LAYOUT_GENERAL ||
-            ci->pSubpasses[0].pColorAttachments[0].layout != VK_IMAGE_LAYOUT_GENERAL) non_general++;
+        const VkImageLayout want_init = stale_properties ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_GENERAL;
+        const VkImageLayout want_sub  = stale_properties ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
+        const VkImageLayout want_fin  = stale_properties ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
+        if (a->initialLayout != want_init || a->finalLayout != want_fin ||
+            ci->pSubpasses[0].pColorAttachments[0].layout != want_sub) non_general++;
     }
     return __real_vkCreateRenderPass(dev, ci, alloc, out);
 }

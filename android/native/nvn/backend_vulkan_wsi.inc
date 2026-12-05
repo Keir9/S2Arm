@@ -586,7 +586,7 @@ static int wsi_compose_blit(struct nvn_gpu_cmd_s *c, struct nvn_gpu_surface_s *s
     }
     wsi_compose_end(c->cb, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
                     VK_PIPELINE_STAGE_TRANSFER_BIT, rotate);
-    image_barrier(c, st, VK_IMAGE_LAYOUT_GENERAL);   // 源图转回常驻布局（见 backend_vulkan.c「图像布局」：别的段一律按 GENERAL 用它）
+    image_barrier(c, st, st->rest_layout);   // 源图转回静止布局
     return ok;
 }
 
@@ -713,7 +713,7 @@ static int wsi_compose_single_pass(struct nvn_gpu_cmd_s *c, struct nvn_gpu_surfa
     vkCmdEndRenderPass(c->cb);
     wsi_compose_end(c->cb, dst, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
                     VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0);
-    image_barrier(c, st, VK_IMAGE_LAYOUT_GENERAL);
+    image_barrier(c, st, st->rest_layout);
     return 1;
 }
 

@@ -405,9 +405,11 @@ static DQ_U int fb_img_written_since(VkImage i, uint64_t since) {
 // 写的命令记进「此前还没对顶点阶段可见的写」（backend_vulkan.c pd_note_cb，通道外部依赖只挡片元后用）：按命令种类分，包装开关开不开都记
 static DQ_U uint32_t dq_pd_kind(int op) {
     switch (op) {
-    case OP_vkCmdCopyBuffer: case OP_vkCmdCopyBufferToImage: case OP_vkCmdCopyImageToBuffer: case OP_vkCmdCopyImage: case OP_vkCmdBlitImage:
-    case OP_vkCmdFillBuffer: case OP_vkCmdUpdateBuffer: case OP_vkCmdClearColorImage: case OP_vkCmdClearDepthStencilImage: case OP_vkCmdResolveImage:
-        return NVK_PD_W_XFER;
+    case OP_vkCmdCopyBuffer: case OP_vkCmdCopyImageToBuffer: case OP_vkCmdFillBuffer: case OP_vkCmdUpdateBuffer:
+        return NVK_PD_W_XFER_BUF;
+    case OP_vkCmdCopyBufferToImage: case OP_vkCmdCopyImage: case OP_vkCmdBlitImage:
+    case OP_vkCmdClearColorImage: case OP_vkCmdClearDepthStencilImage: case OP_vkCmdResolveImage:
+        return NVK_PD_W_XFER_IMG;
     case OP_vkCmdDispatch: case OP_vkCmdDispatchIndirect: return g_pd_replay_dispatch ? 0 : NVK_PD_W_COMPUTE;   // 回放派发不记（backend_vulkan.c g_pd_replay_dispatch）
     case OP_vkCmdEndRenderPass: case OP_vkCmdEndRendering: return NVK_PD_W_ATTACH;
     case OP_vkCmdEndTransformFeedbackEXT: return NVK_PD_W_GSTORE;

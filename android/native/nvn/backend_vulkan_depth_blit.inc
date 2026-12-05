@@ -141,13 +141,13 @@ static void depth_blit(struct nvn_gpu_cmd_s *c, struct nvn_gpu_view_s *sv, const
     VkDescriptorImageInfo images[2] = {{0}}; VkWriteDescriptorSet writes[2] = {{0}}; VkDescriptorSet set;
     if (!alloc_sets(c, &g_dsb.dsl, 1, &set, NULL, 0, 0)) return;
     for (unsigned i = 0; i < 2; i++) {
-        images[i].sampler = g_dsb.sampler; images[i].imageView = depth_blit_view(sv, i); images[i].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+        images[i].sampler = g_dsb.sampler; images[i].imageView = depth_blit_view(sv, i); images[i].imageLayout = s->rest_layout;
         if (!images[i].imageView) { set_sticky(c, NVN_GPU_E_UNSUPPORTED, "深度模板缩放源视图创建失败"); return; }
         writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; writes[i].dstSet = set; writes[i].dstBinding = i;
         writes[i].descriptorCount = 1; writes[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; writes[i].pImageInfo = &images[i];
     }
     vkUpdateDescriptorSets(g.d, 2, writes, 0, NULL);
-    full_barrier(c); image_barrier(c, s, VK_IMAGE_LAYOUT_GENERAL); cmd_ref(c, sv, REF_VIEW);
+    full_barrier(c); image_barrier(c, s, s->rest_layout); cmd_ref(c, sv, REF_VIEW);
     nvn_gpu_pass_desc pass = {0}; pass.w = d->w >> dv->base_level; pass.h = d->h >> dv->base_level; if (!pass.w) pass.w = 1; if (!pass.h) pass.h = 1; pass.layers = 1;
     pass.depth.view = pass.stencil.view = dv; pass.depth.load = pass.stencil.load = NVN_GPU_LOAD_LOAD; pass.depth.store = pass.stencil.store = NVN_GPU_STORE_STORE;
     nvn_gpu_pass_begin(c, &pass); if (!rc_is(c->sticky, NVN_GPU_OK)) return;
@@ -167,7 +167,7 @@ static void depth_blit(struct nvn_gpu_cmd_s *c, struct nvn_gpu_view_s *sv, const
         push.bit = 1u << bit; vkCmdSetStencilWriteMask(c->cb, VK_STENCIL_FACE_FRONT_AND_BACK, push.bit);
         vkCmdPushConstants(c->cb, g_dsb.layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, 36, &push); vkCmdDraw(c->cb, 3, 1, 0, 0);
     }
-    nvn_gpu_pass_end(c); image_barrier(c, d, VK_IMAGE_LAYOUT_GENERAL); full_barrier(c);
+    nvn_gpu_pass_end(c); image_barrier(c, d, d->rest_layout); full_barrier(c);
     // 抽象绑定/动态状态仍属于调用方；物理命令缓冲被辅助绘制改过，下一笔须全部重发。
     es_reset(c); memset(c->dsh_ok, 0, sizeof c->dsh_ok); c->desc_point = 0;
 }
@@ -259,13 +259,13 @@ static void depth_resolve_msaa(struct nvn_gpu_cmd_s *c, struct nvn_gpu_view_s *s
     if (!ready) { set_sticky(c, NVN_GPU_E_UNSUPPORTED, "深度 resolve 管线创建失败"); return; }
     VkDescriptorSet set;
     if (!alloc_sets(c, &g_dsb.ms_dsl, 1, &set, NULL, 0, 0)) return;
-    VkDescriptorImageInfo image = { g_dsb.sampler, depth_blit_view(sv, 0), VK_IMAGE_LAYOUT_GENERAL };
+    VkDescriptorImageInfo image = { g_dsb.sampler, depth_blit_view(sv, 0), s->rest_layout };
     if (!image.imageView) { set_sticky(c, NVN_GPU_E_UNSUPPORTED, "深度 resolve 源视图创建失败"); return; }
     VkWriteDescriptorSet write = {0};
     write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; write.dstSet = set; write.dstBinding = 0;
     write.descriptorCount = 1; write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; write.pImageInfo = &image;
     vkUpdateDescriptorSets(g.d, 1, &write, 0, NULL);
-    full_barrier(c); image_barrier(c, s, VK_IMAGE_LAYOUT_GENERAL); cmd_ref(c, sv, REF_VIEW);
+    full_barrier(c); image_barrier(c, s, s->rest_layout); cmd_ref(c, sv, REF_VIEW);
     nvn_gpu_pass_desc pass = {0};
     pass.w = d->w >> dv->base_level; pass.h = d->h >> dv->base_level; if (!pass.w) pass.w = 1; if (!pass.h) pass.h = 1; pass.layers = 1;
     pass.depth.view = dv; pass.depth.load = NVN_GPU_LOAD_LOAD; pass.depth.store = NVN_GPU_STORE_STORE;
@@ -281,6 +281,6 @@ static void depth_resolve_msaa(struct nvn_gpu_cmd_s *c, struct nvn_gpu_view_s *s
     vkCmdBindPipeline(c->cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_dsb.ms[slot].pipe);
     vkCmdPushConstants(c->cb, g_dsb.ms_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, 36, &push);
     vkCmdDraw(c->cb, 3, 1, 0, 0);
-    nvn_gpu_pass_end(c); image_barrier(c, d, VK_IMAGE_LAYOUT_GENERAL); full_barrier(c);
+    nvn_gpu_pass_end(c); image_barrier(c, d, d->rest_layout); full_barrier(c);
     es_reset(c); memset(c->dsh_ok, 0, sizeof c->dsh_ok); c->desc_point = 0;
 }

@@ -151,7 +151,7 @@ static int bc1_astc_encode(struct nvn_gpu_cmd_s *c, struct nvn_gpu_tex_s *t, VkB
         .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, layer, 1},
     };
     vkCmdCopyBufferToImage(c->cb, output.buf->buffer, t->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
-    image_barrier(c, t, VK_IMAGE_LAYOUT_GENERAL);
+    image_barrier(c, t, t->rest_layout);
     es_reset(c);
     c->desc_layout = VK_NULL_HANDLE;
     c->desc_dirty = 0xfu;

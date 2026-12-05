@@ -167,7 +167,7 @@ static void tex_batch_flush(struct nvn_gpu_cmd_s *c) {
     c->tb_dst = NULL;
     c->tb_nranges = 0;
     if (dst) {
-        image_barrier(c, dst, VK_IMAGE_LAYOUT_GENERAL);
+        image_barrier(c, dst, dst->rest_layout);
         __atomic_fetch_add(&g_tp_stat[TP_IMG_BAR], 1, __ATOMIC_RELAXED);
     }
 }

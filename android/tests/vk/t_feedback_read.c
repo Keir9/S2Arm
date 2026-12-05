@@ -114,7 +114,7 @@ static void read_begin(const VkRenderPassBeginInfo *p){
     unsigned k=0;while(k<read_np&&read_passes[k].pass!=p->renderPass)k++;REQUIRE(k<read_np);
     if(read_check_layout&&observed_draws==1&&read_passes[k].n&&read_passes[k].a[0].loadOp==VK_ATTACHMENT_LOAD_OP_CLEAR){
         read_next_clear++;
-        read_bad_layout+=read_passes[k].a[0].initialLayout!=VK_IMAGE_LAYOUT_GENERAL;
+        read_bad_layout+=read_passes[k].a[0].initialLayout!=(nvn_plat_flag("nvk_opt_layout",1)?VK_IMAGE_LAYOUT_UNDEFINED:VK_IMAGE_LAYOUT_GENERAL);
     }
     pthread_mutex_unlock(&observed_mu);
 }

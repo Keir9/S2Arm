@@ -183,7 +183,7 @@ void nvn_gpu_draw_tex(nvn_gpu_cmd ch, const nvn_gpu_draw_tex_desc *d) {
     if (!alloc_sets(c, &dsl, 1, &set, NULL, 0, 0)) { if (rc_is(c->sticky, NVN_GPU_OK)) set_sticky(c, NVN_GPU_E_OOM, "draw_tex 描述符组分配失败"); return; }
     cmd_ref(c, v, REF_VIEW); cmd_ref(c, d->samp, REF_SAMP);
     if (!rc_is(c->sticky, NVN_GPU_OK)) return;
-    VkDescriptorImageInfo ii = {d->samp->sampler, v->view, VK_IMAGE_LAYOUT_GENERAL};
+    VkDescriptorImageInfo ii = {d->samp->sampler, v->view, lay_cur(c, v->tex)};
     VkWriteDescriptorSet w; memset(&w, 0, sizeof w);
     w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; w.dstSet = set; w.dstBinding = 0; w.descriptorCount = 1;
     w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; w.pImageInfo = &ii;
@@ -263,14 +263,14 @@ static void packed16_blit_draw(struct nvn_gpu_cmd_s *c, nvn_gpu_view sv, nvn_gpu
         .uv = {src[0].x / sw, src[0].y / sh, src[1].x / sw, src[1].y / sh},
     };
     full_barrier(c);
-    image_barrier(c, s, VK_IMAGE_LAYOUT_GENERAL);
+    image_barrier(c, s, s->rest_layout);
     nvn_gpu_pass_begin(c, &pass);
     if (c->in_pass) {
         nvn_gpu_draw_tex(c, &draw);
         nvn_gpu_pass_end(c);
     }
     if (rc_is(c->sticky, NVN_GPU_OK)) {
-        image_barrier(c, d, VK_IMAGE_LAYOUT_GENERAL);
+        image_barrier(c, d, d->rest_layout);
         full_barrier(c);
     }
 release:

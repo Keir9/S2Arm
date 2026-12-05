@@ -311,7 +311,7 @@ static int easu_compose(struct nvn_gpu_cmd_s *c, VkImage dstImg, VkExtent2D dstE
     VkDescriptorSet set;
     if (!alloc_sets(c, &g_easu.dsl, 1, &set, NULL, 0, 0)) return 0;   // 超分自己的描述符组不属于任何管线，不进回收（#1096）
     VkDescriptorImageInfo img; memset(&img, 0, sizeof img);
-    img.sampler = g_easu.sampler; img.imageView = sv->view; img.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+    img.sampler = g_easu.sampler; img.imageView = sv->view; img.imageLayout = st->rest_layout;
     VkWriteDescriptorSet wr; memset(&wr, 0, sizeof wr);
     wr.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; wr.dstSet = set; wr.dstBinding = 0;
     wr.descriptorCount = 1; wr.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; wr.pImageInfo = &img;
@@ -339,7 +339,7 @@ static int easu_compose(struct nvn_gpu_cmd_s *c, VkImage dstImg, VkExtent2D dstE
     p.encode_srgb = encode_srgb ? 1u : 0u;
 
     full_barrier(c);
-    image_barrier(c, st, VK_IMAGE_LAYOUT_GENERAL);
+    image_barrier(c, st, st->rest_layout);
     VkViewport vp = {(float)dx, (float)dy, (float)dw, (float)dh, 0.0f, 1.0f};
     VkRect2D sc = {{dx, dy}, {(uint32_t)dw, (uint32_t)dh}};
     VkClearValue clear; memset(&clear, 0, sizeof clear); clear.color.float32[3] = 1.0f;

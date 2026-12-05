@@ -77,6 +77,8 @@ static int feedback_read_enabled(int copy_on) {
 
 static int feedback_add(struct nvn_gpu_cmd_s *c, struct nvn_gpu_view_s *v, uint32_t set,
                         uint16_t writes, uint16_t *read_mask, int from_pool, int *skipped) {
+    if (!v || !v->tex) return 1;
+    if (!nvk_att_bloom_may_hit(c->pass_att_bloom, (uint64_t)(uintptr_t)v->tex->image)) return 1;
     uint16_t attached = 0;
     const nvn_gpu_pass_desc *d = &c->pass_desc;
     for (uint32_t i = 0; i < d->ncolor && i < 8; i++)
@@ -86,6 +88,7 @@ static int feedback_add(struct nvn_gpu_cmd_s *c, struct nvn_gpu_view_s *v, uint3
     if (from_pool && (attached & writes)) { feedback_pool_skip_note(c, v); *skipped = 1; return 1; }
     if (c->feedback_read_on && !(attached & writes)) {
         *read_mask |= attached;
+        if (g.opt_layout && (attached & 0xffu)) c->desc_dirty |= 1u << set;
         return 1;
     }
     c->desc_dirty |= 1u << set;
@@ -295,6 +298,7 @@ static int feedback_restart(struct nvn_gpu_cmd_s *c, uint16_t read_mask, int cop
     if (cont_ok) occl_spare_reset(c, &cont);   // 通道外：新要的续段块整块重置（重置只能在通道外）
     if (copy) for (struct feedback_copy *f = c->feedback; f != c->feedback_stop; f = f->next)
         if (!feedback_make(c, f)) return 0;
+    if (g.opt_layout && ((read_mask ^ c->feedback_read_mask) & 0xffu)) c->desc_dirty = 0xfu;
     c->feedback_read_mask = read_mask;
     nvn_gpu_pass_begin(c, &d);
     if (copy) {   // 本笔新拍的快照记下通道序号（读数）
@@ -314,7 +318,7 @@ static int feedback_image_overlap(struct nvn_gpu_cmd_s *c) {
             const nvn_gpu_binding *b = &c->binds[st][i].b;
             if (b->cls != NVN_GPU_RES_IMAGE || b->ent >= c->pipe->stage_nent[st]) continue;
             if (c->pipe->stage_ents[st][b->ent].cls != b->cls) continue;
-            if (feedback_attached(c, b->u.view)) return 1;
+            if (b->u.view && b->u.view->tex && nvk_att_bloom_may_hit(c->pass_att_bloom, (uint64_t)(uintptr_t)b->u.view->tex->image) && feedback_attached(c, b->u.view)) return 1;
         }
     return 0;
 }
@@ -371,6 +375,18 @@ static int feedback_prepare(struct nvn_gpu_cmd_s *c, int compute) {
     }
     if (pool_skipped && g_draw_tm) __atomic_fetch_add(&g_feedback_stats[3], 1, __ATOMIC_RELAXED);
     if (read_mask && g_draw_tm) __atomic_fetch_add(&g_feedback_stats[0], 1, __ATOMIC_RELAXED);
+    {
+        int ro_sampled = 0;
+        const int ro_step = nvk_ro_ds_feedback_step(ro_ds_inplace_on(), c->feedback != c->feedback_stop,
+                                                    c->pass_ds_ro, c->feedback_read_mask, writes,
+                                                    &read_mask, &ro_sampled);
+        if (ro_step == 1) {
+            if (ro_sampled) c->pass_ro_ds_sampled = 1;
+            atomic_fetch_add_explicit(&g_ro_ds_stats[0], 1u, memory_order_relaxed);
+        } else if (ro_step == 2) {
+            atomic_fetch_add_explicit(&g_ro_ds_stats[1], 1u, memory_order_relaxed);
+        }
+    }
     if (c->feedback == c->feedback_stop && read_mask == c->feedback_read_mask) {
         if (pool_skipped) return pass_ensure_area(c, (VkRect2D){{0, 0}, {c->pass_w, c->pass_h}});
         return 1;

@@ -93,7 +93,7 @@ static int pool_normalize_item(uint32_t kind, uint32_t integer, void *dummy, int
             }
         }
         *obj = v;
-        *image = (VkDescriptorImageInfo){.imageView = v->view, .imageLayout = VK_IMAGE_LAYOUT_GENERAL};
+        *image = (VkDescriptorImageInfo){.imageView = v->view, .imageLayout = v->tex ? v->tex->rest_layout : VK_IMAGE_LAYOUT_GENERAL};
     } else {
         struct nvn_gpu_samp_s *s = item.state == NVN_GPU_POOL_READY ? pool_live_samp(item.resource.samp) : dummy;
         if (!s) { *reason = "pool sampler handle invalid or released"; return NVN_GPU_E_ARG; }
@@ -571,6 +571,7 @@ static void prs_mark(struct nvn_gpu_cmd_s *c, uint32_t uidx, const struct pool_s
 // 返回 0 = 要换的项太多（超过 PRS_PATCH_MAX），这一笔整个走老路径。
 static int prs_plan(struct nvn_gpu_cmd_s *c, const struct nvn_gpu_pipe_s *p, int compute, uint32_t mask, struct prs_plan *pl) {
     pl->n = 0;
+    if (c->feedback_read_mask & 0xffu) return 0;
     uint32_t nseen = 0; struct { uint32_t set, binding; } seen[24];   // 已经算过的（组, 绑定）：同一池绑定被几个阶段共用只算一次
     for (int st = compute ? NVN_GPU_SH_CS : 0; st < (compute ? NVN_GPU_SH_CS + 1 : 5); st++) {
         for (uint32_t i = 0; i < 64; i++) {
@@ -589,7 +590,7 @@ static int prs_plan(struct nvn_gpu_cmd_s *c, const struct nvn_gpu_pipe_s *p, int
                     if (d < pl->n) continue;   // 更靠前的记录已经认领了这一项
                     if (pl->n == PRS_PATCH_MAX) { __atomic_fetch_add(&g_prs_why[3], 1, __ATOMIC_RELAXED); return 0; }
                     pl->e[pl->n].set = e->set; pl->e[pl->n].binding = e->binding; pl->e[pl->n].idx = k;
-                    pl->e[pl->n].view = f->view; pl->e[pl->n].canon = t->images[k];
+                    pl->e[pl->n].view = f->view; pl->e[pl->n].layout = f->snap ? f->snap->rest_layout : VK_IMAGE_LAYOUT_GENERAL; pl->e[pl->n].canon = t->images[k];
                     pl->n++;
                 }
             }
@@ -610,7 +611,7 @@ static int prs_apply(struct nvn_gpu_cmd_s *c, const struct prs_plan *pl, uint32_
         for (uint32_t k = 0; k < pl->n; k++) {
             if (pl->e[k].set != set) continue;
             pp[m].binding = pl->e[k].binding; pp[m].idx = pl->e[k].idx; pp[m].canon = pl->e[k].canon;
-            ii[m] = pl->e[k].canon; ii[m].imageView = pl->e[k].view;
+            ii[m] = pl->e[k].canon; ii[m].imageView = pl->e[k].view; ii[m].imageLayout = pl->e[k].layout;
             memset(&w[m], 0, sizeof w[m]); w[m].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             w[m].dstSet = u->rs->set; w[m].dstBinding = pl->e[k].binding; w[m].dstArrayElement = pl->e[k].idx;
             w[m].descriptorCount = 1; w[m].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE; w[m].pImageInfo = &ii[m];
@@ -694,14 +695,14 @@ static int pool_write_sets(struct nvn_gpu_cmd_s *c, const struct nvn_gpu_pipe_s 
             w.dstSet = c->desc_sets[e->set]; w.dstBinding = e->binding; w.descriptorCount = t->count + 1;
             w.descriptorType = t->kind == NVN_GPU_POOL_IMAGE ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLER;
             w.pImageInfo = t->images;
-            if (t->kind == NVN_GPU_POOL_IMAGE && c->feedback != c->feedback_stop && !(canon & (1u << e->set))) {
+            if (t->kind == NVN_GPU_POOL_IMAGE && (c->feedback != c->feedback_stop || (c->feedback_read_mask & 0xffu) != 0) && !(canon & (1u << e->set))) {
                 VkDescriptorImageInfo *images = malloc(((size_t)t->count + 1) * sizeof *images);
                 if (!images) {
                     for (uint32_t k = 0; k < n; k++) free(copies[k]);
                     set_sticky(c, NVN_GPU_E_OOM, "feedback pool descriptors allocation failed"); return 0;
                 }
                 memcpy(images, t->images, ((size_t)t->count + 1) * sizeof *images);
-                for (uint32_t k = 0; k <= t->count; k++) images[k].imageView = feedback_view(c, t->objects[k]);
+                for (uint32_t k = 0; k <= t->count; k++) { images[k].imageView = feedback_view(c, t->objects[k]); images[k].imageLayout = feedback_layout(c, t->objects[k]); }
                 copies[n] = images; w.pImageInfo = images;
             }
             elems += w.descriptorCount;
