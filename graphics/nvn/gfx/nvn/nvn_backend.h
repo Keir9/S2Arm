@@ -376,8 +376,8 @@ nvn_gpu_rc nvn_gpu_cmd_begin(const nvn_gpu_cmd_desc *d, nvn_gpu_cmd *out, nvn_gp
 // 丢弃一段未提交的命令（Stop / OOM / 核心放弃本次提交）：不执行、不调 done、不推进时间线；它对句柄的引用（总则 ①）随即解除。线程：[提交]。
 void nvn_gpu_cmd_abort(nvn_gpu_cmd c);
 
-enum { NVN_GPU_LOAD_LOAD = 0, NVN_GPU_LOAD_CLEAR = 1, NVN_GPU_LOAD_DONTCARE = 2 };
-enum { NVN_GPU_STORE_STORE = 0, NVN_GPU_STORE_DONTCARE = 1, NVN_GPU_STORE_RESOLVE = 2, NVN_GPU_STORE_STORE_RESOLVE = 3 };
+enum { NVN_GPU_LOAD_LOAD = 0, NVN_GPU_LOAD_CLEAR = 1, NVN_GPU_LOAD_DONTCARE = 2, NVN_GPU_LOAD_NONE = 3 };
+enum { NVN_GPU_STORE_STORE = 0, NVN_GPU_STORE_DONTCARE = 1, NVN_GPU_STORE_RESOLVE = 2, NVN_GPU_STORE_STORE_RESOLVE = 3, NVN_GPU_STORE_NONE = 4 };
 typedef struct {
     nvn_gpu_view view, resolve;
     uint8_t load, store, _rsv[2];
@@ -394,7 +394,8 @@ typedef struct {
     int32_t area_x, area_y; uint32_t area_w, area_h;
     uint8_t occlusion;    // 本通道会计数遮挡查询
     uint8_t fb_fetch;     // 本通道有片元读本像素颜色（各颜色附件格式须有 NVN_GPU_FMT_FB_FETCH）
-    uint8_t _rsv[2];
+    uint8_t ds_store_dc_verified; // 核心已通过跨帧活性追踪确认深度/模板 STORE_DONTCARE（绕过后端反馈保守覆写）
+    uint8_t _rsv[1];
 } nvn_gpu_pass_desc;
 // 一个附件都不挂（ncolor 个槽全空、无深度模板）只在 caps 有 NVN_GPU_CAP_NO_ATTACH_PASS 时合法，此时 w / h 就是帧缓冲尺寸（核心按视口给）。
 // 开 / 关渲染通道。load / store 全由核心定（TBDR 策略在核心）。通道内只许状态 / 绑定 / 绘制 / 遮挡查询。线程：[提交]。出错：粘滞 ORDER / ARG。

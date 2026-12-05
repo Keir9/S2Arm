@@ -66,7 +66,10 @@ int rp_pass_has_draws(void);
 void rp_pass_order_split(nvn_gpu_cmd c);
 uint32_t rp_pass_take_barrier(void);   // 通道外的计算派发前调：取走待发的游戏屏障位（取完清零），由调用方交给后端
 void rp_pass_prepare_draw(nvn_gpu_cmd c, uint32_t color_write_mask);   // 有效颜色写掩码（含片元输出映射）与像素区域；附件集合变了或区域超出时重开
+void rp_pass_hint_color_dc(uint8_t mask, uint32_t chmask);   // 开通道首笔绘制静态证明全屏不透明覆盖的颜色槽掩码（LOAD_OP_DONT_CARE）
 void rp_pass_force_feedback(void);   // 下一笔的反馈快照必须重拍（高级混合每笔读本笔之前的附件，rp_pass_prepare_draw 告诉后端）
+void rp_pass_note_tex_read(uint64_t uid);   // 非附件读（着色器采样/拷贝/读回）命中底层存储 uid 时永久毒化该深度/模板签名的 STORE_DONTCARE
+void rp_pass_note_ds_feedback(void);        // 后端反馈拆分通道（feedback_restart）时永久毒化当前打开通道的深度/模板 STORE_DONTCARE
 // 各绘制路径和开遍用同一个半开矩形；先加宽，客体宽高或起点异常时也不会回绕。
 static inline int rp_clip_scissor(const p_scissor *in, uint32_t w, uint32_t h, p_scissor *out) {
     int64_t x0 = in->x > 0 ? in->x : 0, y0 = in->y > 0 ? in->y : 0;

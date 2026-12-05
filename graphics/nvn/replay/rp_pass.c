@@ -30,7 +30,18 @@ int nvn_vk_pipe_demand_on(void) __attribute__((weak));
 #pragma weak s2a_fu_rt_mark_fresh   // 只编回放核的宿主门禁可能没链接 nvn_first_use.c；缺实现时 enabled 为假、不会调用
 // 弱链接[replay]：nvk_fu_reflect_on
 int nvk_fu_reflect_on(void) __attribute__((weak));
+// 弱链接[replay]：nvn_vk_rp_opt_ds_on
+// 弱链接[replay]：nvn_vk_color_dc_on
+// 弱链接[replay]：nvn_vk_store_dc_on
+int nvn_vk_rp_opt_ds_on(void) __attribute__((weak));
+int nvn_vk_color_dc_on(void) __attribute__((weak));
+int nvn_vk_store_dc_on(void) __attribute__((weak));
 static int rp_pass_fu_enabled(void) { return nvn_vk_pipe_demand_on && nvn_vk_pipe_demand_on(); }
+static int rp_pass_ds_opt_on(void) { return nvn_vk_rp_opt_ds_on ? nvn_vk_rp_opt_ds_on() : (nvn_plat_flag("nvk_rp_opt", 0) != 0); }
+static int rp_pass_color_dc_on(void) { return nvn_vk_color_dc_on ? nvn_vk_color_dc_on() : (nvn_plat_flag("nvk_color_dc", 1) != 0); }
+static int rp_pass_store_dc_on(void) { return nvn_vk_store_dc_on ? nvn_vk_store_dc_on() : (nvn_plat_flag("nvk_store_dc", 1) != 0); }
+
+enum { RP_DS_ACC_NONE = 0, RP_DS_ACC_READ = 1, RP_DS_ACC_WRITE = 2 };
 
 static struct {
     p_set_rt rt; tex_t kept[9]; int has_rt;
@@ -43,6 +54,32 @@ static struct {
     int sw_pend, sw_split;    // 当前通道里有绘制的着色器写了存储缓冲 / 存储图像；其后游戏发过带顺序位的屏障 = 下一笔绘制前要结束通道（见 rp_pass_barrier）
     struct { uint64_t lo, hi; } sb[32]; int nsb, sb_over;   // 当前通道里各笔访问过的存储缓冲 / 顶点流地址段（rp_pass_sb_*）；记满后 sb_over = 1，之后一律按相交算
     int has_ds, ds_used, ndraw;   // 当前通道：挂了深度模板附件、有绘制 / 清除用到它、绘制笔数（读数用）
+    uint8_t d_access, s_access;   // 当前打开通道的深度/模板访问级别（0=未用, 1=只读, 2=可写）
+    uint8_t want_d_access, want_s_access;   // 下一笔绘制/清除要求的深度/模板访问级别
+    uint8_t want_color_dc;        // 开通道首笔绘制静态证明全屏不透明覆盖的颜色槽位图（开通道后立即清零）
+    uint32_t want_color_dc_cm;    // 对应有效颜色写掩码（按各槽实际通道数核对，支持 R11G11B10F 等无 Alpha 格式 0x7）
+    uint64_t color_dc_hits;       // 累计省掉颜色 LOAD 次数
+    uint64_t ds_reopen_n;         // 因深度/模板访问级别升级而重开通道的次数（读数）
+    uint64_t open_ds_sig;         // 当前打开通道的深度/模板历史签名（用于抑制同构通道反复重开）
+    uint64_t ds_hist_frame;       // 帧序号，换帧清零 frame_ds_idx
+    uint32_t frame_ds_idx;        // 本帧内第几个挂深度模板的通道
+    struct { uint64_t sig; uint64_t last_frame; uint8_t min_d, min_s; } ds_hist[32];
+    // TBDR 深度/模板 STORE_OP_DONT_CARE 确定性跨帧活性追踪
+    uint64_t open_ds_store_sig;   // 当前打开通道的深度/模板存储签名（0 = 不可优化）
+    uint8_t open_ds_store_dc;     // 当前打开通道是否已下发深度或模板 STORE_DONTCARE
+    int ds_live_n;
+    struct {
+        uint64_t uid;             // 底层共享存储 uid（覆盖同地址 depth/stencil 别名贴图）
+        uint32_t lv, ly;          // base_level, min_layer
+        uint64_t last_d_sig;      // 上一次写深度且尚未被覆盖/读出的通道签名
+        uint64_t last_s_sig;      // 上一次写模板且尚未被覆盖/读出的通道签名
+    } ds_live[16];
+    struct {
+        uint64_t sig;
+        uint64_t last_frame;
+        uint8_t d_kill, s_kill;     // 连续观察到「整屏 CLEAR 覆盖前零读取」的次数（>=3 才切 DONT_CARE）
+        uint8_t d_poison, s_poison; // 曾观察到 LOAD/采样/拷贝/反馈/重开即永久毒化（永不切 DONT_CARE）
+    } ds_store[64];
     uint32_t cur_kpix;            // 当前通道的千像素（读数用：0–1 笔通道各吃掉多少像素）
     // 渲染区域（开关 debug.s2a.nvk_pass_area）：附件只在区域内载入 / 保存。区域只按「裁剪矩形」收缩——后端把裁剪矩形原样交给
     // Vulkan，光栅出来的像素一定在它里面，所以收缩一定安全；视口带原点翻转，先不参与（要按窗口原点翻 y，等有真机验证再加）。
@@ -56,6 +93,120 @@ static struct {
     uint32_t na_w, na_h;          // 无附件通道（一个附件都没挂，只为片元副作用 / 遮挡计数）的帧缓冲尺寸；有附件的通道是 0
     uint32_t pass_w, pass_h;    // 实际公共通道尺寸；不跨视图 pin 窗口保存可重录的后端句柄
 } P = {.want_colors = 0xff};
+
+static uint64_t rp_ds_pass_sig(uint32_t ds_idx, uint8_t colors, int pcd, int pcs) {
+    uint64_t h = (P.rt.depth ? P.rt.depth->serial : 0) * 0x9e3779b97f4a7c15ull;
+    if (P.rt.n > 0 && P.rt.color[0]) h ^= P.rt.color[0]->serial * 0xbf58476d1ce4e5b9ull;
+    h ^= ((uint64_t)colors << 32) ^ ((uint64_t)(pcd != 0) << 40) ^ ((uint64_t)(pcs != 0) << 41) ^ ((uint64_t)ds_idx << 44);
+    return h ? h : 1;
+}
+static void rp_ds_hist_lookup(uint64_t sig, uint64_t frame, uint8_t *d_acc, uint8_t *s_acc) {
+    for (int i = 0; i < 32; i++) {
+        if (P.ds_hist[i].sig == sig) {
+            P.ds_hist[i].last_frame = frame;
+            if (P.ds_hist[i].min_d > *d_acc) *d_acc = P.ds_hist[i].min_d;
+            if (P.ds_hist[i].min_s > *s_acc) *s_acc = P.ds_hist[i].min_s;
+            return;
+        }
+    }
+}
+static void rp_ds_hist_note_reopen(uint64_t sig, uint64_t frame, uint8_t need_d, uint8_t need_s) {
+    if (!sig) return;
+    int empty = -1, oldest = 0;
+    for (int i = 0; i < 32; i++) {
+        if (P.ds_hist[i].sig == sig) {
+            if (need_d > P.ds_hist[i].min_d) P.ds_hist[i].min_d = need_d;
+            if (need_s > P.ds_hist[i].min_s) P.ds_hist[i].min_s = need_s;
+            P.ds_hist[i].last_frame = frame;
+            return;
+        }
+        if (!P.ds_hist[i].sig && empty < 0) empty = i;
+        if (P.ds_hist[i].last_frame < P.ds_hist[oldest].last_frame) oldest = i;
+    }
+    int slot = empty >= 0 ? empty : oldest;
+    P.ds_hist[slot].sig = sig;
+    P.ds_hist[slot].last_frame = frame;
+    P.ds_hist[slot].min_d = need_d;
+    P.ds_hist[slot].min_s = need_s;
+}
+
+// 深度/模板 STORE_OP_DONT_CARE 确定性活性表辅助函数
+static uint64_t rp_ds_store_sig_calc(uint64_t uid, uint32_t lv, uint32_t ly, uint32_t w, uint32_t h,
+                                     uint32_t ds_idx, uint8_t colors, int pcd, int pcs) {
+    uint64_t k = uid * 0x9e3779b97f4a7c15ull;
+    k ^= ((uint64_t)lv << 8) ^ ((uint64_t)ly << 20) ^ ((uint64_t)w << 32) ^ ((uint64_t)h << 48);
+    for (int i = 0; i < P.rt.n && i < 4; i++)
+        if ((colors >> i & 1) && P.rt.color[i]) k ^= (P.rt.color[i]->serial + (uint64_t)i * 131ull) * 0xbf58476d1ce4e5b9ull;
+    k ^= ((uint64_t)colors << 24) ^ ((uint64_t)(pcd != 0) << 40) ^ ((uint64_t)(pcs != 0) << 41) ^ ((uint64_t)ds_idx << 44);
+    k ^= k >> 30; k *= 0xbf58476d1ce4e5b9ull; k ^= k >> 27;
+    return k ? k : 1;
+}
+static int rp_ds_store_find_or_alloc(uint64_t sig, uint64_t frame, int create) {
+    if (!sig) return -1;
+    int empty = -1, oldest = 0;
+    for (int i = 0; i < 64; i++) {
+        if (P.ds_store[i].sig == sig) { P.ds_store[i].last_frame = frame; return i; }
+        if (!P.ds_store[i].sig && empty < 0) empty = i;
+        if (P.ds_store[i].last_frame < P.ds_store[oldest].last_frame) oldest = i;
+    }
+    if (!create) return -1;
+    int slot = empty >= 0 ? empty : oldest;
+    memset(&P.ds_store[slot], 0, sizeof P.ds_store[slot]);
+    P.ds_store[slot].sig = sig;
+    P.ds_store[slot].last_frame = frame;
+    return slot;
+}
+static void rp_ds_store_poison(uint64_t sig, int do_d, int do_s) {
+    if (!sig || (!do_d && !do_s)) return;
+    int idx = rp_ds_store_find_or_alloc(sig, rp_frame(), 1);
+    if (idx < 0) return;
+    if (do_d) { P.ds_store[idx].d_poison = 1; P.ds_store[idx].d_kill = 0; }
+    if (do_s) { P.ds_store[idx].s_poison = 1; P.ds_store[idx].s_kill = 0; }
+}
+static void rp_ds_store_note_kill(uint64_t sig, uint64_t frame, int is_s) {
+    if (!sig) return;
+    int idx = rp_ds_store_find_or_alloc(sig, frame, 1);
+    if (idx < 0) return;
+    if (!is_s) {
+        if (!P.ds_store[idx].d_poison && P.ds_store[idx].d_kill < 255) P.ds_store[idx].d_kill++;
+    } else {
+        if (!P.ds_store[idx].s_poison && P.ds_store[idx].s_kill < 255) P.ds_store[idx].s_kill++;
+    }
+}
+static int rp_ds_store_can_dc(uint64_t sig, uint64_t frame, int is_s) {
+    int idx = rp_ds_store_find_or_alloc(sig, frame, 0);
+    if (idx < 0) return 0;
+    return is_s ? (!P.ds_store[idx].s_poison && P.ds_store[idx].s_kill >= 3)
+                : (!P.ds_store[idx].d_poison && P.ds_store[idx].d_kill >= 3);
+}
+static int rp_ds_live_find_or_alloc(uint64_t uid, uint32_t lv, uint32_t ly) {
+    for (int i = 0; i < P.ds_live_n; i++)
+        if (P.ds_live[i].uid == uid && P.ds_live[i].lv == lv && P.ds_live[i].ly == ly) return i;
+    if (P.ds_live_n < 16) {
+        int i = P.ds_live_n++;
+        memset(&P.ds_live[i], 0, sizeof P.ds_live[i]);
+        P.ds_live[i].uid = uid; P.ds_live[i].lv = lv; P.ds_live[i].ly = ly;
+        return i;
+    }
+    // 槽满保守淘汰最老项（槽 0），淘汰前先把其挂起的签名毒化
+    rp_ds_store_poison(P.ds_live[0].last_d_sig, 1, 0);
+    rp_ds_store_poison(P.ds_live[0].last_s_sig, 0, 1);
+    memmove(&P.ds_live[0], &P.ds_live[1], sizeof P.ds_live[0] * 15);
+    memset(&P.ds_live[15], 0, sizeof P.ds_live[15]);
+    P.ds_live[15].uid = uid; P.ds_live[15].lv = lv; P.ds_live[15].ly = ly;
+    return 15;
+}
+void rp_pass_note_tex_read(uint64_t uid) {
+    if (!P.ds_live_n || !uid) return;
+    for (int i = 0; i < P.ds_live_n; i++) {
+        if (P.ds_live[i].uid != uid) continue;
+        if (P.ds_live[i].last_d_sig) { rp_ds_store_poison(P.ds_live[i].last_d_sig, 1, 0); P.ds_live[i].last_d_sig = 0; }
+        if (P.ds_live[i].last_s_sig) { rp_ds_store_poison(P.ds_live[i].last_s_sig, 0, 1); P.ds_live[i].last_s_sig = 0; }
+    }
+}
+void rp_pass_note_ds_feedback(void) {
+    if (P.open_ds_store_sig) rp_ds_store_poison(P.open_ds_store_sig, 1, 1);
+}
 
 // 视图看到的尺寸（像素）。块压缩基底配非压缩视图（一块当一个像素，见 bc_view）时按块数算：通道、整屏清除判断、清除矩形都用它
 static int bc_view(const tex_t *t, const view_t *v, int has_v, uint32_t *bw, uint32_t *bh);
@@ -763,7 +914,7 @@ static int pass_end_checked(nvn_gpu_cmd c) {
                       rp_perf_add(RP_PERF_P_TINY_KPIX, (uint64_t)P.cur_kpix);
                   } }   // 一笔绘制都没有的通道：只为落地待折清除（或一开就被别的操作截断）
     memset(g_shu, 0, sizeof g_shu);
-    P.open = 0; P.area_on = 0; P.area_want = 0; rp_occl_pass_closed();
+    P.open = 0; P.area_on = 0; P.area_want = 0; P.d_access = P.s_access = RP_DS_ACC_NONE; P.open_ds_sig = 0; P.open_ds_store_sig = 0; P.open_ds_store_dc = 0; rp_occl_pass_closed();
     return copied;
 }
 void rp_pass_end(nvn_gpu_cmd c) { (void)pass_end_checked(c); }
@@ -781,6 +932,16 @@ static int pass_area_contains(int32_t x, int32_t y, uint32_t w, uint32_t h) {
 void nvn_gpu_note_texture_barrier(nvn_gpu_cmd c) __attribute__((weak));
 // 这一笔的片元要读「本笔之前」的颜色附件（高级混合的目标快照 NVN_RB_FBC）：每笔都要重拍，不等游戏屏障（同一通道里连着几笔高级混合，后一笔要看到前一笔的结果）
 void rp_pass_force_feedback(void) { P.tex_bar_pend = 1; }
+void rp_pass_hint_color_dc(uint8_t mask, uint32_t chmask) { P.want_color_dc = mask; P.want_color_dc_cm = chmask; }
+uint64_t rp_pass_color_dc_hits(void) { return P.color_dc_hits; }
+
+static int viewport_full(uint32_t w, uint32_t h) {
+    if (!rp_S.has_vp) return 1;
+    const float x = rp_S.vp[0][0], y = rp_S.vp[0][1], vw = rp_S.vp[0][2], vh = rp_S.vp[0][3];
+    const float x0 = vw >= 0.0f ? x : x + vw, x1 = vw >= 0.0f ? x + vw : x;
+    const float y0 = vh >= 0.0f ? y : y + vh, y1 = vh >= 0.0f ? y + vh : y;
+    return x0 <= 0.0f && y0 <= 0.0f && x1 >= (float)w && y1 >= (float)h;
+}
 void rp_pass_prepare_draw(nvn_gpu_cmd c, uint32_t color_write_mask) {
     if (P.tex_bar_pend) { P.tex_bar_pend = 0; if (nvn_gpu_note_texture_barrier) nvn_gpu_note_texture_barrier(c); }   // 屏障在这一笔之前：先告诉后端，这一笔的反馈快照就得重拍
     if (P.open && P.sw_split) { rp_perf_add(RP_PERF_P_CUT_BAR, 1); rp_pass_end(c); }   // 通道里的着色器写之后游戏发过屏障：这一笔另开通道（见 rp_pass_barrier）
@@ -792,6 +953,24 @@ void rp_pass_prepare_draw(nvn_gpu_cmd c, uint32_t color_write_mask) {
     if (!wanted && !P.rt.depth && !noatt_ok()) wanted = select_colors(0xff);
     if (P.open && P.colors != wanted) rp_pass_end(c);
     P.want_colors = wanted;
+    {
+        uint8_t need_d = RP_DS_ACC_WRITE, need_s = RP_DS_ACC_WRITE;
+        if (rp_pass_ds_opt_on()) {
+            need_d = rp_S.ds.dw ? RP_DS_ACC_WRITE : (rp_S.ds.dt ? RP_DS_ACC_READ : RP_DS_ACC_NONE);
+            if (!rp_S.ds.st) need_s = RP_DS_ACC_NONE;
+            else need_s = ((rp_S.st_wmask[0] | rp_S.st_wmask[1]) & 0xffu) ? RP_DS_ACC_WRITE : RP_DS_ACC_READ;
+        }
+        if (P.open && P.has_ds && (need_d > P.d_access || need_s > P.s_access)) {
+            rp_ds_hist_note_reopen(P.open_ds_sig, rp_frame(),
+                                   need_d > P.d_access ? need_d : P.d_access,
+                                   need_s > P.s_access ? need_s : P.s_access);
+            if (P.open_ds_store_sig) rp_ds_store_poison(P.open_ds_store_sig, 1, 1);
+            P.ds_reopen_n++;
+            rp_pass_end(c);
+        }
+        P.want_d_access = need_d;
+        P.want_s_access = need_s;
+    }
     P.area_want = 0;
     if (P.open && P.na_w && !P.na_from_rt) {   // 真无目标通道按视口定；零掩码留下的逻辑目标尺寸不能随视口扩大
         uint32_t w = 0, h = 0;
@@ -915,8 +1094,10 @@ static int pass_area_safe(const nvn_gpu_pass_desc *d, const uint32_t cw[8], cons
     }
     if (d->depth.view || d->stencil.view) {
         return dw == d->w && dh == d->h && area_attachment_safe(P.rt.depth, seen, count) &&
-            (!d->depth.view || (d->depth.load == NVN_GPU_LOAD_LOAD && d->depth.store == NVN_GPU_STORE_STORE)) &&
-            (!d->stencil.view || (d->stencil.load == NVN_GPU_LOAD_LOAD && d->stencil.store == NVN_GPU_STORE_STORE));
+            (!d->depth.view || ((d->depth.load == NVN_GPU_LOAD_LOAD || d->depth.load == NVN_GPU_LOAD_NONE) &&
+                                (d->depth.store == NVN_GPU_STORE_STORE || d->depth.store == NVN_GPU_STORE_NONE))) &&
+            (!d->stencil.view || ((d->stencil.load == NVN_GPU_LOAD_LOAD || d->stencil.load == NVN_GPU_LOAD_NONE) &&
+                                  (d->stencil.store == NVN_GPU_STORE_STORE || d->stencil.store == NVN_GPU_STORE_NONE)));
     }
     return count != 0;
 }
@@ -983,6 +1164,9 @@ static int tex_clear_slot(const parked_tex_clear *p, const nvn_gpu_pass_desc *d,
 static int pass_begin_colors(nvn_gpu_cmd c, uint8_t colors, int layered, int clear_only) {
     const int area_want = P.area_want;
     P.area_want = 0;   // 只给下一次开遍，解析附件失败也不能遗留给独立清除。
+    const uint8_t color_dc_mask = clear_only ? 0 : P.want_color_dc;
+    const uint32_t color_dc_cm = clear_only ? 0u : P.want_color_dc_cm;
+    P.want_color_dc = 0; P.want_color_dc_cm = 0;
     colors = select_colors(colors);
     layered = layered != 0;
     if (P.open && P.colors == colors && P.layered == layered) return 1;
@@ -1034,10 +1218,26 @@ static int pass_begin_colors(nvn_gpu_cmd c, uint8_t colors, int layered, int cle
         if (kind) { rp_perf_add(RP_PERF_PB_SHADOW, pb_now() - sh0_); rp_perf_add(RP_PERF_P_SHADOW, 1); }   // 影子附件（深度/块压缩图经颜色视图当目标）：拷贝通道是我们加的，单独计数
         if (!v) { memset(g_shu, 0, sizeof g_shu); rp_view_pin_end(); return 0; }
         nattached++;
-        d.color[i].view = v; d.color[i].store = NVN_GPU_STORE_STORE;
-        d.color[i].load = pk >= 0 ? NVN_GPU_LOAD_CLEAR : NVN_GPU_LOAD_LOAD;
-        if (pk >= 0) { color_value(i, g_pk[pk].rgba, &d.color[i].clear); taken[ntake++] = pk; }
         level_size(t, &P.rt.cview[i], P.rt.has_cview[i], &cw[i], &ch[i]);
+        d.color[i].view = v; d.color[i].store = NVN_GPU_STORE_STORE;
+        if (pk >= 0) {
+            d.color[i].load = NVN_GPU_LOAD_CLEAR;
+            color_value(i, g_pk[pk].rgba, &d.color[i].clear); taken[ntake++] = pk;
+        } else if (!kind && !layered && rp_pass_color_dc_on() && ((color_dc_mask >> i) & 1u) &&
+                   scissor_full(t, &P.rt.cview[i], P.rt.has_cview[i]) && viewport_full(cw[i], ch[i])) {
+            const uint32_t cfmt = (uint32_t)(P.rt.has_cview[i] && P.rt.cview[i].set_format ? P.rt.cview[i].format : t->d.format);
+            nvn_fmt_info cfi = {0};
+            const uint32_t need_cm = (nvn_fmt_info_of(cfmt, &cfi) && cfi.channels >= 1 && cfi.channels <= 4)
+                                     ? ((1u << cfi.channels) - 1u) : 0xfu;
+            if (((color_dc_cm >> (4 * i)) & need_cm) == need_cm) {
+                d.color[i].load = NVN_GPU_LOAD_DONTCARE;
+                P.color_dc_hits++;
+            } else {
+                d.color[i].load = NVN_GPU_LOAD_LOAD;
+            }
+        } else {
+            d.color[i].load = NVN_GPU_LOAD_LOAD;
+        }
         extent_min(&d.w, &d.h, cw[i], ch[i]);   // 只统计掩码 / 去重 / 视图解析后真正挂入的附件
     }
     d.ncolor = (uint32_t)P.rt.n; d.layers = lay_n;
@@ -1052,13 +1252,40 @@ static int pass_begin_colors(nvn_gpu_cmd c, uint8_t colors, int layered, int cle
     }
     int pdpk = park_depth();   // 深度模板挂着的待折清除（一项可以带两面）
     int pcd = pdpk >= 0 && g_pk[pdpk].cd, pcs = pdpk >= 0 && g_pk[pdpk].cs;
+    const int ds_opt = rp_pass_ds_opt_on();
+    uint8_t open_d_acc = (pcd || !ds_opt) ? RP_DS_ACC_WRITE : (clear_only ? RP_DS_ACC_NONE : P.want_d_access);
+    uint8_t open_s_acc = (pcs || !ds_opt) ? RP_DS_ACC_WRITE : (clear_only ? RP_DS_ACC_NONE : P.want_s_access);
+    uint64_t ds_sig = 0, ds_uid = 0;
+    uint32_t cur_ds_idx = 0;
+    uint64_t ds_ff = 0;
+    if (P.rt.depth && !clear_only) {
+        ds_ff = rp_frame();
+        if (ds_ff != P.ds_hist_frame) { P.ds_hist_frame = ds_ff; P.frame_ds_idx = 0; }
+        cur_ds_idx = P.frame_ds_idx++;
+        if (ds_opt) {
+            ds_sig = rp_ds_pass_sig(cur_ds_idx, P.colors, pcd, pcs);
+            rp_ds_hist_lookup(ds_sig, ds_ff, &open_d_acc, &open_s_acc);
+        }
+    }
     if (P.rt.depth) {
         nvn_fmt_info fi = {0}; int ok = nvn_fmt_info_of((uint32_t)P.rt.depth->d.format, &fi);
         view_t av;
-        nvn_gpu_view v = rp_view_for(P.rt.depth, att_view_n(P.rt.depth, P.rt.has_dview, &P.rt.dview, &av, lay_n), c);
+        nvn_gpu_view v = rp_view_for_ds_attach(P.rt.depth, att_view_n(P.rt.depth, P.rt.has_dview, &P.rt.dview, &av, lay_n), c, &ds_uid);
         if (!v) { memset(g_shu, 0, sizeof g_shu); rp_view_pin_end(); return 0; }
-        if (!ok || fi.depth) { d.depth.view = v; d.depth.store = NVN_GPU_STORE_STORE; d.depth.load = pcd ? NVN_GPU_LOAD_CLEAR : NVN_GPU_LOAD_LOAD; if (pcd) d.clear_depth = g_pk[pdpk].dv; }
-        if (ok && fi.stencil) { d.stencil.view = v; d.stencil.store = NVN_GPU_STORE_STORE; d.stencil.load = pcs ? NVN_GPU_LOAD_CLEAR : NVN_GPU_LOAD_LOAD; if (pcs) d.clear_stencil = (uint32_t)g_pk[pdpk].sv & 0xff; }
+        if (!ok || fi.depth) {
+            d.depth.view = v;
+            if (pcd) { d.depth.load = NVN_GPU_LOAD_CLEAR; d.depth.store = NVN_GPU_STORE_STORE; d.clear_depth = g_pk[pdpk].dv; }
+            else if (open_d_acc == RP_DS_ACC_NONE) { d.depth.load = NVN_GPU_LOAD_NONE; d.depth.store = NVN_GPU_STORE_NONE; }
+            else if (open_d_acc == RP_DS_ACC_READ) { d.depth.load = NVN_GPU_LOAD_LOAD; d.depth.store = NVN_GPU_STORE_NONE; }
+            else { d.depth.load = NVN_GPU_LOAD_LOAD; d.depth.store = NVN_GPU_STORE_STORE; }
+        }
+        if (ok && fi.stencil) {
+            d.stencil.view = v;
+            if (pcs) { d.stencil.load = NVN_GPU_LOAD_CLEAR; d.stencil.store = NVN_GPU_STORE_STORE; d.clear_stencil = (uint32_t)g_pk[pdpk].sv & 0xff; }
+            else if (open_s_acc == RP_DS_ACC_NONE) { d.stencil.load = NVN_GPU_LOAD_NONE; d.stencil.store = NVN_GPU_STORE_NONE; }
+            else if (open_s_acc == RP_DS_ACC_READ) { d.stencil.load = NVN_GPU_LOAD_LOAD; d.stencil.store = NVN_GPU_STORE_NONE; }
+            else { d.stencil.load = NVN_GPU_LOAD_LOAD; d.stencil.store = NVN_GPU_STORE_STORE; }
+        }
         if (d.depth.view || d.stencil.view) {
             level_size(P.rt.depth, &P.rt.dview, P.rt.has_dview, &dw, &dh);
             extent_min(&d.w, &d.h, dw, dh);
@@ -1120,7 +1347,7 @@ static int pass_begin_colors(nvn_gpu_cmd c, uint8_t colors, int layered, int cle
         if (kept) __atomic_fetch_add(&g_tex_fold_stats.crossed_passes, 1, __ATOMIC_RELAXED);
         rp_tex_clear_active = kept;
     }
-    P.has_ds = d.depth.view || d.stencil.view; P.ds_used = pcd || pcs; P.ndraw = 0; P.sw_pend = P.sw_split = 0; P.nsb = P.sb_over = 0;
+    P.has_ds = d.depth.view || d.stencil.view; P.d_access = open_d_acc; P.s_access = open_s_acc; P.open_ds_sig = ds_sig; P.ds_used = pcd || pcs; P.ndraw = 0; P.sw_pend = P.sw_split = 0; P.nsb = P.sb_over = 0;
     if (!trimmed && color_loads) rp_perf_add(RP_PERF_P_LOADC, color_loads);
     for (int i = 0; i < P.rt.n && i < 8; i++)
         if (d.color[i].view && d.color[i].load == NVN_GPU_LOAD_CLEAR && (cw[i] > d.w || ch[i] > d.h))
@@ -1153,6 +1380,53 @@ static int pass_begin_colors(nvn_gpu_cmd c, uint8_t colors, int layered, int cle
         }
     }
     P.pass_w = d.w; P.pass_h = d.h;
+    P.open_ds_store_sig = 0;
+    P.open_ds_store_dc = 0;
+    if (P.rt.depth && ds_uid && (d.depth.view || d.stencil.view)) {
+        const uint64_t ff = ds_ff ? ds_ff : rp_frame();
+        if (layered || d.layers > 1) {
+            rp_pass_note_tex_read(ds_uid);
+        } else {
+            const uint32_t d_lv = P.rt.has_dview && P.rt.dview.set_levels ? (uint32_t)P.rt.dview.base_level : 0;
+            const uint32_t d_ly = P.rt.has_dview && P.rt.dview.set_layers ? (uint32_t)P.rt.dview.min_layer : 0;
+            const int li = rp_ds_live_find_or_alloc(ds_uid, d_lv, d_ly);
+            const int full_ext = !P.area_on && dw == d.w && dh == d.h;
+            if (d.depth.view) {
+                if (d.depth.load == NVN_GPU_LOAD_CLEAR && full_ext) {
+                    if (P.ds_live[li].last_d_sig) { rp_ds_store_note_kill(P.ds_live[li].last_d_sig, ff, 0); P.ds_live[li].last_d_sig = 0; }
+                } else if (d.depth.load != NVN_GPU_LOAD_NONE) {
+                    if (P.ds_live[li].last_d_sig) { rp_ds_store_poison(P.ds_live[li].last_d_sig, 1, 0); P.ds_live[li].last_d_sig = 0; }
+                }
+            }
+            if (d.stencil.view) {
+                if (d.stencil.load == NVN_GPU_LOAD_CLEAR && full_ext) {
+                    if (P.ds_live[li].last_s_sig) { rp_ds_store_note_kill(P.ds_live[li].last_s_sig, ff, 1); P.ds_live[li].last_s_sig = 0; }
+                } else if (d.stencil.load != NVN_GPU_LOAD_NONE) {
+                    if (P.ds_live[li].last_s_sig) { rp_ds_store_poison(P.ds_live[li].last_s_sig, 0, 1); P.ds_live[li].last_s_sig = 0; }
+                }
+            }
+            const uint64_t ssig = (!clear_only && full_ext && !diag_load && !diag_store)
+                ? rp_ds_store_sig_calc(ds_uid, d_lv, d_ly, d.w, d.h, cur_ds_idx, P.colors, pcd, pcs) : 0;
+            P.open_ds_store_sig = ssig;
+            const int dc_on = ssig && rp_pass_store_dc_on();
+            if (d.depth.view && d.depth.store == NVN_GPU_STORE_STORE) {
+                if (dc_on && rp_ds_store_can_dc(ssig, ff, 0)) {
+                    d.depth.store = NVN_GPU_STORE_DONTCARE;
+                    d.ds_store_dc_verified = 1;
+                    P.open_ds_store_dc = 1;
+                }
+                if (ssig) P.ds_live[li].last_d_sig = ssig;
+            }
+            if (d.stencil.view && d.stencil.store == NVN_GPU_STORE_STORE) {
+                if (dc_on && rp_ds_store_can_dc(ssig, ff, 1)) {
+                    d.stencil.store = NVN_GPU_STORE_DONTCARE;
+                    d.ds_store_dc_verified = 1;
+                    P.open_ds_store_dc = 1;
+                }
+                if (ssig) P.ds_live[li].last_s_sig = ssig;
+            }
+        }
+    }
     nvn_gpu_pass_begin(c, &d);
     // 大附件已单独落地；剩下的 CLEAR 尺寸等于公共范围，开通道后才可标 fresh。
     if (rp_pass_fu_enabled()) {
@@ -1169,7 +1443,10 @@ static int pass_begin_colors(nvn_gpu_cmd c, uint8_t colors, int layered, int cle
     rp_occl_pass_opened(d.occlusion);
     rp_perf_add(RP_PERF_PASSES, 1);
     for (int i = 0; i < P.rt.n; i++) if (d.color[i].view) rp_tex_mark_gpu_written(P.rt.color[i]);
-    if (P.rt.depth && (!trimmed || P.has_ds)) rp_tex_mark_gpu_written(P.rt.depth);
+    if (P.rt.depth && (!trimmed || P.has_ds) &&
+        ((d.depth.view && d.depth.store != NVN_GPU_STORE_NONE) ||
+         (d.stencil.view && d.stencil.store != NVN_GPU_STORE_NONE)))
+        rp_tex_mark_gpu_written(P.rt.depth);
     PB(RP_PERF_PB_MARK);
     for (int k = 0; k < ntake; k++) g_pk[taken[k]].used = 0;   // 开通道成功了：吃掉的挂起项移出表
     if (pdpk >= 0) g_pk[pdpk].used = 0;
@@ -1318,6 +1595,8 @@ static void pass_clear_rect(nvn_gpu_cmd c, const nvn_gpu_clear *cl) {
             P.rt.n = 0;
             memset(P.rt.color, 0, sizeof P.rt.color);
         }
+        P.want_d_access = (cl->color < 0 && cl->depth) ? RP_DS_ACC_WRITE : RP_DS_ACC_NONE;
+        P.want_s_access = (cl->color < 0 && cl->stencil) ? RP_DS_ACC_WRITE : RP_DS_ACC_NONE;
         if (pass_begin_colors(c, colors, 0, 0)) {
             rp_occl_pause(c);
             for (int k = 0; k < no; k++) nvn_gpu_clear_rect(c, &outside[k]);
@@ -1338,6 +1617,7 @@ void rp_pass_clear_color(nvn_gpu_cmd c, const p_clear_color *cc, const void *rec
         nvn_gpu_clear cl; memset(&cl, 0, sizeof cl); cl.color = i; cl.color_mask = (uint8_t)(cc->mask & 0xf); cl.stencil_mask = 0xff;
         if (!scissor_rect(P.rt.color[i], &P.rt.cview[i], P.rt.has_cview[i], &cl)) return;
         // 与 iOS clear_color_tri 一样：目标没挂进当前通道时，为显式清除恢复附件；下一笔绘制再按自己的掩码筛。
+        if (!(P.open && rp_pass_slot_attached(i))) { P.want_d_access = RP_DS_ACC_NONE; P.want_s_access = RP_DS_ACC_NONE; }
         if (!c || (!(P.open && rp_pass_slot_attached(i)) && !pass_begin_colors(c, (uint8_t)(1u << i), 0, 0))) { if (c) nvn_unimpl("pass", "clear_rect_pass_begin_failed", rec); return; }
         color_value(i, cc->rgba, &cl.value);
         pass_clear_rect(c, &cl);
@@ -1360,6 +1640,18 @@ void rp_pass_clear_ds(nvn_gpu_cmd c, const p_clear_ds *cd, const void *rec) {
     if (!scissor_full(P.rt.depth, &P.rt.dview, P.rt.has_dview) || (do_s && sm != 0xff)) {
         nvn_gpu_clear cl; memset(&cl, 0, sizeof cl); cl.color = -1; cl.color_mask = 0xf; cl.stencil_mask = (uint8_t)(do_s ? sm : 0xff);
         if (!scissor_rect(P.rt.depth, &P.rt.dview, P.rt.has_dview, &cl)) return;
+        {
+            uint8_t cd_need = do_d ? RP_DS_ACC_WRITE : RP_DS_ACC_NONE;
+            uint8_t cs_need = do_s ? RP_DS_ACC_WRITE : RP_DS_ACC_NONE;
+            if (P.open && P.has_ds && (cd_need > P.d_access || cs_need > P.s_access)) {
+                rp_ds_hist_note_reopen(P.open_ds_sig, rp_frame(),
+                                       cd_need > P.d_access ? cd_need : P.d_access,
+                                       cs_need > P.s_access ? cs_need : P.s_access);
+                if (P.open_ds_store_sig) rp_ds_store_poison(P.open_ds_store_sig, 1, 1);
+                P.ds_reopen_n++; rp_pass_end(c);
+            }
+            P.want_d_access = cd_need; P.want_s_access = cs_need;
+        }
         if (!c || (!P.open && !pass_begin_colors(c, 0xff, 0, 0))) { if (c) nvn_unimpl("pass", "clear_rect_pass_begin_failed", rec); return; }
         cl.depth = (uint8_t)do_d; cl.stencil = (uint8_t)do_s; cl.depth_value = depth_value(cd->depth); cl.stencil_value = (uint32_t)cd->stencil & 0xff;
         pass_clear_rect(c, &cl);
@@ -1412,6 +1704,7 @@ void rp_pass_order_split(nvn_gpu_cmd c) {
 }
 // 通道外的计算派发开工前取走待发的游戏屏障位（#978）：调用方交给后端，之后的通道开头不再重发
 uint32_t rp_pass_take_barrier(void) { uint32_t b = P.barrier_bits; P.barrier_bits = 0; return b; }
+uint64_t rp_pass_ds_reopen_count(void) { return P.ds_reopen_n; }
 
 // 现在挂着几条待折清除。绘制路径拿它做快路的门：0 时不必为「读之前落地」收集这一笔的贴图（稳态下几乎总是 0）。
 int rp_pass_parked(void) {
@@ -1439,7 +1732,7 @@ int rp_pass_draws(void) { return P.open ? P.ndraw : 0; }
 // 当前通道能不能在两笔之间切开、下一笔按 LOAD 续开（rp_exec.c pass_split）。存储恒为 STORE、续开时没有清除负载才算；
 // 影子附件、多重采样目标即使正确也不划算，一并不切。
 int rp_pass_split_ok(void) {
-    if (!P.open || park_here() || P.shape_smp > 1) return 0;
+    if (!P.open || park_here() || P.shape_smp > 1 || P.open_ds_store_dc) return 0;
     for (int i = 0; i < 8; i++) if (g_shu[i].base) return 0;
     if (nvn_plat_flag("nvk_diag_load_dontcare", 0) || nvn_plat_flag("nvk_diag_store_dontcare", 0)) return 0;
     return 1;

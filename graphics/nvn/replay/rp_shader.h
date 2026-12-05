@@ -54,6 +54,7 @@ struct rp_prog {
     uint8_t lib_bad;                                          // 这份程序身份已按绑定核对拒收：解析路径（含事实复用 / 结果合并）绕过它，下次取现编版
     uint8_t adv_blend;                                        // 片元自算颜色目标 0 的高级混合（布局里有 NVN_RB_FBC 目标快照）：管线对目标 0 不再混合（rp_draw.c）
     uint8_t layer_out;                                        // 顶点 / 几何阶段写渲染目标层号（BuiltIn Layer）：这笔按分层通道画，图元按层号落到附件对应层（iOS nvn_mtl.m layer_out → renderTargetArrayLength）
+    uint8_t fs_no_discard;                                    // 已从片元 SPIR-V 静态证明无 OpKill / OpDemoteToHelperInvocation / OpTerminateInvocation（全屏覆盖颜色 LOAD_OP_DONT_CARE 用）
     struct rp_usrc usrc[RP_PROG_USRC_MAX]; uint32_t nusrc;    // NVN_RB_TEXU / TBUFU 项的句柄来源（布局项 src_reg2 指向这里）
     // 内容身份：S2AI1 v3 规范输入的 SHA-256，也就是来源缓存（g_progs）的键。管线配方与跨会话预热清单
     // 用它跨会话定位「同一份程序」；全 0 = 没有身份（失败项 / 还没算出来），这种程序不进任何清单。

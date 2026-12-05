@@ -286,6 +286,8 @@ static int feedback_restart(struct nvn_gpu_cmd_s *c, uint16_t read_mask, int cop
     if (g_draw_tm) __atomic_fetch_add(&g_feedback_stats[2], 1, __ATOMIC_RELAXED);
     nvn_gpu_pass_desc d = c->pass_desc;
     d.area_w = d.area_h = 0;
+    d.ds_store_dc_verified = 0;
+    if ((d.depth.view || d.stencil.view) && rp_pass_note_ds_feedback) rp_pass_note_ds_feedback();
     for (uint32_t i = 0; i < d.ncolor && i < 8; i++) if (d.color[i].view) {
         d.color[i].load = NVN_GPU_LOAD_LOAD;
     }

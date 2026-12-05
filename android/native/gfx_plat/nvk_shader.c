@@ -1220,6 +1220,18 @@ static struct entry *build(const uint8_t *bytes, size_t len, const struct s2a_so
       } }
     e->prog.z_raw = depth_clip_cap() == 1;   // 同 fill_facts：有管线裁剪深度时所有图形程序都不改写 z（预编库的程序另在取用处置 1）
     e->prog.color_out_mask = nst >= 2 && fp.stage[1].present ? fp.stage[1].fragment_output_map : 0xffffffffu;
+    if (nst >= 2 && fp.stage[1].present && fp.stage[1].spirv && fp.stage[1].spirv_bytes >= 20) {
+        const uint32_t *w_ = (const uint32_t *)fp.stage[1].spirv;
+        const size_t nw_ = fp.stage[1].spirv_bytes / 4;
+        int has_disc = 0;
+        for (size_t i_ = 5; i_ < nw_;) {
+            const uint32_t wc_ = w_[i_] >> 16, op_ = w_[i_] & 0xFFFFu;
+            if (!wc_ || i_ + wc_ > nw_) { has_disc = 1; break; }
+            if (op_ == 252u || op_ == 238u || op_ == 4416u) { has_disc = 1; break; }   // OpKill / OpDemoteToHelperInvocation / OpTerminateInvocation
+            i_ += wc_;
+        }
+        e->prog.fs_no_discard = has_disc ? 0 : 1;
+    }
     // 顶点 / 几何阶段写层号：回放核心按分层通道开（八方旅人的 32x32x32 调色 LUT 每个实例写一层，单层通道只剩第 0 层 → 整幅画面黑）
     for (int st = 0; st < nst && st < FD_MAX_STAGES; st += 2)
         if (fp.stage[st].present && s2a_spirv_writes_layer((const uint32_t *)fp.stage[st].spirv, fp.stage[st].spirv_bytes)) e->prog.layer_out = 1;

@@ -7,6 +7,7 @@
 #include "nvn_mtl.h"
 #include "../replay/rp_state.h"
 #include "../replay/rp_exec.h"
+#include "../replay/rp_fstri.h"
 #include "../replay/rp_fps_seg.h"
 #include "../replay/rp_res.h"
 #include "../replay/rp_shader.h"
@@ -68,7 +69,7 @@ static int g_flag_pool_stats;   // 用例设：开关 pool_stats（缺省同产�
 static int g_flag_gland;   // 用例设：开关 nvk_tex_gpu_land（产品缺省开；这里缺省 0：别的用例不受按需落回的推迟影响）
 static int g_flag_gland_eager;   // 用例设：开关 nvk_gland_eager（主动落回；产品缺省开，这里缺省 0：按需落回各用例照原样验）
 static int g_gland_dflt = -1, g_gland_eager_dflt = -1;   // 产品代码读这两个开关时写的缺省值（核「各平台缺省开」）
-static int g_flag_linear_wb = -1, g_flag_linear_upload = -1;   // 用例设：开关 nvk_linear_wb / nvk_linear_upload（-1 = 取产品写的缺省）
+static int g_flag_linear_wb = -1, g_flag_linear_upload = -1, g_flag_rp_opt = -1, g_flag_store_dc = -1;   // 用例设：开关 nvk_linear_wb / nvk_linear_upload / nvk_rp_opt / nvk_store_dc（-1 = 取产品写的缺省）
 static int g_lwb_dflt = -1, g_lup_dflt = -1;                    // 产品代码读这两个开关时写的缺省值（核「各平台缺省开」）
 static int g_diag_frames;
 void s2a_direct_diag_frame(void) { g_diag_frames++; }
@@ -88,6 +89,8 @@ int nvn_plat_flag(const char *name, int dflt) {
     if (!strcmp(name, "nvk_tex_gpu_land")) { g_gland_dflt = dflt; return g_flag_gland; }
     if (!strcmp(name, "nvk_gland_eager")) { g_gland_eager_dflt = dflt; return g_flag_gland_eager; }
     if (!strcmp(name, "nvk_linear_wb")) { g_lwb_dflt = dflt; return g_flag_linear_wb < 0 ? dflt : g_flag_linear_wb; }
+    if (!strcmp(name, "nvk_rp_opt")) return g_flag_rp_opt < 0 ? dflt : g_flag_rp_opt;
+    if (!strcmp(name, "nvk_store_dc")) return g_flag_store_dc < 0 ? dflt : g_flag_store_dc;
     if (!strcmp(name, "nvk_linear_upload")) { g_lup_dflt = dflt; return g_flag_linear_upload < 0 ? dflt : g_flag_linear_upload; }
     if (!strcmp(name, "nvk_buf_dirtylog")) return g_flag_buf_dirtylog < 0 ? dflt : g_flag_buf_dirtylog;
     if (!strcmp(name, "nvk_land_noresync")) return g_flag_land_noresync < 0 ? dflt : g_flag_land_noresync;
@@ -3948,6 +3951,133 @@ static void q_env(stream *s) {
     p_viewports *vp = put(s, OP_VIEWPORTS, sizeof *vp); vp->n = 1; vp->v[0][2] = 64; vp->v[0][3] = 36;
 }
 static void q_draw(stream *s) { p_draw *d = put(s, OP_DRAW, sizeof *d); d->prim = 4; d->count = 3; d->instances = 1; }
+
+extern uint64_t rp_pass_ds_reopen_count(void);
+static void t_pass_ds_store_none(void) {
+    int old_opt = g_flag_rp_opt;
+    g_flag_rp_opt = 1;
+    // ① 深度与模板完全未读未写 (dt=0, dw=0, st=0)：两者皆 LOAD_NONE + STORE_NONE，且不标记深度被 GPU 写过
+    {
+        pass_fresh(); g_resolve_rc = 0;
+        tex_t a = mk_tex(811, 0, NVN_FORMAT_RGBA8, 64, 36, 1, 0);
+        tex_t z = mk_tex(812, 0x8000, NVN_FORMAT_DEPTH24_STENCIL8, 64, 36, 1, 0);
+        stream s = {0}; q_env(&s); put_set_rt(&s, &a, &z);
+        ds_st ds; memset(&ds, 0, sizeof ds); put_state(&s, 5, &ds, sizeof ds);
+        q_draw(&s); end(&s); submit1(&s); fake_complete(NVN_GPU_DONE_OK);
+        CHECK(g_npd == 1);
+        CHECK(g_pd[0].depth.load == NVN_GPU_LOAD_NONE && g_pd[0].depth.store == NVN_GPU_STORE_NONE);
+        CHECK(g_pd[0].stencil.load == NVN_GPU_LOAD_NONE && g_pd[0].stencil.store == NVN_GPU_STORE_NONE);
+        CHECK(nvn_be_tex_gpu_owned(812) == 0);
+    }
+    // ② 深度只读 (dt=1, dw=0) 后紧跟深度写 (dt=1, dw=1)：首遍 LOAD+STORE_NONE，第二笔触发重开升级为 LOAD+STORE
+    {
+        pass_fresh(); g_resolve_rc = 0;
+        uint64_t r0 = rp_pass_ds_reopen_count();
+        tex_t a = mk_tex(813, 0, NVN_FORMAT_RGBA8, 64, 36, 1, 0);
+        tex_t z = mk_tex(814, 0x8000, NVN_FORMAT_DEPTH24_STENCIL8, 64, 36, 1, 0);
+        stream s = {0}; q_env(&s); put_set_rt(&s, &a, &z);
+        ds_st ds; memset(&ds, 0, sizeof ds); ds.dt = 1; ds.dw = 0; put_state(&s, 5, &ds, sizeof ds);
+        q_draw(&s);
+        ds.dw = 1; put_state(&s, 5, &ds, sizeof ds);
+        q_draw(&s);
+        // 随后切回深度只读：不应再重开通道（保持同通道）
+        ds.dw = 0; put_state(&s, 5, &ds, sizeof ds);
+        q_draw(&s);
+        end(&s); submit1(&s); fake_complete(NVN_GPU_DONE_OK);
+        CHECK(g_npd == 2);
+        CHECK(rp_pass_ds_reopen_count() == r0 + 1);
+        CHECK(g_pd[0].depth.load == NVN_GPU_LOAD_LOAD && g_pd[0].depth.store == NVN_GPU_STORE_NONE);
+        CHECK(g_pd[0].stencil.load == NVN_GPU_LOAD_NONE && g_pd[0].stencil.store == NVN_GPU_STORE_NONE);
+        CHECK(g_pd[1].depth.load == NVN_GPU_LOAD_LOAD && g_pd[1].depth.store == NVN_GPU_STORE_STORE);
+        CHECK(g_pd[1].stencil.load == NVN_GPU_LOAD_NONE && g_pd[1].stencil.store == NVN_GPU_STORE_NONE);
+        CHECK(nvn_be_tex_gpu_owned(814) == 1);
+    }
+    // ③ 模板只读 (st=1, wmask=0) → 模板写 (wmask=0xff) 升级重开
+    {
+        pass_fresh(); g_resolve_rc = 0;
+        tex_t a = mk_tex(815, 0, NVN_FORMAT_RGBA8, 64, 36, 1, 0);
+        tex_t z = mk_tex(816, 0x8000, NVN_FORMAT_DEPTH24_STENCIL8, 64, 36, 1, 0);
+        stream s = {0}; q_env(&s); put_set_rt(&s, &a, &z);
+        ds_st ds; memset(&ds, 0, sizeof ds); ds.st = 1; put_state(&s, 5, &ds, sizeof ds);
+        p_stencil *st0 = put(&s, OP_STENCIL, sizeof *st0); st0->face = 3; st0->which = 1; st0->mask = 0;
+        q_draw(&s);
+        p_stencil *st1 = put(&s, OP_STENCIL, sizeof *st1); st1->face = 3; st1->which = 1; st1->mask = 0xff;
+        q_draw(&s);
+        end(&s); submit1(&s); fake_complete(NVN_GPU_DONE_OK);
+        CHECK(g_npd == 2);
+        CHECK(g_pd[0].stencil.load == NVN_GPU_LOAD_LOAD && g_pd[0].stencil.store == NVN_GPU_STORE_NONE);
+        CHECK(g_pd[1].stencil.load == NVN_GPU_LOAD_LOAD && g_pd[1].stencil.store == NVN_GPU_STORE_STORE);
+    }
+    // ④ 仅清深度（不清模板）的待折清除：深度 CLEAR+STORE，模板 NONE+NONE
+    {
+        pass_fresh(); g_resolve_rc = 0;
+        tex_t a = mk_tex(817, 0, NVN_FORMAT_RGBA8, 64, 36, 1, 0);
+        tex_t z = mk_tex(818, 0x8000, NVN_FORMAT_DEPTH24_STENCIL8, 64, 36, 1, 0);
+        stream s = {0}; q_env(&s); put_set_rt(&s, &a, &z);
+        p_clear_ds *cd = put(&s, OP_CLEAR_DS, sizeof *cd); cd->depth = 1.0f; cd->depth_mask = 1; cd->stencil = 0; cd->stencil_mask = 0;
+        end(&s); submit1(&s); fake_complete(NVN_GPU_DONE_OK);
+        CHECK(g_npd == 1);
+        CHECK(g_pd[0].depth.load == NVN_GPU_LOAD_CLEAR && g_pd[0].depth.store == NVN_GPU_STORE_STORE);
+        CHECK(g_pd[0].stencil.load == NVN_GPU_LOAD_NONE && g_pd[0].stencil.store == NVN_GPU_STORE_NONE);
+    }
+    // ⑤ 开关关 (nvk_rp_opt=0)：完全回退 LOAD+STORE
+    {
+        g_flag_rp_opt = 0;
+        pass_fresh(); g_resolve_rc = 0;
+        tex_t a = mk_tex(819, 0, NVN_FORMAT_RGBA8, 64, 36, 1, 0);
+        tex_t z = mk_tex(820, 0x8000, NVN_FORMAT_DEPTH24_STENCIL8, 64, 36, 1, 0);
+        stream s = {0}; q_env(&s); put_set_rt(&s, &a, &z);
+        ds_st ds; memset(&ds, 0, sizeof ds); put_state(&s, 5, &ds, sizeof ds);
+        q_draw(&s); end(&s); submit1(&s); fake_complete(NVN_GPU_DONE_OK);
+        CHECK(g_npd == 1);
+        CHECK(g_pd[0].depth.load == NVN_GPU_LOAD_LOAD && g_pd[0].depth.store == NVN_GPU_STORE_STORE);
+        CHECK(g_pd[0].stencil.load == NVN_GPU_LOAD_LOAD && g_pd[0].stencil.store == NVN_GPU_STORE_STORE);
+    }
+    g_flag_rp_opt = old_opt;
+    pass_fresh();
+}
+
+// 全屏 3 顶点大三角 4 角覆盖判定单测（rp_fstri.h，9 组正反例）
+static void t_fstri_covers(void) {
+    const double z_flat[3] = { 0.5, 0.5, 0.5 };
+    const double w_one[3]  = { 1.0, 1.0, 1.0 };
+    // 1) 标准 NDC 全屏大三角 (-1,-1),(3,-1),(-1,3)
+    { const double xy[3][2] = { {-1.0, -1.0}, {3.0, -1.0}, {-1.0, 3.0} };
+      CHECK(rp_fstri_covers_screen(xy, z_flat, 1, w_one, 1, 1280, 720) == 1); }
+    // 2) 反向绕序 / 翻转 NDC 全屏大三角 (1,1),(-3,1),(1,-3)
+    { const double xy[3][2] = { {1.0, 1.0}, {-3.0, 1.0}, {1.0, -3.0} };
+      CHECK(rp_fstri_covers_screen(xy, z_flat, 1, w_one, 1, 1280, 720) == 1); }
+    // 3) UV 空间 [0,1] 全屏大三角 (0,0),(2,0),(0,2)
+    { const double xy[3][2] = { {0.0, 0.0}, {2.0, 0.0}, {0.0, 2.0} };
+      CHECK(rp_fstri_covers_screen(xy, z_flat, 0, w_one, 0, 1280, 720) == 1); }
+    // 4) 像素空间 [0,W]x[0,H] 全屏大三角 (0,0),(2W,0),(0,2H)
+    { const double xy[3][2] = { {0.0, 0.0}, {2560.0, 0.0}, {0.0, 1440.0} };
+      CHECK(rp_fstri_covers_screen(xy, z_flat, 0, w_one, 0, 1280, 720) == 1); }
+    // 5) 半屏 NDC 三角形 (-1,-1),(1,-1),(-1,1) 仅覆半屏，必须拒绝
+    { const double xy[3][2] = { {-1.0, -1.0}, {1.0, -1.0}, {-1.0, 1.0} };
+      CHECK(rp_fstri_covers_screen(xy, z_flat, 1, w_one, 1, 1280, 720) == 0); }
+    // 6) 跨负象限且未盖全 [-1,1] 的 NDC 三角 (-0.5,-0.5),(2,-0.5),(-0.5,2)：不能误判为 UV [0,1]
+    { const double xy[3][2] = { {-0.5, -0.5}, {2.0, -0.5}, {-0.5, 2.0} };
+      CHECK(rp_fstri_covers_screen(xy, z_flat, 0, w_one, 0, 1280, 720) == 0); }
+    // 7) 非常量 Z（3D 场景几何），必须拒绝
+    { const double xy[3][2] = { {-1.0, -1.0}, {3.0, -1.0}, {-1.0, 3.0} };
+      const double z_3d[3] = { 0.1, 0.5, 0.9 };
+      CHECK(rp_fstri_covers_screen(xy, z_3d, 1, w_one, 1, 1280, 720) == 0); }
+    // 8) 非常量或非正 W，必须拒绝
+    { const double xy[3][2] = { {-1.0, -1.0}, {3.0, -1.0}, {-1.0, 3.0} };
+      const double w_bad[3] = { 1.0, 1.0, 2.0 };
+      const double w_zero[3] = { 0.0, 0.0, 0.0 };
+      CHECK(rp_fstri_covers_screen(xy, z_flat, 1, w_bad, 1, 1280, 720) == 0);
+      CHECK(rp_fstri_covers_screen(xy, z_flat, 1, w_zero, 1, 1280, 720) == 0); }
+    // 9) 退化共线、NaN 以及 half-float 解码核对
+    { const double degen[3][2] = { {-1.0, -1.0}, {1.0, 1.0}, {3.0, 3.0} };
+      CHECK(rp_fstri_covers_screen(degen, z_flat, 0, w_one, 0, 1280, 720) == 0);
+      CHECK(rp_fstri_fabs((double)rp_fstri_f16_to_f32(0xBC00u) - (-1.0)) < 1e-6);
+      CHECK(rp_fstri_fabs((double)rp_fstri_f16_to_f32(0x3C00u) - 1.0) < 1e-6);
+      CHECK(rp_fstri_fabs((double)rp_fstri_f16_to_f32(0x4200u) - 3.0) < 1e-6);
+      const double nan_xy[3][2] = { {(double)rp_fstri_f16_to_f32(0x7E00u), -1.0}, {3.0, -1.0}, {-1.0, 3.0} };
+      CHECK(rp_fstri_covers_screen(nan_xy, z_flat, 0, w_one, 0, 1280, 720) == 0); }
+}
 
 // #1581 H：合成输入，只验替身后端调用轨迹，不代表 GPU 像素/真机通过。
 static void t_pass_shared_extent(void) {
@@ -8509,11 +8639,11 @@ static void t_bind_reuse(void) {   // 按脏位少发绑定：没变的阶段不
     dn = put(&s, OP_DRAW, sizeof *dn); dn->prim = 4; dn->count = 3;             // ⑤ 绑定状态没动，内容变了
     end(&s);
     // 逐笔看：把整条流拆成五次看不到中间状态，所以在替身的绘制回调之外用「每笔之后的累计」推——这里按最终累计核，期望逐项手算：
-    //   ① 顶点、片元各发 1 次（1,1）；② 都不发（1,1）；③ 顶点换了常量缓冲发 1 次，片元不发（2,1）；④ 同上（3,1）；⑤ 回放时改过缓冲内容：两个阶段都保守重取重发（4,2）——片元那组内容其实一样，由后端按「缓冲 + 偏移 + 长度」判相等。
+    //   ① 顶点、片元各发 1 次（1,1）；② 都不发（1,1）；③ 顶点换了常量缓冲发 1 次，片元不发（2,1）；④ 同上（3,1）；⑤ 回放时改过缓冲内容：顶点（含 UBO）重取重发，片元（仅 TEX_SAMP、无缓冲项）经细粒度写追踪 lb_gen_clean 沿用旧绑定，累计 (4,1)。
     memset(g_bind_calls, 0, sizeof g_bind_calls); uint64_t a_before = g_arena_used;
     submit1(&s); fake_complete(NVN_GPU_DONE_OK);
     CHECK(g_gdraws == 5);
-    CHECK(g_bind_calls[0] == 4 && g_bind_calls[1] == 2);
+    CHECK(g_bind_calls[0] == 4 && g_bind_calls[1] == 1);
     // 暂存区：对齐 64。支持块 2608 → 占到 2624（41 个 64）；甲 64、乙 64、改后的甲 64。④ 回到甲时用的是 ① 那一片，不再落新的：共 2608 + 3 × 64，按 64 对齐后 2624 + 192 = 2816。
     CHECK(g_arena_used - a_before == 2816);
     { uint8_t want[64]; memset(want, 0x33, 64); CHECK(g_fb[0][1].u.b.len == 64 && !memcmp(g_arena + g_fb[0][1].u.b.off, want, 64)); }   // ⑤ 绑的是改过之后的内容
@@ -9782,6 +9912,135 @@ static void t_ubo_dirty_split(int split, int indirect) {
 }
 
 #endif
+// TBDR 深度/模板 STORE_OP_DONT_CARE 确定性活性追踪与毒化单测（5 组场景）
+//   ① 连续 3 帧全屏 CLEAR 覆盖且期间零读取 → 第 4 帧切 STORE_DONTCARE + ds_store_dc_verified=1；
+//   ② nvk_store_dc=0 立即回退 STORE_STORE（零重启开关，供真机像素 A/B）；
+//   ③ 同帧第二通道只读深度（LOAD）且不碰模板（NONE）→ 深度永久毒化回 STORE_STORE，模板独立保持 STORE_DONTCARE；
+//   ④ 非附件纹理读（含同存储别名 stencil tex_t 对象）→ 立即永久毒化两面回 STORE_STORE；
+//   ⑤ 后端 feedback_restart（rp_pass_note_ds_feedback）→ 立即永久毒化回 STORE_STORE。
+static void t_ds_store_dc(void) {
+    const int saved_rp_opt = g_flag_rp_opt, saved_sdc = g_flag_store_dc;
+    const uint64_t saved_frame = rp_frame();
+    uint64_t fno = saved_frame + 10;
+    g_flag_rp_opt = 1; g_flag_store_dc = 1;
+
+    // ① 3 帧预热 + 第 4 帧激活 + ② nvk_store_dc=0 开关
+    pass_fresh();
+    tex_t col = mk_tex(9201, 0, NVN_FORMAT_RGBA8, 64, 32, 1, 0);
+    tex_t ds  = mk_tex(9202, 0x4000, NVN_FORMAT_DEPTH24_STENCIL8, 64, 32, 1, 0);
+    tex_t ds_alias = mk_tex(9203, 0x4000, NVN_FORMAT_DEPTH24_STENCIL8, 64, 32, 1, 0);
+    ds_alias.stencil = 1; // 同池同偏移不同 serial 的别名对象
+    for (int f = 0; f < 6; f++) {
+        nvn_be_set_frame(++fno);
+        g_flag_store_dc = (f == 4) ? 0 : 1;
+        g_npd = 0;
+        stream s = {0};
+        put_set_rt(&s, &col, &ds);
+        p_clear_ds *cd = put(&s, OP_CLEAR_DS, sizeof *cd);
+        cd->depth = 1.0f; cd->depth_mask = 1; cd->stencil = 0; cd->stencil_mask = 0xff;
+        end(&s);
+        nvn_be_sub_begin(); nvn_be_exec(s.b);
+        CHECK(rp_pass_begin(&g_fake_cmd) == 1);
+        rp_pass_end(&g_fake_cmd);
+        nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+        CHECK(g_npd == 1);
+        if (f < 3 || f == 4) {
+            CHECK(g_pd[0].depth.store == NVN_GPU_STORE_STORE);
+            CHECK(g_pd[0].stencil.store == NVN_GPU_STORE_STORE);
+            CHECK(g_pd[0].ds_store_dc_verified == 0);
+        } else {
+            CHECK(g_pd[0].depth.store == NVN_GPU_STORE_DONTCARE);
+            CHECK(g_pd[0].stencil.store == NVN_GPU_STORE_DONTCARE);
+            CHECK(g_pd[0].ds_store_dc_verified == 1);
+        }
+    }
+
+    // ④ 同底层存储别名对象做非附件采样/解析 → 永久毒化
+    g_flag_store_dc = 1;
+    CHECK(rp_tex_resolve(&ds_alias, NULL) != NULL);
+    for (int f = 0; f < 4; f++) {
+        nvn_be_set_frame(++fno);
+        g_npd = 0;
+        stream s = {0};
+        put_set_rt(&s, &col, &ds);
+        p_clear_ds *cd = put(&s, OP_CLEAR_DS, sizeof *cd);
+        cd->depth = 1.0f; cd->depth_mask = 1; cd->stencil = 0; cd->stencil_mask = 0xff;
+        end(&s);
+        nvn_be_sub_begin(); nvn_be_exec(s.b);
+        CHECK(rp_pass_begin(&g_fake_cmd) == 1);
+        rp_pass_end(&g_fake_cmd);
+        nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+        CHECK(g_npd == 1 && g_pd[0].depth.store == NVN_GPU_STORE_STORE &&
+              g_pd[0].stencil.store == NVN_GPU_STORE_STORE && g_pd[0].ds_store_dc_verified == 0);
+    }
+
+    // ③ 独立分面活性：通道 1 写深度+模板，通道 2 只 LOAD 深度（模板 NONE）→ 深度永久 STORE_STORE，模板仍切 STORE_DONTCARE
+    pass_fresh();
+    tex_t col2 = mk_tex(9204, 0x8000, NVN_FORMAT_RGBA8, 64, 32, 1, 0);
+    for (int f = 0; f < 5; f++) {
+        nvn_be_set_frame(++fno);
+        g_npd = 0;
+        stream s = {0};
+        put_set_rt(&s, &col, &ds);
+        p_clear_ds *cd = put(&s, OP_CLEAR_DS, sizeof *cd);
+        cd->depth = 1.0f; cd->depth_mask = 1; cd->stencil = 0; cd->stencil_mask = 0xff;
+        end(&s);
+        nvn_be_sub_begin(); nvn_be_exec(s.b);
+        rp_S.ds.dt = 1; rp_S.ds.dw = 1; rp_S.ds.st = 1; rp_S.st_wmask[0] = 0xff; rp_S.st_wmask[1] = 0xff;
+        rp_pass_prepare_draw(&g_fake_cmd, 0xf);
+        CHECK(rp_pass_begin(&g_fake_cmd) == 1);
+        rp_pass_end(&g_fake_cmd);
+
+        stream s2 = {0};
+        put_set_rt(&s2, &col2, &ds);
+        end(&s2);
+        nvn_be_exec(s2.b);
+        rp_S.ds.dt = 1; rp_S.ds.dw = 0; rp_S.ds.st = 0; rp_S.st_wmask[0] = 0; rp_S.st_wmask[1] = 0;
+        rp_pass_prepare_draw(&g_fake_cmd, 0xf);
+        CHECK(rp_pass_begin(&g_fake_cmd) == 1);
+        rp_pass_end(&g_fake_cmd);
+        nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+        CHECK(g_npd == 2);
+        CHECK(g_pd[0].depth.store == NVN_GPU_STORE_STORE);
+        if (f < 3) {
+            CHECK(g_pd[0].stencil.store == NVN_GPU_STORE_STORE);
+            CHECK(g_pd[0].ds_store_dc_verified == 0);
+        } else {
+            CHECK(g_pd[0].stencil.store == NVN_GPU_STORE_DONTCARE);
+            CHECK(g_pd[0].ds_store_dc_verified == 1);
+        }
+    }
+
+    // ⑤ 后端 feedback_restart 毒化（rp_pass_note_ds_feedback）
+    pass_fresh();
+    for (int f = 0; f < 5; f++) {
+        nvn_be_set_frame(++fno);
+        g_npd = 0;
+        stream s = {0};
+        put_set_rt(&s, &col, &ds);
+        p_clear_ds *cd = put(&s, OP_CLEAR_DS, sizeof *cd);
+        cd->depth = 1.0f; cd->depth_mask = 1; cd->stencil = 0; cd->stencil_mask = 0xff;
+        end(&s);
+        nvn_be_sub_begin(); nvn_be_exec(s.b);
+        CHECK(rp_pass_begin(&g_fake_cmd) == 1);
+        if (f == 3) rp_pass_note_ds_feedback(); // 第 4 帧命中 DC 后模拟反馈拆分
+        rp_pass_end(&g_fake_cmd);
+        nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+        CHECK(g_npd == 1);
+        if (f == 3) {
+            CHECK(g_pd[0].depth.store == NVN_GPU_STORE_DONTCARE && g_pd[0].ds_store_dc_verified == 1);
+        } else if (f == 4) {
+            CHECK(g_pd[0].depth.store == NVN_GPU_STORE_STORE &&
+                  g_pd[0].stencil.store == NVN_GPU_STORE_STORE &&
+                  g_pd[0].ds_store_dc_verified == 0);
+        }
+    }
+
+    nvn_be_set_frame(saved_frame);
+    g_flag_rp_opt = saved_rp_opt;
+    g_flag_store_dc = saved_sdc;
+}
+
 int main(int argc, char **argv) {
 #ifdef S2A_GPU_LAND_TEST
     if (argc == 2 && !strcmp(argv[1], "--land-missing-write")) {
@@ -9898,6 +10157,8 @@ int main(int argc, char **argv) {
     t_pass_shared_explicit_rect();
     t_pass_area_guards();
     t_pass_clear_fold();
+    t_pass_ds_store_none();
+    t_fstri_covers();
     t_draw_tex();
     t_pass_depth_shadow();
     t_pass_no_attachment();
@@ -10002,6 +10263,7 @@ int main(int argc, char **argv) {
     t_pool_stats();
     t_frame_take_delta();
     t_graphics_cbuf_prep_before_pass();   // 图形阶段常量缓冲的 GPU 待写回必须在开通道前解析（本 PR）
+    t_ds_store_dc();
     if (argc > 1 && t_table(argv[1])) g_fail++;
     t_tex_linear_dirty_rows();   // 放在倒数第二：它推高全局上传计数，前面有用例按「从 0 起」断言
     t_pool_stats_shutdown();   // 会话收尾会复位整个回放核心：必须是最后一个用例（不看上传计数）

@@ -1334,6 +1334,12 @@ static uint64_t g_new_sizes[64]; static int g_new_nsizes;   // 诊断读数：�
 static void new_size_note(uint32_t w, uint32_t h) { uint64_t k = (uint64_t)w << 32 | h; for (int i = 0; i < g_new_nsizes; i++) if (g_new_sizes[i] == k) return; if (g_new_nsizes < 64) g_new_sizes[g_new_nsizes++] = k; }
 int rp_res_new_sizes_take(void) { int n = g_new_nsizes; g_new_nsizes = 0; return n; }
 static _Thread_local int g_attach_intent;   // 正在给颜色附件取视图（rp_view_for_attach）
+static _Thread_local int g_ds_attach_intent;      // 正在给深度/模板附件取视图（不触发颜色附件的 AFBC/清零推迟逻辑）
+static _Thread_local uint64_t g_last_resolve_uid; // 最近一次 tex_resolve 返回的底层存储 uid
+static _Thread_local int g_last_resolve_bindless; // 该底层存储是否正挂在无绑定池（bindless）中
+// 弱链接[replay]：rp_pass_note_tex_read
+void rp_pass_note_tex_read(uint64_t uid) __attribute__((weak));
+static int pool_image_watched_locked(nvn_gpu_tex tex);
 // 填零能不能交给第一个通道的清零载入：zero_fill 会填的格式里，只有一级一层的二维图（一个附件视图盖住整张图）
 static int zero_deferrable(const tex_t *t) {
     int bw = 1, bh = 1; int bpb = nvn_fmt_bpb(t->d.format, &bw, &bh);
@@ -1669,8 +1675,14 @@ static nvn_gpu_tex tex_resolve(const tex_t *t, nvn_gpu_cmd c, int plain) {
         }
     }
     nvn_gpu_tex g = x->g;
+    const uint64_t uid = x->uid;
+    const int in_bindless = g_ds_attach_intent && g && pool_image_watched_locked(g);
     if (tm_) rp_perf_add(RP_PERF_RES_INIT, res_now() - r1_);   // 持锁做的全部事（查表 / 新建 / 初始化 / 上传）
     pthread_mutex_unlock(&g_rmu);
+    g_last_resolve_uid = uid;
+    g_last_resolve_bindless = in_bindless;
+    if (!g_attach_intent && !g_ds_attach_intent && uid && rp_pass_note_tex_read)
+        rp_pass_note_tex_read(uid);
     return g;
 }
 
@@ -1863,6 +1875,17 @@ static void vf_drop_serial(uint64_t serial) {   // 持 g_rmu。serial = 0：全�
     for (int i = 0; i < VF_N; i++) if (g_vf[i].view && (!serial || (!g_vf[i].kmode && g_vf[i].serial == serial))) vf_drop(i);
 }
 nvn_gpu_view rp_view_for_attach(const tex_t *t, const view_t *v, nvn_gpu_cmd c) { g_attach_intent = 1; nvn_gpu_view o = rp_view_for(t, v, c); g_attach_intent = 0; return o; }
+nvn_gpu_view rp_view_for_ds_attach(const tex_t *t, const view_t *v, nvn_gpu_cmd c, uint64_t *uid_out) {
+    g_ds_attach_intent = 1;
+    g_last_resolve_uid = 0;
+    g_last_resolve_bindless = 0;
+    nvn_gpu_view o = rp_view_for(t, v, c);
+    g_ds_attach_intent = 0;
+    if (uid_out) *uid_out = g_last_resolve_bindless ? 0 : g_last_resolve_uid;
+    if (g_last_resolve_bindless && g_last_resolve_uid && rp_pass_note_tex_read)
+        rp_pass_note_tex_read(g_last_resolve_uid);
+    return o;
+}
 int rp_tex_take_zero(const tex_t *t) {
     if (!t || !t->serial) return 0;
     pthread_mutex_lock(&g_rmu);
@@ -2384,6 +2407,7 @@ struct rp_pool_cache {
 static struct rp_pool_cache g_pcache[POOL_CACHE_N];
 static uint32_t g_pcache_next; static uint64_t g_pool_builds, g_pool_items;
 static nvn_hmap g_pool_watches = {.klen = 8};   // g_rmu，实际后备图像 → 已进入快照、会被 GPU 动态索引的槽
+static int pool_image_watched_locked(nvn_gpu_tex tex) { const uint64_t key = (uintptr_t)tex; return nvn_hm_get(&g_pool_watches, &key) != NULL; }
 
 static void pool_image_wake_locked(nvn_gpu_tex tex) {
     const uint64_t key = (uintptr_t)tex;

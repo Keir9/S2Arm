@@ -26,10 +26,12 @@ struct sub;   // 完成后副作用表（rp_exec.c 内部类型）
 // 一个阶段的「绑定沿用」表项（rp_draw.c）：段号 + 程序 + 逐项落地句柄
 struct rp_lb {
     nvn_gpu_cmd c;
-    uint64_t seg, gen, reg_gen;
+    uint64_t seg, gen, reg_gen, wmark;
     const struct rp_prog *pg;
     uint32_t base_instance, n;
     int ok;
+    uint8_t ncbuf_r, cbuf_r_over;
+    struct { uint64_t addr; uint32_t len; } cbuf_r[16];
     uint16_t bof[RP_PROG_ENT_MAX];
     nvn_gpu_binding b[RP_PROG_ENT_MAX];
 };

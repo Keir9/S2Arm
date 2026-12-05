@@ -31,7 +31,11 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <time.h>
+#ifdef __ANDROID__
+#include <sys/system_properties.h>
+#endif
 
+#include "nvn_vk_tex_suballoc.h"
 #include "nvn_vk_dirty_spv.h"
 #include "backend_vulkan_dirty_copy_spv.h"
 #include "nvn_vk_fp16_store.h"
@@ -188,6 +192,8 @@ struct nvn_gpu_tex_s {
     VkImage image;
     VkDeviceMemory memory;
     VkDeviceSize mem_size; uint32_t mem_type;   // 这块显存向驱动要的大小和内存类型（还回 texmem 池时用）
+    VkDeviceSize mem_offset;    // 子分配在 slab 内的字节偏移（独立/专用分配为 0）
+    uint16_t sub_block1;        // 0 = 独立/专用显存；>0 = g_texsub 块号 + 1
     uint8_t memory_dedicated;   // 绑定到特定图像的显存随图像释放。
     VkImageView view;
     VkFormat format, sample_format;
@@ -1060,10 +1066,11 @@ static struct nvn_gpu_tex_s *bind_tex_of(const nvn_gpu_binding *b) {
 // 段做完后：命令池、描述符池各放进一张空闲表；开段 / 要描述符池时先从表里取，取出来再重置（vkResetCommandPool / vkResetDescriptorPool）。
 // 重置之后上一段分出去的描述符组句柄全部失效——段内的影子（desc_sets、备忘表）都随段对象一起没了，不会带到下一段。
 // 表有上限（多出来的照旧销毁），会话收尾全部销毁。诊断开关 nvk_seg_reuse=0 关掉（同一局里对照用），缺省开。
-enum { SEGPOOL_CMD_N = 32, SEGPOOL_DESC_N = 64 };
+enum { SEGPOOL_CMD_N = 32, SEGPOOL_DESC_N = 64, SEGPOOL_MEMO_N = 8 };
 static struct { VkCommandPool pool; VkCommandBuffer cb, init_cb; } g_seg_cmd[SEGPOOL_CMD_N];
 static VkDescriptorPool g_seg_desc[SEGPOOL_DESC_N];
-static uint32_t g_seg_ncmd, g_seg_ndesc; static uint64_t g_seg_hit_cmd, g_seg_hit_desc;
+static struct desc_memo *g_seg_memo[SEGPOOL_MEMO_N];
+static uint32_t g_seg_ncmd, g_seg_ndesc, g_seg_nmemo; static uint64_t g_seg_hit_cmd, g_seg_hit_desc;
 static int g_seg_closed;   // 会话收尾已经清过表：之后再还回来的一律直接销毁（持 g_seg_mu 读写）
 static pthread_mutex_t g_seg_mu = PTHREAD_MUTEX_INITIALIZER;
 static int seg_reuse_on(void) { static int cur = -1; static uint32_t k; int c = __atomic_load_n(&cur, __ATOMIC_RELAXED); if (c < 0 || !(__atomic_add_fetch(&k, 1, __ATOMIC_RELAXED) & 63)) { c = nvn_plat_flag("nvk_seg_reuse", 1) != 0; __atomic_store_n(&cur, c, __ATOMIC_RELAXED); } return c; }
@@ -1121,6 +1128,26 @@ static void seg_give_desc(VkDescriptorPool p) {
         pthread_mutex_unlock(&g_seg_mu);
     }
     if (!kept) vkDestroyDescriptorPool(g.d, p, NULL);
+}
+static struct desc_memo *seg_take_memo(void) {
+    struct desc_memo *m = NULL;
+    if (seg_reuse_on()) {
+        pthread_mutex_lock(&g_seg_mu);
+        if (g_seg_nmemo) m = g_seg_memo[--g_seg_nmemo];
+        pthread_mutex_unlock(&g_seg_mu);
+    }
+    if (m) { memset(m, 0, DESC_MEMO_N * sizeof *m); return m; }
+    return calloc(DESC_MEMO_N, sizeof *m);
+}
+static void seg_give_memo(struct desc_memo *m) {
+    if (!m) return;
+    int kept = 0;
+    if (seg_reuse_on()) {
+        pthread_mutex_lock(&g_seg_mu);
+        if (!g_seg_closed && g_seg_nmemo < SEGPOOL_MEMO_N) { g_seg_memo[g_seg_nmemo++] = m; kept = 1; }
+        pthread_mutex_unlock(&g_seg_mu);
+    }
+    if (!kept) free(m);
 }
 // 同一张回收的账里再加两样（真机取样：池回收之后回放线程还有约 4.5% 在 nvn_gpu_buf_create → vkAllocateMemory、约 2.5% 在 vkCreateQueryPool）：
 // · 命令段的暂存缓冲（arena 的块，多数是 VK_ARENA_MIN 那么大）：整个缓冲对象留下，大小相同的直接再用。它一直留在 g.bufs 链里，
@@ -1187,7 +1214,8 @@ static void seg_drain(void) {
     for (uint32_t i = 0; i < g_seg_ncmd; i++) vkDestroyCommandPool(g.d, g_seg_cmd[i].pool, NULL);
     for (uint32_t i = 0; i < g_seg_ndesc; i++) vkDestroyDescriptorPool(g.d, g_seg_desc[i], NULL);
     for (uint32_t i = 0; i < g_seg_nq; i++) vkDestroyQueryPool(g.d, g_seg_q[i].q, NULL);
-    g_seg_ncmd = g_seg_ndesc = 0; g_seg_nq = 0; g_seg_nstg = 0; g_seg_closed = 1;   // 暂存缓冲在 g.bufs 链里，由收尾遍历销毁
+    for (uint32_t i = 0; i < g_seg_nmemo; i++) free(g_seg_memo[i]);
+    g_seg_ncmd = g_seg_ndesc = g_seg_nmemo = 0; g_seg_nq = 0; g_seg_nstg = 0; g_seg_closed = 1;   // 暂存缓冲在 g.bufs 链里，由收尾遍历销毁
     tex_stg_drain_locked();
     pthread_mutex_unlock(&g_seg_mu);
 }
@@ -1471,6 +1499,263 @@ static void texmem_drain(VkDevice d) {
     pthread_mutex_unlock(&g_texmem_mu);
 }
 
+// Release/Debug 通用开关读数：Android 优先读 debug.s2a.<prop_suffix>（A/B 实测无需重编），其次读环境变量，最后走 nvn_plat_flag。
+static int nvk_opt_flag(const char *prop_suffix, const char *env_name, int dflt) {
+#ifdef __ANDROID__
+    if (prop_suffix) {
+        char key[96], val[PROP_VALUE_MAX] = {0};
+        snprintf(key, sizeof key, "debug.s2a.%s", prop_suffix);
+        if (__system_property_get(key, val) > 0 && val[0]) {
+            if (val[0] == '0' && !val[1]) return 0;
+            if (val[0] == '1' && !val[1]) return 1;
+        }
+    }
+#endif
+    if (env_name) {
+        const char *ev = getenv(env_name);
+        if (ev && ev[0]) {
+            if (ev[0] == '0' && !ev[1]) return 0;
+            if (ev[0] == '1' && !ev[1]) return 1;
+        }
+    }
+    return prop_suffix ? (nvn_plat_flag(prop_suffix, dflt) != 0) : dflt;
+}
+
+// 常规小/中尺寸（<= 4 MiB、非专用、OPTIMAL）设备本地贴图显存子分配池（nvn_vk_tex_suballoc.h）。
+// 将成百上千次散碎 vkAllocateMemory 合并为少量 8–32 MiB slab，降低驱动内存分配器开销与页表碎片；
+// 空 slab 仅保留少量热块，超出立即 vkFreeMemory，会话关闭时彻底清空全部 slab。
+// 回退开关：debug.s2a.nvk_tex_suballoc=0 或 S2A_NVK_TEX_SUBALLOC=0（缺省开）。
+#define TEX_SUB_MAX_ALLOC (4ull << 20)
+#define TEX_SUB_MAX_ALIGN (1ull << 20)
+enum { TEX_SUB_IDLE_KEEP = 2 };
+
+struct tex_sub_slab {
+    VkDeviceMemory mem;
+    VkDeviceSize size;
+    uint32_t type;
+    uint32_t live_allocs;
+    uint64_t live_bytes;
+};
+
+static struct {
+    struct s2a_sub_allocator alloc;
+    struct tex_sub_slab slabs[S2A_SUB_MAX_BLOCKS];
+    uint32_t live_slabs;
+    uint32_t live_allocs;
+    uint64_t slab_bytes;
+    uint64_t live_bytes;
+    uint64_t peak_slab_bytes;
+    uint64_t peak_live_bytes;
+    uint64_t vk_alloc_dedicated;
+    uint64_t vk_alloc_direct;
+    uint64_t vk_alloc_slab;
+    uint64_t sub_hit;
+    uint64_t sub_reuse;
+    uint64_t sub_free;
+    uint64_t slab_freed;
+} g_texsub;
+static pthread_mutex_t g_texsub_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static int texsub_on(void) {
+    static _Atomic int cur = -1;
+    static _Atomic uint32_t k = 0;
+    uint32_t n = atomic_fetch_add_explicit(&k, 1u, memory_order_relaxed);
+    int v = atomic_load_explicit(&cur, memory_order_relaxed);
+    if (v < 0 || !(n & 63u)) {
+        v = nvk_opt_flag("nvk_tex_suballoc", "S2A_NVK_TEX_SUBALLOC", 1);
+        atomic_store_explicit(&cur, v, memory_order_relaxed);
+    }
+    return v;
+}
+
+static VkDeviceSize texsub_slab_size_for(uint32_t same_type_slabs, VkDeviceSize need, VkDeviceSize align) {
+    VkDeviceSize min_sz = s2a_sub_align_up(need, align ? align : 1);
+    VkDeviceSize target = same_type_slabs < 2 ? (8ull << 20) : same_type_slabs < 8 ? (16ull << 20) : (32ull << 20);
+    return target >= min_sz ? target : min_sz;
+}
+
+static void texsub_note_vk_alloc(int dedicated) {
+    pthread_mutex_lock(&g_texsub_mu);
+    if (dedicated) g_texsub.vk_alloc_dedicated++;
+    else g_texsub.vk_alloc_direct++;
+    pthread_mutex_unlock(&g_texsub_mu);
+}
+
+static int texsub_alloc(VkDevice d, VkDeviceSize size, VkDeviceSize align, uint32_t type,
+                        VkDeviceMemory *mem_out, VkDeviceSize *off_out, int *block_out) {
+    if (!size || size > TEX_SUB_MAX_ALLOC || align > TEX_SUB_MAX_ALIGN) return -1;
+    const VkDeviceSize al = align ? align : 1;
+    pthread_mutex_lock(&g_texsub_mu);
+    // 先尝试复用已有活跃块（紧凑装填），再尝试复用已保留的空闲热块
+    for (int pass = 0; pass < 2; pass++) {
+        for (int i = 0; i < g_texsub.alloc.block_n; i++) {
+            if (!g_texsub.alloc.blocks[i].live || g_texsub.slabs[i].type != type) continue;
+            if ((pass == 0) != (g_texsub.slabs[i].live_allocs > 0)) continue;
+            uint64_t off = 0;
+            if (s2a_sub_alloc_in(&g_texsub.alloc, i, size, al, &off) == 0) {
+                g_texsub.slabs[i].live_allocs++;
+                g_texsub.slabs[i].live_bytes += size;
+                g_texsub.live_allocs++;
+                g_texsub.live_bytes += size;
+                if (g_texsub.live_bytes > g_texsub.peak_live_bytes) g_texsub.peak_live_bytes = g_texsub.live_bytes;
+                g_texsub.sub_hit++;
+                g_texsub.sub_reuse++;
+                *mem_out = g_texsub.slabs[i].mem;
+                *off_out = off;
+                *block_out = i;
+                pthread_mutex_unlock(&g_texsub_mu);
+                return 0;
+            }
+        }
+    }
+    if (g_texsub.live_slabs >= S2A_SUB_MAX_BLOCKS) {
+        pthread_mutex_unlock(&g_texsub_mu);
+        return -1;
+    }
+    uint32_t same_type = 0;
+    for (int i = 0; i < g_texsub.alloc.block_n; i++)
+        if (g_texsub.alloc.blocks[i].live && g_texsub.slabs[i].type == type) same_type++;
+    VkDeviceSize slab_sz = texsub_slab_size_for(same_type, size, al);
+    VkMemoryAllocateInfo ai;
+    memset(&ai, 0, sizeof ai);
+    ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    ai.allocationSize = slab_sz;
+    ai.memoryTypeIndex = type;
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    if (vkAllocateMemory(d, &ai, NULL, &mem) != VK_SUCCESS) {
+        // 大 slab 分配失败时退回最小 8 MiB 再试一次；仍失败则回退到常规单张分配
+        VkDeviceSize fallback_sz = s2a_sub_align_up(size, al);
+        if (fallback_sz < (8ull << 20)) fallback_sz = (8ull << 20);
+        if (fallback_sz < slab_sz) {
+            slab_sz = fallback_sz;
+            ai.allocationSize = slab_sz;
+            if (vkAllocateMemory(d, &ai, NULL, &mem) != VK_SUCCESS) mem = VK_NULL_HANDLE;
+        }
+    }
+    if (!mem) {
+        pthread_mutex_unlock(&g_texsub_mu);
+        return -1;
+    }
+    int blk = s2a_sub_add_block(&g_texsub.alloc, type, slab_sz, 0);
+    if (blk < 0) {
+        pthread_mutex_unlock(&g_texsub_mu);
+        vkFreeMemory(d, mem, NULL);
+        return -1;
+    }
+    uint64_t off = 0;
+    if (s2a_sub_alloc_in(&g_texsub.alloc, blk, size, al, &off) != 0) {
+        s2a_sub_remove_block(&g_texsub.alloc, blk);
+        pthread_mutex_unlock(&g_texsub_mu);
+        vkFreeMemory(d, mem, NULL);
+        return -1;
+    }
+    g_texsub.slabs[blk] = (struct tex_sub_slab){ .mem = mem, .size = slab_sz, .type = type, .live_allocs = 1, .live_bytes = size };
+    g_texsub.live_slabs++;
+    g_texsub.slab_bytes += slab_sz;
+    if (g_texsub.slab_bytes > g_texsub.peak_slab_bytes) g_texsub.peak_slab_bytes = g_texsub.slab_bytes;
+    g_texsub.live_allocs++;
+    g_texsub.live_bytes += size;
+    if (g_texsub.live_bytes > g_texsub.peak_live_bytes) g_texsub.peak_live_bytes = g_texsub.live_bytes;
+    g_texsub.vk_alloc_slab++;
+    g_texsub.sub_hit++;
+    *mem_out = mem;
+    *off_out = off;
+    *block_out = blk;
+    pthread_mutex_unlock(&g_texsub_mu);
+    return 0;
+}
+
+static void texsub_free(VkDevice d, int block, VkDeviceSize off, VkDeviceSize size, int force_evict) {
+    if (block < 0 || block >= S2A_SUB_MAX_BLOCKS) return;
+    VkDeviceMemory evict = VK_NULL_HANDLE;
+    pthread_mutex_lock(&g_texsub_mu);
+    if (g_texsub.alloc.blocks[block].live && g_texsub.slabs[block].mem) {
+        s2a_sub_free(&g_texsub.alloc, block, off, size);
+        if (g_texsub.slabs[block].live_allocs > 0) g_texsub.slabs[block].live_allocs--;
+        if (g_texsub.slabs[block].live_bytes >= size) g_texsub.slabs[block].live_bytes -= size;
+        else g_texsub.slabs[block].live_bytes = 0;
+        if (g_texsub.live_allocs > 0) g_texsub.live_allocs--;
+        if (g_texsub.live_bytes >= size) g_texsub.live_bytes -= size;
+        else g_texsub.live_bytes = 0;
+        g_texsub.sub_free++;
+        if (g_texsub.slabs[block].live_allocs == 0) {
+            s2a_sub_reset_block(&g_texsub.alloc, block);
+            uint32_t idle = 0;
+            for (int i = 0; i < g_texsub.alloc.block_n; i++)
+                if (g_texsub.alloc.blocks[i].live && g_texsub.slabs[i].live_allocs == 0) idle++;
+            if (force_evict || idle > TEX_SUB_IDLE_KEEP) {
+                evict = g_texsub.slabs[block].mem;
+                g_texsub.slab_bytes -= g_texsub.slabs[block].size;
+                g_texsub.live_slabs--;
+                g_texsub.slab_freed++;
+                memset(&g_texsub.slabs[block], 0, sizeof g_texsub.slabs[block]);
+                s2a_sub_remove_block(&g_texsub.alloc, block);
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_texsub_mu);
+    if (evict) vkFreeMemory(d, evict, NULL);
+}
+
+static void texsub_log_summary(const char *tag) {
+    pthread_mutex_lock(&g_texsub_mu);
+    const uint64_t vk_ded = g_texsub.vk_alloc_dedicated;
+    const uint64_t vk_dir = g_texsub.vk_alloc_direct;
+    const uint64_t vk_slb = g_texsub.vk_alloc_slab;
+    const uint64_t sub_hit = g_texsub.sub_hit;
+    const uint64_t sub_reuse = g_texsub.sub_reuse;
+    const uint64_t sub_free = g_texsub.sub_free;
+    const uint64_t slb_freed = g_texsub.slab_freed;
+    const uint32_t live_slb = g_texsub.live_slabs;
+    const uint32_t live_al = g_texsub.live_allocs;
+    const uint64_t slb_b = g_texsub.slab_bytes;
+    const uint64_t peak_slb_b = g_texsub.peak_slab_bytes;
+    const uint64_t live_b = g_texsub.live_bytes;
+    const uint64_t peak_live_b = g_texsub.peak_live_bytes;
+    pthread_mutex_unlock(&g_texsub_mu);
+    char b[320];
+    snprintf(b, sizeof b,
+             "%s on=%d vk_alloc=%llu (dedicated=%llu direct=%llu slab=%llu) sub_hit=%llu sub_reuse=%llu sub_free=%llu slabs=%u live_allocs=%u slab=%.1fMB(peak=%.1fMB) live=%.1fMB(peak=%.1fMB) slab_freed=%llu",
+             tag ? tag : "stat", texsub_on(),
+             (unsigned long long)(vk_ded + vk_dir + vk_slb),
+             (unsigned long long)vk_ded, (unsigned long long)vk_dir, (unsigned long long)vk_slb,
+             (unsigned long long)sub_hit, (unsigned long long)sub_reuse, (unsigned long long)sub_free,
+             live_slb, live_al,
+             (double)slb_b / 1048576.0, (double)peak_slb_b / 1048576.0,
+             (double)live_b / 1048576.0, (double)peak_live_b / 1048576.0,
+             (unsigned long long)slb_freed);
+    nvn_plat_log(NVN_PLAT_LOG_INFO, "tex-suballoc", b);
+}
+
+static void texsub_drain(VkDevice d) {
+    VkDeviceMemory out[S2A_SUB_MAX_BLOCKS];
+    uint32_t nout = 0;
+    pthread_mutex_lock(&g_texsub_mu);
+    for (int i = 0; i < S2A_SUB_MAX_BLOCKS; i++) {
+        if (g_texsub.slabs[i].mem) {
+            out[nout++] = g_texsub.slabs[i].mem;
+        }
+    }
+    memset(&g_texsub, 0, sizeof g_texsub);
+    s2a_sub_init(&g_texsub.alloc);
+    pthread_mutex_unlock(&g_texsub_mu);
+    for (uint32_t i = 0; i < nout; i++) vkFreeMemory(d, out[i], NULL);
+}
+
+static void tex_release_memory(VkDevice d, struct nvn_gpu_tex_s *t, int allow_pool, int force_evict) {
+    if (!t || !t->memory) return;
+    if (t->sub_block1) {
+        texsub_free(d, (int)t->sub_block1 - 1, t->mem_offset, t->mem_size, force_evict);
+    } else if (t->memory_dedicated || !allow_pool) {
+        vkFreeMemory(d, t->memory, NULL);
+    } else {
+        texmem_give(d, t->memory, t->mem_size, t->mem_type);
+    }
+    t->memory = VK_NULL_HANDLE;
+    t->sub_block1 = 0;
+    t->mem_offset = 0;
+}
+
 // 调用方持 g_mu。贴图 / 视图没有 retired 回调，最后一次引用结束即可销毁。
 static void destroy_tex_locked(struct nvn_gpu_vk *vk, struct nvn_gpu_tex_s *t) {
     newimg_del_locked(t);
@@ -1481,8 +1766,7 @@ static void destroy_tex_locked(struct nvn_gpu_vk *vk, struct nvn_gpu_tex_s *t) {
     pc_drop_view(t->view); LIFE_ADD(6);
     if (t->view) vkDestroyImageView(vk->d, t->view, NULL);
     if (t->image) vkDestroyImage(vk->d, t->image, NULL);
-    if (t->memory_dedicated) vkFreeMemory(vk->d, t->memory, NULL);
-    else texmem_give(vk->d, t->memory, t->mem_size, t->mem_type);
+    tex_release_memory(vk->d, t, 1, vk->closing || vk->device_lost);
     LIFE_ADD(7);
     if (t->bc_sbuf) vkDestroyBuffer(vk->d, t->bc_sbuf, NULL);
     if (t->bc_smem) vkFreeMemory(vk->d, t->bc_smem, NULL);
@@ -2271,7 +2555,7 @@ static void finish_cmd(struct nvn_gpu_cmd_s *c, int executed) {
     free(c->pool_dpools);
     free(c->passes);
     free(c->lay);
-    free(c->memo);
+    seg_give_memo(c->memo);
     for (int i = 0; i < 6; i++) free(c->push_data[i]);
     seg_give_desc(c->dpool);
     for (uint32_t i = 0; i < c->ndpools_full; i++) seg_give_desc(c->dpools_full[i]);
@@ -3244,6 +3528,7 @@ static void dtx_close(void);          // backend_vulkan_draw_tex.inc
 static void depth_blit_close(void);   // backend_vulkan_depth_blit.inc
 static void cold_guard_close(void);
 static void easu_close(void);   // backend_vulkan_easu.inc
+static void rpopt_log_summary(const char *tag);
 static void xfb_scratch_release_locked(void);   // 变换反馈计数占位缓冲（xfb_* 一节）
 nvn_gpu_rc nvn_gpu_close(uint64_t timeout_ns, nvn_gpu_err *err) {
     if (!g_open) return rc(NVN_GPU_OK);
@@ -3392,16 +3677,19 @@ nvn_gpu_rc nvn_gpu_close(uint64_t timeout_ns, nvn_gpu_err *err) {
     g.texs = NULL;
     g_fbpool_n = 0; g_fbpool_bytes = 0;   // 池里的快照图都还挂在 g.texs 上，随下面一起销毁
     free(g_newimg); g_newimg = NULL; g_newimg_n = g_newimg_cap = 0;
+    texsub_log_summary("close");
+    rpopt_log_summary("close");
     while (tx) {
         struct nvn_gpu_tex_s *tn = tx->all_next;
         if (tx->view) vkDestroyImageView(g.d, tx->view, NULL);
         if (tx->image) vkDestroyImage(g.d, tx->image, NULL);
-        if (tx->memory) vkFreeMemory(g.d, tx->memory, NULL);
+        if (tx->memory && !tx->sub_block1) vkFreeMemory(g.d, tx->memory, NULL);
         if (tx->bc_sbuf) vkDestroyBuffer(g.d, tx->bc_sbuf, NULL);   // 现解贴图的压缩影子（同 destroy_tex_locked）
         if (tx->bc_smem) vkFreeMemory(g.d, tx->bc_smem, NULL);
         free(tx);
         tx = tn;
     }
+    texsub_drain(g.d);
     texmem_drain(g.d);
     seg_drain();
     if (g.bc) nvn_vk_bcdec_destroy(g.dev, g.bc);
@@ -3896,23 +4184,138 @@ static void pd_pass_begin(struct nvn_gpu_cmd_s *c, int occlusion) {
 //   出通道：本通道的附件写 → 之后的片元、传输、计算、宿主。
 // 顶点前各阶段（取间接参数 / 顶点 / 索引、顶点 / 几何着色器）要读的东西，此前的写是否已对它们可见，不再靠这里：
 //   开通道前 pd_pass_begin 按「还没对顶点阶段可见的写」补屏障；只剩附件写时留到通道里，遇到顶点前阶段采样图像 / 写的笔再补（重开通道）。
-static void pass_deps(VkSubpassDependency dep[2]) {
+// TBDR 碎 RenderPass 减载总开关：debug.s2a.nvk_rp_opt=0 / S2A_NVK_RP_OPT=0 可关闭做真机 A/B 对比（缺省开）。
+// 可选子项诊断覆写：debug.s2a.nvk_rp_ds_none（未写/未读深度模板免 Load/Store）与 debug.s2a.nvk_rp_dep_narrow（收窄 pass_deps）。
+static _Atomic uint64_t g_rpopt_stats[8]; // [0]=passes [1]=d_store_none [2]=d_load_none [3]=s_store_none [4]=s_load_none [5]=dep_narrow [6]=d_store_dc [7]=s_store_dc
+
+static void rpopt_log_summary(const char *tag) {
+    uint64_t s[8];
+    for (int i = 0; i < 8; i++) s[i] = atomic_load_explicit(&g_rpopt_stats[i], memory_order_relaxed);
+    if (!s[0]) return;
+    char b[256];
+    snprintf(b, sizeof b,
+             "%s passes=%llu d_none=(L:%llu S:%llu) s_none=(L:%llu S:%llu) ds_store_dc=(D:%llu S:%llu) dep_narrow=%llu",
+             tag ? tag : "stat",
+             (unsigned long long)s[0], (unsigned long long)s[2], (unsigned long long)s[1],
+             (unsigned long long)s[4], (unsigned long long)s[3],
+             (unsigned long long)s[6], (unsigned long long)s[7], (unsigned long long)s[5]);
+    nvn_plat_log(NVN_PLAT_LOG_INFO, "rp-opt", b);
+}
+
+static int rp_opt_on(void) {
+    static _Atomic int cur = -1;
+    static _Atomic uint32_t k = 0;
+    uint32_t n = atomic_fetch_add_explicit(&k, 1u, memory_order_relaxed);
+    int v = atomic_load_explicit(&cur, memory_order_relaxed);
+    if (v < 0 || !(n & 127u)) {
+        v = nvk_opt_flag("nvk_rp_opt", "S2A_NVK_RP_OPT", 1);
+        atomic_store_explicit(&cur, v, memory_order_relaxed);
+    }
+    return v;
+}
+
+static int rp_opt_ds_none_on(void) {
+    if (!rp_opt_on() || !g.dev || !g.dev->load_store_op_none_enabled) return 0;
+    static _Atomic int cur = -1;
+    static _Atomic uint32_t k = 0;
+    uint32_t n = atomic_fetch_add_explicit(&k, 1u, memory_order_relaxed);
+    int v = atomic_load_explicit(&cur, memory_order_relaxed);
+    if (v < 0 || !(n & 127u)) {
+        v = nvk_opt_flag("nvk_rp_ds_none", "S2A_NVK_RP_DS_NONE", 1);
+        atomic_store_explicit(&cur, v, memory_order_relaxed);
+    }
+    return v;
+}
+
+static int rp_opt_dep_narrow_on(void) {
+    if (!rp_opt_on()) return 0;
+    static _Atomic int cur = -1;
+    static _Atomic uint32_t k = 0;
+    uint32_t n = atomic_fetch_add_explicit(&k, 1u, memory_order_relaxed);
+    int v = atomic_load_explicit(&cur, memory_order_relaxed);
+    if (v < 0 || !(n & 127u)) {
+        v = nvk_opt_flag("nvk_rp_dep_narrow", "S2A_NVK_RP_DEP_NARROW", 1);
+        atomic_store_explicit(&cur, v, memory_order_relaxed);
+    }
+    return v;
+}
+
+int nvn_vk_color_dc_on(void) {
+    static _Atomic int cur = -1;
+    static _Atomic uint32_t k = 0;
+    uint32_t n = atomic_fetch_add_explicit(&k, 1u, memory_order_relaxed);
+    int v = atomic_load_explicit(&cur, memory_order_relaxed);
+    if (v < 0 || !(n & 63u)) {
+        v = nvk_opt_flag("nvk_color_dc", "S2A_NVK_COLOR_DC", 1);
+        atomic_store_explicit(&cur, v, memory_order_relaxed);
+    }
+    return v;
+}
+
+int nvn_vk_store_dc_on(void) {
+    static _Atomic int cur = -1;
+    static _Atomic uint32_t k = 0;
+    uint32_t n = atomic_fetch_add_explicit(&k, 1u, memory_order_relaxed);
+    int v = atomic_load_explicit(&cur, memory_order_relaxed);
+    if (v < 0 || !(n & 63u)) {
+        v = nvk_opt_flag("nvk_store_dc", "S2A_NVK_STORE_DC", 1);
+        atomic_store_explicit(&cur, v, memory_order_relaxed);
+    }
+    return v;
+}
+int nvn_vk_rp_opt_ds_on(void) { return rp_opt_ds_none_on(); }
+
+// 弱链接[androiddraw]：rp_pass_note_ds_feedback
+void rp_pass_note_ds_feedback(void) __attribute__((weak));
+
+static void pass_deps_ex(VkSubpassDependency dep[2], int narrow) {
     const VkPipelineStageFlags frag = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
                                       VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
     memset(dep, 0, 2 * sizeof dep[0]);
     dep[0].srcSubpass = VK_SUBPASS_EXTERNAL;
     dep[0].dstSubpass = 0;
-    dep[0].srcStageMask = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
     dep[0].dstStageMask = frag;
-    dep[0].srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
-    dep[0].dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
     dep[1].srcSubpass = 0;
     dep[1].dstSubpass = VK_SUBPASS_EXTERNAL;
-    dep[1].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
-    dep[1].dstStageMask = frag | VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_HOST_BIT;
     dep[1].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-    dep[1].dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    if (narrow) {
+        // 精确写源阶段（避免 ALL_COMMANDS 强制整管线 WFI）；去掉 dep[1] 对 DEVICE_LOCAL 附件无意义的 HOST_BIT 缓存刷回（CPU 回读均经 TRANSFER + fence）。
+        VkPipelineStageFlags src_st = frag | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
+                                      VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+        VkAccessFlags src_acc = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                                VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+                                VK_ACCESS_SHADER_WRITE_BIT |
+                                VK_ACCESS_TRANSFER_WRITE_BIT;
+        if (g.dev && g.dev->core_features.geometryShader) src_st |= VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT;
+        if (g.dev && g.dev->core_features.tessellationShader)
+            src_st |= VK_PIPELINE_STAGE_TESSELLATION_CONTROL_SHADER_BIT | VK_PIPELINE_STAGE_TESSELLATION_EVALUATION_SHADER_BIT;
+        if (g.dev && g.dev->transform_feedback_enabled) {
+            src_st |= VK_PIPELINE_STAGE_TRANSFORM_FEEDBACK_BIT_EXT;
+            src_acc |= VK_ACCESS_TRANSFORM_FEEDBACK_WRITE_BIT_EXT | VK_ACCESS_TRANSFORM_FEEDBACK_COUNTER_WRITE_BIT_EXT;
+        }
+        dep[0].srcStageMask = src_st;
+        dep[0].srcAccessMask = src_acc;
+        dep[0].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                               VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+                               VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_UNIFORM_READ_BIT;
+        dep[1].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                              VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                              VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+        dep[1].dstStageMask = frag | VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+        dep[1].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                               VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+                               VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+                               VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+    } else {
+        dep[0].srcStageMask = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+        dep[0].srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+        dep[0].dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+        dep[1].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+        dep[1].dstStageMask = frag | VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_HOST_BIT;
+        dep[1].dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    }
 }
+static void pass_deps(VkSubpassDependency dep[2]) { pass_deps_ex(dep, rp_opt_dep_narrow_on()); }
 
 
 static int buf_range(const struct nvn_gpu_buf_s *b, uint64_t off, uint64_t bytes) {
@@ -6876,6 +7279,7 @@ static int pc_on(void) { static int on = -1; static uint32_t n; if (on < 0 || !(
 struct pc_rp {
     uint32_t natt, ncol;
     int has_depth;
+    uint8_t dep_narrow;
     VkAttachmentDescription att[9];
     VkAttachmentReference col[8], dref;
     VkRenderPass rp;
@@ -6890,7 +7294,7 @@ struct pc_fb { VkRenderPass rp; uint32_t natt, w, h, layers; VkImageView v[9]; V
 static struct pc_fb g_pc_fb[PC_FB_N];
 static VkRenderPass pc_pass(const VkRenderPassCreateInfo *ci, const VkAttachmentDescription *att, uint32_t natt,
                             const VkAttachmentReference *col, uint32_t ncol, const VkAttachmentReference *dref,
-                            VkExtent2D *granularity) {
+                            uint8_t dep_narrow, VkExtent2D *granularity) {
     VkRenderPass pass = VK_NULL_HANDLE;
     if (!g_pc_use || natt > 9 || ncol > 8) {
         OC(OC_RP);
@@ -6898,7 +7302,7 @@ static VkRenderPass pc_pass(const VkRenderPassCreateInfo *ci, const VkAttachment
         if (granularity) vkGetRenderAreaGranularity(g.d, pass, granularity);
         return pass;
     }
-    struct pc_rp k; memset(&k, 0, sizeof k); k.natt = natt; k.ncol = ncol; k.has_depth = dref != NULL;
+    struct pc_rp k; memset(&k, 0, sizeof k); k.natt = natt; k.ncol = ncol; k.has_depth = dref != NULL; k.dep_narrow = dep_narrow;
     memcpy(k.att, att, natt * sizeof *att); memcpy(k.col, col, ncol * sizeof *col); if (dref) k.dref = *dref;
     pthread_mutex_lock(&g_pc_mu);
     for (uint32_t i = 0; i < g_pc_nrp; i++) {
@@ -7032,6 +7436,8 @@ static VkRenderPass make_pass(const nvn_gpu_pass_desc *d, VkImageView fb_views[9
                               VkExtent2D *granularity) {
     uint32_t a = 0, ncol = 0;
     VkAttachmentReference stencil_ref;
+    const int allow_none = g.dev && g.dev->load_store_op_none_enabled;
+    const int dep_narrow = rp_opt_dep_narrow_on();
     for (uint32_t i = 0; i < d->ncolor && i < 8; i++) {
         struct nvn_gpu_view_s *v = d->color[i].view;
         if (!v) { col[ncol].attachment = VK_ATTACHMENT_UNUSED; col[ncol].layout = VK_IMAGE_LAYOUT_UNDEFINED; ncol++; continue; }   // 颜色槽里的空位
@@ -7043,12 +7449,14 @@ static VkRenderPass make_pass(const nvn_gpu_pass_desc *d, VkImageView fb_views[9
         switch (d->color[i].load) {
         case NVN_GPU_LOAD_CLEAR: att[a].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; break;
         case NVN_GPU_LOAD_DONTCARE: att[a].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE; break;
+        case NVN_GPU_LOAD_NONE: att[a].loadOp = allow_none ? VK_ATTACHMENT_LOAD_OP_NONE_EXT : VK_ATTACHMENT_LOAD_OP_LOAD; break;
         default: att[a].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD; break;
         }
         att[a].initialLayout = VK_IMAGE_LAYOUT_GENERAL;
         // 逻辑通道可能在后续 draw 的反馈采样处拆开；内部边界必须保存附件。
-        // DONTCARE 允许丢弃，并不要求丢弃，不能在尚未结束的逻辑通道提前丢内容。
-        att[a].storeOp = feedback || d->color[i].store != NVN_GPU_STORE_DONTCARE ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        // DONTCARE 允许丢弃，并不要求丢弃，不能在尚未结束的逻辑通道提前丢内容；STORE_NONE 本身保留原内容。
+        att[a].storeOp = d->color[i].store == NVN_GPU_STORE_NONE ? (allow_none ? VK_ATTACHMENT_STORE_OP_NONE_EXT : VK_ATTACHMENT_STORE_OP_STORE)
+                       : (feedback || d->color[i].store != NVN_GPU_STORE_DONTCARE) ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE;
         if (read_mask & (1u << i)) {
             att[a].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
             att[a].storeOp = VK_ATTACHMENT_STORE_OP_NONE_EXT;
@@ -7063,26 +7471,54 @@ static VkRenderPass make_pass(const nvn_gpu_pass_desc *d, VkImageView fb_views[9
         ncol++; a++;
     }
     *has_depth = 0;
+    atomic_fetch_add_explicit(&g_rpopt_stats[0], 1u, memory_order_relaxed);
+    if (dep_narrow) atomic_fetch_add_explicit(&g_rpopt_stats[5], 1u, memory_order_relaxed);
     if (d->depth.view || d->stencil.view) {
         // 深度与模板是同一个附件的两个面，各按自己的 load / store 走；描述里没给视图的那一面不关心。
         // 只要有一面要保留原内容（LOAD），附件就必须从它现在的布局进来：从 UNDEFINED 进来等于两面都丢。
         struct nvn_gpu_view_s *v = d->depth.view ? d->depth.view : d->stencil.view;
         struct nvn_gpu_tex_s *t = v->tex;
-        static const VkAttachmentLoadOp k_load[3] = {VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_LOAD_OP_DONT_CARE};
         att_tex[a] = t;
         memset(&att[a], 0, sizeof att[a]);
         att[a].format = t->format;
         att[a].samples = (VkSampleCountFlagBits)t->samples;
-        att[a].loadOp = d->depth.view ? k_load[d->depth.load < 3 ? d->depth.load : 2] : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-        att[a].stencilLoadOp = d->stencil.view ? k_load[d->stencil.load < 3 ? d->stencil.load : 2] : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        const int ds_fb_guard = feedback && !d->ds_store_dc_verified;
+        if (d->depth.view) {
+            att[a].loadOp = d->depth.load == NVN_GPU_LOAD_LOAD ? VK_ATTACHMENT_LOAD_OP_LOAD
+                          : d->depth.load == NVN_GPU_LOAD_CLEAR ? VK_ATTACHMENT_LOAD_OP_CLEAR
+                          : d->depth.load == NVN_GPU_LOAD_NONE ? (allow_none ? VK_ATTACHMENT_LOAD_OP_NONE_EXT : VK_ATTACHMENT_LOAD_OP_LOAD)
+                          : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+            att[a].storeOp = d->depth.store == NVN_GPU_STORE_NONE ? (allow_none ? VK_ATTACHMENT_STORE_OP_NONE_EXT : VK_ATTACHMENT_STORE_OP_STORE)
+                           : ((ds_fb_guard && (t->aspect & VK_IMAGE_ASPECT_DEPTH_BIT)) || d->depth.store != NVN_GPU_STORE_DONTCARE) ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        } else {
+            att[a].loadOp = allow_none ? VK_ATTACHMENT_LOAD_OP_NONE_EXT : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+            att[a].storeOp = (feedback && (t->aspect & VK_IMAGE_ASPECT_DEPTH_BIT)) ? VK_ATTACHMENT_STORE_OP_STORE
+                           : (allow_none ? VK_ATTACHMENT_STORE_OP_NONE_EXT : VK_ATTACHMENT_STORE_OP_DONT_CARE);
+        }
+        if (d->stencil.view) {
+            att[a].stencilLoadOp = d->stencil.load == NVN_GPU_LOAD_LOAD ? VK_ATTACHMENT_LOAD_OP_LOAD
+                                 : d->stencil.load == NVN_GPU_LOAD_CLEAR ? VK_ATTACHMENT_LOAD_OP_CLEAR
+                                 : d->stencil.load == NVN_GPU_LOAD_NONE ? (allow_none ? VK_ATTACHMENT_LOAD_OP_NONE_EXT : VK_ATTACHMENT_LOAD_OP_LOAD)
+                                 : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+            att[a].stencilStoreOp = d->stencil.store == NVN_GPU_STORE_NONE ? (allow_none ? VK_ATTACHMENT_STORE_OP_NONE_EXT : VK_ATTACHMENT_STORE_OP_STORE)
+                                  : ((ds_fb_guard && (t->aspect & VK_IMAGE_ASPECT_STENCIL_BIT)) || d->stencil.store != NVN_GPU_STORE_DONTCARE) ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        } else {
+            att[a].stencilLoadOp = allow_none ? VK_ATTACHMENT_LOAD_OP_NONE_EXT : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+            att[a].stencilStoreOp = (feedback && (t->aspect & VK_IMAGE_ASPECT_STENCIL_BIT)) ? VK_ATTACHMENT_STORE_OP_STORE
+                                  : (allow_none ? VK_ATTACHMENT_STORE_OP_NONE_EXT : VK_ATTACHMENT_STORE_OP_DONT_CARE);
+        }
         att[a].initialLayout = VK_IMAGE_LAYOUT_GENERAL;
-        att[a].storeOp = (feedback && (t->aspect & VK_IMAGE_ASPECT_DEPTH_BIT)) || (d->depth.view && d->depth.store != NVN_GPU_STORE_DONTCARE) ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE;
-        att[a].stencilStoreOp = (feedback && (t->aspect & VK_IMAGE_ASPECT_STENCIL_BIT)) || (d->stencil.view && d->stencil.store != NVN_GPU_STORE_DONTCARE) ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE;
         if (read_mask & (1u << 8)) {
             // 同一物理深度模板附件的两面都只读；未声明的面也不能 DONT_CARE 写。
             att[a].loadOp = att[a].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
             att[a].storeOp = att[a].stencilStoreOp = VK_ATTACHMENT_STORE_OP_NONE_EXT;
         }
+        if (d->depth.view && att[a].storeOp == VK_ATTACHMENT_STORE_OP_NONE_EXT) atomic_fetch_add_explicit(&g_rpopt_stats[1], 1u, memory_order_relaxed);
+        if (d->depth.view && att[a].loadOp == VK_ATTACHMENT_LOAD_OP_NONE_EXT) atomic_fetch_add_explicit(&g_rpopt_stats[2], 1u, memory_order_relaxed);
+        if (d->stencil.view && att[a].stencilStoreOp == VK_ATTACHMENT_STORE_OP_NONE_EXT) atomic_fetch_add_explicit(&g_rpopt_stats[3], 1u, memory_order_relaxed);
+        if (d->stencil.view && att[a].stencilLoadOp == VK_ATTACHMENT_LOAD_OP_NONE_EXT) atomic_fetch_add_explicit(&g_rpopt_stats[4], 1u, memory_order_relaxed);
+        if (d->depth.view && att[a].storeOp == VK_ATTACHMENT_STORE_OP_DONT_CARE) atomic_fetch_add_explicit(&g_rpopt_stats[6], 1u, memory_order_relaxed);
+        if (d->stencil.view && att[a].stencilStoreOp == VK_ATTACHMENT_STORE_OP_DONT_CARE) atomic_fetch_add_explicit(&g_rpopt_stats[7], 1u, memory_order_relaxed);
         att[a].finalLayout = VK_IMAGE_LAYOUT_GENERAL;
         dref->attachment = a;
         dref->layout = VK_IMAGE_LAYOUT_GENERAL;
@@ -7099,7 +7535,7 @@ static VkRenderPass make_pass(const nvn_gpu_pass_desc *d, VkImageView fb_views[9
     sp.pColorAttachments = ncol ? col : NULL;
     sp.pDepthStencilAttachment = *has_depth ? dref : NULL;
     VkSubpassDependency dep[2];
-    pass_deps(dep);   // 建管线用的通道模板与实际通道同一份依赖
+    pass_deps_ex(dep, dep_narrow);   // 建管线用的通道模板与实际通道同一份依赖
     VkRenderPassCreateInfo rp;
     memset(&rp, 0, sizeof rp);
     rp.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
@@ -7114,15 +7550,19 @@ static VkRenderPass make_pass(const nvn_gpu_pass_desc *d, VkImageView fb_views[9
         if (!a || d->layers > 1 || d->occlusion || d->fb_fetch || read_mask || !feedback) granularity = NULL;
         for (uint32_t i = 0; granularity && i < a; i++) {
             const int depth = *has_depth && i == dref->attachment;
+            const int ld_ok = att[i].loadOp == VK_ATTACHMENT_LOAD_OP_LOAD || att[i].loadOp == VK_ATTACHMENT_LOAD_OP_NONE_EXT;
+            const int st_ok = att[i].storeOp == VK_ATTACHMENT_STORE_OP_STORE || att[i].storeOp == VK_ATTACHMENT_STORE_OP_NONE_EXT;
+            const int sld_ok = att[i].stencilLoadOp == VK_ATTACHMENT_LOAD_OP_LOAD || att[i].stencilLoadOp == VK_ATTACHMENT_LOAD_OP_NONE_EXT;
+            const int sst_ok = att[i].stencilStoreOp == VK_ATTACHMENT_STORE_OP_STORE || att[i].stencilStoreOp == VK_ATTACHMENT_STORE_OP_NONE_EXT;
             if (att[i].samples != VK_SAMPLE_COUNT_1_BIT || att_tex[i]->target != NVN_TEXTURE_TARGET_2D ||
-                ((!depth || d->depth.view) && (att[i].loadOp != VK_ATTACHMENT_LOAD_OP_LOAD || att[i].storeOp != VK_ATTACHMENT_STORE_OP_STORE)) ||
-                (depth && d->stencil.view && (att[i].stencilLoadOp != VK_ATTACHMENT_LOAD_OP_LOAD || att[i].stencilStoreOp != VK_ATTACHMENT_STORE_OP_STORE)))
+                ((!depth || d->depth.view) && (!ld_ok || !st_ok)) ||
+                (depth && d->stencil.view && (!sld_ok || !sst_ok)))
                 granularity = NULL;
             for (uint32_t j = 0; granularity && j < i; j++)
                 if (att_tex[i]->image == att_tex[j]->image) granularity = NULL;
         }
     }
-    return pc_pass(&rp, att, a, col, ncol, *has_depth ? dref : NULL, granularity);
+    return pc_pass(&rp, att, a, col, ncol, *has_depth ? dref : NULL, (uint8_t)dep_narrow, granularity);
 }
 
 static VkRect2D pass_area_aligned(const nvn_gpu_pass_desc *d, VkExtent2D granularity) {
@@ -8072,7 +8512,7 @@ static int bind_descriptor_groups(struct nvn_gpu_cmd_s *c, const struct nvn_gpu_
             h1[set] = (h1[set] ^ pinfo[set].k1) * 1099511628211ull;
             h2[set] = (h2[set] + pinfo[set].k2) * 0xff51afd7ed558ccdull; h2[set] ^= h2[set] >> 29;
         }
-        if (!c->memo) c->memo = calloc(DESC_MEMO_N, sizeof *c->memo);
+        if (!c->memo) c->memo = seg_take_memo();
         for (uint32_t set = 0; set < p->nset; set++) {
             if (!(dirty & (1u << set))) continue;
             struct desc_memo *slot = NULL; int found = 0;
@@ -9043,19 +9483,33 @@ nvn_gpu_rc nvn_gpu_tex_create(const nvn_gpu_tex_desc *d, nvn_gpu_tex *out, nvn_g
         if (vkAllocateMemory(g.d, &exact, NULL, &memory) == VK_SUCCESS) {
             t->memory = memory;
             t->memory_dedicated = 1;
+            texsub_note_vk_alloc(1);
         }
     }
     // 显式关闭只禁用偏好。驱动强制专用时不可用普通池代替。
     if (type != UINT32_MAX && !t->memory && !required) {
-        if (texmem_on()) t->memory = texmem_take(req.size, type, &t->mem_size);
+        if (!preferred && texsub_on() && req.size <= TEX_SUB_MAX_ALLOC && req.alignment <= TEX_SUB_MAX_ALIGN) {
+            VkDeviceMemory sub_mem = VK_NULL_HANDLE;
+            VkDeviceSize sub_off = 0;
+            int sub_blk = -1;
+            if (texsub_alloc(g.d, req.size, req.alignment, type, &sub_mem, &sub_off, &sub_blk) == 0) {
+                t->memory = sub_mem;
+                t->mem_offset = sub_off;
+                t->sub_block1 = (uint16_t)(sub_blk + 1);
+            }
+        }
+        if (!t->memory && texmem_on()) t->memory = texmem_take(req.size, type, &t->mem_size);
         if (!t->memory) {
             VkDeviceMemory memory;
-            if (vkAllocateMemory(g.d, &ai, NULL, &memory) == VK_SUCCESS) t->memory = memory;
+            if (vkAllocateMemory(g.d, &ai, NULL, &memory) == VK_SUCCESS) {
+                t->memory = memory;
+                texsub_note_vk_alloc(0);
+            }
         }
     }
-    if (!t->memory || vkBindImageMemory(g.d, t->image, t->memory, 0) != VK_SUCCESS) {
+    if (!t->memory || vkBindImageMemory(g.d, t->image, t->memory, t->mem_offset) != VK_SUCCESS) {
         vkDestroyImage(g.d, t->image, NULL);
-        if (t->memory) vkFreeMemory(g.d, t->memory, NULL);
+        tex_release_memory(g.d, t, 0, 0);
         free(t);
         return fail(err, NVN_GPU_E_OOM, "贴图显存分配失败（%ux%u，%u 级）", d->d.width, d->d.height, levels);
     }
@@ -9070,7 +9524,7 @@ nvn_gpu_rc nvn_gpu_tex_create(const nvn_gpu_tex_desc *d, nvn_gpu_tex *out, nvn_g
     vi.subresourceRange = (VkImageSubresourceRange){(t->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) ? VK_IMAGE_ASPECT_DEPTH_BIT : t->aspect, 0, levels, 0, itype == VK_IMAGE_TYPE_3D ? 1 : layers};   // 深度模板格式：采样只取深度面
     if (vkCreateImageView(g.d, &vi, NULL, &t->view) != VK_SUCCESS) {
         vkDestroyImage(g.d, t->image, NULL);
-        vkFreeMemory(g.d, t->memory, NULL);
+        tex_release_memory(g.d, t, 0, 0);
         free(t);
         return fail(err, NVN_GPU_E_OOM, "默认贴图视图创建失败");
     }
@@ -9081,7 +9535,7 @@ nvn_gpu_rc nvn_gpu_tex_create(const nvn_gpu_tex_desc *d, nvn_gpu_tex *out, nvn_g
         pc_drop_view(t->view);
         vkDestroyImageView(g.d, t->view, NULL);
         vkDestroyImage(g.d, t->image, NULL);
-        vkFreeMemory(g.d, t->memory, NULL);
+        tex_release_memory(g.d, t, 0, 0);
         free(t);
         return fail(err, NVN_GPU_E_OOM, "待转布局表分配失败");
     }
