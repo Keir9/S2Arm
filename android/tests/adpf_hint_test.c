@@ -234,6 +234,9 @@ static void test_pipeline_refused(void) {
     CHECK(!s2a_adpf_session_active() && reports == report0 && closes == close0 + 1);
 
     pipeline_result = pipeline_handle_on_error = 0;
+    // Graphics EBUSY retries one second after completion (9027 ms).
+    frame(10026, 12, 16666667);
+    CHECK(pipeline_creates == pipe0 + 2 && !s2a_adpf_session_active());
     frame(10030, 12, 16666667);
     CHECK(pipeline_creates == pipe0 + 3 && plain_creates == plain0);
     CHECK(s2a_adpf_session_active() && reports == report0 && created_pipeline);
@@ -652,6 +655,31 @@ static void test_pipeline_ebusy_circuit_breaker(void) {
     pipeline_limit = 8;
 }
 
+static void retry_frame(unsigned second) {
+    clock_ns = (uint64_t)second * 1000000000;
+    s2a_adpf_work_begin(second);
+    clock_ns += 1000000;
+    s2a_adpf_frame_end(16666667, second);
+}
+
+static void test_create_budget(void) {
+    s2a_adpf_test_reset();
+    s2a_adpf_set_foreground(1); s2a_adpf_set_surface(1);
+    caps = 0; thread_id = 42; fail_create = 1;
+    int before = creates;
+    // 四次失败的时刻分别为 1、3、6、11 秒（失败时间比整数秒晚 1ms）。
+    for (unsigned t = 1; t <= 30; t++) {
+        s2a_adpf_set_foreground(1); s2a_adpf_set_surface(1);
+        retry_frame(t);
+        CHECK(creates - before == 1 + (t >= 3) + (t >= 6) + (t >= 11));
+    }
+    s2a_adpf_set_surface(0); s2a_adpf_set_surface(1); retry_frame(31);
+    CHECK(creates == before + 5);
+    fail_create = 0;
+    s2a_adpf_set_foreground(0); s2a_adpf_set_foreground(1); retry_frame(32);
+    CHECK(creates == before + 6 && s2a_adpf_session_active());
+}
+
 int main(void) {
     test_lifecycle();
     test_pipeline_refused();
@@ -668,6 +696,7 @@ int main(void) {
     test_platform_default();
     test_api35_legacy_report2();
     test_pipeline_ebusy_circuit_breaker();
+    test_create_budget();
     if (failed) { fprintf(stderr, "adpf: %d checks failed\n", failed); return 1; }
     printf("adpf host lifecycle: passed\n"); return 0;
 }
