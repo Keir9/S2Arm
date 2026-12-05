@@ -70,6 +70,13 @@ public sealed unsafe partial class AndroidDirectoryTransaction : IHostDirectoryT
         catch (Exception exception) when (BoundaryFailure(exception)) { return Error(exception); }
     }
 
+    internal static int SyncWorkingFile(string path)
+    {
+        if (!ValidPath(path)) return Einval;
+        try { return Result(NativeSyncWorkingFile(path)); }
+        catch (Exception exception) when (BoundaryFailure(exception)) { return Error(exception); }
+    }
+
     public int SyncDirectory(string directory)
     {
         if (!ValidPath(directory)) return Einval;
@@ -155,6 +162,10 @@ public sealed unsafe partial class AndroidDirectoryTransaction : IHostDirectoryT
     [LibraryImport("s2a_native", EntryPoint = "s2a_savecommit_read_token", StringMarshalling = StringMarshalling.Utf8)]
     [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
     private static partial int NativeReadToken(string directory, byte* buffer, nuint capacity, nuint* length);
+
+    [LibraryImport("s2a_native", EntryPoint = "s2a_savecommit_sync_file", StringMarshalling = StringMarshalling.Utf8)]
+    [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+    private static partial int NativeSyncWorkingFile(string path);
 
     [LibraryImport("s2a_native", EntryPoint = "s2a_savecommit_sync_directory", StringMarshalling = StringMarshalling.Utf8)]
     [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]

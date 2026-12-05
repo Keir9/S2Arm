@@ -28,6 +28,8 @@ int s2a_savecommit_write_token(const char *directory, const unsigned char *value
 /* Missing token succeeds with *length = 0. ERANGE supplies actual length. */
 int s2a_savecommit_read_token(const char *directory, unsigned char *buffer,
                             size_t capacity, size_t *length);
+/* Sync the existing regular file, returning fsync or close errors to the caller. */
+int s2a_savecommit_sync_file(const char *path);
 /* fsync only this directory; symlink returns nonzero (errno not prescribed). */
 int s2a_savecommit_sync_directory(const char *directory);
 /* Open an absolute path read-only without following a final symlink or blocking

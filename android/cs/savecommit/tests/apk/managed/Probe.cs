@@ -36,6 +36,7 @@ public static unsafe class Probe
             Check(tx.CloneTree(committed, working) == 0, "clone committed to working", ref count);
             byte[] next = new byte[] { 9, 8, 7, 6, 5 };
             File.WriteAllBytes(Path.Combine(working, "payload"), next);
+            Check(S2AHostFileSystem.SyncWorkingFile(Path.Combine(working, "payload")) == 0, "sync working payload", ref count);
             Check(tx.CloneTree(working, fresh) == 0, "clone candidate", ref count);
             Check(tx.ReadToken(fresh, Span<byte>.Empty, out int n) == 0 && n == 0, "missing token", ref count);
             byte[] token = new byte[16];

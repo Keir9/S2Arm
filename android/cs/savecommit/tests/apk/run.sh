@@ -51,7 +51,7 @@ for entry in "${entries[@]}"; do
        ! grep -q 'selinux=.*untrusted_app' "$RUN_DIR/$entry.status.txt"; then
         echo "$entry: not an APP-domain suite pass; retain all logs" >&2; failure=1
     fi
-    if [ "$entry" = Managed ] && ! grep -qx 'savecommit managed: 21 checks, 0 failures' "$RUN_DIR/$entry.stdout.log"; then
+    if [ "$entry" = Managed ] && ! grep -qx 'savecommit managed: 22 checks, 0 failures' "$RUN_DIR/$entry.stdout.log"; then
         echo "Managed: missing full managed check count" >&2; failure=1
     fi
     cat "$RUN_DIR/$entry.status.txt" "$RUN_DIR/$entry.stdout.log"

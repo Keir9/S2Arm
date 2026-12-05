@@ -72,6 +72,55 @@ namespace S2A.Services.Tests
                 if (setSizeAfter >= 0) f.Get.SetSize(setSizeAfter).ThrowIfFailure();
             }
 
+            {
+                List<string> synced = new();
+                bool failPhysicalSync = false;
+                Ryujinx.HLE.FileSystem.S2AHostFileSystem.SyncWorkingFile = file =>
+                {
+                    if (failPhysicalSync) return 5;
+                    using var fd = File.OpenHandle(file, FileMode.Open, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
+                    RandomAccess.FlushToDisk(fd);
+                    synced.Add(System.IO.Path.GetFileName(file));
+                    return 0;
+                };
+                var (dir, tx) = Open("background");
+                using Path path = P("/x.bin");
+                using (UniqueRef<IFile> live = new())
+                {
+                    tx.OpenFile(ref live.Ref, in path, OpenMode.ReadWrite).ThrowIfFailure();
+                    live.Get.Write(0, "NEW"u8, WriteOption.None).ThrowIfFailure();
+                    int flushes = 0;
+                    LocalSaveFs.FlushError = () => ++flushes == 1;
+                    try
+                    {
+                        int failed = Ryujinx.HLE.FileSystem.S2ASaveTransaction.FlushForBackground();
+                        int retried = Ryujinx.HLE.FileSystem.S2ASaveTransaction.FlushForBackground();
+                        int clean = Ryujinx.HLE.FileSystem.S2ASaveTransaction.FlushForBackground();
+                        rows.Add(("后台写句柄刷盘失败可重试，清洁重复暂停不重刷，已提交版本仍在",
+                            "True / 0 / 0 / 2 / 4F4C44",
+                            $"{failed != 0} / {retried} / {clean} / {flushes} / {Txt(System.IO.Path.Combine(dir, "0", "x.bin"))}"));
+                    }
+                    finally { LocalSaveFs.FlushError = null; }
+                }
+                rows.Add(("后台刷工作副本，游戏随后自行提交", "4E4557 / True / 4E4557",
+                    $"{Txt(System.IO.Path.Combine(dir, "1", "x.bin"))} / {tx.Commit().IsSuccess()} / {Txt(System.IO.Path.Combine(dir, "0", "x.bin"))}"));
+                rows.Add(("后台只同步已写的工作文件一次", "x.bin", string.Join(",", synced)));
+                Write(tx, "/x.bin", "ALT");
+                using (Path oldPath = P("/x.bin"))
+                using (Path newPath = P("/moved.bin"))
+                    tx.RenameFile(in oldPath, in newPath).ThrowIfFailure();
+                synced.Clear();
+                failPhysicalSync = true;
+                int failedSync = Ryujinx.HLE.FileSystem.S2ASaveTransaction.FlushForBackground();
+                failPhysicalSync = false;
+                int retriedSync = Ryujinx.HLE.FileSystem.S2ASaveTransaction.FlushForBackground();
+                rows.Add(("已关句柄改名后按新路径刷盘，物理同步失败可重试",
+                    "True / 0 / moved.bin / 414C54 / 4E4557",
+                    $"{failedSync != 0} / {retriedSync} / {string.Join(",", synced)} / {Txt(System.IO.Path.Combine(dir, "1", "moved.bin"))} / {Txt(System.IO.Path.Combine(dir, "0", "x.bin"))}"));
+                tx.Dispose();
+                Ryujinx.HLE.FileSystem.S2AHostFileSystem.SyncWorkingFile = null;
+            }
+
             {   // ①
                 var (d, tx) = Open("normal");
                 Write(tx, "/x.bin", "{}");
@@ -273,7 +322,8 @@ namespace S2A.Services.Tests
             public HookFile(ref UniqueRef<IFile> f) => _f = new UniqueRef<IFile>(ref f);
             protected override Result DoRead(out long bytesRead, long offset, Span<byte> destination, in ReadOption option) => _f.Get.Read(out bytesRead, offset, destination, in option);
             protected override Result DoWrite(long offset, ReadOnlySpan<byte> source, in WriteOption option) { Result r = _f.Get.Write(offset, source, in option); LocalSaveFs.AfterInnerWrite?.Invoke(); return r; }
-            protected override Result DoFlush() => _f.Get.Flush();
+            protected override Result DoFlush() =>
+                LocalSaveFs.FlushError?.Invoke() == true ? ResultFs.UnexpectedInLocalFileSystemE.Log() : _f.Get.Flush();
             protected override Result DoSetSize(long size) => _f.Get.SetSize(size);
             protected override Result DoGetSize(out long size) => _f.Get.GetSize(out size);
             protected override Result DoOperateRange(Span<byte> outBuffer, OperationId operationId, long offset, long size, ReadOnlySpan<byte> inBuffer) => _f.Get.OperateRange(outBuffer, operationId, offset, size, inBuffer);
@@ -284,6 +334,7 @@ namespace S2A.Services.Tests
         private sealed class LocalSaveFs : ISaveDataFileSystem
         {
             private readonly LocalFileSystem _fs = new(useUnixTimeStamps: true);
+            public static Func<bool> FlushError;
             public static Action AfterInnerWrite;   // ⑩：底层文件写完之后调（模拟游戏别的线程在这次调用期间改缓冲）
             public LocalSaveFs(string root) => _fs.Initialize(root, LocalFileSystem.PathMode.DefaultCaseSensitivity, ensurePathExists: true).ThrowIfFailure();
             protected override Result DoCreateFile(ref readonly Path path, long size, CreateFileOptions option) => _fs.CreateFile(in path, size, option);

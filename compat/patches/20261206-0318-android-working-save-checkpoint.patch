@@ -1,0 +1,248 @@
+diff --git a/src/Ryujinx.HLE/FileSystem/S2AHostFileSystem.cs b/src/Ryujinx.HLE/FileSystem/S2AHostFileSystem.cs
+index 87a7e3b96af100691f486d36528a03368d9e3f3b..e2c29250ff7bf2f3f36d1cbab95026f70bc2dc07 100644
+--- a/src/Ryujinx.HLE/FileSystem/S2AHostFileSystem.cs
++++ b/src/Ryujinx.HLE/FileSystem/S2AHostFileSystem.cs
+@@ -28,6 +28,8 @@ namespace Ryujinx.HLE.FileSystem
+     public static class S2AHostFileSystem
+     {
+         // 平台装配在 Host.Boot 之前设一次，之后只读
++        // Optional pause checkpoint. Return errno after syncing a regular working file to storage.
++        public static Func<string, int> SyncWorkingFile { get; set; }
+         public static IHostDirectoryTransaction Transaction { get; set; }
+ 
+         public const int TokenMax = 64;
+diff --git a/src/Ryujinx.HLE/FileSystem/S2ASaveCommit.cs b/src/Ryujinx.HLE/FileSystem/S2ASaveCommit.cs
+index 034cb44029abd261623968fb070a5f4a9ca50a1d..2b2a91ae9b27b4f11a1c0203ad2b84fda39e5e02 100644
+--- a/src/Ryujinx.HLE/FileSystem/S2ASaveCommit.cs
++++ b/src/Ryujinx.HLE/FileSystem/S2ASaveCommit.cs
+@@ -230,6 +230,11 @@ namespace Ryujinx.HLE.FileSystem
+             _base = SharedRef<ISaveDataFileSystem>.CreateMove(ref baseFileSystem);
+             _dir = dir;
+             _lock = LockFor(dir);
++            if (S2AHostFileSystem.SyncWorkingFile != null)
++            {
++                _background = new();
++                lock (_mounted) _mounted.Add(this);
++            }
+         }
+ 
+         private static object LockFor(string dir) => _dirLocks.GetOrAdd(System.IO.Path.TrimEndingDirectorySeparator(System.IO.Path.GetFullPath(dir)), static _ => new object());
+@@ -661,7 +666,7 @@ namespace Ryujinx.HLE.FileSystem
+             return false;
+         }
+ 
+-        private void ClearWritesLocked() { _lastWrites.Clear(); _touched.Clear(); _touchedDirs.Clear(); }
++        private void ClearWritesLocked() { _background?.Clear(); _lastWrites.Clear(); _touched.Clear(); _touchedDirs.Clear(); }
+ 
+         internal void NoteSetSize(string path, long size)
+         {
+@@ -677,6 +682,7 @@ namespace Ryujinx.HLE.FileSystem
+         private void ForgetLocked(string path, bool directory)
+         {
+             TouchLocked(path, directory);
++            _background?.Move(path, null);
+             if (!directory) { _lastWrites.Remove(path); return; }
+             string prefix = path.TrimEnd('/') + "/";
+             foreach (string k in new List<string>(_lastWrites.Keys)) if (k.StartsWith(prefix, StringComparison.Ordinal)) _lastWrites.Remove(k);
+@@ -685,6 +691,7 @@ namespace Ryujinx.HLE.FileSystem
+         private void MoveLocked(string from, string to, bool directory)
+         {
+             TouchLocked(from, directory); TouchLocked(to, directory);
++            _background?.Move(from, to);
+             if (!directory) { if (_lastWrites.Remove(from, out var w)) _lastWrites[to] = w; return; }
+             string prefix = from.TrimEnd('/') + "/", target = to.TrimEnd('/') + "/";
+             foreach (string k in new List<string>(_lastWrites.Keys))
+@@ -956,6 +963,7 @@ namespace Ryujinx.HLE.FileSystem
+             public bool TryMarkStale()
+             {
+                 if (Interlocked.CompareExchange(ref _state, 2, 0) != 0) return false;
++                _txn._background?.Handles.Remove(this);
+                 NoteClosed();
+                 return true;
+             }
+@@ -986,6 +994,17 @@ namespace Ryujinx.HLE.FileSystem
+             //   这里先拷一份，写盘和记录都用这一份；超过 4 MB 的大写入不拷（iPhone 低区内存紧），记录在写盘之前取头部
+             private const int CopyMax = 4 << 20;
+             protected override Result DoWrite(long offset, ReadOnlySpan<byte> source, in WriteOption option)
++            {
++                if (_txn._background == null) return WriteWorking(offset, source, in option);
++                lock (_txn._lock)
++                {
++                    Result result = WriteWorking(offset, source, in option);
++                    if (result.IsSuccess() && !source.IsEmpty) _txn._background.Wrote(this, _path);
++                    return result;
++                }
++            }
++
++            private Result WriteWorking(long offset, ReadOnlySpan<byte> source, in WriteOption option)
+             {
+                 if (!Usable()) return Stale();
+                 if (source.Length > CopyMax)
+@@ -1015,8 +1034,25 @@ namespace Ryujinx.HLE.FileSystem
+                     System.Buffers.ArrayPool<byte>.Shared.Return(buf);
+                 }
+             }
+-            protected override Result DoFlush() => Usable() ? _file.Get.Flush() : Stale();
++            internal Result FlushWorking() => _file.Get.Flush();
++
++            protected override Result DoFlush()
++            {
++                if (_txn._background == null) return Usable() ? FlushWorking() : Stale();
++                lock (_txn._lock) return Usable() ? FlushWorking() : Stale();
++            }
+             protected override Result DoSetSize(long size)
++            {
++                if (_txn._background == null) return ResizeWorking(size);
++                lock (_txn._lock)
++                {
++                    Result result = ResizeWorking(size);
++                    if (result.IsSuccess()) _txn._background.Wrote(this, _path);
++                    return result;
++                }
++            }
++
++            private Result ResizeWorking(long size)
+             {
+                 if (!Usable()) return Stale();
+                 Result result = _file.Get.SetSize(size);
+@@ -1032,7 +1068,12 @@ namespace Ryujinx.HLE.FileSystem
+ 
+             public override void Dispose()
+             {
+-                _file.Destroy();
++                if (_txn._background == null) _file.Destroy();
++                else lock (_txn._lock)
++                {
++                    _file.Destroy();
++                    _txn._background.Handles.Remove(this);
++                }
+ 
+                 lock (_txn._replayOpened) _txn._replayOpened.Remove(this);
+                 NoteClosed();
+@@ -1041,12 +1082,12 @@ namespace Ryujinx.HLE.FileSystem
+             }
+         }
+ 
+-        protected override Result DoCreateFile(ref readonly Path path, long size, CreateFileOptions option) { lock (_lock) { Result r = _base.Get.CreateFile(in path, size, option); if (r.IsSuccess()) TouchLocked(path.ToString(), false); return r; } }
++        protected override Result DoCreateFile(ref readonly Path path, long size, CreateFileOptions option) { lock (_lock) { Result r = _base.Get.CreateFile(in path, size, option); if (r.IsSuccess()) { TouchLocked(path.ToString(), false); _background?.Created(path.ToString(), false); } return r; } }
+         protected override Result DoDeleteFile(ref readonly Path path) { lock (_lock) { Result r = _base.Get.DeleteFile(in path); if (r.IsSuccess()) ForgetLocked(path.ToString(), false); return r; } }
+-        protected override Result DoCreateDirectory(ref readonly Path path) { lock (_lock) return _base.Get.CreateDirectory(in path); }
+-        protected override Result DoDeleteDirectory(ref readonly Path path) { lock (_lock) { Result r = _base.Get.DeleteDirectory(in path); if (r.IsSuccess()) TouchLocked(path.ToString(), true); return r; } }
++        protected override Result DoCreateDirectory(ref readonly Path path) { lock (_lock) { Result r = _base.Get.CreateDirectory(in path); if (r.IsSuccess()) _background?.Created(path.ToString(), true); return r; } }
++        protected override Result DoDeleteDirectory(ref readonly Path path) { lock (_lock) { Result r = _base.Get.DeleteDirectory(in path); if (r.IsSuccess()) { TouchLocked(path.ToString(), true); _background?.Move(path.ToString(), null); } return r; } }
+         protected override Result DoDeleteDirectoryRecursively(ref readonly Path path) { lock (_lock) { Result r = _base.Get.DeleteDirectoryRecursively(in path); if (r.IsSuccess()) ForgetLocked(path.ToString(), true); return r; } }
+-        protected override Result DoCleanDirectoryRecursively(ref readonly Path path) { lock (_lock) { Result r = _base.Get.CleanDirectoryRecursively(in path); if (r.IsSuccess()) ForgetLocked(path.ToString(), true); return r; } }
++        protected override Result DoCleanDirectoryRecursively(ref readonly Path path) { lock (_lock) { Result r = _base.Get.CleanDirectoryRecursively(in path); if (r.IsSuccess()) { ForgetLocked(path.ToString(), true); _background?.Directories.Add(path.ToString()); } return r; } }
+         protected override Result DoRenameFile(ref readonly Path currentPath, ref readonly Path newPath) { lock (_lock) { Result r = _base.Get.RenameFile(in currentPath, in newPath); if (r.IsSuccess()) MoveLocked(currentPath.ToString(), newPath.ToString(), false); return r; } }
+         protected override Result DoRenameDirectory(ref readonly Path currentPath, ref readonly Path newPath) { lock (_lock) { Result r = _base.Get.RenameDirectory(in currentPath, in newPath); if (r.IsSuccess()) MoveLocked(currentPath.ToString(), newPath.ToString(), true); return r; } }
+         protected override Result DoGetEntryType(out DirectoryEntryType entryType, ref readonly Path path) => _base.Get.GetEntryType(out entryType, in path);
+@@ -1101,6 +1142,11 @@ namespace Ryujinx.HLE.FileSystem
+ 
+         public override void Dispose()
+         {
++            if (_background != null)
++            {
++                lock (_mounted) _mounted.Remove(this);
++                lock (_lock) _background.Clear();
++            }
+             _base.Destroy();
+             base.Dispose();
+         }
+diff --git a/src/Ryujinx.HLE/FileSystem/S2ASaveTransaction.Background.cs b/src/Ryujinx.HLE/FileSystem/S2ASaveTransaction.Background.cs
+new file mode 100644
+index 0000000000000000000000000000000000000000..282554190e36a47fe4e88c6c9027113d69946780
+--- /dev/null
++++ b/src/Ryujinx.HLE/FileSystem/S2ASaveTransaction.Background.cs
+@@ -0,0 +1,92 @@
++using LibHac;
++using System;
++using System.Collections.Generic;
++using System.IO;
++
++namespace Ryujinx.HLE.FileSystem
++{
++    public sealed partial class S2ASaveTransaction
++    {
++        // Installed by the Android composition before mounting the first save.
++        private static readonly HashSet<S2ASaveTransaction> _mounted = new();
++        private readonly BackgroundWrites _background;
++
++        private sealed class BackgroundWrites
++        {
++            internal readonly HashSet<WritableFile> Handles = new();
++            internal readonly HashSet<string> Files = new(StringComparer.Ordinal);
++            internal readonly HashSet<string> Directories = new(StringComparer.Ordinal);
++            private static string Parent(string path) => Path.GetDirectoryName(path) ?? "/";
++
++            internal void Wrote(WritableFile file, string path)
++            {
++                Handles.Add(file);
++                Files.Add(path);
++            }
++
++            internal void Created(string path, bool directory)
++            {
++                (directory ? Directories : Files).Add(path);
++                Directories.Add(Parent(path));
++            }
++
++            internal void Move(string from, string to)
++            {
++                // Rename and removal can affect dirty descendants of a directory as well.
++                string prefix = from.TrimEnd('/') + "/";
++                foreach (var set in new[] { Files, Directories })
++                {
++                    foreach (string path in new List<string>(set))
++                    {
++                        if (path != from && !path.StartsWith(prefix, StringComparison.Ordinal)) continue;
++                        set.Remove(path);
++                        if (to != null) set.Add(to + path[from.Length..]);
++                    }
++                }
++                Directories.Add(Parent(from));
++                if (to != null) Directories.Add(Parent(to));
++            }
++
++            internal void Clear() { Handles.Clear(); Files.Clear(); Directories.Clear(); }
++        }
++
++        // Drain the original buffered handles first. Sync the actual working files, including
++        // files already closed by the guest, then their changed directory entries. Publication
++        // of the next save version remains exclusively in the guest's Commit transaction.
++        public static int FlushForBackground()
++        {
++            S2ASaveTransaction[] mounts;
++            lock (_mounted) { mounts = new S2ASaveTransaction[_mounted.Count]; _mounted.CopyTo(mounts); }
++            int failed = 0;
++            foreach (var mount in mounts)
++            {
++                try
++                {
++                    lock (mount._lock)
++                    {
++                        BackgroundWrites dirty = mount._background;
++                        foreach (var file in dirty.Handles) file.FlushWorking().ThrowIfFailure();
++                        string working = Path.Combine(mount._dir, "1");
++                        foreach (string file in dirty.Files)
++                        {
++                            int error = S2AHostFileSystem.SyncWorkingFile(HostPath(working, file));
++                            if (error != 0) throw new IOException($"工作文件同步失败（errno {error}）");
++                        }
++                        foreach (string dir in dirty.Directories)
++                        {
++                            int error = Txn.SyncDirectory(HostPath(working, dir));
++                            if (error != 0) throw new IOException($"工作目录同步失败（errno {error}）");
++                        }
++                        dirty.Clear();
++                    }
++                }
++                catch (Exception e)
++                {
++                    failed++;
++                    Red($"后台存档刷盘未完成：{e.Message}");
++                }
++            }
++            return failed;
++        }
++    }
++}

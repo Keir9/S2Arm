@@ -290,4 +290,20 @@ static int drop_root(const char *root)
     printf("root host: fixture moved to %s, dropped to uid=%ld for DAC checks\n", root, (long)geteuid());
     return 0;
 }
-int main(int argc,char**argv) {char root[4096];if(argc<2){fprintf(stderr,"usage: test ABSOLUTE_FIXTURE_PARENT [fake-exchange]\n");return 2;}const int as_root=geteuid()==0;if(snprintf(root,sizeof root,"%s/native-fixture-XXXXXX",as_root?"/tmp":argv[1])>=(int)sizeof root)return 2;if(!mkdtemp(root)){perror("mkdtemp");return 2;}if(as_root&&drop_root(root)){fprintf(stderr,"ENV_NOT_READY: root host could not drop to nobody (errno=%d); DAC regression untested\n",errno);cleanup(root);return 75;}fake_exchange=argc>2&&!strcmp(argv[2],"fake-exchange");int search_rc=test_search_only_ancestor(root);if(search_rc){cleanup(root);return search_rc;}test_clone(root);test_copy_errors(root);test_exchange(root);test_token_sync(root);test_token_fallback(root);test_token_stale_file(root);test_token_stale_nonregular(root);test_token_stale_failure(root);test_metadata(root);test_readonly_rollback(root);test_supported_concurrent(root);CHECK(observed_reflink_calls==0);CHECK(forced_clones==0);CHECK(probe_count==86);CHECK(probe_bad==0);cleanup(root);printf("real FICLONE calls=%d last errno=%d (host observation only)\n",observed_reflink_calls,observed_reflink_errno);printf("native host: %d checks, %d failures; negative-control=%d\n",checks,failures,fake_exchange);return failures?1:0;}
+static void test_working_file_sync(const char *root)
+{
+    char file[4096], link[4096], fifo[4096];
+    path(file, root, "working-file"); put(file, "NEW", 3);
+    path(link, root, "working-link"); CHECK(symlink(file, link) == 0);
+    path(fifo, root, "working-fifo"); CHECK(mkfifo(fifo, 0600) == 0);
+    int before = entries("/proc/self/fd");
+    fail_token_file_sync = 1;
+    CHECK(s2a_savecommit_sync_file(file) == EIO && !fail_token_file_sync);
+    CHECK(s2a_savecommit_sync_file(file) == 0 && equals(file, "NEW", 3));
+    CHECK(s2a_savecommit_sync_file(link) != 0);
+    CHECK(s2a_savecommit_sync_file(fifo) != 0);
+    CHECK(s2a_savecommit_sync_file(root) != 0);
+    CHECK(entries("/proc/self/fd") == before);
+}
+
+int main(int argc,char**argv) {char root[4096];if(argc<2){fprintf(stderr,"usage: test ABSOLUTE_FIXTURE_PARENT [fake-exchange]\n");return 2;}const int as_root=geteuid()==0;if(snprintf(root,sizeof root,"%s/native-fixture-XXXXXX",as_root?"/tmp":argv[1])>=(int)sizeof root)return 2;if(!mkdtemp(root)){perror("mkdtemp");return 2;}if(as_root&&drop_root(root)){fprintf(stderr,"ENV_NOT_READY: root host could not drop to nobody (errno=%d); DAC regression untested\n",errno);cleanup(root);return 75;}fake_exchange=argc>2&&!strcmp(argv[2],"fake-exchange");int search_rc=test_search_only_ancestor(root);if(search_rc){cleanup(root);return search_rc;}test_working_file_sync(root);test_clone(root);test_copy_errors(root);test_exchange(root);test_token_sync(root);test_token_fallback(root);test_token_stale_file(root);test_token_stale_nonregular(root);test_token_stale_failure(root);test_metadata(root);test_readonly_rollback(root);test_supported_concurrent(root);CHECK(observed_reflink_calls==0);CHECK(forced_clones==0);CHECK(probe_count==86);CHECK(probe_bad==0);cleanup(root);printf("real FICLONE calls=%d last errno=%d (host observation only)\n",observed_reflink_calls,observed_reflink_errno);printf("native host: %d checks, %d failures; negative-control=%d\n",checks,failures,fake_exchange);return failures?1:0;}

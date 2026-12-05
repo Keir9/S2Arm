@@ -14,13 +14,14 @@ IntPtr native = IntPtr.Zero;
 if (!missing)
 {
     native = NativeLibrary.Load(args[0]);
-    foreach (string suffix in new[] { "supported", "clone_tree", "exchange", "write_token", "read_token", "sync_directory", "open_read", "close_fd" })
+    foreach (string suffix in new[] { "supported", "clone_tree", "exchange", "write_token", "read_token", "sync_directory", "sync_file", "open_read", "close_fd" })
         _ = NativeLibrary.GetExport(native, "s2a_savecommit_" + suffix);
 }
 NativeLibrary.SetDllImportResolver(typeof(AndroidDirectoryTransaction).Assembly, (name, _, _) =>
     name == "s2a_native" ? (missing ? throw new DllNotFoundException("Deliberate unavailable binding") : native) : IntPtr.Zero);
 IHostDirectoryTransaction tx = S2AHostFileSystem.Transaction;
-if (tx is not AndroidDirectoryTransaction)
+var syncFile = S2AHostFileSystem.SyncWorkingFile;
+if (tx is not AndroidDirectoryTransaction || syncFile == null)
 {
     Console.Error.WriteLine("FAIL: actual Android AOT module initializer did not register adapter before use");
     Environment.Exit(1);
@@ -38,6 +39,7 @@ foreach (string bad in new[] { null!, "", "relative", "/bad\0tail", "/bad\ud800"
     Check(tx.Exchange(bad, "/b") == 22 && tx.Exchange("/a", bad) == 22, "invalid Exchange");
     Check(tx.WriteToken(bad, []) == 22, "invalid WriteToken");
     Check(tx.ReadToken(bad, [], out int n) == 22 && n == 0, "invalid ReadToken");
+    Check(syncFile(bad) == 22, "invalid working file path");
     Check(tx.SyncDirectory(bad) == 22, "invalid SyncDirectory");
     Check(tx.OpenRead(bad, out var badHandle) == 22 && badHandle is null, "invalid OpenRead null handle");
 }
@@ -49,6 +51,7 @@ if (missing)
     Check(tx.Exchange("/a", "/b") == 38, "unavailable Exchange");
     Check(tx.WriteToken("/a", []) == 38, "unavailable WriteToken");
     Check(tx.ReadToken("/a", [], out int n) == 38 && n == 0, "unavailable ReadToken");
+    Check(syncFile("/a") == 38, "unavailable working file binding");
     Check(tx.SyncDirectory("/a") == 38, "unavailable SyncDirectory");
     Check(tx.OpenRead("/a", out var absentHandle) == 38 && absentHandle is null, "unavailable OpenRead null handle");
     Console.WriteLine($"PASS {checks} managed validation/missing-binding checks; NOT native interop proof.");
@@ -66,6 +69,7 @@ try
     byte[] payload = Enumerable.Range(0, 8193).Select(i => (byte)(i * 31)).ToArray();
     File.WriteAllBytes(Path.Combine(a, "nested", "payload"), payload);
     string regular = Path.Combine(a, "nested", "payload");
+    Check(syncFile(regular) == 0, "sync regular working file");
     Check(tx.OpenRead(regular, out var opened) == 0 && opened is not null && !opened.IsInvalid, "OpenRead regular");
     string descriptorPath = "/proc/self/fd/" + opened!.DangerousGetHandle().ToInt64();
     using (var stream = new FileStream(opened, FileAccess.Read))
@@ -99,7 +103,10 @@ try
     string fileLink = Path.Combine(root, "file-link");
     File.CreateSymbolicLink(fileLink, regular);
     foreach (string rejected in new[] { fileLink, a, Path.Combine(root, "absent") })
+    {
+        Check(syncFile(rejected) != 0, "working file sync rejects link, directory and absent path");
         Check(tx.OpenRead(rejected, out var failure) != 0 && failure is null, "OpenRead rejection/null handle");
+    }
     string fifo = Path.Combine(root, "fifo");
     using (var mkfifo = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("mkfifo")
     {

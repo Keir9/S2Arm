@@ -28,6 +28,8 @@ namespace Ryujinx.HLE.FileSystem
     public static class S2AHostFileSystem
     {
         // 平台装配在 Host.Boot 之前设一次，之后只读
+        // Optional pause checkpoint. Return errno after syncing a regular working file to storage.
+        public static Func<string, int> SyncWorkingFile { get; set; }
         public static IHostDirectoryTransaction Transaction { get; set; }
 
         public const int TokenMax = 64;

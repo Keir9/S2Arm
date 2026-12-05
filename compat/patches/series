@@ -728,3 +728,4 @@
 20261204-0956-ro-nro-rewrite-here.patch
 20261204-2352-apple-audio-queue-invalidated.patch
 20261205-0130-ampere-handle-register-forms.patch
+20261206-0318-android-working-save-checkpoint.patch

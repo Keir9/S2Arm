@@ -438,7 +438,7 @@ int s2a_savecommit_supported(const char *directory)
     return close_result(parent, error) == 0;
 }
 
-int s2a_savecommit_open_read(const char *path, int *out_fd)
+static int open_regular(const char *path, int access, int *out_fd)
 {
     if (!out_fd) return EINVAL;
     *out_fd = -1;
@@ -447,7 +447,7 @@ int s2a_savecommit_open_read(const char *path, int *out_fd)
      * not accidentally become a successful file open. Parent aliases remain
      * permitted; NOFOLLOW protects the final component. NONBLOCK prevents a
      * FIFO from hanging before fstat can reject it. Constants are target-native. */
-    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    int fd = open(path, access | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) return errno;
     struct stat st;
     int error = 0;
@@ -456,6 +456,20 @@ int s2a_savecommit_open_read(const char *path, int *out_fd)
     if (error) return close_result(fd, error);
     *out_fd = fd;
     return 0;
+}
+
+int s2a_savecommit_open_read(const char *path, int *out_fd)
+{
+    return open_regular(path, O_RDONLY, out_fd);
+}
+
+int s2a_savecommit_sync_file(const char *path)
+{
+    int fd, result;
+    int error = open_regular(path, O_WRONLY, &fd);
+    if (error) return error;
+    do { result = fsync(fd); } while (result < 0 && errno == EINTR);
+    return close_result(fd, result < 0 ? errno : 0);
 }
 
 int s2a_savecommit_close_fd(int fd)

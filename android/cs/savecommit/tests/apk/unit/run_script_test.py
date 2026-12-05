@@ -37,7 +37,7 @@ elif args[2:4]==['shell','run-as']:
   print('source_commit='+sha+'\nstate=RETURNED\nsuite_return_code=0\nselinux=u:r:'+domain+':s0')
   if case=='cleanup-error':print('state=CLEANUP_ERROR')
  elif name=='stdout.log':
-  print('savecommit managed: '+('20' if case=='short-count' else '21')+' checks, 0 failures')
+  print('savecommit managed: '+('21' if case=='short-count' else '22')+' checks, 0 failures')
 else:sys.exit(2)
 '''
 with tempfile.TemporaryDirectory(prefix="savecommit-runner-unit-") as temporary:
@@ -71,7 +71,7 @@ with tempfile.TemporaryDirectory(prefix="savecommit-runner-unit-") as temporary:
     result = subprocess.run(["bash", str(broken), "managed"], env=environment,
                             capture_output=True, text=True, timeout=10)
     assert result.returncode == 0, "Negative control did not reproduce false success"
-    print("PASS effective negative control: missing count guard falsely accepts 20/21")
+    print("PASS effective negative control: missing count guard falsely accepts 21/22")
     # Remove only the new Java/framework guard: a failed Java terminal state must
     # become a false success again even though all native evidence is successful.
     start = source.index('    # Require framework and Java completion')

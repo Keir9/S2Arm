@@ -230,6 +230,11 @@ namespace Ryujinx.HLE.FileSystem
             _base = SharedRef<ISaveDataFileSystem>.CreateMove(ref baseFileSystem);
             _dir = dir;
             _lock = LockFor(dir);
+            if (S2AHostFileSystem.SyncWorkingFile != null)
+            {
+                _background = new();
+                lock (_mounted) _mounted.Add(this);
+            }
         }
 
         private static object LockFor(string dir) => _dirLocks.GetOrAdd(System.IO.Path.TrimEndingDirectorySeparator(System.IO.Path.GetFullPath(dir)), static _ => new object());
@@ -661,7 +666,7 @@ namespace Ryujinx.HLE.FileSystem
             return false;
         }
 
-        private void ClearWritesLocked() { _lastWrites.Clear(); _touched.Clear(); _touchedDirs.Clear(); }
+        private void ClearWritesLocked() { _background?.Clear(); _lastWrites.Clear(); _touched.Clear(); _touchedDirs.Clear(); }
 
         internal void NoteSetSize(string path, long size)
         {
@@ -677,6 +682,7 @@ namespace Ryujinx.HLE.FileSystem
         private void ForgetLocked(string path, bool directory)
         {
             TouchLocked(path, directory);
+            _background?.Move(path, null);
             if (!directory) { _lastWrites.Remove(path); return; }
             string prefix = path.TrimEnd('/') + "/";
             foreach (string k in new List<string>(_lastWrites.Keys)) if (k.StartsWith(prefix, StringComparison.Ordinal)) _lastWrites.Remove(k);
@@ -685,6 +691,7 @@ namespace Ryujinx.HLE.FileSystem
         private void MoveLocked(string from, string to, bool directory)
         {
             TouchLocked(from, directory); TouchLocked(to, directory);
+            _background?.Move(from, to);
             if (!directory) { if (_lastWrites.Remove(from, out var w)) _lastWrites[to] = w; return; }
             string prefix = from.TrimEnd('/') + "/", target = to.TrimEnd('/') + "/";
             foreach (string k in new List<string>(_lastWrites.Keys))
@@ -956,6 +963,7 @@ namespace Ryujinx.HLE.FileSystem
             public bool TryMarkStale()
             {
                 if (Interlocked.CompareExchange(ref _state, 2, 0) != 0) return false;
+                _txn._background?.Handles.Remove(this);
                 NoteClosed();
                 return true;
             }
@@ -987,6 +995,17 @@ namespace Ryujinx.HLE.FileSystem
             private const int CopyMax = 4 << 20;
             protected override Result DoWrite(long offset, ReadOnlySpan<byte> source, in WriteOption option)
             {
+                if (_txn._background == null) return WriteWorking(offset, source, in option);
+                lock (_txn._lock)
+                {
+                    Result result = WriteWorking(offset, source, in option);
+                    if (result.IsSuccess() && !source.IsEmpty) _txn._background.Wrote(this, _path);
+                    return result;
+                }
+            }
+
+            private Result WriteWorking(long offset, ReadOnlySpan<byte> source, in WriteOption option)
+            {
                 if (!Usable()) return Stale();
                 if (source.Length > CopyMax)
                 {
@@ -1015,8 +1034,25 @@ namespace Ryujinx.HLE.FileSystem
                     System.Buffers.ArrayPool<byte>.Shared.Return(buf);
                 }
             }
-            protected override Result DoFlush() => Usable() ? _file.Get.Flush() : Stale();
+            internal Result FlushWorking() => _file.Get.Flush();
+
+            protected override Result DoFlush()
+            {
+                if (_txn._background == null) return Usable() ? FlushWorking() : Stale();
+                lock (_txn._lock) return Usable() ? FlushWorking() : Stale();
+            }
             protected override Result DoSetSize(long size)
+            {
+                if (_txn._background == null) return ResizeWorking(size);
+                lock (_txn._lock)
+                {
+                    Result result = ResizeWorking(size);
+                    if (result.IsSuccess()) _txn._background.Wrote(this, _path);
+                    return result;
+                }
+            }
+
+            private Result ResizeWorking(long size)
             {
                 if (!Usable()) return Stale();
                 Result result = _file.Get.SetSize(size);
@@ -1032,7 +1068,12 @@ namespace Ryujinx.HLE.FileSystem
 
             public override void Dispose()
             {
-                _file.Destroy();
+                if (_txn._background == null) _file.Destroy();
+                else lock (_txn._lock)
+                {
+                    _file.Destroy();
+                    _txn._background.Handles.Remove(this);
+                }
 
                 lock (_txn._replayOpened) _txn._replayOpened.Remove(this);
                 NoteClosed();
@@ -1041,12 +1082,12 @@ namespace Ryujinx.HLE.FileSystem
             }
         }
 
-        protected override Result DoCreateFile(ref readonly Path path, long size, CreateFileOptions option) { lock (_lock) { Result r = _base.Get.CreateFile(in path, size, option); if (r.IsSuccess()) TouchLocked(path.ToString(), false); return r; } }
+        protected override Result DoCreateFile(ref readonly Path path, long size, CreateFileOptions option) { lock (_lock) { Result r = _base.Get.CreateFile(in path, size, option); if (r.IsSuccess()) { TouchLocked(path.ToString(), false); _background?.Created(path.ToString(), false); } return r; } }
         protected override Result DoDeleteFile(ref readonly Path path) { lock (_lock) { Result r = _base.Get.DeleteFile(in path); if (r.IsSuccess()) ForgetLocked(path.ToString(), false); return r; } }
-        protected override Result DoCreateDirectory(ref readonly Path path) { lock (_lock) return _base.Get.CreateDirectory(in path); }
-        protected override Result DoDeleteDirectory(ref readonly Path path) { lock (_lock) { Result r = _base.Get.DeleteDirectory(in path); if (r.IsSuccess()) TouchLocked(path.ToString(), true); return r; } }
+        protected override Result DoCreateDirectory(ref readonly Path path) { lock (_lock) { Result r = _base.Get.CreateDirectory(in path); if (r.IsSuccess()) _background?.Created(path.ToString(), true); return r; } }
+        protected override Result DoDeleteDirectory(ref readonly Path path) { lock (_lock) { Result r = _base.Get.DeleteDirectory(in path); if (r.IsSuccess()) { TouchLocked(path.ToString(), true); _background?.Move(path.ToString(), null); } return r; } }
         protected override Result DoDeleteDirectoryRecursively(ref readonly Path path) { lock (_lock) { Result r = _base.Get.DeleteDirectoryRecursively(in path); if (r.IsSuccess()) ForgetLocked(path.ToString(), true); return r; } }
-        protected override Result DoCleanDirectoryRecursively(ref readonly Path path) { lock (_lock) { Result r = _base.Get.CleanDirectoryRecursively(in path); if (r.IsSuccess()) ForgetLocked(path.ToString(), true); return r; } }
+        protected override Result DoCleanDirectoryRecursively(ref readonly Path path) { lock (_lock) { Result r = _base.Get.CleanDirectoryRecursively(in path); if (r.IsSuccess()) { ForgetLocked(path.ToString(), true); _background?.Directories.Add(path.ToString()); } return r; } }
         protected override Result DoRenameFile(ref readonly Path currentPath, ref readonly Path newPath) { lock (_lock) { Result r = _base.Get.RenameFile(in currentPath, in newPath); if (r.IsSuccess()) MoveLocked(currentPath.ToString(), newPath.ToString(), false); return r; } }
         protected override Result DoRenameDirectory(ref readonly Path currentPath, ref readonly Path newPath) { lock (_lock) { Result r = _base.Get.RenameDirectory(in currentPath, in newPath); if (r.IsSuccess()) MoveLocked(currentPath.ToString(), newPath.ToString(), true); return r; } }
         protected override Result DoGetEntryType(out DirectoryEntryType entryType, ref readonly Path path) => _base.Get.GetEntryType(out entryType, in path);
@@ -1101,6 +1142,11 @@ namespace Ryujinx.HLE.FileSystem
 
         public override void Dispose()
         {
+            if (_background != null)
+            {
+                lock (_mounted) _mounted.Remove(this);
+                lock (_lock) _background.Clear();
+            }
             _base.Destroy();
             base.Dispose();
         }

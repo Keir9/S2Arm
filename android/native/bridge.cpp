@@ -1450,6 +1450,17 @@ extern "C" JNIEXPORT void JNICALL
 Java_org_s2arm_android_NativeBridge_memoryWarning(JNIEnv *, jclass) {
     s2a_android_dguard_memory_warning();
 }
+#if defined(S2A_CS_STATIC) && defined(S2A_ANDROID_GAME_RUNTIME)
+extern "C" int S2A_FlushWorkingSaves(void);
+#endif
+extern "C" JNIEXPORT jint JNICALL
+Java_org_s2arm_android_NativeBridge_flushWorkingSaves(JNIEnv *, jclass) {
+#if defined(S2A_CS_STATIC) && defined(S2A_ANDROID_GAME_RUNTIME)
+    return S2A_FlushWorkingSaves();
+#else
+    return -1;
+#endif
+}
 extern "C" JNIEXPORT jlong JNICALL
 Java_org_s2arm_android_NativeBridge_guestBackingBytes(JNIEnv *, jclass) {
 #ifdef S2A_ANDROID_GAME_RUNTIME

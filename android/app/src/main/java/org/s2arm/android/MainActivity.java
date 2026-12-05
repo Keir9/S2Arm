@@ -829,6 +829,9 @@ public class MainActivity extends Activity
             clearInput();
             hostKeyboard.pause();
             frameRate.setResumed(false);
+            // Drain working save handles before freezing guest threads that can be inside FS.
+            if (gameMode && host != 0 && gameSession != null && NativeBridge.flushWorkingSaves() != 0)
+                Log.e("S2Arm", "【红】退后台未能刷完存档工作文件");
             // Rendering stops; the surface stays with the render thread until surfaceDestroyed.
             if (host != 0) NativeBridge.setForeground(host, false);
             if (gameMode && host != 0) NativeBridge.flushPlaytime();   // 进后台落盘：之后失焦不再计时（同 iOS 进后台）
