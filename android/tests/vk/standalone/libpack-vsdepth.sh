@@ -66,7 +66,7 @@ if mode == '--negative-synth':
     before, after = 'if (stages != 0x1 && stages != 0x3 && stages != 0x7) {', 'if (stages != 0x3 && stages != 0x7) {'
 elif mode == '--negative-output':
     path, name = repo / 'android/native/gfx_plat/nvk_shader.c', 'nvk_shader_mutant.c'
-    before, after = 'uint32_t written = f->color_writes & e->outputs.components;', 'uint32_t written = 0;'
+    before, after = 'uint32_t written = writes & e->outputs.components;', 'uint32_t written = 0;'
 elif mode == '--negative-fout-adapt':
     path, name = repo / 'android/native/gfx_plat/nvk_shader.c', 'nvk_shader_mutant.c'
     before, after = 'nvn_plat_flag("nvk_libpack_fout_adapt", 1)', 'nvn_plat_flag("nvk_libpack_fout_adapt", 0)'

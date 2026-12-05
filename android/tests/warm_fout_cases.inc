@@ -32,6 +32,7 @@ static void test_warm_fout(const char *mode) {
               fixture_fragment_outputs.uint_locations == u && fixture_fragment_outputs.sint_locations == s,
               "first session actually built the expected fragment");
         if (!p) return;
+        if (warm_case("topology-conflict")) q.prim = 0;
         if (!warm_case("missing")) record_warm_pipe(&q, p);
         if (warm_case("conflict")) {
             // Historical representatives could have represented another recipe.
@@ -44,7 +45,17 @@ static void test_warm_fout(const char *mode) {
             uint8_t first[32]; memcpy(first, p->identity, sizeof first);
             q.rt_format[1] = NVN_FORMAT_RGBA8I;
             CHECK(!rp_shader_resolve(&q, &p) && p && memcmp(first, p->identity, 32), "opposite integer input has its own identity");
-            if (p) record_warm_pipe(&q, p);
+            if (!p) return;
+            record_warm_pipe(&q, p);
+            const struct rp_prog *previous = p;
+            q.rt_count = 5;
+            q.rt_format[4] = NVN_FORMAT_RGBA8;
+            rp_S.chmask.mask = 1;  // Only the Float output is written; all stage bytes stay identical.
+            CHECK(!rp_shader_resolve(&q, &p) && p && p->lib_sourced &&
+                  memcmp(previous->identity, p->identity, 32) &&
+                  !memcmp(previous->sh, p->sh, sizeof p->sh) &&
+                  !memcmp(previous->warm_identity, p->warm_identity, 32),
+                  "same handles and numeric classes share a representative across write masks");
         }
         nvk_prog_warm_save();
         nvk_pipe_warm_save();
@@ -57,6 +68,13 @@ static void test_warm_fout(const char *mode) {
     for (int i = 0; i < count; i++) {
         struct nvk_prog_rec rec;
         if (!nvk_prog_warm_take(&rec)) { CHECK(0, "missing saved program"); return; }
+        uint32_t writes = UINT32_MAX;
+        int proved = nvk_pipe_warm_color_writes(rec.identity, rec.stage_mask, &rec.draw, &writes);
+        if (warm_case("topology-conflict")) CHECK(!proved, "foreign topology cannot prove a write mask");
+        if (warm_case("missing")) CHECK(!proved, "absent recipe cannot prove a zero write mask");
+        if (warm_case("conflict")) CHECK(!proved, "contradictory numeric classes invalidate all matching recipes");
+        if (warm_case("partial")) CHECK(proved && writes == mask, "recipe preserves the exact written components");
+        if (warm_case("zero")) CHECK(proved && writes == 0, "recorded zero write mask is proved");
         if (warm_case("c1")) {
             struct nvk_prog_rec incomplete = rec;
             incomplete.c1_ok = 0;
@@ -67,19 +85,26 @@ static void test_warm_fout(const char *mode) {
         if (warm_case("incompatible")) {
             CHECK(nvk_prog_warm_build(&rec) < 0 && !rp_shader_prog_by_identity(rec.identity, &p),
                   "known Uint recipe refuses a float module that cannot be adapted");
+            uint64_t mismatch = nvn_unimpl_count("shader", "lib_output_numeric_mismatch");
+            CHECK(mismatch == 0, "warm rejection does not report a foreground output mismatch");
             fake_gs_result_mode = 1;
             CHECK(!rp_shader_resolve(&q, &p) && p && !p->lib_sourced,
                   "first draw also rejects incompatible LibPack output");
+            CHECK(nvn_unimpl_count("shader", "lib_output_numeric_mismatch") == mismatch + 1,
+                  "first draw retries the library after warm rejection");
             return;
         }
         CHECK(!nvk_prog_warm_build(&rec), "publish saved program at startup");
         CHECK(rp_shader_prog_by_identity(rec.identity, &published[i]) && published[i], "program is resident before first draw");
         if (gs) CHECK(gs_blob_bytes[2] == (warm_case("points") ? 24u : 28u), "warm geometry matches saved topology");
     }
+    if (count == 2) CHECK(published[0] && published[1] &&
+                          memcmp(published[0]->warm_identity, published[1]->warm_identity, 32),
+                          "same handles with different numeric classes retain separate representatives");
     for (int i = 0; i < count; i++) {
         if (i) q.rt_format[1] = NVN_FORMAT_RGBA8I;
         int loads = shader_load_count;
-        int retry = warm_case("conflict") || warm_case("missing");
+        int retry = warm_case("conflict") || warm_case("missing") || warm_case("topology-conflict");
         CHECK(fixture_fragment_outputs.uint_locations == (retry ? 0 : u) &&
               fixture_fragment_outputs.sint_locations == s, "startup module has the expected output classes");
         CHECK(!rp_shader_resolve(&q, &p) && p && p->lib_sourced &&

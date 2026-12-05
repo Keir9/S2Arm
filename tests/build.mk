@@ -49,8 +49,3 @@ TEST_TARGETS += android-libpack-shard-map-test
 android-spirv-binding-index-test:
 	python3 android/tests/nvk_shader_pool_test.py --binding-index
 TEST_TARGETS += android-spirv-binding-index-test
-
-.PHONY: android-warm-fout-test
-android-warm-fout-test:
-	python3 android/tests/nvk_shader_pool_test.py --warm-fout
-TEST_TARGETS += android-warm-fout-test

@@ -39,6 +39,7 @@
 #include "nvn/nvn_vk_prog_warm.h"   // 跨会话程序清单（note / stats；build 与 quiesce 在本文件实现）
 #include <pthread.h>
 #include <stdarg.h>
+#include <stddef.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -104,9 +105,8 @@ static int shader_compile_admit(void) {
     }
 }
 
-struct warm_variant { struct nvk_warm_draw draw; uint32_t writes; };
-struct warm_rep_key { void *sh[RP_PROG_STAGES]; struct warm_variant variant; };
-struct entry { struct rp_prog prog; struct warm_variant variant; int failed; int warm; int warm_hit; uint8_t nowindow_seed; uint8_t nowindow_reused; uint8_t numeric_checked; struct s2a_frag_outputs outputs; uint8_t outputs_unknown; uint8_t fact_ok; uint32_t fact_mask[4]; uint8_t res_ok; uint8_t res_key[32]; uint8_t seen; };   // res_key：这份程序的结果合并比对键（结果摘要 / 负载长度 / 阶段数 / c1 的 SHA-256，见 alias_key_hash；结果合并 #1355）；seen：rp_shader_reset 按「同一 entry 只释放一次」去重时的临时标记   // fact_*：结果字节里读出的「编译器实际读了哪些绑定事实」（nvk_shader_fact_cache.h），work_run 里算好，发布后由提交线程入表   // warm：预热带发布；warm_hit：已被真实 draw 采用过一次（验收计数口径）
+struct warm_rep_key { void *sh[RP_PROG_STAGES]; struct nvk_warm_draw draw; };
+struct entry { struct rp_prog prog; struct nvk_warm_draw draw; int failed; int warm; int warm_hit; uint8_t nowindow_seed; uint8_t nowindow_reused; uint8_t numeric_checked; struct s2a_frag_outputs outputs; uint8_t outputs_unknown; uint8_t fact_ok; uint32_t fact_mask[4]; uint8_t res_ok; uint8_t res_key[32]; uint8_t seen; };   // res_key：这份程序的结果合并比对键（结果摘要 / 负载长度 / 阶段数 / c1 的 SHA-256，见 alias_key_hash；结果合并 #1355）；seen：rp_shader_reset 按「同一 entry 只释放一次」去重时的临时标记   // fact_*：结果字节里读出的「编译器实际读了哪些绑定事实」（nvk_shader_fact_cache.h），work_run 里算好，发布后由提交线程入表   // warm：预热带发布；warm_hit：已被真实 draw 采用过一次（验收计数口径）
 static nvn_hmap g_progs = {.klen = 32};   // 内容身份（SHA-256）→ struct entry *。结果合并后，同一份结果的多个身份指向同一个 entry（拥有者只有一个，见 rp_shader_reset）
 // 结果合并（#1355）：比对键（见 alias_key_hash：缓存文件头里的结果摘要 + 负载长度 + 阶段数 + c1）→ struct entry *（只借用；g_progs_mu 下读写；整表随 rp_shader_reset 清）。
 // 同一份编译结果的不同身份共用一个 entry（一份着色器句柄，管线缓存按句柄比，所以管线也合并）。缺省打开；debug.s2a.nvk_alias=0 关闭（只有调试包读，出包版恒走缺省）。
@@ -303,11 +303,13 @@ static void orphan_note(struct entry *e) {   // 调用方持 g_progs_mu
 // 被现编版顶替（对象转入孤儿表，借用方手里那份仍有效）。
 // 一组着色器句柄 → 第一个带着它发布的身份（预热清单的代表，见 rp_prog.warm_identity）。句柄由已发布的 entry 持有到会话收尾，
 // 指针在一局内不会复用；g_progs_mu 下读写，随 rp_shader_reset 清。值 = 32 字节身份（malloc，表里持有）。
-static nvn_hmap g_warm_rep = {.klen = sizeof(struct warm_rep_key)};
+// 哈希只读到 draw 末尾，忽略结构尾部对齐填充。
+#define WARM_REP_KEY_BYTES (offsetof(struct warm_rep_key, draw) + sizeof(struct nvk_warm_draw))
+static nvn_hmap g_warm_rep = {.klen = WARM_REP_KEY_BYTES};
 static void warm_rep_locked(struct entry *e, const uint8_t identity[32]) {
     struct rp_prog *p = &e->prog;
     // 即使本笔屏蔽了整数输出、当前模块句柄相同，下一局也不能把不同变体的管线事实归到同一代表。
-    struct warm_rep_key key = {.variant = e->variant};
+    struct warm_rep_key key = {.draw = e->draw};
     int any = 0;
     for (int st = 0; st < RP_PROG_STAGES; st++) { key.sh[st] = (void *)p->sh[st]; any |= p->sh[st] != NULL; }
     if (!any) return;
@@ -2181,7 +2183,7 @@ static int warm_outputs_ok(const struct entry *e, const struct nvk_warm_draw *dr
         types[i] = draw->unknown_slots & bit ? NULL : draw->uint_slots & bit ? "Uint" :
                    draw->sint_slots & bit ? "Sint" : "Float";
     }
-    return lib_check_outputs(e, writes, types, 1);
+    return lib_check_outputs(e, writes, types, 0);
 }
 
 // Compare ordinary textures and texel buffers to the request, separately from descriptor arrays.
@@ -2277,7 +2279,7 @@ static struct entry *work_run(const struct work_snap *s, enum nvn_lf_event lf_re
         struct entry *le = build(bytes, len, s->views, s->stages, s->identity, 1);
         if (le) {
             le->prog.z_raw = 1; le->prog.lib_sourced = 1;
-            le->variant = (struct warm_variant){draw, s->f.color_writes};
+            le->draw = draw;
         }
         free(bytes); bytes = NULL; len = 0;
         if (le && !le->failed && lib_outputs_ok(le, &s->f, 1) && lib_sampled_numeric_ok(le, &s->f)) { libpack_note_hit(s->identity, "gfx", libpack_state_for_gate(s->lp_gate)); return le; }
@@ -2477,7 +2479,7 @@ static struct entry *warm_work_run(const struct nvk_prog_rec *rec, int nst) {
         if (le) {
             if (!compute) le->prog.z_raw = 1;
             le->prog.lib_sourced = 1;
-            if (draw) le->variant = (struct warm_variant){*draw, writes};
+            if (draw) le->draw = *draw;
         }
         free(bytes); bytes = NULL; len = 0;
         if (le && !le->failed) {
@@ -2485,7 +2487,8 @@ static struct entry *warm_work_run(const struct nvk_prog_rec *rec, int nst) {
                 libpack_note_hit(rec->identity, compute ? "warm-cs" : "warm-gfx", lib_state);
                 return le;
             }
-            // 已知配方的模块不相容，不交给后台管线；真实绘制仍以本笔事实独立裁决。
+            warm_diag("程序预热：片元输出与配方不相容（身份 %02x%02x%02x%02x…，写掩码 %#x），留给首绘核对",
+                      rec->identity[0], rec->identity[1], rec->identity[2], rec->identity[3], writes);
         } else libpack_mark_bad(rec->identity, compute ? rec->keys[0] : NULL);
         if (le) entry_free(le);
     }
@@ -3481,7 +3484,7 @@ void rp_shader_reset(void) {
     }
     free(g_progs.keys); free(g_progs.vals); nvn_hm_init(&g_progs, 32);
     for (uint32_t i = 0; i < g_warm_rep.cap; i++) free(g_warm_rep.vals[i]);
-    free(g_warm_rep.keys); free(g_warm_rep.vals); nvn_hm_init(&g_warm_rep, sizeof(struct warm_rep_key));
+    free(g_warm_rep.keys); free(g_warm_rep.vals); nvn_hm_init(&g_warm_rep, WARM_REP_KEY_BYTES);
     free(g_res_tab.keys); free(g_res_tab.vals); nvn_hm_init(&g_res_tab, 32);   // 结果表只借用 entry，随上面的释放一起清
     memset(g_inflight, 0, sizeof g_inflight);
     g_inflight_n = g_inflight_bg = 0;
