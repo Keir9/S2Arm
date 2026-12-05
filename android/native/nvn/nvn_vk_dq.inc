@@ -125,9 +125,10 @@ static void vk_dq_drain(void) {
     __atomic_fetch_add(&g_dq_drains, 1, __ATOMIC_RELAXED); dq_wake();
     if (atomic_load_explicit(&g_dq_opt, memory_order_relaxed)) {
         for (int i = 0; i < 64 && atomic_load_explicit(&g_dq_rd, memory_order_acquire) < w; i++) dq_cpu_pause();
-    } else {
-        for (int i = 0; i < 2000 && atomic_load_explicit(&g_dq_rd, memory_order_acquire) < w; i++) sched_yield();   // the recorder is usually a few calls behind
     }
+    // Let the recorder run before paying the condition-wait cost for a short backlog.
+    for (int i = 0; i < 2000 && atomic_load_explicit(&g_dq_rd, memory_order_acquire) < w; ++i)
+        sched_yield();
     if (atomic_load_explicit(&g_dq_rd, memory_order_acquire) >= w) goto done;
     pthread_mutex_lock(&g_dq_mu); atomic_fetch_add(&g_dq_draining, 1);
     while (atomic_load_explicit(&g_dq_rd, memory_order_acquire) < w) { pthread_cond_signal(&g_dq_cv);

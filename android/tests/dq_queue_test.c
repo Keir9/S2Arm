@@ -119,8 +119,11 @@ static void spin_ns(int ns) { struct timespec a, b; clock_gettime(CLOCK_MONOTONI
 // A marker dispatched through the real queue starts one observation on the recorder.
 static _Thread_local int observe_idle, idle_yields;
 static _Atomic int observed_yields;
+static _Thread_local int observe_drain, drain_yields, first_wait_yields;
+
 static int counted_yield(void) {
     if (observe_idle) ++idle_yields;
+    if (observe_drain) ++drain_yields;
     return sched_yield();
 }
 static int observed_wait(pthread_cond_t *cond, pthread_mutex_t *mu) {
@@ -184,6 +187,10 @@ static void pd_note_cb(VkCommandBuffer cb, uint32_t writes) { (void)cb; (void)wr
 // ---- 被测：队列本体（包含之后，vkCmd* / vkEndCommandBuffer 等名字走它的包装）----
 // 只观察真实条件等待的进入，不伪造返回或唤醒，也不读取被测计数作期望。
 static int c5_timedwait(pthread_cond_t *cond, pthread_mutex_t *mu, const struct timespec *dl) {
+    if (observe_drain && first_wait_yields < 0) {
+        first_wait_yields = drain_yields;
+        atomic_store(&g_c8_block, 0);
+    }
     if (g_c5_role) atomic_fetch_or(&g_c5_waiters, g_c5_role);
     return pthread_cond_timedwait(cond, mu, dl);
 }
@@ -422,6 +429,31 @@ static void run_idle_window(void) {
     }
     set_wait(200, 0, 0);
 }
+static void run_drain_window(void) {
+    phase("C10 提交线程清空队列的等待窗口");
+    set_wait(200, 0, 0);
+    CHECK(atomic_load(&g_dq_opt) == 1, "C10: optimized queue enabled");
+    reset_sinks();
+    atomic_store(&g_c8_block, 1);
+    vkCmdDraw(cb_of(7), 3, 1, 0, 0);
+    while (!atomic_load(&g_c8_blocked)) sched_yield();
+
+    // Keep one record outstanding until the drainer enters its first real wait.
+    observe_drain = 1;
+    first_wait_yields = -1;
+    drain_yields = 0;
+    vkQueueSubmit(NULL, 0, NULL, VK_NULL_HANDLE);
+    CHECK(first_wait_yields == 2000, "C10: pending record, yields before cond_wait=%d", first_wait_yields);
+    CHECK(atomic_load(&g_executed[7]) == 1, "C10: submit returned with the record incomplete");
+    printf("C10 pending record: yields before cond_wait=%d\n", first_wait_yields);
+
+    drain_yields = 0;
+    first_wait_yields = -1;
+    vkQueueSubmit(NULL, 0, NULL, VK_NULL_HANDLE);
+    CHECK(drain_yields == 0 && first_wait_yields == -1, "C10: empty queue yielded or entered cond_wait");
+    observe_drain = 0;
+}
+
 static void run_wait_phase(void) {
     phase("C6 录制线程怎么等活");
     set_dq(1);
@@ -743,6 +775,7 @@ int main(int argc, char **argv) {
     if (WANT("C4")) run_seq_phase("C4 运行时来回切 nvk_dq", 3, 200000, 0, 1);
     if (WANT("C6")) run_wait_phase();
     if (WANT("C9")) run_idle_window();
+    if (WANT("C10")) run_drain_window();
     if (WANT("C7")) run_latency_phase();
     if (WANT("C1b")) { set_wait(0, 100, 4); run_seq_phase("C1b 多生产者序列（定时醒 + 按批叫，无清空噪声）", 4, 160000, 0, 0); set_wait(200, 0, 0); }
     if (WANT("C8")) run_fill_steal_phase();
