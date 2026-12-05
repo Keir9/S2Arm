@@ -42,6 +42,7 @@
 #include <vulkan/vulkan.h>
 #include "nvn_plat.h"
 #include "nvn_diag.h"
+#include "nvn_vk_pass_dep.h"
 
 #ifndef TEST_TIMEOUT_S
 #define TEST_TIMEOUT_S 240
@@ -115,6 +116,21 @@ static unsigned cb_index(VkCommandBuffer cb) { return (unsigned)((uintptr_t)cb -
 static VkCommandBuffer cb_of(unsigned i) { return (VkCommandBuffer)(uintptr_t)(CB_BASE + i); }
 static void spin_ns(int ns) { struct timespec a, b; clock_gettime(CLOCK_MONOTONIC, &a); do { clock_gettime(CLOCK_MONOTONIC, &b); } while ((b.tv_sec - a.tv_sec) * 1000000000ll + (b.tv_nsec - a.tv_nsec) < ns); }
 
+// A marker dispatched through the real queue starts one observation on the recorder.
+static _Thread_local int observe_idle, idle_yields;
+static _Atomic int observed_yields;
+static int counted_yield(void) {
+    if (observe_idle) ++idle_yields;
+    return sched_yield();
+}
+static int observed_wait(pthread_cond_t *cond, pthread_mutex_t *mu) {
+    if (observe_idle) {
+        atomic_store(&observed_yields, idle_yields);
+        observe_idle = 0;
+    }
+    return pthread_cond_wait(cond, mu);
+}
+
 static void rec_note(VkCommandBuffer cb, uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64_t d) {
     unsigned i = cb_index(cb);
     if (i >= MAXCB) { atomic_store(&g_unexpected, 1); return; }
@@ -134,6 +150,10 @@ static VKAPI_ATTR void VKAPI_CALL rec_barrier(VkCommandBuffer cb, VkPipelineStag
     rec_note(cb, 4, ((uint64_t)src << 32) | dst, ((uint64_t)nm << 40) | ((uint64_t)nb << 20) | ni, hash_bytes(im, ni * sizeof *im), dep ^ (nm ? hash_bytes(m, nm * sizeof *m) : 0));
 }
 static VKAPI_ATTR void VKAPI_CALL rec_dispatch(VkCommandBuffer cb, uint32_t x, uint32_t y, uint32_t z) {
+    if (z == 0x5103u) {
+        idle_yields = 0;
+        observe_idle = 1;
+    }
     if (z == 0x5101u) {
         atomic_store(&g_c5_entered, 1);
         while (atomic_load(&g_c5_waiters) != 3) sched_yield();
@@ -156,6 +176,11 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetDeviceProcAddr(VkDevice d, const c
     return (PFN_vkVoidFunction)rec_nop;
 }
 
+// The fixture registers no command buffers in the backend's pending-write table.
+// Production pd_note_cb ignores an unregistered buffer.
+static _Thread_local int g_pd_replay_dispatch;
+static void pd_note_cb(VkCommandBuffer cb, uint32_t writes) { (void)cb; (void)writes; }
+
 // ---- 被测：队列本体（包含之后，vkCmd* / vkEndCommandBuffer 等名字走它的包装）----
 // 只观察真实条件等待的进入，不伪造返回或唤醒，也不读取被测计数作期望。
 static int c5_timedwait(pthread_cond_t *cond, pthread_mutex_t *mu, const struct timespec *dl) {
@@ -174,7 +199,11 @@ static void c8_rec_hook(uint64_t seq) {
     if (seq && seq == atomic_load(&g_c8_pause)) { atomic_store(&g_c8_paused, 1); while (!atomic_load(&g_c8_release)) sched_yield(); atomic_store(&g_c8_paused, 0); }
 }
 #define DQ_FILL_REC_HOOK(a) c8_rec_hook((a)->seq)
+#define sched_yield counted_yield
+#define pthread_cond_wait observed_wait
 #include "nvn_vk_dq.inc"
+#undef pthread_cond_wait
+#undef sched_yield
 #undef pthread_cond_timedwait
 static int c5_drainer_count(void) { return atomic_load(&g_dq_draining); }
 
@@ -378,6 +407,21 @@ static uint64_t trickle_cpu_ns(int ms) {   // 稀疏的单生产者（每约 20 
     return rec_cpu_ns() - c0;
 }
 static void *drainer_main(void *arg) { const uint64_t t0 = now_ns(); vkEndCommandBuffer(cb_of(1)); *(uint64_t *)arg = now_ns() - t0; return NULL; }   // 清空一次，量它等了多久
+static void run_idle_window(void) {
+    const int budgets[] = {200, 7, 0};
+    CHECK(atomic_load(&g_dq_opt) == 1, "C9: optimized recorder enabled");
+    for (unsigned i = 0; i < sizeof budgets / sizeof budgets[0]; ++i) {
+        set_wait(budgets[i], 0, 0);
+        atomic_store(&observed_yields, -1);
+        vkCmdDispatch(cb_of(0), 1, 1, 0x5103u);
+        uint64_t start = now_ns();
+        while (atomic_load(&observed_yields) < 0 && now_ns() - start < 2000000000ull) usleep(100);
+        int seen = atomic_load(&observed_yields);
+        CHECK(seen == budgets[i], "C9: recorder before cond_wait spin=%d sched_yield=%d", budgets[i], seen);
+        printf("C9 recorder before cond_wait spin=%d sched_yield=%d\n", budgets[i], seen);
+    }
+    set_wait(200, 0, 0);
+}
 static void run_wait_phase(void) {
     phase("C6 录制线程怎么等活");
     set_dq(1);
@@ -698,6 +742,7 @@ int main(int argc, char **argv) {
     if (WANT("C3")) run_pressure_phase(1200000);
     if (WANT("C4")) run_seq_phase("C4 运行时来回切 nvk_dq", 3, 200000, 0, 1);
     if (WANT("C6")) run_wait_phase();
+    if (WANT("C9")) run_idle_window();
     if (WANT("C7")) run_latency_phase();
     if (WANT("C1b")) { set_wait(0, 100, 4); run_seq_phase("C1b 多生产者序列（定时醒 + 按批叫，无清空噪声）", 4, 160000, 0, 0); set_wait(200, 0, 0); }
     if (WANT("C8")) run_fill_steal_phase();

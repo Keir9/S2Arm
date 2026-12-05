@@ -59,14 +59,14 @@ static _Atomic uint32_t g_dq_cur_op;                   // 录制线程正在做 
 #include "nvn_vk_stage_watchdog.inc"
 static pthread_t g_dq_rec_th;                          // 录制线程（读它的 CPU 时间用，见 nvn_vk_dbg_dq_thread_cpu_ns）
 
-// 录制线程怎么等活（调试开关，开会话时读、之后每 64 次提交再读；缺省都是原行为）：
+// 录制线程怎么等活（调试开关，开会话时读、之后每 64 次提交再读；通过同一套开关调节）：
 //   nvk_dq_spin     没活时先 sched_yield 自旋几次再睡。缺省 200；0 = 直接睡。
 //   nvk_dq_poll_us  睡法：0 = 睡到被叫醒；>0 = 定时醒（起始间隔这么多微秒，醒来没活就翻倍退避，封顶 DQ_POLL_MAX_US），靠定时醒把积压的活取走。
 //   nvk_dq_wake_kb  生产者何时叫醒睡着的录制线程：0 = 每发布一条记录都叫；>0 = 积压不到这么多 KB 不叫（清空、环满、定时醒不受此限，积压最多等到下一次定时醒 / 过线 / 清空）。
 static _Atomic int g_dq_spin = 200;
 static _Atomic int g_dq_poll_us;
 static _Atomic uint64_t g_dq_wake_bytes;
-// 低功耗优化开关 debug.s2a.nvk_dq_opt（缺省开；0 = 退回旧 sched_yield / 逐条唤醒 / 逐条 seq_cst 便于真机 A/B）
+// 低功耗优化开关 debug.s2a.nvk_dq_opt（缺省开；0 = 生产者用 sched_yield、默认逐条唤醒、逐条发布读指针 便于真机 A/B）
 static _Atomic int g_dq_opt = 1;
 static int dq_read_opt_flag(void) { return nvn_plat_flag("nvk_dq_opt", 1) != 0; }   // 调试门同 nvn_plat_flag：玩家包只用缺省值
 static inline void dq_cpu_pause(void) {
@@ -356,12 +356,9 @@ static void *dq_recorder_main(void *arg) {
         uint64_t pub = atomic_load(&g_dq_pub);
         if (r == pub) {
             const int spin = atomic_load_explicit(&g_dq_spin, memory_order_relaxed);
-            if (atomic_load_explicit(&g_dq_opt, memory_order_relaxed)) {
-                const int uspin = spin > 48 ? 48 : spin;
-                for (int i = 0; i < uspin && (pub = atomic_load_explicit(&g_dq_pub, memory_order_acquire)) == r; i++) dq_cpu_pause();
-            } else {
-                for (int i = 0; i < spin && (pub = atomic_load(&g_dq_pub)) == r; i++) sched_yield();   // the producer usually queues the next call within microseconds
-            }
+            // Give the producer a scheduling opportunity before entering the condition wait.
+            for (int i = 0; i < spin && (pub = atomic_load(&g_dq_pub)) == r; ++i)
+                sched_yield();
             if (pub == r) {
                 int wait_us = 0, tmo = 0;   // wait_us：这一觉的定时醒间隔，每次进睡眠从 nvk_dq_poll_us 起，醒来没活就翻倍
                 pthread_mutex_lock(&g_dq_mu);
