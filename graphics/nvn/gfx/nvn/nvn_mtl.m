@@ -23,6 +23,7 @@
 #include "nvn_pfview.h"   // mtl_pf_bytes / mtl_pfv_compatible: never hand Metal an incompatible texture view (it aborts)
 #include "nvn_hdr_policy.h"   // HDR 上屏策略（评审稿 v3 §2.4 / §4 PR3b）：present 六态模式 + UV 常量缓冲参数包（纯函数）+ nvn2_hdr_present 出图热路径入口
 #include "../../../metal/mtl_slot.h"   // machine-wide Metal client slot
+#include "../../../dsx/gal_colorround.h"   // GAL_PBST_FC0：可编程混合的混合状态函数常量编号（库与宿主的契约）
 #include "nvn_fps.h"
 #include "nvn_link_backoff.h"   // 低频链路档降档退避（link_sync）
 #include "nvn_pass_clears.h"   // 开遍时哪些要清的附件单开一遍清（pass_clears；纯判定）
@@ -9624,9 +9625,18 @@ static NSString *fnn(NvShader *o, NSString *entry) { return o->fnpfx.length && e
 //   before that: a specialized function's functionConstantsDictionary is empty (Metal on this Mac: a function with s2a_pb0_c lists it, the same function specialized with no
 //   value or with s2a_pb0_c set lists nothing). #674: every float-output fragment declares the programmable-blend switches s2a_pb<n>_c, so they all went through here and
 //   fs_pb_avail read none — on a package translated with the switches, every pipeline that wanted it kept Metal's blender (0 x NaN = NaN). Returns 0 when specializing failed (logged)
+// #2253：函数的混合状态常量（#1369，gal_colorround.h GAL_PBST_FC0）按编号认、按编号设，不按名字：成批合编的库里常量名可能带键的命名空间（n<键>::s2a_pbr<n>_c；
+//   0.7.0 的合编没把这两行提到全局），按名字认不出就不特化，片元按方程 0 / 系数 0 混合，画面成块全黑。编号是两端共用的契约，名字随合编写法变。
+//   返回 bit n = 输出 n 的 RGB 状态常量（编号 GAL_PBST_FC0 + 2n，uint）声明了；A 那个（+ 2n + 1）与它同一行生成、成对
+static uint8_t pb_st_avail(NSDictionary<NSString *, MTLFunctionConstant *> *fc) {
+    uint8_t st = 0;
+    for (MTLFunctionConstant *c in fc.allValues) { NSUInteger x = c.index;
+        if (c.type == MTLDataTypeUInt && x >= GAL_PBST_FC0 && x < GAL_PBST_FC0 + 16 && !((x - GAL_PBST_FC0) & 1)) st |= (uint8_t)(1u << ((x - GAL_PBST_FC0) >> 1)); }
+    return st;
+}
 static int sh_fn_constants(NvShader *o, id<MTLLibrary> lib, NSString *main, NSString *main_u, int stage, NSString *pc) {
     NSDictionary *fc = o->fn.functionConstantsDictionary;
-    uint8_t av = 0, st = 0; for (int i = 0; i < 8; i++) { if (fc[[NSString stringWithFormat:@"s2a_pb%d_c", i]]) av |= (uint8_t)(1u << i); if (fc[[NSString stringWithFormat:@"s2a_pbr%d_c", i]]) st |= (uint8_t)(1u << i); }
+    uint8_t av = 0, st = pb_st_avail(fc); for (int i = 0; i < 8; i++) if (fc[[NSString stringWithFormat:@"s2a_pb%d_c", i]]) av |= (uint8_t)(1u << i);
     o->pb_av = av; o->pb_stav = st; o->pb_av_done = 1;   // fs_pb_avail reads these (the shader is not shared yet); pb_stav: outputs whose blend state is a function constant too (#1369)
     if (!fc.count) return 1;
     if (stage == 1 && fc[@"S2A_AT"]) { o->has_atms = 1; o->at_lib = lib; o->at_main = main; o->at_u = o->fn_u ? main_u : nil; o->fout_fc = fc[@"S2A_FU"] != nil; }   // gap families 34 / 37 (fs_atms_fn)
@@ -12218,7 +12228,7 @@ static uint8_t fs_pb_avail(NvShader *fs) {
     os_unfair_lock_lock(&g_atfn_lock); int done = fs->pb_av_done; uint8_t av = fs->pb_av; os_unfair_lock_unlock(&g_atfn_lock);
     if (done) return av;
     av = 0; uint8_t st = 0; NSDictionary *fc = fs->fn.functionConstantsDictionary;
-    for (int i = 0; i < 8; i++) { if (fc[[NSString stringWithFormat:@"s2a_pb%d_c", i]]) av |= (uint8_t)(1u << i); if (fc[[NSString stringWithFormat:@"s2a_pbr%d_c", i]]) st |= (uint8_t)(1u << i); }
+    st = pb_st_avail(fc); for (int i = 0; i < 8; i++) if (fc[[NSString stringWithFormat:@"s2a_pb%d_c", i]]) av |= (uint8_t)(1u << i);
     os_unfair_lock_lock(&g_atfn_lock); fs->pb_av = av; fs->pb_stav = st; fs->pb_av_done = 1; os_unfair_lock_unlock(&g_atfn_lock);
     return av;
 }
@@ -12287,11 +12297,11 @@ static id<MTLFunction> fs_pb_fn(NvShader *fs, const pso_key *k, int at, int msof
     os_unfair_lock_lock(&g_atfn_lock); NvPbSpec *got = fs_pb_find(fs, &key); id<MTLFunction> f = got ? got->fn : nil; int failed = got && got->failed; os_unfair_lock_unlock(&g_atfn_lock);
     if (got) return failed ? nil : f;
     MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new]; bool on = true;
-    uint8_t stav = mode ? 0 : fs->pb_stav; if (mode) for (int i = 0; i < 8; i++) if (afc[[NSString stringWithFormat:@"s2a_pbr%d_c", i]]) stav |= (uint8_t)(1u << i);   // 只设库里声明了的（旧库没有，照旧读 27 号槽）
+    uint8_t stav = mode ? pb_st_avail(afc) : fs->pb_stav;   // 只设库里声明了的（旧库没有，照旧读 27 号槽）
     for (int i = 0; i < 8; i++) if (pb >> i & 1) {
         [cv setConstantValue:&on type:MTLDataTypeBool withName:[NSString stringWithFormat:@"s2a_pb%d_c", i]];
         if (stav >> i & 1) { uint32_t r = pb_st_rgb(&k->blend[i]), a = pb_st_a(&k->blend[i]);
-            [cv setConstantValue:&r type:MTLDataTypeUInt withName:[NSString stringWithFormat:@"s2a_pbr%d_c", i]]; [cv setConstantValue:&a type:MTLDataTypeUInt withName:[NSString stringWithFormat:@"s2a_pba%d_c", i]]; }
+            [cv setConstantValue:&r type:MTLDataTypeUInt atIndex:GAL_PBST_FC0 + 2 * i]; [cv setConstantValue:&a type:MTLDataTypeUInt atIndex:GAL_PBST_FC0 + 2 * i + 1]; }
     }
     int has_at = mode ? afc[@"S2A_AT"] != nil : fs->has_atms, has_fu = mode ? afc[@"S2A_FU"] != nil : fs->fout_fc;
     if (has_at && at) { int32_t a = at; [cv setConstantValue:&a type:MTLDataTypeInt withName:@"S2A_AT"]; }

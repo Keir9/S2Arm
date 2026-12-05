@@ -14,6 +14,9 @@
 //      全部 46 种模式（ZERO … HSL_LUMINOSITY，含 PINLIGHT、HSL 四种）各画一笔，外加 DISJOINT / CONJOINT 重叠与预乘源；期望由独立参照 graphics/nvn/tests/nv_blend_advanced_ref.py
 //      （逐行照规范原文转写，不依赖被测实现）算出、写在表里。另核：出了 46 个变体、OVERLAY 的变体文件只带它自己的公式
 //   ⑨ 出不了变体（兜底目录里没有这个片元的源码）：按游戏同时设的普通因子画（ONE / ZERO → 源原样），记一次失败
+//   ⑩ #2253 成批合编出的库：混合状态常量 s2a_pbr<n>_c / s2a_pba<n>_c 留在键的命名空间里（0.7.0 合编没提到全局，库里名字成了 n<键>::s2a_pbr0_c），开关行在全局、
+//      入口改名 s<键>_main0（同 Unity.cs Src）。宿主按编号认、按编号设：认出两个输出的状态常量，预乘源 ONE / ONE_MINUS_SRC_ALPHA 混进 (.5,.5,.5,1) 照常
+//      （按名字设时常量没设上，方程 0 / 系数 0，画成 (0,0,0,0)：#2253 标题页精灵整块黑）
 #ifndef NVN_PBLEND_SOURCE
 #define NVN_PBLEND_SOURCE "../gfx/nvn/nvn_mtl.m"
 #endif
@@ -123,6 +126,28 @@ int main(void) { @autoreleasepool {
       const float w[] = {.75f,.75f,.75f,.375f};   // RGB：1×.5 + 0 = .5 → 1×.5 + .5×.5 = .75；A：.5×.5 + 0 = .25 → .5×.5 + .25×.5 = .375
       CHECK(same4(got, w), "③ 一次绘制两个重叠三角形依次混合：得 (.75,.75,.75,.375)，真结果 (%g,%g,%g,%g)", got[0],got[1],got[2],got[3]); }
     #undef setup
+    {   // ⑩ 照 0.7.0 合编的样子拼库：开关行留全局，其余（含混合状态常量）进 namespace n<键>，入口改名
+        NSString *m = @(msl), *body = [m substringFromIndex:[m rangeOfString:@"using namespace metal;\n"].location + 23];
+        NSMutableString *glob = [NSMutableString stringWithString:@HEAD], *ns = [NSMutableString string];
+        for (NSString *l in [body componentsSeparatedByString:@"\n"]) [([l hasPrefix:@"constant bool s2a_pb"] ? glob : ns) appendFormat:@"%@\n", l];
+        NSString *src = [NSString stringWithFormat:@"%@namespace nk2253 {\n%@\n}\n", glob,
+            [ns stringByReplacingOccurrencesOfString:@"fragment main0_out main0(" withString:@"fragment main0_out main0 [[host_name(\"sk2253_main0\")]](" ]];
+        REQUIRE([src containsString:@"namespace nk2253 {"] && [ns containsString:@"constant uint s2a_pbr0_c"]);
+        id<MTLLibrary> nlib=[g_dev newLibraryWithSource:src options:co error:&error]; if(!nlib) fprintf(stderr,"MSL %s\n",error.localizedDescription.UTF8String); REQUIRE(nlib);
+        id<MTLFunction> raw=[nlib newFunctionWithName:@"sk2253_main0"]; REQUIRE(raw);
+        int nsnamed = raw.functionConstantsDictionary[@"nk2253::s2a_pbr0_c"] != nil && raw.functionConstantsDictionary[@"s2a_pbr0_c"] == nil;
+        NvShader *nf=shader(nlib,@"sk2253_main0",1); strlcpy(nf->key,"ffffffffffffffff_b",sizeof nf->key);
+        static NvShader *keep_nf; keep_nf=nf; (void)keep_nf;   // 活到测完：管线缓存按着色器对象地址作键，放掉后 ⑥ 新建的着色器可能落在同一地址、撞上这里建的管线
+        CHECK(nsnamed && fs_pb_avail(nf)==3 && nf->pb_stav==3, "⑩ 合编库：状态常量名带命名空间（%d），开关 %#x、按编号认出的状态常量 %#x（应都 0x3）", nsnamed, fs_pb_avail(nf), nf->pb_stav);
+        #define setup() blend(NVN_BLEND_EQUATION_ADD, NVN_BLEND_FUNC_ONE, NVN_BLEND_FUNC_ONE_MINUS_SRC_ALPHA, NVN_BLEND_EQUATION_ADD, NVN_BLEND_FUNC_ONE, NVN_BLEND_FUNC_ONE_MINUS_SRC_ALPHA)
+        NvShader *keep=program->sh[1]; program->sh[1]=nf;
+        { const float dst[] = {.5f,.5f,.5f,1}, src2[] = {.25f,.5f,.75f,.5f, 0,0,0,0};
+          RUN(dst, src2, 1, 3);
+          const float w[] = {.5f,.75f,1,1};   // RGB：源 + .5 × (1 − .5)；A：.5 + 1 × .5
+          CHECK(same4(got, w), "⑩ 合编库的预乘源 ONE / ONE_MINUS_SRC_ALPHA：得 (.5,.75,1,1)，真结果 (%g,%g,%g,%g)（按名字设时 (0,0,0,0)）", got[0],got[1],got[2],got[3]); }
+        program->sh[1]=keep;
+        #undef setup
+    }
     #define setup() blend(NVN_BLEND_EQUATION_ADD, NVN_BLEND_FUNC_SRC1_ALPHA, NVN_BLEND_FUNC_ONE, NVN_BLEND_EQUATION_ADD, NVN_BLEND_FUNC_ONE, NVN_BLEND_FUNC_ZERO)
     { const float dst[] = {.25f,.25f,.25f,.25f}, src[] = {QNAN,QNAN,QNAN,1, 0,0,0,0};
       RUN(dst, src, 1, 3);
