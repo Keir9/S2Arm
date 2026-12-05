@@ -20,6 +20,7 @@
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
+#include "nvn_vk_warm_draw.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -56,6 +57,7 @@ struct nvk_prog_rec {
     //   take 拿到的记录这里是 NULL。没有它（或解不开、与 identity 对不上）的 note 不进表。
     const uint8_t *input;
     uint32_t input_len;
+    struct nvk_warm_draw draw;  // 仅载入计划使用，从已解码规范输入提取
 };
 
 // 读清单：不按翻译器 / 设备 / directABI 整份拒（文件头设备键只作标注），逐条按本机 profile + 本局闭包重算身份，

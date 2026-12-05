@@ -129,6 +129,32 @@ def main():
         print('PASS: loaded image read, store, atomic across live and LibPack graphics programs (+ default negative control)')
         return 0
 
+    if sys.argv[1:] == ['--warm-fout']:
+        shader = ROOT/'android/tests/vk/shaders/libpack_warm_fout.frag'
+        binary = out/'warm-fout.spv'
+        cmd = ['glslc', '--target-env=vulkan1.1'] if shutil.which('glslc') else ['glslangValidator', '-V', '--target-env', 'vulkan1.1']
+        subprocess.run([*cmd, str(shader), '-o', str(binary)], check=True)
+        c1 = out/'warm-fout-c1.spv'
+        subprocess.run([*cmd, '-DTEST_C1=1', str(shader), '-o', str(c1)], check=True)
+        unsupported = out/'warm-fout-unsupported.spv'
+        subprocess.run([*cmd, '-DTEST_UNSUPPORTED=1', str(shader), '-o', str(unsupported)], check=True)
+        exe = out/'warm-fout'
+        host_link.run(base + ['-DS2A_TEST_WARM_FOUT', str(ROOT/'android/tests/nvk_shader_pool_test.c'),
+                              str(original), *map(str, libs), str(native/'nvn/nvn_vk_pipe_warm.c'),
+                              strip, '-lm', '-o', str(exe)], check=True, timeout=60)
+        cases = ('mixed', 'signed', 'partial', 'zero', 'points', 'triangles', 'c1', 'missing', 'conflict', 'representative', 'incompatible')
+        for case in cases:
+            with tempfile.TemporaryDirectory(dir=out) as cache:
+                env = dict(os.environ, S2A_PW_TEST_DIR=cache)
+                for mode in ('save', 'load'):
+                    print(f'warm-fout {case} {mode}', flush=True)
+                    module = c1 if case == 'c1' else binary
+                    if case == 'incompatible' and mode == 'load':
+                        module = unsupported
+                    subprocess.run([str(exe), '--warm-fout', str(module), mode, case],
+                                   env=env, check=True, timeout=30)
+        return 0
+
     if sys.argv[1:] == ['--lp-output']:
         shader = ROOT/'android/tests/vk/shaders/libpack_mrt_outputs.frag'
         compiler = shutil.which('glslc')
@@ -296,7 +322,7 @@ def main():
         for name, old, new, expected in (
             ('mask-0x3', 'lrc = s2a_libpack_program_v1(lp, keys, stages, &g,', 'lrc = s2a_libpack_program_v1(lp, keys, 0x3, &g,',
              'hit from the library, compiler not called'),
-            ('no-topology', '.topology = facts ? facts->gfx.topology : NULL,', '.topology = NULL,',
+            ('no-topology', '.topology = draw ? nvk_topology_name(draw->topology) : NULL,', '.topology = NULL,',
              'hit from the library, compiler not called'),
             # 取库入口的闸（nvk_shader.c libpack_fetch）：放 0x1 / 0x3 / 0x7。去掉 0x7u：三段（含几何）程序被挡在库外，必须红；
             #   去掉 0x1u：只有顶点的深度程序被挡在库外，必须红在 VS-only 那一例

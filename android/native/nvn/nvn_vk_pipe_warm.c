@@ -24,6 +24,7 @@
 
 #include "nvn_vk_warm_options.h"
 #include "nvn_plat.h"     // nvn_plat_flag / nvn_plat_log
+#include "nvn_fmt_info.h"
 #include "rp_shader.h"    // struct rp_prog / rp_shader_prog_identity
 
 // 会话缓存目录（android/native/gfx_plat/nvk_session.c 定义；会话没开返回 NULL）。声明成弱符号：
@@ -76,6 +77,7 @@ static struct pw_state {
     // 热点重排（note_gen → order 重建）只写 g.recs / g.order，只影响下一局清单——否则 take 的游标会走在
     // 正在被重排的 order 上：同一配方取两次、另一个配方永远漏掉（外部复核 pipe_order_probe 的 A→A）。
     struct nvk_pipe_rec *plan;
+    struct nvk_pipe_rec **by_program;  // 指向冻结集，独立排序；take 仍按热点顺序
     uint8_t plan_built[NVK_PW_MAX_HARD];   // 只给驱动探测 miss 日志用
     uint32_t plan_n, plan_i;
     struct nvk_pipe_rec *recs;
@@ -755,6 +757,49 @@ int nvk_pipe_warm_take(struct nvk_pipe_rec *out) {
     return 1;
 }
 
+static int compare_program(const void *a, const void *b) {
+    const struct nvk_pipe_rec *const *x = a, *const *y = b;
+    return memcmp((*x)->prog_identity, (*y)->prog_identity, 32);
+}
+
+int nvk_pipe_warm_color_writes(const uint8_t identity[32], uint32_t stages,
+                               const struct nvk_warm_draw *draw, uint32_t *writes) {
+    *writes = 0;
+    if (!draw->topology) return 0;
+    pthread_mutex_lock(&g.mu);
+    uint32_t lo = 0, hi = g.by_program ? g.plan_n : 0;
+    while (lo < hi) {
+        uint32_t mid = lo + (hi - lo) / 2;
+        if (memcmp(g.by_program[mid]->prog_identity, identity, 32) < 0) lo = mid + 1;
+        else hi = mid;
+    }
+    uint32_t mask = 0;
+    int found = 0;
+    for (; g.by_program && lo < g.plan_n; lo++) {
+        const struct nvk_pipe_rec *r = g.by_program[lo];
+        if (memcmp(r->prog_identity, identity, 32)) break;
+        nvn_gpu_pipe_desc d;
+        if (r->desc[0] != stages || !pw_desc_read(r->desc, r->bytes, &d)) goto done;
+        if (nvk_warm_topology(d.prim) != draw->topology) goto done;
+        for (unsigned i = 0; i < 8; i++) {
+            uint32_t channels = d.chmask.mask & (15u << (4 * i));
+            if (!d.cfmt[i] || !channels) continue;
+            unsigned bit = 1u << i;
+            nvn_fmt_info fi;
+            if ((draw->unknown_slots & bit) || !nvn_fmt_info_of(d.cfmt[i], &fi) ||
+                (fi.kind == NVN_FMT_UINT) != !!(draw->uint_slots & bit) ||
+                (fi.kind == NVN_FMT_SINT) != !!(draw->sint_slots & bit)) goto done;
+            mask |= channels;
+        }
+    }
+    // A proved zero mask is meaningful; an absent recipe is unknown.
+    found = g.by_program && lo && !memcmp(g.by_program[lo - 1]->prog_identity, identity, 32);
+    if (found) *writes = mask;
+done:
+    pthread_mutex_unlock(&g.mu);
+    return found;
+}
+
 int nvk_pipe_warm_pending(void) {
     pthread_mutex_lock(&g.mu);
     int n = g.plan_i < g.plan_n ? (int)(g.plan_n - g.plan_i) : 0;
@@ -1073,6 +1118,7 @@ int nvk_pipe_warm_load(void) {
     cnt = kept;
     g.count = cnt;
     // 冻结本局预热集：文件顺序（uses 降序）= 热点优先的一份值拷贝，之后的 note / 淘汰 / 重排都影响不到它。
+    free(g.by_program); g.by_program = NULL;
     free(g.plan); g.plan = NULL; g.plan_n = g.plan_i = 0;
     memset(g.plan_built, 0, sizeof g.plan_built);
     uint32_t plan_cs = 0;   // 本局预热集里排在最前的计算配方条数（读数）
@@ -1085,6 +1131,13 @@ int nvk_pipe_warm_load(void) {
             plan_cs = g.plan_n;
             for (uint32_t i = 0; i < cnt; i++) if (g.recs[i].desc[0] != 0x80) g.plan[g.plan_n++] = g.recs[i]; }
         else pw_log(1, "【红】管线预热清单：本局预热集快照分配失败（本局不预热，清单照常记录）");
+    }
+    if (g.plan_n) {
+        g.by_program = malloc(g.plan_n * sizeof *g.by_program);
+        if (g.by_program) {
+            for (uint32_t i = 0; i < g.plan_n; i++) g.by_program[i] = &g.plan[i];
+            qsort(g.by_program, g.plan_n, sizeof *g.by_program, compare_program);
+        }
     }
     g.clock = file_cnt;   // 最近序号接着文件里最大的那个往后发（种子滤掉几条时 seen 仍按文件位置算）
     g.loaded = 1;

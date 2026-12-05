@@ -27,6 +27,7 @@
 #include <stdint.h>
 
 #include "nvn_backend.h"
+#include "nvn_vk_warm_draw.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -96,6 +97,10 @@ void nvk_pipe_warm_note(const nvn_gpu_pipe_desc *d, const uint8_t prog_identity[
 // 清单内容与 uses 的口径与不带标签时逐项相同。
 // 返回 1 = 收下或 uses++（nspec 非 0 照旧计入 rejected 并返回 1）；0 = 跳过（没身份 / 参数空）。
 int nvk_pipe_warm_note_prog(const nvn_gpu_pipe_desc *d, const struct rp_prog *p, nvn_gpu_pipe np);
+
+// 开局冻结集内，该程序所有相容图形配方的有效颜色写分量。缺配方、类型或拓扑冲突返回 0。
+int nvk_pipe_warm_color_writes(const uint8_t identity[32], uint32_t stages,
+                               const struct nvk_warm_draw *draw, uint32_t *writes);
 
 void nvk_pipe_warm_save(void);   // 内容没变直接返回；有变化才原子写；失败只计数（下次 save 再试）
 int nvk_pipe_warm_save_periodic(void);   // 只写有载荷变化的清单，成功落盘返回 1

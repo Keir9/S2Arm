@@ -104,7 +104,9 @@ static int shader_compile_admit(void) {
     }
 }
 
-struct entry { struct rp_prog prog; int failed; int warm; int warm_hit; uint8_t nowindow_seed; uint8_t nowindow_reused; uint8_t numeric_checked; struct s2a_frag_outputs outputs; uint8_t outputs_unknown; uint8_t fact_ok; uint32_t fact_mask[4]; uint8_t res_ok; uint8_t res_key[32]; uint8_t seen; };   // res_key：这份程序的结果合并比对键（结果摘要 / 负载长度 / 阶段数 / c1 的 SHA-256，见 alias_key_hash；结果合并 #1355）；seen：rp_shader_reset 按「同一 entry 只释放一次」去重时的临时标记   // fact_*：结果字节里读出的「编译器实际读了哪些绑定事实」（nvk_shader_fact_cache.h），work_run 里算好，发布后由提交线程入表   // warm：预热带发布；warm_hit：已被真实 draw 采用过一次（验收计数口径）
+struct warm_variant { struct nvk_warm_draw draw; uint32_t writes; };
+struct warm_rep_key { void *sh[RP_PROG_STAGES]; struct warm_variant variant; };
+struct entry { struct rp_prog prog; struct warm_variant variant; int failed; int warm; int warm_hit; uint8_t nowindow_seed; uint8_t nowindow_reused; uint8_t numeric_checked; struct s2a_frag_outputs outputs; uint8_t outputs_unknown; uint8_t fact_ok; uint32_t fact_mask[4]; uint8_t res_ok; uint8_t res_key[32]; uint8_t seen; };   // res_key：这份程序的结果合并比对键（结果摘要 / 负载长度 / 阶段数 / c1 的 SHA-256，见 alias_key_hash；结果合并 #1355）；seen：rp_shader_reset 按「同一 entry 只释放一次」去重时的临时标记   // fact_*：结果字节里读出的「编译器实际读了哪些绑定事实」（nvk_shader_fact_cache.h），work_run 里算好，发布后由提交线程入表   // warm：预热带发布；warm_hit：已被真实 draw 采用过一次（验收计数口径）
 static nvn_hmap g_progs = {.klen = 32};   // 内容身份（SHA-256）→ struct entry *。结果合并后，同一份结果的多个身份指向同一个 entry（拥有者只有一个，见 rp_shader_reset）
 // 结果合并（#1355）：比对键（见 alias_key_hash：缓存文件头里的结果摘要 + 负载长度 + 阶段数 + c1）→ struct entry *（只借用；g_progs_mu 下读写；整表随 rp_shader_reset 清）。
 // 同一份编译结果的不同身份共用一个 entry（一份着色器句柄，管线缓存按句柄比，所以管线也合并）。缺省打开；debug.s2a.nvk_alias=0 关闭（只有调试包读，出包版恒走缺省）。
@@ -301,16 +303,18 @@ static void orphan_note(struct entry *e) {   // 调用方持 g_progs_mu
 // 被现编版顶替（对象转入孤儿表，借用方手里那份仍有效）。
 // 一组着色器句柄 → 第一个带着它发布的身份（预热清单的代表，见 rp_prog.warm_identity）。句柄由已发布的 entry 持有到会话收尾，
 // 指针在一局内不会复用；g_progs_mu 下读写，随 rp_shader_reset 清。值 = 32 字节身份（malloc，表里持有）。
-static nvn_hmap g_warm_rep = {.klen = sizeof(void *) * RP_PROG_STAGES};
-static void warm_rep_locked(struct rp_prog *p, const uint8_t identity[32]) {
-    void *key[RP_PROG_STAGES];
+static nvn_hmap g_warm_rep = {.klen = sizeof(struct warm_rep_key)};
+static void warm_rep_locked(struct entry *e, const uint8_t identity[32]) {
+    struct rp_prog *p = &e->prog;
+    // 即使本笔屏蔽了整数输出、当前模块句柄相同，下一局也不能把不同变体的管线事实归到同一代表。
+    struct warm_rep_key key = {.variant = e->variant};
     int any = 0;
-    for (int st = 0; st < RP_PROG_STAGES; st++) { key[st] = (void *)p->sh[st]; any |= p->sh[st] != NULL; }
+    for (int st = 0; st < RP_PROG_STAGES; st++) { key.sh[st] = (void *)p->sh[st]; any |= p->sh[st] != NULL; }
     if (!any) return;
-    uint8_t *rep = nvn_hm_get(&g_warm_rep, key);
+    uint8_t *rep = nvn_hm_get(&g_warm_rep, &key);
     if (!rep && (rep = malloc(32))) {
         memcpy(rep, identity, 32);
-        (void)nvn_hm_put(&g_warm_rep, key, rep);
+        (void)nvn_hm_put(&g_warm_rep, &key, rep);
     }
     if (rep) memcpy(p->warm_identity, rep, 32);
 }
@@ -340,7 +344,7 @@ static int progs_publish(const uint8_t identity[32], struct entry *e, int from_w
     } else {
         e->warm = from_warm;
         if (failed) *failed = e->failed;
-        if (!e->failed) warm_rep_locked(&e->prog, identity);
+        if (!e->failed) warm_rep_locked(e, identity);
         struct entry *old = (struct entry *)nvn_hm_put(&g_progs, identity, e);
         if (old && old != e) orphan_note(old);   // lib_bad 旧项被顶替：转孤儿表，借用方持有的指针仍有效
         if (alias_on() && e->res_ok && !e->failed && !nvn_hm_get(&g_res_tab, e->res_key)) (void)nvn_hm_put(&g_res_tab, e->res_key, e);   // 结果合并：比对键相同的以后由它代表
@@ -590,16 +594,6 @@ static int shader_texture_pool_ready(void) {
 }
 
 // ---- 事实换算（同 nvn_vk_compile_facts.c）----
-static const char *topology(uint32_t prim) {
-    switch (prim) {
-        case 0x0: return "Points";
-        case 0x1: case 0x2: case 0x3: return "Lines";
-        case 0xA: case 0xB: return "LinesAdjacency";
-        case 0x4: case 0x5: case 0x6: case 0x7: case 0x8: case 0x9: case 0xE: return "Triangles";
-        case 0xC: case 0xD: return "TrianglesAdjacency";
-        default: return NULL;
-    }
-}
 // 顶点属性 / 颜色附件的数值类：整数格式按 Uint / Sint，其余（归一化、浮点、打包、未绑定）都是 Float。
 // 带「整数存储、取样时转 float」的顶点格式（I2F / UI2F，0x51–0x68、0x6B、0x6C）是 Float。
 static const char *num_type(uint32_t fmt, int vertex) {
@@ -833,7 +827,7 @@ static void fill_facts(const struct rp_shader_req *q, const struct s2a_direct_co
     memset(cache.head, 0, sizeof cache.head);
     cache.count = 0;
     struct s2a_compile_graphics_src *g = &f->gfx;
-    g->topology = topology(q->prim);
+    g->topology = nvk_topology_name(nvk_warm_topology(q->prim));
     g->rt_count = q->rt_count;
     for (int i = 0; i < q->rt_count && i < 8; i++)
         if (q->rt_format[i]) f->color_writes |= rp_S.chmask.mask & (15u << (4*i));
@@ -1646,8 +1640,15 @@ static void lp_memo_put_locked(const uint8_t k[LP_MEMO_KLEN], const struct s2a_d
 }
 // 取一份（图形：stages 是只有 vs 0x1、vs+fs 0x3 或 vs+fs+gs 0x7，keys 按 NVN 位序紧排 vs / fs / gs；计算：ckey 非空）。1 = 取到（*bytes 归调用方 free）
 //   绘制快照提供图元与实绑颜色附件数值类，分别用于几何阶段和片元输出变体。后台只读快照。
+static struct nvk_warm_draw libpack_draw(const struct facts *f) {
+    struct nvk_warm_draw draw = {.topology = nvk_topology_from_name(f->gfx.topology)};
+    for (unsigned i = 0; i < 8; i++)
+        nvk_warm_output_type(&draw, i, f->gfx.fragment_output_types[i]);
+    return draw;
+}
+
 static int libpack_fetch(const uint8_t identity[32], const uint8_t (*gkeys)[8], uint32_t stages, const uint8_t *ckey, enum libpack_state state_ok,
-                         const struct facts *facts, const struct s2a_direct_compile_context *pc, uint8_t **bytes, size_t *len) {
+                         const struct nvk_warm_draw *draw, uint32_t writes, const struct s2a_direct_compile_context *pc, uint8_t **bytes, size_t *len) {
     const char *root = getenv("S2A_SHADER_REVISION_ROOT");
     // 窗口 ABI 必须经过库件校验。关闭时，计算走原对齐拒查与具名诊断。
     if (state_ok == LIBPACK_SSBO_WINDOW && !nvn_plat_flag("nvk_libpack_ssbo_window", 1))
@@ -1688,19 +1689,19 @@ static int libpack_fetch(const uint8_t identity[32], const uint8_t (*gkeys)[8], 
         nvn_gpu_caps caps;
         nvn_gpu_caps_get(&caps);
         struct s2a_libpack_color_outputs color = {0};
-        const int adapt = facts && (stages & 2u) && atomic_load_explicit(&g_libpack_fout_adapt, memory_order_relaxed);
+        const int adapt = draw && (stages & 2u) && atomic_load_explicit(&g_libpack_fout_adapt, memory_order_relaxed);
         if (adapt) {
-            color.write_components = facts->color_writes;
+            color.write_components = writes;
             for (unsigned i = 0; i < 8; i++) {
                 if (!(color.write_components >> (4 * i) & 15u)) continue;
-                const char *type = facts->gfx.fragment_output_types[i];
-                if (type && !strcmp(type, "Uint")) color.uint_locations |= 1u << i;
-                else if (type && !strcmp(type, "Sint")) color.sint_locations |= 1u << i;
-                else if (!type || strcmp(type, "Float")) color.unknown_locations |= 1u << i;
+                uint8_t bit = (uint8_t)(1u << i);
+                color.uint_locations |= draw->uint_slots & bit;
+                color.sint_locations |= draw->sint_slots & bit;
+                color.unknown_locations |= draw->unknown_slots & bit;
             }
         }
         const struct s2a_libpack_gfx g = {
-            .topology = facts ? facts->gfx.topology : NULL,
+            .topology = draw ? nvk_topology_name(draw->topology) : NULL,
             .profile_json = pc->profile_json,
             .profile_bytes = pc->profile_bytes,
             .storage_alignment = caps.min_ssbo_align,
@@ -1843,7 +1844,7 @@ static int sbu_stage_slots(const uint8_t key[8], unsigned nvn, uint32_t prim, ui
         const uint64_t t0 = now_ns();
         pthread_mutex_lock(&g_lp_mu);
         struct s2a_libpack *lp = libpack_for_locked(root);
-        if (lp) rc = s2a_libpack_stage_sbuf_slots(lp, key, nvn, topology(prim), &m);
+        if (lp) rc = s2a_libpack_stage_sbuf_slots(lp, key, nvn, nvk_topology_name(nvk_warm_topology(prim)), &m);
         pthread_mutex_unlock(&g_lp_mu);
         const uint64_t dt = now_ns() - t0;
         atomic_fetch_add_explicit(&g_sbu_reads, 1, memory_order_relaxed);
@@ -2149,24 +2150,38 @@ static int capture_warm_request(const struct work_snap *s, const char *json, siz
     return 0;
 }
 #endif
-static int lib_outputs_ok(const struct entry *e, const struct facts *f, int report) {
-    if (e->outputs_unknown && f->color_writes) {
+static int lib_check_outputs(const struct entry *e, uint32_t writes, const char *const types[8], int report) {
+    if (e->outputs_unknown && writes) {
         if (report) nvn_unimpl("shader", "lib_output_numeric_unproven", NULL);
         return 0;
     }
-    uint32_t written = f->color_writes & e->outputs.components;
+    uint32_t written = writes & e->outputs.components;
     for (unsigned location = 0; written; location++, written >>= 4) {
         if (!(written & 15)) continue;
         unsigned bit = 1u << location;
         const char *declared = e->outputs.uint_locations & bit ? "Uint" :
                                e->outputs.sint_locations & bit ? "Sint" : "Float";
-        const char *required = f->gfx.fragment_output_types[location];
+        const char *required = types[location];
         if (!required || strcmp(declared, required)) {
             if (report) nvn_unimpl("shader", "lib_output_numeric_mismatch", NULL);
             return 0;
         }
     }
     return 1;
+}
+
+static int lib_outputs_ok(const struct entry *e, const struct facts *f, int report) {
+    return lib_check_outputs(e, f->color_writes, f->gfx.fragment_output_types, report);
+}
+
+static int warm_outputs_ok(const struct entry *e, const struct nvk_warm_draw *draw, uint32_t writes) {
+    const char *types[8];
+    for (unsigned i = 0; i < 8; i++) {
+        unsigned bit = 1u << i;
+        types[i] = draw->unknown_slots & bit ? NULL : draw->uint_slots & bit ? "Uint" :
+                   draw->sint_slots & bit ? "Sint" : "Float";
+    }
+    return lib_check_outputs(e, writes, types, 1);
 }
 
 // Compare ordinary textures and texel buffers to the request, separately from descriptor arrays.
@@ -2256,9 +2271,14 @@ static struct entry *work_run(const struct work_snap *s, enum nvn_lf_event lf_re
     //   绑这种管线开始捕获是非法调用（VUID-vkCmdBeginTransformFeedbackEXT-None-04128），Adreno 830 原厂驱动崩在录制线程。
     //   真机 010074F013262000：没声明 Xfb 的笔 4096 笔全是出包预编、现场编 0。现场编译带着 transform_feedback_enabled，编出的程序声明 Xfb；
     //   离线库 / 跨局缓存按身份摘要查，身份本就含捕获状态，不受影响
-    if (!bytes && !s->tf_on && libpack_fetch(s->identity, (const uint8_t (*)[8])s->keys, s->stages, NULL, libpack_state_for_gate(s->lp_gate), &s->f, &s->pc, &bytes, &len)) {
+    struct nvk_warm_draw draw;
+    if (!bytes && !s->tf_on) draw = libpack_draw(&s->f);
+    if (!bytes && !s->tf_on && libpack_fetch(s->identity, (const uint8_t (*)[8])s->keys, s->stages, NULL, libpack_state_for_gate(s->lp_gate), &draw, s->f.color_writes, &s->pc, &bytes, &len)) {
         struct entry *le = build(bytes, len, s->views, s->stages, s->identity, 1);
-        if (le) { le->prog.z_raw = 1; le->prog.lib_sourced = 1; }
+        if (le) {
+            le->prog.z_raw = 1; le->prog.lib_sourced = 1;
+            le->variant = (struct warm_variant){draw, s->f.color_writes};
+        }
         free(bytes); bytes = NULL; len = 0;
         if (le && !le->failed && lib_outputs_ok(le, &s->f, 1) && lib_sampled_numeric_ok(le, &s->f)) { libpack_note_hit(s->identity, "gfx", libpack_state_for_gate(s->lp_gate)); return le; }
         if (le) entry_free(le);
@@ -2404,6 +2424,10 @@ static int nowindow_result_matches(const uint8_t *bytes, size_t len, const struc
         !strcmp(profile, pc->profile_hash);
 }
 
+// 某些宿主只链接程序生产者。没有管线清单时仍按无配方路径在首绘核对。
+extern int nvk_pipe_warm_color_writes(const uint8_t identity[32], uint32_t stages,
+    const struct nvk_warm_draw *draw, uint32_t *writes) __attribute__((weak));
+
 static struct entry *warm_work_run(const struct nvk_prog_rec *rec, int nst) {
     uint8_t *bytes = NULL; size_t len = 0; char why[256] = "";
     struct s2a_direct_compile_context pc;
@@ -2442,15 +2466,28 @@ static struct entry *warm_work_run(const struct nvk_prog_rec *rec, int nst) {
     }
     const enum libpack_state lib_state = rec->lp_ok != 2 ? LIBPACK_OTHER_STATE :
         rec->lp_ssbo_window ? LIBPACK_SSBO_WINDOW : LIBPACK_ALIGNED;
-    // 预热清单不记绘制图元：几何程序这里取不到（topology 传 NULL → miss），等提交线程按本笔图元取
+    uint32_t writes = 0;
+    const struct nvk_warm_draw *draw = NULL;
+    if (!bytes && !compute && nvk_pipe_warm_color_writes &&
+        nvk_pipe_warm_color_writes(rec->identity, rec->stage_mask, &rec->draw, &writes))
+        draw = &rec->draw;
     if (!bytes && libpack_fetch(rec->identity, compute ? NULL : (const uint8_t (*)[8])rec->keys,
-                                compute ? 0 : rec->stage_mask, compute ? rec->keys[0] : NULL, lib_state, NULL, &pc, &bytes, &len)) {
+                                compute ? 0 : rec->stage_mask, compute ? rec->keys[0] : NULL, lib_state, draw, writes, &pc, &bytes, &len)) {
         struct entry *le = compute ? build_compute(bytes, len, &views[0], rec->identity, rec->keys[0], 1) : build(bytes, len, views, rec->stage_mask, rec->identity, 1);
-        if (le) { if (!compute) le->prog.z_raw = 1; le->prog.lib_sourced = 1; }
+        if (le) {
+            if (!compute) le->prog.z_raw = 1;
+            le->prog.lib_sourced = 1;
+            if (draw) le->variant = (struct warm_variant){*draw, writes};
+        }
         free(bytes); bytes = NULL; len = 0;
-        if (le && !le->failed) { libpack_note_hit(rec->identity, compute ? "warm-cs" : "warm-gfx", lib_state); return le; }
+        if (le && !le->failed) {
+            if (!draw || warm_outputs_ok(le, draw, writes)) {
+                libpack_note_hit(rec->identity, compute ? "warm-cs" : "warm-gfx", lib_state);
+                return le;
+            }
+            // 已知配方的模块不相容，不交给后台管线；真实绘制仍以本笔事实独立裁决。
+        } else libpack_mark_bad(rec->identity, compute ? rec->keys[0] : NULL);
         if (le) entry_free(le);
-        libpack_mark_bad(rec->identity, compute ? rec->keys[0] : NULL);
     }
     int nowindow_seed = 0;
     if (!bytes && !compute && nvk_warm_nowindow_enabled()) {
@@ -2749,7 +2786,7 @@ static int shader_resolve_graphics(const struct rp_shader_req *q, const struct r
         if (stages & 0x18u) {
             if (!(caps.caps & NVN_GPU_CAP_TESSELLATION)) { nvn_unimpl("shader", "tessellation_not_enabled", NULL); return -1; }
             if (q->prim != NVN_DRAW_PRIMITIVE_PATCHES) { nvn_unimpl("shader", "tessellation_without_patches_topology", NULL); return -1; }
-        } else if (q->prim >= NVN_DRAW_PRIMITIVE_PATCHES || !topology(q->prim)) {
+        } else if (q->prim >= NVN_DRAW_PRIMITIVE_PATCHES || !nvk_warm_topology(q->prim)) {
             nvn_unimpl("shader", "geometry_topology_unimplemented", NULL); return -1;
         }
     }
@@ -3317,7 +3354,7 @@ static int resolve_compute_slow(const struct rp_prog **out, const struct s2a_dir
         if (!bytes && cdir && !nvn_plat_flag("no_disk_cache", 0) && s2a_program_cache_load(cdir, rq.identity, &bytes, &len, NULL, why, sizeof why) == 0) atomic_fetch_add_explicit(&g_n_cache, 1, memory_order_relaxed);
         // 出包预编库：口径同图形那条（跨局缓存之后、现编之前；同一句柄、同一张不可用表）。键 = 计算阶段 8 字节控制键 rp_S.skey[5]
         struct entry *lpe = NULL;
-        if (!bytes && libpack_fetch(rq.identity, NULL, 0, rp_S.skey[5], unaligned ? LIBPACK_SSBO_WINDOW : LIBPACK_ALIGNED, NULL, &pc, &bytes, &len)) {
+        if (!bytes && libpack_fetch(rq.identity, NULL, 0, rp_S.skey[5], unaligned ? LIBPACK_SSBO_WINDOW : LIBPACK_ALIGNED, NULL, 0, &pc, &bytes, &len)) {
             lpe = build_compute(bytes, len, &rq.source, rq.identity, rp_S.skey[5], 1);
             free(bytes); bytes = NULL; len = 0;
             if (lpe && !lpe->failed) { lpe->prog.lib_sourced = 1; libpack_note_hit(rq.identity, "cs", unaligned ? LIBPACK_SSBO_WINDOW : LIBPACK_ALIGNED); }
@@ -3444,7 +3481,7 @@ void rp_shader_reset(void) {
     }
     free(g_progs.keys); free(g_progs.vals); nvn_hm_init(&g_progs, 32);
     for (uint32_t i = 0; i < g_warm_rep.cap; i++) free(g_warm_rep.vals[i]);
-    free(g_warm_rep.keys); free(g_warm_rep.vals); nvn_hm_init(&g_warm_rep, sizeof(void *) * RP_PROG_STAGES);
+    free(g_warm_rep.keys); free(g_warm_rep.vals); nvn_hm_init(&g_warm_rep, sizeof(struct warm_rep_key));
     free(g_res_tab.keys); free(g_res_tab.vals); nvn_hm_init(&g_res_tab, 32);   // 结果表只借用 entry，随上面的释放一起清
     memset(g_inflight, 0, sizeof g_inflight);
     g_inflight_n = g_inflight_bg = 0;

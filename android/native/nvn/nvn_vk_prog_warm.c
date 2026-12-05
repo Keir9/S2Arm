@@ -620,6 +620,11 @@ int nvk_prog_warm_load(void) {
             memcpy(s.rec.identity, now_id, 32);
             remapped++;
         }
+        if (s.rec.stage_mask != 32u) {
+            s.rec.draw.topology = nvk_topology_from_name(dec->gfx.topology);
+            for (unsigned j = 0; j < 8; j++)
+                nvk_warm_output_type(&s.rec.draw, j, dec->gfx.fragment_output_types[j]);
+        }
         if (usable == keep_cap) { filtered++; continue; }   // 本局上限比文件小：更冷的丢掉
         const uint8_t c1_had = s.rec.c1_ok;
         rec_intern_c1(&s.rec);   // 指针换成本模块的副本（buf 马上释放）
@@ -684,7 +689,10 @@ int nvk_prog_warm_load(void) {
             free(disk[i].blank);   // 本局记录已带自己的存盘形式（同身份即同输入）
         }
         // 冻结集仅来自本次接纳的磁盘条目，不把本局新 note 送去额外编译。
-        if (cs || merged[at].rec.stage_mask != 32u) plan[plan_n++] = merged[at].rec;
+        if (cs || merged[at].rec.stage_mask != 32u) {
+            plan[plan_n] = merged[at].rec;
+            plan[plan_n++].draw = disk[i].rec.draw;
+        }
         loaded++;
     }
     // 计算程序排最前（稳定，其余保持热点顺序）：计算程序后记、uses 小，原样排在几千条图形之后；它的管线是最贵的那种

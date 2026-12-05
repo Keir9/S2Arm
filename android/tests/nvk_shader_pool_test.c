@@ -28,6 +28,12 @@
 #include "direct/program_cache.h"
 #include "direct/libpack_vk.h"   // s2a_libpack_hits / misses / rejects：状态闸探测不许动库自己的计数
 #include "nvn/nvn_vk_prog_warm.h"
+#ifdef S2A_TEST_WARM_FOUT
+#include "nvn/nvn_vk_pipe_warm.h"
+static const char *warm_fout_mode, *warm_fout_case;
+static struct s2a_frag_outputs fixture_fragment_outputs;
+const char *nvk_session_cache_dir(void) { return getenv("S2A_PW_TEST_DIR"); }
+#endif
 #include "dmsh_chain.h"   // DMSH_CHAIN：出包预编库目录 b-<链>-vk 与容器头的链号
 #include <sys/stat.h>
 #include "tbuf_spirv_fixtures.h"
@@ -338,6 +344,13 @@ s2a_direct_compile_fn s2a_direct_bound_compile_any(void) { return fixture_parall
 nvn_gpu_rc nvn_gpu_shader_load(const nvn_gpu_shader_src *s, nvn_gpu_shader *o, nvn_gpu_err *e) {
     (void)e;
     if (fake_gs_success && (unsigned)s->stage < 6) {
+#ifdef S2A_TEST_WARM_FOUT
+        if (warm_fout_mode && s->stage == NVN_GPU_SH_FS) {
+            struct s2a_frag_outputs out = {0};
+            CHECK(!s2a_libpack_spv_frag_interface(s->blob, s->bytes, &out), "fixture fragment interface is readable");
+            fixture_fragment_outputs = out;
+        }
+#endif
         shader_load_count++; gs_loads[s->stage]++; gs_blob_bytes[s->stage] = s->bytes; *o = (nvn_gpu_shader)(uintptr_t)(s->stage + 1); return (nvn_gpu_rc){NVN_GPU_OK};
     }
     if (fake_array_count) { *o = (nvn_gpu_shader)(uintptr_t)1; return (nvn_gpu_rc){NVN_GPU_OK}; }
@@ -2175,10 +2188,18 @@ static void test_libpack_outputs(const uint8_t keys[3][8]) {
     CHECK(!rc && p && p->lib_sourced == (output_fixture_class == 1), "prewarmed integer MRT selects compatible module");
 }
 
+#ifdef S2A_TEST_WARM_FOUT
+#include "warm_fout_cases.inc"
+#endif
+
 static int gs_libpack_test(int diagnose_refusals, int numeric) {
     fake_depth_clip = 1;   // 深度 near=-w 也能用预编库（libpack_state_ok），夹具不带深度零
     rp_shader_reset(); s2a_source_clear(); rp_state_reset(); nvn_unimpl_reset();
     uint8_t k[3][8]; for (unsigned st = 0; st < 3; st++) gs_source(st, 0, k[st]);
+#ifdef S2A_TEST_WARM_FOUT
+    if (warm_fout_case && !strcmp(warm_fout_case, "c1"))
+        gs_source_ex(1, 0, 0x55, k[1]);
+#endif
     memset(&gs_program, 0, sizeof gs_program); gs_program.magic = MAGIC('P','R','O','G'); gs_program.serial = 101; gs_program.nstage = 3;
     memset(gs_stages, 0xff, sizeof gs_stages); memset(gs_keys, 0, sizeof gs_keys);
     for (unsigned i = 0; i < 3; i++) { gs_stages[i] = (uint8_t)i; memcpy(gs_keys[i], k[i], 8); }
@@ -2202,6 +2223,10 @@ static int gs_libpack_test(int diagnose_refusals, int numeric) {
     snprintf(jfs, sizeof jfs, "{\"stage\":\"ps\",\"dm_ctl\":\"%s\",\"bindings\":[]}", hx[1]);
     snprintf(jg0, sizeof jg0, "{\"stage\":\"gs\",\"dm_ctl\":\"%s\",\"gs_input_topology\":0,\"bindings\":[]}", hx[2]);
     snprintf(jg3, sizeof jg3, "{\"stage\":\"gs\",\"dm_ctl\":\"%s\",\"gs_input_topology\":3,\"bindings\":[]}", hx[2]);
+#ifdef S2A_TEST_WARM_FOUT
+    if (warm_fout_case && !strcmp(warm_fout_case, "c1"))
+        snprintf(jfs, sizeof jfs, "{\"stage\":\"ps\",\"dm_ctl\":\"%s\",\"bindings\":[{\"msl_name\":\"c1\",\"kind\":\"c1\",\"arg_id\":0}]}", hx[1]);
+#endif
     if (numeric) snprintf(jfs, sizeof jfs,
         "{\"stage\":\"ps\",\"dm_ctl\":\"%s\",\"bindings\":["
         "{\"msl_name\":\"fp_c3\",\"kind\":\"cbuf\",\"reg\":0,\"arg_id\":0},"
@@ -2258,6 +2283,9 @@ static int gs_libpack_test(int diagnose_refusals, int numeric) {
     snprintf(external_profile, sizeof external_profile, "%s", prof_on);
     fake_gs_success = 1;
     if (output_fixture_path) {
+#ifdef S2A_TEST_WARM_FOUT
+        if (warm_fout_mode) test_warm_fout(warm_fout_mode); else
+#endif
         test_libpack_outputs(k);
         goto cleanup_gs;
     }
@@ -2918,6 +2946,13 @@ int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--live-compile-default")) return live_compile_thread_test(0);
     if (argc == 2 && !strcmp(argv[1], "--live-compile-thread")) return live_compile_thread_test(1);
     if (argc == 2 && !strcmp(argv[1], "--diag-compile")) return diag_compile_test();
+#ifdef S2A_TEST_WARM_FOUT
+    if (argc == 5 && !strcmp(argv[1], "--warm-fout")) {
+        output_fixture_path = argv[2];
+        warm_fout_mode = argv[3]; warm_fout_case = argv[4];
+        return gs_libpack_test(0, 0);
+    }
+#endif
     if (argc == 4 && !strcmp(argv[1], "--lp-output")) {
         output_fixture_path = argv[2];
         output_fixture_class = atoi(argv[3]);
