@@ -658,9 +658,7 @@ static void dq_tune(void) {
     atomic_store_explicit(&g_dq_spin, nvn_plat_flag("nvk_dq_spin", 200), memory_order_relaxed);
     const int poll_us = nvn_plat_flag("nvk_dq_poll_us", 0);
     if (atomic_exchange_explicit(&g_dq_poll_us, poll_us, memory_order_relaxed) != poll_us) dq_wake();   // 睡法变了：叫醒睡着的录制线程，它每圈重读睡法，醒来就按新的睡
-    int kb = -1;
-    if (kb < 0) kb = nvn_plat_flag("nvk_dq_wake_kb", -1);
-    if (kb < 0) kb = opt ? 32 : 0;   // 批量唤醒阈值（32 KiB）：降低无效唤醒频次，commit/present 仍立即唤醒零延迟
+    const int kb = nvn_plat_flag("nvk_dq_wake_kb", 0);
     atomic_store_explicit(&g_dq_wake_bytes, kb > 0 ? (uint64_t)kb << 10 : 0, memory_order_relaxed);
     static int logged = 0;
     if (!logged || prev_opt != opt) {

@@ -56,7 +56,10 @@ int nvn_plat_flag(const char *name, int dflt) {
     if (!strcmp(name, "nvk_dq")) return atomic_load(&g_flag_dq);
     if (!strcmp(name, "nvk_dq_spin")) return atomic_load(&g_flag_spin);
     if (!strcmp(name, "nvk_dq_poll_us")) return atomic_load(&g_flag_poll);
-    if (!strcmp(name, "nvk_dq_wake_kb")) return atomic_load(&g_flag_wake_kb);
+    if (!strcmp(name, "nvk_dq_wake_kb")) {
+        const int value = atomic_load(&g_flag_wake_kb);
+        return value >= 0 ? value : dflt;
+    }
     return dflt;
 }
 void nvn_plat_log(int level, const char *cls, const char *text) {
@@ -454,6 +457,31 @@ static void run_drain_window(void) {
     observe_drain = 0;
 }
 
+static void run_default_wake(void) {
+    phase("C11 缺省唤醒与显式批量唤醒");
+    for (int missing = 0; missing <= 1; ++missing) {
+        set_wait(0, 0, 32);
+        if (missing) {
+            atomic_store(&g_flag_wake_kb, -1);
+            for (int i = 0; i < 64; ++i) vkQueueSubmit(NULL, 0, NULL, VK_NULL_HANDLE);
+        }
+        reset_sinks();
+        uint64_t start = now_ns();
+        while (!atomic_load(&g_dq_sleeping) && now_ns() - start < 500000000ull) usleep(200);
+        CHECK(atomic_load(&g_dq_sleeping), "C11: recorder must be asleep before draw");
+        uint64_t wakes = nvn_vk_dbg_dq_stat(DQS_WAKE);
+        issue_draws(0, 1);
+        int consumed = wait_executed(0, 1, 200) >= 0;
+        unsigned long long threshold = atomic_load(&g_dq_wake_bytes);
+        CHECK(consumed == missing && (nvn_vk_dbg_dq_stat(DQS_WAKE) > wakes) == missing,
+              "C11: missing=%d threshold=%llu bytes consumed before drain=%d", missing, threshold, consumed);
+        vkEndCommandBuffer(cb_of(1));
+        CHECK(g_cnt[0] == 1, "C11: single draw executed exactly once");
+        printf("C11 missing=%d threshold=%llu consumed before drain=%d\n", missing, threshold, consumed);
+    }
+    set_wait(200, 0, 0);
+}
+
 static void run_wait_phase(void) {
     phase("C6 录制线程怎么等活");
     set_dq(1);
@@ -776,6 +804,7 @@ int main(int argc, char **argv) {
     if (WANT("C6")) run_wait_phase();
     if (WANT("C9")) run_idle_window();
     if (WANT("C10")) run_drain_window();
+    if (WANT("C11")) run_default_wake();
     if (WANT("C7")) run_latency_phase();
     if (WANT("C1b")) { set_wait(0, 100, 4); run_seq_phase("C1b 多生产者序列（定时醒 + 按批叫，无清空噪声）", 4, 160000, 0, 0); set_wait(200, 0, 0); }
     if (WANT("C8")) run_fill_steal_phase();
