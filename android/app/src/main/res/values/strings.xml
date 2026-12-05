@@ -379,4 +379,6 @@
     <string name="guide_next">Next</string>
     <string name="guide_start">Start playing</string>
     <string name="guide_art_code_hint">Paste this code in the group chat or a GitHub issue</string>
+    <string name="game_session_channel">Game sessions</string>
+    <string name="game_session_active">Game running; stays active in background</string>
 </resources>

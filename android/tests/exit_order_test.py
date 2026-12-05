@@ -114,6 +114,10 @@ public class ExitOrderFixture extends ParentActivity {
     static class Keyboard { void pause() { } }
     static class GameAudioFocus { void pause() { } void resume() { } }
     static class DguardNotice { void pause() { } void resume() { } void show(String d) { } }
+    static class GameSessionService {
+        static boolean ended;
+        static void end() { ended = true; }
+    }
     static class Library { void close() { events.add("library_close"); } }
     static class Build { static class VERSION { static final int SDK_INT=33; } }
     static class Dispatcher { void unregisterOnBackInvokedCallback(Object cb) { } }
@@ -158,6 +162,7 @@ public class ExitOrderFixture extends ParentActivity {
         static boolean lastNormal;
         static void stopGame(long host,String why,boolean normal) {
             lastNormal=normal;
+            check(GameSessionService.ended, "end the game service before native teardown");
             check(!current.finishing, "native teardown must start before task finish");
             ++stops; events.add("native_stop_admitted");
         }
@@ -181,6 +186,7 @@ public class ExitOrderFixture extends ParentActivity {
     void requestOrientation(android.content.Intent intent) { }
     // EXACT_METHODS
     static ExitOrderFixture fresh() {
+        GameSessionService.ended = false;
         events.clear(); deferred.clear(); NativeBridge.stops=NativeBridge.destroys=NativeBridge.debugRequests=0;
         return current=new ExitOrderFixture();
     }
@@ -280,6 +286,64 @@ class GameActivity extends ExitOrderFixture { static final String TITLE_EXTRA="t
 '''
 
 
+# Exercise the production service callbacks with independently scheduled start delivery.
+# The SDK-facing notification and Binder calls are replaced by recorded boundary events.
+SERVICE_FIXTURE = r'''
+class ServiceFixture {
+    static final int STOP_FOREGROUND_REMOVE=1, START_NOT_STICKY=2;
+    static final int NOTIFICATION=1;
+    static class ServiceInfo { static final int FOREGROUND_SERVICE_TYPE_SPECIAL_USE=0x40000000; }
+    static class Log { static void w(String tag, String message, Throwable e) {} }
+    static class Intent { Intent(Context c, Class<?> service) {} }
+    static class Context {
+        int requests;
+        void startForegroundService(Intent ignored) { requests++; }
+    }
+    int promotions, removals, stops;
+    boolean denied;
+    Object notification() { return new Object(); }
+    void startForeground(int id, Object notice, int type) {
+        if (denied) throw new SecurityException();
+        promotions++;
+    }
+    void stopForeground(int mode) { removals++; }
+    void stopSelf() { stops++; }
+    public void onDestroy() {}
+}
+class GameSessionService extends ServiceFixture {
+    private static boolean playing;
+    private static GameSessionService active;
+    // SERVICE_METHODS
+    static void check(boolean ok, String detail) { if (!ok) throw new AssertionError(detail); }
+    public static void main(String[] args) {
+        Context context = new Context();
+        GameSessionService service = new GameSessionService();
+        begin(context);
+        begin(context);
+        check(context.requests == 1, "one promotion request per game");
+        check(service.onStartCommand(null, 0, 1) == START_NOT_STICKY, "no session restart on kill");
+        check(service.promotions == 1 && service.stops == 0, "retain service while game is active");
+        end();
+        end();
+        check(service.removals == 1 && service.stops == 1, "remove notification and stop only once");
+        begin(context);
+        end();
+        GameSessionService late = new GameSessionService();
+        late.onStartCommand(null, 0, 2);
+        check(late.promotions == 1 && late.removals == 1 && late.stops == 1, "retire late promotion");
+        begin(context);
+        GameSessionService denied = new GameSessionService();
+        denied.denied = true;
+        denied.onStartCommand(null, 0, 3);
+        check(denied.stops == 1 && denied.promotions == 0, "stop rejected service");
+        begin(context);
+        check(context.requests == 4, "next game may retry after a rejected promotion");
+        System.out.println("PASS: service lifetime, duplicate start/stop, late delivery and rejected promotion");
+    }
+}
+'''
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--source',type=Path,default=Path(__file__).resolve().parents[1]/'app/src/main/java/org/s2arm/android/MainActivity.java')
@@ -308,7 +372,14 @@ def run(a, methods, out):
     a.out.mkdir(parents=True,exist_ok=True)
     harness=a.out/'ExitOrderFixture.java'
     harness.write_text(SCAFFOLD.replace('// EXACT_METHODS',methods))
-    subprocess.run([a.javac,'-d',str(a.out),str(harness)],check=True)
+    source = a.source.with_name('GameSessionService.java').read_text()
+    signatures = ['static void begin(', 'static void end()', 'private void finishSession()',
+                  'public int onStartCommand(', 'public void onDestroy()']
+    callbacks = '\n'.join(method(source, signature) for signature in signatures)
+    service = a.out/'ServiceFixture.java'
+    service.write_text(SERVICE_FIXTURE.replace('// SERVICE_METHODS', callbacks))
+    subprocess.run([a.javac,'-d',str(a.out),str(harness),str(service)],check=True)
+    subprocess.run([a.java,'-cp',str(a.out),'GameSessionService'],check=True)
     return subprocess.run([a.java,'-cp',str(a.out),'ExitOrderFixture']).returncode
 
 

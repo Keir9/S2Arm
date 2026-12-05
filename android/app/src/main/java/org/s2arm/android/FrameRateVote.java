@@ -43,7 +43,7 @@ final class FrameRateVote {
         }
         lowerSince = -1;
         try {
-            surface.setFrameRate(valid, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE);
+            surface.setFrameRate(valid, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE, Surface.CHANGE_FRAME_RATE_ALWAYS);
             last = valid;
         } catch (RuntimeException error) {
             System.err.println("[s2a] display frame-rate vote failed: " + error);

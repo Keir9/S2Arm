@@ -22,6 +22,7 @@ public final class FrameRateVoteTest {
         Object vote = ctor.newInstance(); Surface first = new Surface();
         attach.invoke(vote, first); target.invoke(vote, 60f);
         check(first.calls == 1 && first.value == 60f && first.compatibility == 1, "first vote is immediate and FIXED_SOURCE");
+        check(first.strategy == Surface.CHANGE_FRAME_RATE_ALWAYS, "game vote must permit non-seamless refresh changes");
         target.invoke(vote, 60f); check(first.calls == 1, "unchanged vote is not repeated");
         // lowering waits 5 s of continuous lower requests
         target.invoke(vote, 30f); check(first.calls == 1, "lowering is held at first request");

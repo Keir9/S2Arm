@@ -357,4 +357,6 @@
     <string name="guide_next">次へ</string>
     <string name="guide_start">プレイを開始</string>
     <string name="guide_art_code_hint">このコードをグループチャットまたは GitHub の Issue に貼り付けてください</string>
+    <string name="game_session_channel">ゲームセッション</string>
+    <string name="game_session_active">ゲーム実行中・バックグラウンドでも維持</string>
 </resources>

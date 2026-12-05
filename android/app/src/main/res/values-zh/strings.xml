@@ -377,4 +377,6 @@
     <string name="guide_next">下一步</string>
     <string name="guide_start">开始玩</string>
     <string name="guide_art_code_hint">把这个码贴到群里或 GitHub 帖子</string>
+    <string name="game_session_channel">游戏会话</string>
+    <string name="game_session_active">游戏运行中，切到后台保持运行</string>
 </resources>

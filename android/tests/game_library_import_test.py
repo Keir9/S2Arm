@@ -24,7 +24,7 @@ STUBS = {
  public static int myPid() {throw new AssertionError("save import unexpectedly called");} }''',
 'android/os/Environment.java': '''package android.os; public class Environment { public static boolean allFiles=true;
  public static boolean isExternalStorageManager(){return allFiles;} public static java.io.File getExternalStorageDirectory(){return new java.io.File("/storage/emulated/0");} }''',
-'android/Manifest.java': '''package android; public class Manifest { public static class permission { public static final String READ_EXTERNAL_STORAGE="android.permission.READ_EXTERNAL_STORAGE"; } }''',
+'android/Manifest.java': '''package android; public class Manifest { public static class permission { public static final String READ_EXTERNAL_STORAGE="android.permission.READ_EXTERNAL_STORAGE", POST_NOTIFICATIONS="android.permission.POST_NOTIFICATIONS"; } }''',
 'android/provider/Settings.java': '''package android.provider; public class Settings { public static final String ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION="a", ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION="b"; }''',
 'android/content/ClipData.java': '''package android.content; import android.net.Uri; public class ClipData {
  public static ClipData newRawUri(CharSequence label,Uri uri){throw new AssertionError("diagnostic share unexpectedly called");} }''',
@@ -81,7 +81,10 @@ STUBS = {
 'android/util/Log.java': '''package android.util; public class Log { public static final int DEBUG=3; public static int d(String a,String b){return 0;} public static boolean isLoggable(String a,int b){return false;} public static final java.util.List<String> messages=new java.util.concurrent.CopyOnWriteArrayList<>(); public static final java.util.concurrent.BlockingQueue<String> queue=new java.util.concurrent.LinkedBlockingQueue<>(); public static int i(String a,String b){messages.add(b);queue.add(b);return 0;} public static int w(String a,String b,Throwable t){return 0;} public static int e(String a,String b){messages.add(b);queue.add(b);return 0;} }''',
 'android/util/DisplayMetrics.java': '''package android.util; public class DisplayMetrics { public float density=1; }''',
 'android/content/res/Resources.java': '''package android.content.res; public class Resources { public android.util.DisplayMetrics getDisplayMetrics(){return new android.util.DisplayMetrics();} }''',
-'android/os/Bundle.java': '''package android.os; public class Bundle { public String getString(String k){return null;} public void putString(String k,String v){} public boolean getBoolean(String k){return false;} public void putBoolean(String k,boolean v){} }''',
+'android/os/Bundle.java': '''package android.os; public class Bundle {
+ private final java.util.Map<String,Object> values=new java.util.HashMap<>();
+ public String getString(String k){return (String)values.get(k);} public void putString(String k,String v){values.put(k,v);}
+ public boolean getBoolean(String k){return Boolean.TRUE.equals(values.get(k));} public void putBoolean(String k,boolean v){values.put(k,v);} }''',
 'android/content/Intent.java': '''package android.content; import android.net.Uri; import java.util.*; public class Intent {
  public static final String ACTION_OPEN_DOCUMENT_TREE="android.intent.action.OPEN_DOCUMENT_TREE", ACTION_SEND="android.intent.action.SEND", EXTRA_STREAM="android.intent.extra.STREAM";
  public static final String ACTION_OPEN_DOCUMENT="android.intent.action.OPEN_DOCUMENT", ACTION_CREATE_DOCUMENT="android.intent.action.CREATE_DOCUMENT", CATEGORY_OPENABLE="android.intent.category.OPENABLE", EXTRA_TITLE="android.intent.extra.TITLE";
@@ -129,7 +132,8 @@ STUBS = {
 'org/s2arm/android/LibraryShelf.java': '''package org.s2arm.android; import android.content.Context; import android.view.View; import java.io.File;
  final class LibraryShelf extends View { interface Listener { void play(String titleId); void openGameSettings(); void openControllers(); void openSettings(); void refreshImports(); void importHelp(); }
  static final java.util.List<String> added=new java.util.ArrayList<>();
- LibraryShelf(Context c,Listener l){} void addGame(String titleId,String name,File art){added.add(titleId);} void setReady(String titleId,boolean ready){} String selectedId(){return null;} void refreshPlaytime(){}
+ static Listener listener;
+ LibraryShelf(Context c,Listener l){listener=l;} void addGame(String titleId,String name,File art){added.add(titleId);} void setReady(String titleId,boolean ready){} String selectedId(){return null;} void refreshPlaytime(){}
  void select(String titleId){} }''',
 # 首次进入游戏库的引导（Dialog + Canvas，另有 first_run_guide_test）：这里当作已看过，不弹
 'org/s2arm/android/FirstRunGuide.java': '''package org.s2arm.android; final class FirstRunGuide {
@@ -141,8 +145,12 @@ STUBS = {
  public Activity(){super(testRoot);} public void onCreate(Bundle b){} protected void onResume(){} protected void onPause(){} protected void onNewIntent(Intent i){}
  protected void onActivityResult(int a,int b,Intent i){} protected void onSaveInstanceState(Bundle b){} protected void onDestroy(){} public Intent getIntent(){return intent;} public void setIntent(Intent i){intent=i;}
  public Resources getResources(){return new Resources();} public void setContentView(View v){} public void startActivityForResult(Intent i,int n){}
- public void startActivity(Intent i){} public void runOnUiThread(Runnable r){r.run();} public boolean isDestroyed(){return false;} public boolean isFinishing(){return false;}
- public int checkSelfPermission(String p){return 0;} public void requestPermissions(String[] p,int r){} public void onRequestPermissionsResult(int r,String[] p,int[] g){}
+ public final java.util.List<Intent> started=new java.util.ArrayList<>();
+ public void startActivity(Intent i){started.add(i);} public void runOnUiThread(Runnable r){r.run();} public boolean isDestroyed(){return false;} public boolean isFinishing(){return false;}
+ public int permissionResult=0, requests, requestCode; public String[] requestedPermissions;
+ public int checkSelfPermission(String p){return permissionResult;}
+ public void requestPermissions(String[] p,int r){requests++;requestedPermissions=p;requestCode=r;}
+ public void onRequestPermissionsResult(int r,String[] p,int[] g){}
  public android.window.OnBackInvokedDispatcher getOnBackInvokedDispatcher(){return new android.window.OnBackInvokedDispatcher();} }''',
 'android/window/OnBackInvokedCallback.java': '''package android.window; public interface OnBackInvokedCallback { void onBackInvoked(); }''',
 'android/window/OnBackInvokedDispatcher.java': '''package android.window; public class OnBackInvokedDispatcher { public static final int PRIORITY_DEFAULT=0;
@@ -213,7 +221,7 @@ STUBS = {
 'org/s2arm/android/GameResume.java': '''package org.s2arm.android; import java.io.File; import java.io.IOException; public class GameResume { static String activeTitle(File c){return null;}
  public static final String EXTRA="resume"; public static String requireSame(File f,int p,String t,File g) throws IOException,BootContract.BadGame{return t;} }''',
 'org/s2arm/android/GameActivity.java': '''package org.s2arm.android; import android.content.*; public class GameActivity { static final String SWITCH_EXTRA="org.s2arm.android.SWITCH_GAME", NAME_EXTRA="s2arm.game_name";
- public static int runningPid(Context c){return 0;} public static Intent launch(Context c,Intent i,String t){return i;} }''',
+ public static int runningPid(Context c){return 0;} public static Intent launch(Context c,Intent i,String t){return i.putExtra("fixture.title",t);} }''',
 'org/s2arm/android/BootSpecSource.java': '''package org.s2arm.android; import java.io.*; import android.content.Context;
  public class BootSpecSource { public static BootSpec build(Context c,File f,BootContract.Game g) throws IOException {return new BootSpec();} }''',
 # Only Android stat wiring is substituted: call the real fingerprint's host NIO
@@ -495,6 +503,90 @@ public class ReportProbe {
 }
 '''
 
+
+STUBS['org/s2arm/android/NotificationLaunchProbe.java'] = r'''package org.s2arm.android;
+
+import android.app.Activity;
+import android.os.Bundle;
+import java.nio.file.Path;
+
+public final class NotificationLaunchProbe {
+    private static final String PERMISSION = "android.permission.POST_NOTIFICATIONS";
+    private static final String TITLE = "fixture-game";
+
+    private static void check(boolean condition, String problem) {
+        if (!condition) throw new AssertionError(problem);
+    }
+
+    private static LibraryActivity open(Path root, int result, Bundle state) {
+        Activity.testRoot = root.toFile();
+        LibraryActivity activity = new LibraryActivity();
+        activity.permissionResult = result;
+        activity.onCreate(state);
+        return activity;
+    }
+
+    private static void launched(LibraryActivity activity) {
+        check(activity.started.size() == 1
+                && TITLE.equals(activity.started.get(0).getStringExtra("fixture.title")), "launch the requested game once");
+    }
+
+    public static void main(String[] args) {
+        try {
+            verify(Path.of(args[0]));
+        } catch (AssertionError failure) {
+            failure.printStackTrace();
+            System.exit(1);
+        }
+    }
+
+    private static void verify(Path root) {
+        LibraryActivity denied = open(root.resolve("denied"), -1, null);
+        check(denied.requests == 0, "opening the library must not request permission");
+        LibraryShelf.listener.play(TITLE);
+        check(denied.requests == 1 && denied.started.isEmpty()
+                && java.util.Arrays.equals(denied.requestedPermissions, new String[]{PERMISSION}),
+                "first player launch must ask for notifications before starting");
+        LibraryShelf.listener.play(TITLE);
+        check(denied.requests == 1 && denied.started.isEmpty(), "repeated taps must wait for the same permission result");
+
+        int request = denied.requestCode;
+        Bundle saved = new Bundle();
+        denied.onSaveInstanceState(saved);
+        denied.onDestroy();
+        LibraryActivity restored = open(root.resolve("denied"), -1, saved);
+        restored.onRequestPermissionsResult(request + 1, new String[]{PERMISSION}, new int[]{-1});
+        check(restored.started.isEmpty(), "unrelated permission callback must not start the game");
+        restored.onRequestPermissionsResult(request, new String[]{PERMISSION}, new int[]{-1});
+        launched(restored);
+        restored.onRequestPermissionsResult(request, new String[]{PERMISSION}, new int[]{-1});
+        launched(restored);
+        restored.onDestroy();
+
+        LibraryActivity next = open(root.resolve("denied"), -1, null);
+        LibraryShelf.listener.play(TITLE);
+        check(next.requests == 0, "denial must be remembered across library instances");
+        launched(next);
+        next.onDestroy();
+
+        LibraryActivity granted = open(root.resolve("grant"), -1, null);
+        LibraryShelf.listener.play(TITLE);
+        granted.permissionResult = 0;
+        granted.onRequestPermissionsResult(granted.requestCode, new String[]{PERMISSION}, new int[]{0});
+        check(granted.requests == 1, "first grant follows one permission request");
+        launched(granted);
+        granted.onDestroy();
+
+        LibraryActivity alreadyGranted = open(root.resolve("already-granted"), 0, null);
+        LibraryShelf.listener.play(TITLE);
+        check(alreadyGranted.requests == 0, "existing permission must not interrupt launch");
+        launched(alreadyGranted);
+        alreadyGranted.onDestroy();
+        System.out.println("PASS notification permission: ask once, grant/deny, recreation and existing grant");
+    }
+}
+'''
+
 class GameLibraryImportTest(unittest.TestCase):
     def run_contract(self, automatic_scan=False, missing_receipt=False, missing_fingerprint=False, w2=False, bypass_admission=False, preferences_not_published=False, library_as_status=False, probe=None, report_dropped=False):
         with tempfile.TemporaryDirectory(prefix='s2a-library-import-') as temporary:
@@ -568,6 +660,11 @@ class GameLibraryImportTest(unittest.TestCase):
                 ['java', '-Djava.io.tmpdir=' + str(base), '-cp', str(base / 'classes'),
                  probe or ('org.s2arm.android.W2ImportProbe' if w2 else 'org.s2arm.android.ImportProbe'), str(base / 'data')],
                 capture_output=True, text=True, timeout=20)
+
+    def test_player_launch_requests_notification_permission_once(self):
+        result = self.run_contract(probe='org.s2arm.android.NotificationLaunchProbe')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('PASS notification permission:', result.stdout)
 
     def test_import_report_reaches_the_connection(self):
         # 导入结论走回报口回给电脑（不靠 logcat）：成功 / 回执 / 原地拒绝 / relayReport 线上字节 / 对端断开都按协议

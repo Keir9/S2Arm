@@ -357,4 +357,6 @@
     <string name="guide_next">Suivant</string>
     <string name="guide_start">Commencer à jouer</string>
     <string name="guide_art_code_hint">Collez ce code dans le groupe de discussion ou une issue GitHub</string>
+    <string name="game_session_channel">Sessions de jeu</string>
+    <string name="game_session_active">Jeu en cours ; reste actif en arrière-plan</string>
 </resources>
