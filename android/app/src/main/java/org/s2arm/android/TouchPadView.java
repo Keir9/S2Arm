@@ -18,6 +18,10 @@ final class TouchPadView extends View {
         void onTouchPad(boolean fromInputEvent);
         /** Exactly four fingers held for MENU_HOLD_MS (the iOS gesture): the in-game touch menu. */
         default void onTouchMenu() { }
+        /** Touch landed while virtual controls were auto-hidden by a physical controller. */
+        default void onTouchTakeover() { }
+        /** Player tapped the top-bar D3 layout editor button. */
+        default void onD3LayoutEditRequested() { }
     }
     static final long MENU_HOLD_MS = 1500;
 
@@ -33,10 +37,127 @@ final class TouchPadView extends View {
     private boolean trace;
     private boolean editing;
     private int opacityPercent = 100;
+    private boolean viewAttached;
+    private boolean d3ArpgEnabled;
+    private D3ArpgOverlayController d3Arpg;
+    private D3TuningConfig d3Tuning;
+    private D3ArpgOverlayController.EditorListener d3EditorUiListener;
+    private static final D3ArpgOverlayController.HudIconSource NATIVE_HUD_SOURCE =
+        new D3ArpgOverlayController.HudIconSource() {
+            @Override public void configure(boolean enabled, float[] uvRects4, int count, int tilePx, int strideFrames) {
+                NativeBridge.configureHudCapture(enabled, uvRects4, count, tilePx, strideFrames);
+            }
+            @Override public long poll(long lastSeq, java.nio.ByteBuffer dstRgba) {
+                return NativeBridge.pollHudIcons(lastSeq, dstRgba);
+            }
+        };
+
+    boolean isD3ArpgEnabled() { return d3ArpgEnabled; }
+    boolean isD3LayoutEditing() { return d3ArpgEnabled && d3Arpg != null && d3Arpg.isEditing(); }
+    D3ArpgOverlayController d3ArpgController() { return d3Arpg; }
+
+    void applyD3Tuning(D3TuningConfig cfg) {
+        this.d3Tuning = cfg;
+        if (d3Arpg != null && cfg != null) {
+            d3Arpg.applyTuning(cfg);
+        }
+    }
+
+    void setD3EditorUiListener(D3ArpgOverlayController.EditorListener uiListener) {
+        this.d3EditorUiListener = uiListener;
+    }
+
+    void setD3ArpgEnabled(boolean enabled) {
+        if (d3ArpgEnabled == enabled) return;
+        release();
+        d3ArpgEnabled = enabled;
+        if (enabled) {
+            if (d3Arpg == null) {
+                float density = getResources().getDisplayMetrics().density;
+                d3Arpg = new D3ArpgOverlayController(density, NATIVE_HUD_SOURCE, () -> listener.onTouchPad(true));
+                d3Arpg.configurePersistence(getContext(), "s2a");
+                d3Arpg.setEditorListener(new D3ArpgOverlayController.EditorListener() {
+                    @Override public void onLayoutEditRequested() {
+                        listener.onD3LayoutEditRequested();
+                    }
+                    @Override public void onEditorStateChanged(String selectionText, boolean editCombatMode,
+                                                               boolean groupMode, boolean snapEnabled, float scale) {
+                        D3ArpgOverlayController.EditorListener ui = d3EditorUiListener;
+                        if (ui != null) ui.onEditorStateChanged(selectionText, editCombatMode, groupMode, snapEnabled, scale);
+                    }
+                    @Override public void onEditorDragStateChanged(boolean dragging) {
+                        D3ArpgOverlayController.EditorListener ui = d3EditorUiListener;
+                        if (ui != null) ui.onEditorDragStateChanged(dragging);
+                    }
+                });
+            }
+            if (d3Tuning != null) d3Arpg.applyTuning(d3Tuning);
+            d3Arpg.setOpacity(opacityPercent / 100f);
+            syncD3Size();
+            if (viewAttached && controlsVisible && !editing) d3Arpg.onAttached(this);
+        } else if (d3Arpg != null) {
+            d3Arpg.onDetached();
+        }
+        listener.onTouchPad(false);
+        invalidate();
+    }
+
+    boolean readD3Input(int[] out5) {
+        if (isD3LayoutEditing()) {
+            if (out5 != null && out5.length >= 5) {
+                out5[0] = out5[1] = out5[2] = out5[3] = out5[4] = 0;
+            }
+            return true;
+        }
+        if (!d3ArpgEnabled || d3Arpg == null || !controlsVisible || editing) return false;
+        d3Arpg.readInput(out5);
+        return true;
+    }
+
+    void onActivityPause() {
+        release();
+        if (d3Arpg != null) d3Arpg.onDetached();
+    }
+
+    void onActivityResume() {
+        if (d3Arpg != null && !d3Arpg.isEditing()) {
+            d3Arpg.loadPersistedLayout(true);
+        }
+        if (viewAttached && d3ArpgEnabled && d3Arpg != null && (controlsVisible || d3Arpg.isEditing()) && !editing) {
+            syncD3Size();
+            d3Arpg.onAttached(this);
+        }
+    }
+
+    private boolean isTabletDevice() {
+        return getResources().getConfiguration().smallestScreenWidthDp >= 600;
+    }
+
+    private void syncD3Size() {
+        if (d3Arpg != null && getWidth() > 0 && getHeight() > 0) {
+            d3Arpg.onSizeChanged(getWidth(), getHeight(), insetLeft, insetTop, insetRight, insetBottom, isTabletDevice());
+        }
+    }
+
+    @Override protected void onAttachedToWindow() {
+        super.onAttachedToWindow();
+        viewAttached = true;
+        if (d3ArpgEnabled && d3Arpg != null && controlsVisible && !editing) {
+            syncD3Size();
+            d3Arpg.onAttached(this);
+        }
+    }
+
+    @Override protected void onDetachedFromWindow() {
+        viewAttached = false;
+        if (d3Arpg != null) d3Arpg.onDetached();
+        super.onDetachedFromWindow();
+    }
 
     int opacityPercent() { return opacityPercent; }
     void setOpacityPercent(int percent) {
         opacityPercent = Math.max(0, Math.min(100, percent));
+        if (d3Arpg != null) d3Arpg.setOpacity(opacityPercent / 100f);
         invalidate();
     }
 
@@ -71,6 +192,14 @@ final class TouchPadView extends View {
         if (controlsVisible == visible) return;
         release();
         controlsVisible = visible;
+        if (d3Arpg != null) {
+            if (visible && d3ArpgEnabled && viewAttached && !editing) {
+                syncD3Size();
+                d3Arpg.onAttached(this);
+            } else {
+                d3Arpg.onDetached();
+            }
+        }
         invalidate();
     }
 
@@ -152,7 +281,7 @@ final class TouchPadView extends View {
         relayout();
     }
 
-    boolean editing() { return editing; }
+    boolean editing() { return editing || isD3LayoutEditing(); }
 
     /** Drag mode: every control can be moved; nothing reaches the game or the pad's input state. */
     void beginEditing() {
@@ -184,13 +313,23 @@ final class TouchPadView extends View {
         pad.cancel();
         revokeGameViewport();
         pad.layout(insetLeft, insetTop, getWidth() - insetLeft - insetRight, getHeight() - insetTop - insetBottom);
+        syncD3Size();
         listener.onTouchPad(false);
         invalidate();
     }
 
     @Override public boolean onTouchEvent(MotionEvent e) {
+        if (isD3LayoutEditing()) return d3Arpg.onTouchEvent(e);
         if (editing) return handleEditEvent(e);
         watchMenuHold(e);
+        if (!controlsVisible && e.getActionMasked() == MotionEvent.ACTION_DOWN) {
+            listener.onTouchTakeover();
+            if (d3ArpgEnabled && controlsVisible) return true; // 首指仅唤醒触控层，防误触发技能
+        }
+        if (d3ArpgEnabled && d3Arpg != null) {
+            if (!controlsVisible) return true;
+            return d3Arpg.onTouchEvent(e);
+        }
         try {
             return handleTouchEvent(e);
         } catch (IllegalArgumentException | IllegalStateException error) {
@@ -297,13 +436,22 @@ final class TouchPadView extends View {
         removeCallbacks(menuHold);
         pad.cancel();
         gameTouch.cancel();
+        if (d3Arpg != null) d3Arpg.releaseAll();
         lastButtons = 0;
         listener.onTouchPad(false);
         invalidate();
     }
 
     @Override protected void onDraw(Canvas canvas) {
+        if (isD3LayoutEditing()) {
+            d3Arpg.onFrame(canvas, android.os.SystemClock.elapsedRealtimeNanos());
+            return;
+        }
         if (!controlsVisible && !editing) return;
+        if (d3ArpgEnabled && d3Arpg != null && !editing) {
+            d3Arpg.onFrame(canvas, android.os.SystemClock.elapsedRealtimeNanos());
+            return;
+        }
         if (editing) canvas.drawColor(0x66000000);   // the game dims; every control can be dragged
         ring.setColor(appearanceColor(0x99FFFFFF));
         text.setColor(appearanceColor(0xCCFFFFFF));

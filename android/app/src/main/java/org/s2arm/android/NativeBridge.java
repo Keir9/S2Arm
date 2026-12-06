@@ -274,5 +274,9 @@ final class NativeBridge {
      *  路径按标准 UTF-8 字节传（文件名可能带补充平面字符，JNI modified UTF-8 不行）；img 为 null = 还没找到 .img。
      *  返回标准 UTF-8「码\t游戏号\t原因」，码见 TwoFileImport.Code；不带游戏运行时的诊断库返回 format_unsupported。 */
     static native byte[] stageS2arm(byte[] s2arm, byte[] img, byte[] stageDir, String hostAbi, String rewriterId);
+    /** Async Vulkan HUD icon tile capture (up to 10 normalized UV rects [u0,v0,u1,v1], tilePx 16..128, sampled every strideFrames). */
+    static native void configureHudCapture(boolean enabled, float[] uvRects4, int count, int tilePx, int strideFrames);
+    /** Poll latest captured HUD icon strip (RGBA8, alpha=255); returns lastSeq if unchanged, or copies into DirectByteBuffer and returns new seq. */
+    static native long pollHudIcons(long lastSeq, java.nio.ByteBuffer dstRgba);
 }
 
