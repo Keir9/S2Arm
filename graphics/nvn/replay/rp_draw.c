@@ -1588,6 +1588,22 @@ static int compute_read_view(nvn_gpu_view v) {
     if (!nvn_gpu_view_access_span(v, &span)) return -1;
     return rp_access_read(&g_compute_access, &span);
 }
+// 弱链接[replay]：nvn_gpu_pool_access_view
+static int compute_read_pool(nvn_gpu_pool_table table) {
+    // Sampled image tables cannot alias a buffer-only write. Avoid walking the table in that case.
+    size_t w = 0;
+    while (w < g_compute_access.n && !g_compute_access.span[w].aspects) w++;
+    if (w == g_compute_access.n) return 0;
+    if (!table) return -1;
+    // Older backends without view enumeration must publish pending image writes before a pool read.
+    if (!nvn_gpu_pool_access_view) return 1;
+    nvn_gpu_view v;
+    for (uint32_t i = 0; (v = nvn_gpu_pool_access_view(table, i)) != NULL; i++) {
+        int hit = compute_read_view(v);
+        if (hit) return hit;
+    }
+    return 0;
+}
 // 弱链接[replay]：nvn_gpu_shader_write_end
 // 弱链接[replay]：rp_post_gpu_write_prefix
 // Optional backend reflection for the final compute module. Zero means no proven endpoint.
@@ -3224,6 +3240,10 @@ afbc_draw_rebind:;
                 else if (sb && sb_unmapped(sb) && e->src_kind == NVN_RB_SBUFP) ACCESS_READ(compute_read_buf(rp_buf_for_null_storage(), 0, 0x10000));
             } else if (e->src_kind == NVN_RB_SBUFQ) {   // 推常量槽里的存储缓冲：准备阶段解析好的那一段（g_uboa_*）
                 if (g_uboa_ok[st][i]) ACCESS_READ(compute_read_buf(g_uboa_buf[st][i], g_uboa_off[st][i], g_uboa_len[st][i]));
+            } else if (e->src_kind == NVN_RB_TEXP) {
+                ACCESS_READ(compute_read_pool(g_ptd[st][i]));
+            } else if (e->src_kind == NVN_RB_IMG) {
+                ACCESS_READ(compute_read_view(tv[st][i]));
             } else if (e->src_kind == NVN_RB_TEX || e->src_kind == NVN_RB_TEXU || texel_tmp(e)) {
                 if (e->count > 1) { for (uint32_t k = 0; k < e->count && !need; k++) ACCESS_READ(compute_read_view(g_av[st][k])); }
                 else ACCESS_READ(compute_read_view(tv[st][i]));

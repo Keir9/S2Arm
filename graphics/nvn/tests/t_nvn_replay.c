@@ -3067,6 +3067,10 @@ nvn_gpu_tex nvn_gpu_pool_texture_at(nvn_gpu_pool_table t, uint32_t at) {
     if (!t || t->kind != NVN_GPU_POOL_IMAGE || at >= t->count || t->views[at] == t->dummy) return NULL;
     return nvn_gpu_view_texture(t->views[at]);
 }
+nvn_gpu_view nvn_gpu_pool_access_view(nvn_gpu_pool_table t, uint32_t i) {
+    if (!t || t->kind != NVN_GPU_POOL_IMAGE || i > t->count) return NULL;
+    return i == t->count || !t->views[i] ? t->dummy : t->views[i];
+}
 int nvn_gpu_pool_has_texture(nvn_gpu_pool_table t, nvn_gpu_tex tex) {
     if (!t || t->kind != NVN_GPU_POOL_IMAGE || !tex) return 0;
     for (uint32_t i = 0; i < t->count; i++)

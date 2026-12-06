@@ -138,6 +138,7 @@ SIG(nvn_gpu_pool_create, nvn_gpu_rc (*)(const nvn_gpu_pool_desc *, nvn_gpu_pool_
 SIG(nvn_gpu_view_texture, nvn_gpu_tex (*)(nvn_gpu_view));
 SIG(nvn_gpu_pool_has_texture, int (*)(nvn_gpu_pool_table, nvn_gpu_tex));
 SIG(nvn_gpu_pool_update, nvn_gpu_rc (*)(nvn_gpu_pool_table, const nvn_gpu_pool_patch *, uint32_t, nvn_gpu_pool_table *, nvn_gpu_err *));
+SIG(nvn_gpu_pool_access_view, nvn_gpu_view (*)(nvn_gpu_pool_table, uint32_t));
 SIG(nvn_gpu_pool_texture_at, nvn_gpu_tex (*)(nvn_gpu_pool_table, uint32_t));
 SIG(nvn_gpu_pool_bind, nvn_gpu_rc (*)(nvn_gpu_cmd, nvn_gpu_stage, uint32_t, nvn_gpu_pool_table, nvn_gpu_err *));
 SIG(nvn_gpu_pool_release, void (*)(nvn_gpu_pool_table));
@@ -192,7 +193,7 @@ SIG(nvn_vsync_start, int (*)(uint32_t, nvn_vsync_fn, void *, char *, size_t));
 SIG(nvn_vsync_stop, void (*)(void));
 // #968 消费审查定稿 ①（10-30）：组合采样项 view 与 samp 同时装得下、互不重叠（原稿两者在同一个 union 里，只能放一个）
 _Static_assert(offsetof(nvn_gpu_binding, u.ts.samp) >= offsetof(nvn_gpu_binding, u.ts.view) + sizeof(nvn_gpu_view), "TEX_SAMP 的 view 与 samp 重叠");
-#define N_SIG 103   // 上面 SIG 的条数（.mk 核对声明数）
+#define N_SIG 104   // 上面 SIG 的条数（.mk 核对声明数）
 
 int main(void) {
     // 运行期只做一件不依赖实现的事：典型调用点的结构体能按契约填出来（零初始化 + 字段可写），证明头文件里的类型完整可用
