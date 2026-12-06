@@ -43,7 +43,7 @@ struct rp_tex {
     uint8_t in_alias;
     uint8_t afbc_rt;
     uint8_t has_storage;
-    uint16_t afbc_swz;
+    uint16_t storage_swz;
     uint32_t afbc_usage;
     uint8_t prefer_plain;      // 转入拷贝用途后保留原解码存储，避免同一图在两种存储之间反复复制
     uint8_t check_dirty;       // 上次核对内容时判过脏、但没能传（没有段 / 上传失败）：下一次必须重查
@@ -904,6 +904,10 @@ void rp_tex_flush_linear_writes(nvn_gpu_cmd c) {   // 提交末尾（rp_exec.c s
 
 // ---------- 内容归属 ----------
 void nvn_be_pool_gpu_written(const void *pool) { uint64_t k = (uint64_t)(uintptr_t)pool; pthread_mutex_lock(&g_rmu); nvn_hm_put(&g_pool_gpu, &k, (void *)1); pthread_mutex_unlock(&g_rmu); }
+static unsigned builder_swizzle(const tex_t *t) {
+    return t->set_swz ? t->swz : SWZ_IDENTITY;
+}
+
 static int live_key_of(live_key *key, const tex_t *t) {
     memset(key, 0, sizeof *key);
     if (!t->pool || !t->mem || !t->L.size || t->has_layout || t->d.samples > 1 ||
@@ -915,7 +919,7 @@ static int live_key_of(live_key *key, const tex_t *t) {
     key->pool = (uintptr_t)t->pool;
     key->off = t->off;
     key->d = t->d;
-    key->swz = t->set_swz && t->swz != SWZ_IDENTITY ? t->swz : 0;
+    key->swz = builder_swizzle(t);
     return 1;
 }
 static struct rp_tex *live_storage(const tex_t *t) {
@@ -2042,7 +2046,7 @@ static struct rp_tex *tex_resolve_locked(const tex_t *t, nvn_gpu_cmd c, int plai
             struct tex_limbo *ln = x ? calloc(1, sizeof *ln) : NULL;
             if (!ln) { free(x); nvn_gpu_tex_release(g); nvn_unimpl("oom", "texture_state_allocation", t); return NULL; }   // 句柄还没发布：当场放
             x->lnode = ln; x->g = g;
-            x->afbc_rt = afbc; x->afbc_usage = d.usage; x->afbc_swz = d.swz; x->has_storage = !!(d.usage & NVN_GPU_TEX_STORAGE);
+            x->afbc_rt = afbc; x->afbc_usage = d.usage; x->storage_swz = d.swz; x->has_storage = !!(d.usage & NVN_GPU_TEX_STORAGE);
             if (x->afbc_rt) {
                 if (x->has_storage) atomic_fetch_add_explicit(&g_afbc_premarked, 1, memory_order_relaxed);
                 else atomic_fetch_add_explicit(&g_afbc_created, 1, memory_order_relaxed);
@@ -2178,7 +2182,7 @@ static int afbc_replace(const tex_t *t, struct rp_tex *x, nvn_gpu_cmd c, uint32_
     if (!tex_spare_node(x)) return 0;   // 换存储要先备好新句柄的节点（tex_replace_storage → tex_adopt_handle）
     nvn_gpu_tex_desc d = tex_desc(t, x->cpu);
     d.usage = (x->afbc_usage | add | NVN_GPU_TEX_RT_ANY_FORMAT) & ~NVN_GPU_TEX_RT_FORMAT_LIST;
-    d.swz = x->afbc_swz;
+    d.swz = x->storage_swz;
     nvn_gpu_tex next = create_dense(t, d);
     if (!next) return 0;
     const int valid = x->uploaded || x->gpu_written || (!x->cpu && !x->need_init && !x->zero_pending);
@@ -2407,6 +2411,19 @@ int rp_tex_take_zero(const tex_t *t) {
     pthread_mutex_unlock(&g_rmu);
     return r;
 }
+// 共用底图保留首次建图的默认映射。别名自己的 builder 与它不同时，
+// 在这个对象的视图上覆盖，显式视图映射始终优先。
+static const view_t *object_view_swizzle(const tex_t *t, const struct rp_tex *x,
+                                         const view_t *v, view_t *out) {
+    const unsigned sw = builder_swizzle(t);
+    if ((v && v->set_swizzle) || sw == (x->storage_swz ? x->storage_swz : SWZ_IDENTITY))
+        return v;
+    *out = v ? *v : (view_t){0};
+    out->set_swizzle = 1;
+    for (unsigned ch = 0; ch < 4; ++ch) out->swz[ch] = (sw >> (3 * ch)) & 7;
+    return out;
+}
+
 static nvn_gpu_view view_for(const tex_t *t, const view_t *v, nvn_gpu_cmd c, int plain) {
     if (!t || !t->serial) return NULL;
     // AFBC（安卓 Mali，fd1bfc95c）：视图格式与存储格式不同、要换底时放锁做（可能兑现挂起的通道）——先解析一次建出存储、核视图格式，
@@ -2421,6 +2438,8 @@ static nvn_gpu_view view_for(const tex_t *t, const view_t *v, nvn_gpu_cmd c, int
     nvn_gpu_view out = NULL; int slot = -1, hit = -1;
     const uint8_t km = (uint8_t)vf_key_storage();
     const uint64_t key = km ? x->uid : t->serial;
+    view_t mapped;
+    v = object_view_swizzle(t, x, v, &mapped);
     const uint32_t base = vf_base(key, v);
     for (int i = (int)base; i < (int)base + VF_WAYS; i++) if (g_vf[i].view && g_vf[i].kmode == km && g_vf[i].key == key && g_vf[i].has_v == (v != NULL) && (!v || !memcmp(&g_vf[i].v, v, sizeof *v))) {
         hit = i;
@@ -2473,7 +2492,8 @@ nvn_gpu_view rp_present_view(const tex_t *t) {
     if (!x || !x->g) { pthread_mutex_unlock(&g_rmu); return NULL; }
     tex_resolved_hook(t);
     nvn_gpu_view v = NULL; nvn_gpu_err err = {0};
-    const int made = nvn_gpu_ok(view_make(VTAG_PRESENT, x->g, NULL, &v, &err));   // 视图建成后由视图的引用保住后端贴图
+    view_t mapped;
+    const int made = nvn_gpu_ok(view_make(VTAG_PRESENT, x->g, object_view_swizzle(t, x, NULL, &mapped), &v, &err));   // 视图建成后由视图的引用保住后端贴图
     pthread_mutex_unlock(&g_rmu);
     if (!made) {
         if (nvn_unimpl("gpu", "view_create", t) == 1) nvn_plat_log(NVN_PLAT_LOG_RED, "gpu", err.why);
@@ -2577,9 +2597,11 @@ nvn_gpu_view rp_view_by_id(int id, nvn_gpu_cmd c, tex_t *t_out) {
         if (!r->view) {
             nvn_gpu_err err = {0};
             struct registered_view *owned = calloc(1, sizeof *owned);
-            view_t sv;
+            view_t sv, mapped;
+            const view_t *desc = sample_view_rec(&t, &v, has_v, &sv);
+            desc = object_view_swizzle(&t, x, desc, &mapped);
             if (!owned) nvn_unimpl("gpu", "registered_view_allocation", r);
-            else if (nvn_gpu_ok(view_make(VTAG_TREG, x->g, sample_view_rec(&t, &v, has_v, &sv), &owned->view, &err))) {
+            else if (nvn_gpu_ok(view_make(VTAG_TREG, x->g, desc, &owned->view, &err))) {
                 r->owned = owned; r->view = owned->view; r->of = x; x->nreg++;
             } else {
                 free(owned);

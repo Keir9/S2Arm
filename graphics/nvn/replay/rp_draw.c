@@ -3941,7 +3941,7 @@ static const char *image_resolve(nvn_gpu_cmd c, const struct rp_prog *pg, int pi
     uint32_t levels = has_view && view.set_levels ? (view.nlevels ? view.nlevels : 1) : (snap.d.levels ? snap.d.levels : 1);
     int swizzled = 0;
     for (int ch = 0; ch < 4; ch++) {
-        uint32_t sw = has_view && view.set_swizzle ? view.swz[ch] : snap.set_swz && snap.swz ? (snap.swz >> (3 * ch) & 7) : (uint32_t)(2 + ch);
+        uint32_t sw = has_view && view.set_swizzle ? view.swz[ch] : snap.set_swz ? (snap.swz >> (3 * ch) & 7) : (uint32_t)(2 + ch);
         if (sw <= 5 && sw != (uint32_t)(2 + ch)) swizzled = 1;
     }
     view_t fv; if (has_view) fv = view; else memset(&fv, 0, sizeof fv);

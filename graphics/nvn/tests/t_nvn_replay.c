@@ -3189,6 +3189,44 @@ static void t_tex_gpu_land_pool_wake(void) {
     g_flag_gland = 0; g_flag_gland_eager = 0; g_flag_bindless_inc = binc; g_buf_cpu_auto = cpu_auto; g_tb_fill = tb; g_caps_readback[2] = rb2; nvn_be_set_frame(0); res_fresh();
 }
 
+// 两个描述符共用同一张图，分别沿用各自 builder 的映射。
+static void t_alias_builder_swizzle(void) {
+    nvn_be_sub_begin();
+    res_fresh();
+    nvn_be_set_tex_pool_n(0);
+    tex_t first = mk_tex(41, 0, NVN_FORMAT_R8, 4, 1, 1, NVN_TEXTURE_FLAGS_COMPRESSIBLE);
+    first.set_swz = 1;
+    first.swz = 2 | 1 << 9; // R,0,0,1
+    nvn_be_reg_tex(1, &first, NULL);
+    nvn_gpu_view original = rp_view_by_id(1, &g_fake_cmd, NULL);
+    CHECK(original != NULL);
+    const uint8_t masks[][4] = {{1, 1, 1, 2}, {0, 0, 0, 0}, {2, 3, 4, 5}};
+    for (unsigned i = 0; i < 3; ++i) {
+        tex_t alias = first;
+        alias.serial += i + 1;
+        alias.set_swz = i != 2;
+        alias.swz = i == 0 ? 1 | 1 << 3 | 1 << 6 | 2 << 9 : 0;
+        nvn_be_reg_tex(2, &alias, NULL);
+        nvn_gpu_view v = rp_view_by_id(2, &g_fake_cmd, NULL);
+        CHECK(original && v && original->of == v->of);
+        if (v) {
+            for (unsigned ch = 0; ch < 4; ++ch) {
+                unsigned actual = v->has_v && v->v.set_swizzle ? v->v.swz[ch] :
+                    v->of->d.swz ? (v->of->d.swz >> (3 * ch)) & 7u : 2 + ch;
+                CHECK(actual == masks[i][ch]);
+            }
+        }
+    }
+    // 全零 builder 也是底图的首个对象时，不能与「未设置」碰撞。
+    tex_t zero = mk_tex(45, 0x4000, NVN_FORMAT_R8, 4, 1, 1, 0);
+    zero.set_swz = 1;
+    nvn_be_reg_tex(3, &zero, NULL);
+    nvn_gpu_view vz = rp_view_by_id(3, &g_fake_cmd, NULL);
+    CHECK(vz && vz->has_v && vz->v.set_swizzle && !memcmp(vz->v.swz, (uint8_t[]){0,0,0,0}, 4));
+    nvn_be_sub_commit();
+    fake_complete(NVN_GPU_DONE_OK);
+}
+
 static void t_registry(void) {
     nvn_be_sub_begin();
     res_fresh(); nvn_unimpl_reset(); int v0 = g_view_creates, vr0 = g_view_releases, s0 = g_samp_creates, sr0 = g_samp_releases;
@@ -8411,6 +8449,10 @@ static void t_compute_image_class(void) {
     nvn_be_reg_tex(13, &sw, NULL);
     v = img_class_view(13, 1, 0, t2d, &ok);   // 声明 uint：格式换 R32UI 与单级恒等落在同一份视图
     CHECK(ok && v && v->has_v && v->v.set_swizzle && v->v.swz[0] == 2 && v->v.swz[2] == 4 && v->v.set_format && v->v.format == NVN_FORMAT_R32UI);   // ⑨
+    sw.serial++; sw.swz = 0; // An explicit all-zero sample mapping still requires an identity storage image.
+    nvn_be_reg_tex(13, &sw, NULL);
+    v = img_class_view(13, 0, 0, t2d, &ok);
+    CHECK(ok && v && v->has_v && v->v.set_swizzle && !memcmp(v->v.swz, (uint8_t[]){2,3,4,5}, 4));
     CHECK(nvn_unimpl_count("draw", "compute_image_view_unsupported") == vu0);
     nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
     memset(g_caps_stor, 0, sizeof g_caps_stor); rp_S.img[5][2] = 0; pass_fresh();
@@ -11329,6 +11371,7 @@ int main(int argc, char **argv) {
     t_linear_upload();
     t_linear_reject();
     t_registry();
+    t_alias_builder_swizzle();
     t_pool_table();
 #ifdef S2A_TEST_TREG_SCRUB
     t_view_snap_grow();
