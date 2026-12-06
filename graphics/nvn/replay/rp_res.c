@@ -133,12 +133,15 @@ static uint64_t g_reg_changes;
 uint64_t rp_res_reg_changes(void) { pthread_mutex_lock(&g_rmu); const uint64_t n = g_reg_changes; pthread_mutex_unlock(&g_rmu); return n; }
 static sreg_t *g_sreg; static int g_nsreg;
 static uint32_t g_pin_depth;   // 一律原子读写：nvk_pin_lockfree 开着时进出窗口不拿 g_rmu
-static int g_pin_pend;   // 待放链（g_pinned_registered_views / g_pinned_samps / g_pin_tmp）里挂着的项数：持 g_rmu 挂、持 g_rmu 清，无锁出窗口时只读它决定要不要拿锁
+static int g_pin_pend;   // 所有待放项数：持 g_rmu 挂、持 g_rmu 清，无锁出窗口时只读它决定要不要拿锁
 #define PIN_DEPTH() __atomic_load_n(&g_pin_depth, __ATOMIC_SEQ_CST)
 static uint64_t g_sample_content;  // 持 g_rmu，独立于影响着色器身份的登记纪元。
 static struct registered_view *g_pinned_registered_views;
 struct pinned_samp { nvn_gpu_samp samp; struct pinned_samp *next; };
 static struct pinned_samp *g_pinned_samps;
+struct pinned_pool_table { nvn_gpu_pool_table table; pthread_t owner; struct pinned_pool_table *next; };
+static struct pinned_pool_table *g_pinned_pool_tables;
+static int g_npin_pool_tables;   // 持 g_rmu；全局深度归零时仍可能有归属线程未收尾
 static int g_tpool_n;
 static nvn_hmap g_by_serial = {.klen = 8};                  // 序号 → struct rp_tex *
 static nvn_hmap g_alias = {.klen = sizeof(alias_key)};      // 键 → struct rp_tex *
@@ -2362,6 +2365,7 @@ static int pin_lf_on(void) { if (g_pin_lf < 0 || !(++g_pin_lfk & 255)) g_pin_lf 
 //   线程没开窗口却收窗口 = 多收了一次（会把别人开着的窗口提前收到 0、放掉人家还要用的视图）；临时视图被别的线程的收尾放掉 = 跨线程收尾。
 //   两种都报红（首 8 次与 2 的幂次），带收尾方调用点（相对 rp_view_pin_end 的偏移，按导出符号换算）与全局深度。
 static __thread int t_pin, t_ntmp;   // 本线程开着几层窗口、本线程建的临时视图还挂着几个
+static __thread int t_pool_retired;   // 本线程有池快照待归还
 void rp_view_pin_end(void);
 static void pin_red(const char *what, unsigned long k, const void *ra, const char *more) {
     if (k > 8 && (k & (k - 1))) return;
@@ -2385,9 +2389,35 @@ static void pin_drain_own_tmp_locked(void) {
     g_npin_tmp = w; t_ntmp = 0;
     if (rel) __atomic_sub_fetch(&g_pin_pend, rel, __ATOMIC_SEQ_CST);
 }
-static void pin_own_tmp_end(void) {   // 收窗口出口（不持 g_rmu）：本线程窗口收到 0 层且挂着自己的临时视图就放
-    if (t_pin || !t_ntmp) return;
-    pthread_mutex_lock(&g_rmu); pin_drain_own_tmp_locked(); pthread_mutex_unlock(&g_rmu);
+// 池快照由取用它的提交窗口归还。全局深度被别的线程误减到 0 也不放别人的表。
+// 持 g_rmu；owner 为空仅用于会话停止，提交已退出，此时清空全链。
+static void pool_retired_drain_locked(const pthread_t *owner) {
+    struct pinned_pool_table **link = &g_pinned_pool_tables;
+    int released = 0;
+    while (*link) {
+        struct pinned_pool_table *pin = *link;
+        if (owner && !pthread_equal(pin->owner, *owner)) {
+            link = &pin->next;
+            continue;
+        }
+        *link = pin->next;
+        nvn_gpu_pool_release(pin->table);
+        free(pin);
+        released++;
+    }
+    g_npin_pool_tables -= released;
+    if (released) __atomic_sub_fetch(&g_pin_pend, released, __ATOMIC_SEQ_CST);
+    t_pool_retired = 0;
+}
+static void pin_own_end(void) {   // 收窗口出口（不持 g_rmu）：本线程最外层窗口结束时归还本线程借用
+    if (t_pin || (!t_ntmp && !t_pool_retired)) return;
+    pthread_mutex_lock(&g_rmu);
+    if (t_ntmp) pin_drain_own_tmp_locked();
+    if (t_pool_retired) {
+        const pthread_t owner = pthread_self();
+        pool_retired_drain_locked(&owner);
+    }
+    pthread_mutex_unlock(&g_rmu);
 }
 static void pin_drain_locked(const void *ra) {   // 持 g_rmu、深度为 0：把待放链放空（别的线程的临时视图留给它自己收尾时放）
     pin_drain_own_tmp_locked();
@@ -2404,7 +2434,7 @@ static void pin_drain_locked(const void *ra) {   // 持 g_rmu、深度为 0：�
         struct pinned_samp *pin = g_pinned_samps; g_pinned_samps = pin->next;
         nvn_gpu_samp_release(pin->samp); free(pin);
     }
-    __atomic_store_n(&g_pin_pend, g_npin_tmp, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&g_pin_pend, g_npin_tmp + g_npin_pool_tables, __ATOMIC_SEQ_CST);
 }
 static void view_pin_begin_locked(void) {   // 持 g_rmu（rp_sample_pin_begin：进窗口与取核对戳在同一次持锁里）
     t_pin++;
@@ -2443,13 +2473,13 @@ void rp_view_pin_end(void) {
         if (!PIN_DEPTH()) pin_drain_locked(ra);   // 别的窗口又开了：留给它结束时放
         pthread_mutex_unlock(&g_rmu);
     own:
-        pin_own_tmp_end();
+        pin_own_end();
         return;
     }
     pthread_mutex_lock(&g_rmu);
     view_pin_end_locked(ra);
     pthread_mutex_unlock(&g_rmu);
-    pin_own_tmp_end();
+    pin_own_end();
 }
 
 // 核对和 pin 在同一把锁下：登记覆写、销毁或换存储要么已经反映在代际里，
@@ -2492,10 +2522,18 @@ int rp_sample_pin_end(const struct rp_sample_stamp *stamp, struct rp_sample_slot
     }
     view_pin_end_locked(ra);
     pthread_mutex_unlock(&g_rmu);
-    pin_own_tmp_end();
+    pin_own_end();
     return valid;
 }
-int rp_view_pin_pending(void) { pthread_mutex_lock(&g_rmu); int n = g_npin_tmp; for (struct registered_view *p = g_pinned_registered_views; p; p = p->next) n++; for (struct pinned_samp *p = g_pinned_samps; p; p = p->next) n++; pthread_mutex_unlock(&g_rmu); return n; }   // 读数 / 用例：待放链里还挂着几项
+int rp_view_pin_pending(void) {   // 按实际待放项计数，供用例独立核对释放是否漏掉
+    pthread_mutex_lock(&g_rmu);
+    int n = g_npin_tmp;
+    for (struct registered_view *p = g_pinned_registered_views; p; p = p->next) n++;
+    for (struct pinned_samp *p = g_pinned_samps; p; p = p->next) n++;
+    for (struct pinned_pool_table *p = g_pinned_pool_tables; p; p = p->next) n++;
+    pthread_mutex_unlock(&g_rmu);
+    return n;
+}
 static void vf_drop(int i) {   // Hold g_rmu; invalidation must preserve handed-out views too.
     if (g_vf[i].view) {
         // 先作废备忘、再看本轮记号（两步都是顺序一致）：备忘命中那边先立记号、再核作废代号（见 rp_view_by_id_decl），
@@ -3390,6 +3428,20 @@ static int pool_delta_locked(const struct rp_pool_cache *p, uint64_t tg, uint64_
     return 1;
 }
 
+// 同一笔先取全套快照再查依赖、绑表。窗口内撤下的表仍须可用，等绑定或放弃后才交还。
+static int pool_defer_release_locked(nvn_gpu_pool_table *retired) {
+    if (!*retired || !t_pin) return 1;
+    struct pinned_pool_table *pin = malloc(sizeof *pin);
+    if (!pin) return 0;
+    *pin = (struct pinned_pool_table){.table = *retired, .owner = pthread_self(), .next = g_pinned_pool_tables};
+    g_pinned_pool_tables = pin;
+    *retired = NULL;
+    t_pool_retired = 1;
+    g_npin_pool_tables++;
+    __atomic_add_fetch(&g_pin_pend, 1, __ATOMIC_SEQ_CST);
+    return 1;
+}
+
 static nvn_gpu_pool_table pool_update_delta(struct rp_pool_cache *p, uint64_t tg, uint64_t bg, nvn_gpu_cmd c) {
     uint64_t bits[1024] = {0};
     const uint32_t nw = (p->n + 63) / 64;
@@ -3416,8 +3468,16 @@ static nvn_gpu_pool_table pool_update_delta(struct rp_pool_cache *p, uint64_t tg
     nvn_gpu_pool_table next = NULL;
     nvn_gpu_err err = {0};
     nvn_gpu_rc rc = ok ? nvn_gpu_pool_update(p->t, changes, used, &next, &err) : (nvn_gpu_rc){NVN_GPU_E_ORDER};
-    if (nvn_gpu_ok(rc) && next && !p->samp) {
-        pthread_mutex_lock(&g_rmu);
+    if (!nvn_gpu_ok(rc) || !next) { free(changes); return NULL; }
+    nvn_gpu_pool_table retired = next != p->t ? p->t : NULL;
+    pthread_mutex_lock(&g_rmu);
+    if (!pool_defer_release_locked(&retired)) {
+        pthread_mutex_unlock(&g_rmu);
+        nvn_gpu_pool_release(next);
+        free(changes);
+        return NULL;
+    }
+    if (!p->samp) {
         if (p->watch) {
             for (uint32_t i = 0; i < used; i++)
                 pool_watch_set_locked(p, changes[i].index, nvn_gpu_pool_texture_at(next, changes[i].index));
@@ -3428,13 +3488,12 @@ static nvn_gpu_pool_table pool_update_delta(struct rp_pool_cache *p, uint64_t tg
         }
         // 此间新图的槽还没挂到反索引，不能假定看到了它的 CPU 写入事件。
         if (content != g_sample_content) p->backing_gen = 0;
-        pthread_mutex_unlock(&g_rmu);
     }
-    free(changes);
-    if (!nvn_gpu_ok(rc) || !next) return NULL;
-    if (next != p->t) nvn_gpu_pool_release(p->t);
     p->t = next;
     p->treg_gen = tg;
+    pthread_mutex_unlock(&g_rmu);
+    free(changes);
+    if (retired) nvn_gpu_pool_release(retired);
     return next;
 }
 
@@ -3503,8 +3562,14 @@ nvn_gpu_pool_table rp_pool_table(nvn_gpu_cmd c, int samp, int base, uint32_t n, 
     g_pool_builds++; g_pool_items += n;
     if (slot < 0) { for (int k = 0; k < POOL_CACHE_N && slot < 0; k++) if (!g_pcache[k].used) slot = k;
                     if (slot < 0) slot = (int)(g_pcache_next++ % POOL_CACHE_N); }
-    nvn_gpu_pool_table retired = g_pcache[slot].t;
     pthread_mutex_lock(&g_rmu);
+    nvn_gpu_pool_table retired = g_pcache[slot].t;
+    if (!pool_defer_release_locked(&retired)) {
+        pthread_mutex_unlock(&g_rmu);
+        nvn_gpu_pool_release(t);
+        *why = "pool_table_pin_alloc_failed";
+        return NULL;
+    }
     pool_watch_drop_locked(&g_pcache[slot]);
     g_pcache[slot].used = 1; g_pcache[slot].samp = samp; g_pcache[slot].base = base; g_pcache[slot].n = n;
     g_pcache[slot].dtt = dtt; g_pcache[slot].dcls = dcls; g_pcache[slot].treg_gen = tg; g_pcache[slot].ser_gen = sg; g_pcache[slot].t = t;
@@ -3552,6 +3617,7 @@ void nvn_be_view_census(char *out, size_t n) {
 static void pool_cache_reset(void) {
     pthread_mutex_lock(&g_rmu);
     for (int k = 0; k < POOL_CACHE_N; k++) pool_watch_drop_locked(&g_pcache[k]);
+    pool_retired_drain_locked(NULL);
     pthread_mutex_unlock(&g_rmu);
     for (int k = 0; k < POOL_CACHE_N; k++) if (g_pcache[k].used) nvn_gpu_pool_release(g_pcache[k].t);
     memset(g_pcache, 0, sizeof g_pcache);

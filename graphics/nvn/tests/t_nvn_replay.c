@@ -3003,6 +3003,8 @@ static void t_samp_mirror_clamp(void) {
 
 // 整池数组的后端替身：记最近一次建表的项（状态与资源）、建表 / 放表 / 绑表次数
 static int g_pool_creates, g_pool_releases, g_pool_binds;
+static int g_pool_track_retire, g_pool_bind_retired;
+static nvn_gpu_pool_table g_pool_retired;
 static uint64_t g_pool_written;
 static unsigned g_pool_patched;
 static nvn_gpu_pool_item g_pool_last[16]; static uint32_t g_pool_last_n, g_pool_last_kind;
@@ -3046,6 +3048,10 @@ nvn_gpu_rc nvn_gpu_pool_update(nvn_gpu_pool_table old, const nvn_gpu_pool_patch 
 static struct { int st; uint32_t ent, kind, count; nvn_gpu_pool_table t; } g_pool_bind_log[16]; static int g_pool_bind_n;
 nvn_gpu_rc nvn_gpu_pool_bind(nvn_gpu_cmd c, nvn_gpu_stage st, uint32_t ent, nvn_gpu_pool_table t, nvn_gpu_err *err) {
     (void)c; (void)err; g_pool_binds++;
+    if (t && t == g_pool_retired) {
+        g_pool_bind_retired++;
+        return (nvn_gpu_rc){NVN_GPU_E_ARG};
+    }
     if (g_color_sample_test && st == NVN_GPU_SH_FS && ent == 0 && t && t->kind == NVN_GPU_POOL_IMAGE)
         g_color_image_table = t;
     if (g_pool_bind_n < 16) {
@@ -3054,7 +3060,13 @@ nvn_gpu_rc nvn_gpu_pool_bind(nvn_gpu_cmd c, nvn_gpu_stage st, uint32_t ent, nvn_
     }
     return (nvn_gpu_rc){NVN_GPU_OK};
 }
-void nvn_gpu_pool_release(nvn_gpu_pool_table t) { g_pool_releases++; free(t); }
+void nvn_gpu_pool_release(nvn_gpu_pool_table t) {
+    g_pool_releases++;
+    if (g_pool_track_retire && !g_pool_retired) {
+        // 隔离已释放的替身对象，绑表只检查存活契约，不解引用悬空对象。
+        g_pool_retired = t;
+    } else free(t);
+}
 nvn_gpu_tex nvn_gpu_pool_texture_at(nvn_gpu_pool_table t, uint32_t at) {
     if (!t || t->kind != NVN_GPU_POOL_IMAGE || at >= t->count || t->views[at] == t->dummy) return NULL;
     return nvn_gpu_view_texture(t->views[at]);
@@ -8808,6 +8820,72 @@ static void t_compute_pool(void) {
     nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
     rp_S.tex_pool_n = rp_S.samp_pool_n = 0; rp_S.samp_base = 0; nvn_be_unreg_tex_range(0, 8); nvn_be_set_tex_pool_n(0); pass_fresh(); res_fresh(); nvn_unimpl_reset();
 }
+static void t_compute_pool_lifetime(void) {
+    pass_fresh();
+    const int targets[] = {NVN_TEXTURE_TARGET_2D, NVN_TEXTURE_TARGET_3D, NVN_TEXTURE_TARGET_CUBEMAP};
+    rp_S.tex_base = 0;
+    rp_S.tex_pool_n = 1;
+    memset(&g_cprog, 0, sizeof g_cprog);
+    g_cprog.is_compute = 1;
+    g_cprog.sh[0] = &g_fsh[0];
+    for (int i = 0; i < 9; i++) {
+        g_cprog.ent[0][i] = (nvn_gpu_layout_ent){.cls = NVN_GPU_RES_TEX, .src_kind = NVN_RB_TEXP,
+            .src_reg2 = UINT16_MAX, .count = 2, .access = NVN_GPU_ACC_R};
+        g_cprog.dtt[0][i] = targets[i / 3] + 1;
+        g_cprog.dcls[0][i] = i % 3;
+    }
+    p_dispatch dp = {.x = 1, .y = 1, .z = 1};
+    nvn_be_sub_begin();
+    int dispatched = g_ndisp, created = g_pool_creates, released = g_pool_releases;
+    g_cprog.nent[0] = 8;
+    rp_dispatch(&g_fake_cmd, &dp, NULL);
+    CHECK(g_ndisp == dispatched + 1 && g_pool_creates == created + 8 && g_pool_releases == released);
+
+    // 第九项需要新表，淘汰本笔前八项中的一张；九项都须可绑定，淘汰表收尾只放一次。
+    g_cprog.nent[0] = 9;
+    g_pool_track_retire = 1;
+    g_pool_bind_retired = 0;
+    g_pool_bind_n = 0;
+    rp_dispatch(&g_fake_cmd, &dp, NULL);
+    g_pool_track_retire = 0;
+    printf("pool snapshot lifetime: dispatch=%d bind=%d stale=%d retired=%d expected=1/9/0/1\n",
+           g_ndisp - dispatched - 1, g_pool_bind_n, g_pool_bind_retired, g_pool_releases - released);
+    CHECK(g_ndisp == dispatched + 2);
+    CHECK(g_pool_bind_n == 9 && g_pool_bind_retired == 0);
+    CHECK(g_pool_creates == created + 9 && g_pool_releases == released + 1 && g_pool_retired);
+    free(g_pool_retired);
+    g_pool_retired = NULL;
+    nvn_be_sub_commit();
+    fake_complete(NVN_GPU_DONE_OK);
+    pass_fresh();
+}
+static void t_pool_snapshot_owner(void) {
+    pass_fresh();
+    nvn_be_sub_begin();
+    const int targets[] = {NVN_TEXTURE_TARGET_2D, NVN_TEXTURE_TARGET_3D, NVN_TEXTURE_TARGET_CUBEMAP};
+    const int released = g_pool_releases, pending = rp_view_pin_pending();
+    rp_view_pin_begin();
+    for (int i = 0; i < 9; i++) {
+        const char *why = NULL;
+        CHECK(rp_pool_table(&g_fake_cmd, 0, 0, 1, targets[i / 3] + 1, i % 3, &why) && !why);
+    }
+    CHECK(g_pool_releases == released && rp_view_pin_pending() == pending + 1);
+    // 模拟别的线程误收全局最后一层。池表仍归本线程，等本线程真正收窗口才放。
+    pthread_t other;
+    const int err = pthread_create(&other, NULL, pin_extra_end_thread, NULL);
+    CHECK(err == 0);
+    if (!err) pthread_join(other, NULL);
+    const int early = g_pool_releases - released;
+    CHECK(early == 0 && rp_view_pin_pending() == pending + 1);
+    rp_view_pin_end();
+    const int late = g_pool_releases - released;
+    CHECK(late == 1 && rp_view_pin_pending() == pending);
+    printf("pool snapshot owner: foreign=%d owner=%d pending=%d expected=0/1/0\n",
+           early, late, rp_view_pin_pending() - pending);
+    nvn_be_sub_commit();
+    fake_complete(NVN_GPU_DONE_OK);
+    pass_fresh();
+}
 // 贴图 → 贴图的拷贝：同尺寸同格式的逐层直接拷，各按自己视图的级与起始层；缩放 / 换格式 / 镜像 / 多重采样解析分开记账；目标从此以 GPU 为准。
 static p_copy_t2t *put_t2t(stream *s, const tex_t *src, const tex_t *dst) {
     p_copy_t2t *o = put(s, OP_COPY_T2T, sizeof *o + 2 * sizeof(tex_t)); tex_t *sn = (tex_t *)(o + 1); sn[0] = *src; sn[1] = *dst; o->src = &sn[0]; o->dst = &sn[1]; return o;
@@ -11791,6 +11869,12 @@ int main(int argc, char **argv) {
         printf("bindless incremental: %d checks, %d failures\n", g_checks, g_fail);
         return g_fail != 0;
     }
+    if (argc == 2 && !strcmp(argv[1], "--pool-snapshot-lifetime")) {
+        t_compute_pool_lifetime();
+        t_pool_snapshot_owner();
+        printf("pool snapshot lifetime: %d checks, %d failures\n", g_checks, g_fail);
+        return g_fail != 0;
+    }
 #ifdef S2A_TEST_TREG_SCRUB
     if (argc == 2 && !strcmp(argv[1], "--ubo-dirty-split")) {
         t_ubo_dirty_split(0, 0);
@@ -11996,6 +12080,8 @@ int main(int argc, char **argv) {
     t_drv2_table();
     t_compute_query_sampler();
     t_compute_pool();
+    t_compute_pool_lifetime();
+    t_pool_snapshot_owner();
     t_compute_sources();
     t_depth_copy_scaled(); t_front_origin_matrix(); t_color_copy_mirror(); t_copy_t2t();
     t_clean_read_order();
