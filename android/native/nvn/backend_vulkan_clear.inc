@@ -265,4 +265,11 @@ static void clr_draw(struct nvn_gpu_cmd_s *c, int slot, uint32_t cmask, const vo
     vkCmdSetStencilReference(c->cb, VK_STENCIL_FACE_FRONT_AND_BACK, sval & 0xffu);
     if (slot >= 0) vkCmdPushConstants(c->cb, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16, value16);
     vkCmdDraw(c->cb, 3, 1, 0, 0);
+    // 与这笔清除实际写入的附件一致。深度和模板共用一个物理附件。
+    VkImage color_image = slot >= 0 && cmask ? c->pass_desc.color[slot].view->tex->image : VK_NULL_HANDLE;
+    if (color_image) fb_img_written(color_image);
+    if (do_depth || smask) {
+        nvn_gpu_view ds = do_depth ? c->pass_desc.depth.view : c->pass_desc.stencil.view;
+        if (ds->tex->image != color_image) fb_img_written(ds->tex->image);
+    }
 }

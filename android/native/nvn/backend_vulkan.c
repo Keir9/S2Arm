@@ -416,12 +416,13 @@ struct vk_segment {
 
 struct feedback_copy {
     struct feedback_copy *next;
+    const struct feedback_copy *candidate;  // 本段已有的同视图快照；核完整笔的写序号后才借用
     struct nvn_gpu_view_s *source;
     VkImageView view;
     struct nvn_gpu_tex_s *snap, *snap_src; // 快照图（本段 REF_TEX 保活到 fence）与它照的源图；同段同源复用，见 feedback_make
     uint32_t epoch, epoch_cs;   // 拍这份快照时的两个快照代号（c->fb_epoch / fb_epoch_cs，见 feedback_borrow）
     uint32_t pass_serial;   // 读数：拍它时的通道序号（借用跨没跨通道）
-    uint64_t wseq;     // 拍完（拷贝已录）时的图写序号：之后源图 / 快照图再被写过就不借（fb_img_written_since）
+    uint64_t wseq;     // 拍完（拷贝已录）时的图写序号：之后源图 / 快照图再被写过就不借（fb_img_written_since_locked）
     struct { VkImage img; VkImageViewType type; VkFormat format; VkComponentMapping comp; VkImageAspectFlags aspect; uint32_t bl, nl, by, ny; } id;   // 建条目时抄下的源视图身份：
                        // 更早条目的 source 可能已经放掉（整池表项在段内被替换），借用比对只用这份抄件，不解引用 source
     uint8_t borrowed;  // 1 = 这一条借用更早一笔的快照（view / snap 属于那一条，段收尾不销毁）
@@ -7481,6 +7482,10 @@ void nvn_gpu_pass_begin(nvn_gpu_cmd ch, const nvn_gpu_pass_desc *d) {
     }
     pd_pass_begin(c, d->occlusion);   // 通道外：此前还没对顶点阶段可见的写（见 pass_deps、nvn_vk_pass_dep.h）
     vkCmdBeginRenderPass(c->cb, &bi, VK_SUBPASS_CONTENTS_INLINE);
+    // 物理通道确实用 CLEAR 载入的面会改变快照源内容；反馈重开用 LOAD。
+    for (uint32_t i = 0; i < natt; i++)
+        if (att[i].loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR || att[i].stencilLoadOp == VK_ATTACHMENT_LOAD_OP_CLEAR)
+            fb_img_written(att_tex[i]->image);
     PBP_STEP(3);
     c->in_pass = 1;
     c->pass_occl = d->occlusion;
@@ -10416,12 +10421,6 @@ void nvn_gpu_tex_upload(nvn_gpu_cmd ch, nvn_gpu_tex th, uint32_t level, uint32_t
 void nvn_gpu_clear_rect(nvn_gpu_cmd ch, const nvn_gpu_clear *d) {
     struct nvn_gpu_cmd_s *c = ch;
     if (!c || !rc_is(c->sticky, NVN_GPU_OK)) return;
-    {   // 通道内清除写附件：给本通道各附件的图记一笔写（反馈快照记脏，见 feedback_borrow）
-        const nvn_gpu_pass_desc *pd = &c->pass_desc;
-        for (uint32_t i = 0; i < pd->ncolor && i < 8; i++) if (pd->color[i].view && pd->color[i].view->tex) fb_img_written(pd->color[i].view->tex->image);
-        if (pd->depth.view && pd->depth.view->tex) fb_img_written(pd->depth.view->tex->image);
-        if (pd->stencil.view && pd->stencil.view->tex) fb_img_written(pd->stencil.view->tex->image);
-    }
     if (!c->in_pass) { set_sticky(c, NVN_GPU_E_ORDER, "clear_rect 在通道外"); return; }
     es_reset(c);   // 内部画一笔整屏三角形：换管线（只声明了部分动态状态）、改视口裁剪与模板、写 push；下一笔绘制全部重发（#708）
     if (!d || (d->color < 0 && !d->depth && !d->stencil)) { set_sticky(c, NVN_GPU_E_ARG, "clear_rect 什么都不清"); return; }

@@ -434,26 +434,51 @@ static DQ_U uint64_t vk_dq_fill_wait(uint64_t t) {
 }
 
 // ---- 反馈快照记脏（backend_vulkan_feedback.inc feedback_borrow）：后端录的每条「写一张图」的传输命令都经过这里的包装，
-//   进来先给目标 VkImage 记一个写序号（拷贝 / blit / 解析的目标、缓冲到图、清颜色图、清深度模板图）。直接映射表，
-//   一格被别的图占了就当「写过」（只会多重拍，不会漏）。回放线程和上屏线程都调包装：表在自旋锁里动。
+//   进来先给目标 VkImage 记一个写序号（拷贝 / blit / 解析的目标、缓冲到图、清颜色图、清深度模板图）。每桶保留最近写过的四张图；
+//   被逐出的写若晚于快照就无法证明图干净，仍须重拍。回放线程和上屏线程都调包装：表在自旋锁里动。
+#ifdef S2A_TEST_FBW_ONE_BUCKET
+enum { FBW_N = 1 };   // 像素夹具用真实 VkImage 构造确定的桶冲突。
+#else
 enum { FBW_N = 4096 };
-static struct { VkImage img; uint64_t seq; } g_fbw[FBW_N];
+#endif
+enum { FBW_WAYS = 4 };
+struct fbw_entry { VkImage img; uint64_t seq; };
+struct fbw_bucket { struct fbw_entry ways[FBW_WAYS]; uint64_t evicted_max_seq; };
+static struct fbw_bucket g_fbw[FBW_N];
 static uint64_t g_fbw_seq;
 static pthread_spinlock_t g_fbw_lk; static pthread_once_t g_fbw_once = PTHREAD_ONCE_INIT;
 static void fbw_init(void) { pthread_spin_init(&g_fbw_lk, PTHREAD_PROCESS_PRIVATE); }
+static void fbw_lock(void) { pthread_once(&g_fbw_once, fbw_init); pthread_spin_lock(&g_fbw_lk); }
 static unsigned fbw_slot(VkImage i) { uint64_t h = (uint64_t)(uintptr_t)i * 0x9E3779B97F4A7C15ull; return (unsigned)(h >> 52) & (FBW_N - 1); }
 static DQ_U void fb_img_written(VkImage i) {
     if (!i) return;
-    pthread_once(&g_fbw_once, fbw_init); pthread_spin_lock(&g_fbw_lk);
-    const unsigned s = fbw_slot(i); g_fbw[s].img = i; g_fbw[s].seq = ++g_fbw_seq;
+    fbw_lock();
+    struct fbw_bucket *bucket = &g_fbw[fbw_slot(i)];
+    struct fbw_entry *slot = &bucket->ways[0];
+    for (unsigned n = 0; n < FBW_WAYS; n++) {
+        struct fbw_entry *entry = &bucket->ways[n];
+        if (entry->img == i) { slot = entry; break; }
+        if (entry->seq < slot->seq) slot = entry;  // 空槽序号为 0
+    }
+    if (slot->img != i && slot->seq > bucket->evicted_max_seq)
+        bucket->evicted_max_seq = slot->seq;
+    if (g_fbw_seq < UINT64_MAX) g_fbw_seq++;
+    *slot = (struct fbw_entry){i, g_fbw_seq};
     pthread_spin_unlock(&g_fbw_lk);
 }
-static DQ_U uint64_t fb_img_seq_now(void) { pthread_once(&g_fbw_once, fbw_init); pthread_spin_lock(&g_fbw_lk); const uint64_t s = g_fbw_seq; pthread_spin_unlock(&g_fbw_lk); return s; }
-// 这张图在序号 since 之后被写过没有：格里是别的图（被占了，丢了这张图的记录）也算写过；格空 = 会话里没写过
-static DQ_U int fb_img_written_since(VkImage i, uint64_t since) {
-    pthread_once(&g_fbw_once, fbw_init); pthread_spin_lock(&g_fbw_lk);
-    const unsigned s = fbw_slot(i); const int r = g_fbw[s].img ? (g_fbw[s].img != i || g_fbw[s].seq > since) : 0;
-    pthread_spin_unlock(&g_fbw_lk); return r;
+static DQ_U uint64_t fb_img_seq_now(void) {
+    fbw_lock();
+    const uint64_t seq = g_fbw_seq;
+    pthread_spin_unlock(&g_fbw_lk);
+    return seq;
+}
+// 调用方持写账锁：把一笔绘制的源图与所有快照放在同一个判定点。
+static DQ_U int fb_img_written_since_locked(VkImage i, uint64_t since) {
+    if (g_fbw_seq == UINT64_MAX) return 1;  // 序号用尽后保守重拍
+    const struct fbw_bucket *bucket = &g_fbw[fbw_slot(i)];
+    for (unsigned n = 0; n < FBW_WAYS; n++)
+        if (bucket->ways[n].img == i) return bucket->ways[n].seq > since;
+    return bucket->evicted_max_seq > since;
 }
 
 // ---- the wrappers (the producer) ----

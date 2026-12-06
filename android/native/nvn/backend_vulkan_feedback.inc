@@ -251,28 +251,36 @@ static int fb_same_view(const struct feedback_copy *a, const struct feedback_cop
     return a->id.img == b->id.img && a->id.type == b->id.type && a->id.format == b->id.format && a->id.aspect == b->id.aspect &&
            a->id.bl == b->id.bl && a->id.nl == b->id.nl && a->id.by == b->id.by && a->id.ny == b->id.ny && !memcmp(&a->id.comp, &b->id.comp, sizeof a->id.comp);
 }
-static int fb_borrow_why(const struct nvn_gpu_cmd_s *c, const struct feedback_copy *f, const struct feedback_copy **out) {   // 0 = 可借（*out 为被借的那一条），否则重拍原因
-    const struct feedback_copy *o = c->feedback_stop;
-    while (o && !fb_same_view(o, f)) o = o->next;
+static int fb_borrow_why_locked(const struct nvn_gpu_cmd_s *c, const struct feedback_copy *o) {
     if (!o || !o->view || !o->snap) return FBB_FIRST;
     if (o->epoch != c->fb_epoch) return FBB_BARRIER;
     if (o->epoch_cs != c->fb_epoch_cs) return FBB_COMPUTE;
-    if (fb_img_written_since(o->id.img, o->wseq) || fb_img_written_since(o->snap->image, o->wseq)) return FBB_DIRTY;
-    *out = o; return 0;
+    if (fb_img_written_since_locked(o->id.img, o->wseq) ||
+        fb_img_written_since_locked(o->snap->image, o->wseq)) return FBB_DIRTY;
+    return 0;
 }
 static int feedback_borrow(struct nvn_gpu_cmd_s *c) {
+    // 链表属于当前命令缓冲。可能较长的视图查找放在全局写账锁外。
     for (struct feedback_copy *f = c->feedback; f != c->feedback_stop; f = f->next) {
-        const struct feedback_copy *o = NULL; const int why = fb_borrow_why(c, f, &o);
-        if (why) {   // 这一笔照旧重拍：按本笔第一份重拍的原因记账
+        const struct feedback_copy *o = c->feedback_stop;
+        while (o && !fb_same_view(o, f)) o = o->next;
+        f->candidate = o;
+    }
+    fbw_lock();
+    for (struct feedback_copy *f = c->feedback; f != c->feedback_stop; f = f->next) {
+        const int why = fb_borrow_why_locked(c, f->candidate);
+        if (why) {
+            pthread_spin_unlock(&g_fbw_lk);
             for (struct feedback_copy *g = c->feedback; g != c->feedback_stop; g = g->next) __atomic_fetch_add(&g_fbbar[why], 1, __ATOMIC_RELAXED);
             return 0;
         }
     }
     for (struct feedback_copy *f = c->feedback; f != c->feedback_stop; f = f->next) {
-        const struct feedback_copy *o = NULL; (void)fb_borrow_why(c, f, &o);
+        const struct feedback_copy *o = f->candidate;
         f->view = o->view; f->snap = o->snap; f->snap_src = o->snap_src; f->epoch = o->epoch; f->epoch_cs = o->epoch_cs; f->pass_serial = o->pass_serial; f->wseq = o->wseq; f->borrowed = 1;
         __atomic_fetch_add(&g_fbbar[o->pass_serial == c->fb_pass_serial ? FBB_BORROW_SAME : FBB_BORROW_CROSS], 1, __ATOMIC_RELAXED);
     }
+    pthread_spin_unlock(&g_fbw_lk);
     return 1;
 }
 static int feedback_restart(struct nvn_gpu_cmd_s *c, uint16_t read_mask, int copy) {
