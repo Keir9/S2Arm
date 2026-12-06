@@ -49,6 +49,10 @@ build() {   # $1 输出名 [$2 假驱动头所在目录] [$3 用例源]：用 $o
     "$out/src/device_caps.c" "$repo/runtime/src/s2a_sha256.c" "$repo/android/native/nvn/nvn_vk_format.c" -o "$out/$1"
 }
 build test
+# Inject only the deviceFault feature bit into a profile that advertises the extension.
+# Ordinary runs of the same profile exercise the advertised-but-feature-false case.
+mkdir -p "$out/fault.files"
+S2A_TEST_FILES_DIR="$out/fault.files" S2A_CAPS_SHAPE=adreno-8xx-qcom "$out/test" "$out/fault.json" "$out/fault.profile.json" --fault-feature
 
 # 按档跑的宿主测试（名字 命令…）
 SHAPE_TESTS=(

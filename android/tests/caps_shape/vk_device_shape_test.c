@@ -40,6 +40,7 @@ static int fails;
 static int popcount16(uint32_t m) { int n = 0; for (int i = 0; i < 16; i++) n += (m >> i) & 1; return n; }
 
 int main(int argc, char **argv) {
+    if (argc == 4 && !strcmp(argv[3], "--fault-feature")) { cs_fault_feature = 1; argc--; }
     if (argc != 3) { fprintf(stderr, "用法：S2A_CAPS_SHAPE=<档> S2A_TEST_FILES_DIR=<目录> %s <caps JSON 输出> <设备档案输出>\n", argv[0]); return 2; }
     const struct cs_shape *s = cs_shape();
     // 档案目录里先放两份旧代（一份更旧、一份较新）和一个无关文件：建设备的挂点写新一代后留最近 2 代——
@@ -80,6 +81,13 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    const int fault = cs_has_ext(s, VK_EXT_DEVICE_FAULT_EXTENSION_NAME) && cs_fault_feature;
+    int fault_ext_enabled = 0;
+    for (uint32_t i = 0; i < cs_enabled_ext_count; i++)
+        if (!strcmp(cs_enabled_ext[i], VK_EXT_DEVICE_FAULT_EXTENSION_NAME)) fault_ext_enabled = 1;
+    EXPECT(fault_ext_enabled == fault && cs_fault_feature_enabled == fault && !!d.get_device_fault_info == fault,
+           "fault extension/feature/entry expected %d/%d/%d got %d/%d/%d", fault, fault, fault,
+           fault_ext_enabled, cs_fault_feature_enabled, !!d.get_device_fault_info);
     // 格式列表（C2，保 Adreno UBWC 那条）：设备列出 VK_KHR_image_format_list 才走列表模式，没列出走自由 MUTABLE
     const int fmt_list = cs_has_ext(s, "VK_KHR_image_format_list");
     EXPECT(d.image_format_list_enabled == fmt_list, "image_format_list_enabled=%d，形态档列出扩展=%d", d.image_format_list_enabled, fmt_list);
