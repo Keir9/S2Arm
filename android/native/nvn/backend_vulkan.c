@@ -8472,6 +8472,8 @@ void nvn_gpu_draw(nvn_gpu_cmd ch, const nvn_gpu_draw_args *a) {
     } else {
         DIAG_DRAW(vkCmdDraw(c->cb, a->count, inst, a->first, a->base_instance));
     }
+    // 普通绘制的存储写也要发布给后续通道的顶点与间接读取。
+    if (dm != 1 && p->pd_store) pd_note_cb(c->cb, NVK_PD_W_GSTORE);
     if (dm != 1 && (a->ind ? !a->cnt || a->max_draws : a->count)) {
         if (diag_on(NVN_DIAG_LONGFRAME))
             atomic_fetch_add_explicit(&g_draw_by_origin[p->prebuilt_for_draw], 1, memory_order_relaxed);
