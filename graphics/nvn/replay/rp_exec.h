@@ -312,9 +312,9 @@ uint64_t rp_buf_gpu_write_note2(uint64_t addr, uint64_t len, uint64_t *pool_key,
 void rp_buf_gpu_write_land_ex(uint64_t pool_key, uint64_t id, int ok, int late);
 void rp_buf_gpu_write_land_ex2(uint64_t pool_key, uint64_t id, int ok, const uint8_t *staged, int late); uint64_t rp_buf_land_check_stat(int i);
 int rp_rc_skip(void);                   // 条件渲染判成不画的那一段里
-enum { RP_NOTE_DS = 1, RP_NOTE_SHADER_WRITE = 2 };   // rp_pass_note_draw 的位
+enum { RP_NOTE_DS = 1, RP_NOTE_SHADER_WRITE = 2, RP_NOTE_DEPTH_RO = 4, RP_NOTE_DEPTH_WRITE = 8 };
 void rp_pass_note_draw(int note);   // 一笔绘制进了当前通道（RP_NOTE_DS：这笔开着深度测试 / 深度写 / 模板测试；RP_NOTE_SHADER_WRITE：这笔的着色器写存储缓冲 / 存储图像）
-void rp_pass_ds_next(nvn_gpu_cmd c, int uses_ds);   // 下一次开通道的那一笔用不用深度模板（nvk_ds_none；用到而当前通道没挂深度就先收通道）
+void rp_pass_ds_next(nvn_gpu_cmd c, int access);   // RP_NOTE_DS：下一笔需要深度模板附件；RP_NOTE_DEPTH_WRITE：这笔启用深度测试和写入
 int rp_pass_ds_attached(void);   // 当前通道挂着逻辑目标里的深度模板（nvk_ds_none 摘掉时为 0）：取管线的深度 / 模板格式跟着它
 void rp_pass_fs_next(int cand, uint32_t color_write_mask);   // 诊断 nvk_diag_fs_dontcare：下一次开通道的那一笔像全屏一笔
 int rp_pass_slot_attached(int i);   // 当前目标的颜色槽 i 真的挂了附件（有图，且不是重复挂的同一张）：管线描述按它给格式

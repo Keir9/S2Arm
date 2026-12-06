@@ -53,6 +53,7 @@ static struct {
     int tex_bar_pend;         // 游戏发过让贴图写可见的屏障（纹理失效 / 片元顺序），还没告诉后端：下一笔绘制前告诉（nvn_gpu_note_texture_barrier）
     int sw_pend, sw_split;    // 当前通道里有绘制的着色器写了存储缓冲 / 存储图像；其后游戏发过带顺序位的屏障 = 下一笔绘制前要结束通道（见 rp_pass_barrier）
     struct { uint64_t lo, hi; } sb[32]; int nsb, sb_over;   // 当前通道里各笔访问过的存储缓冲 / 顶点流地址段（rp_pass_sb_*）；记满后 sb_over = 1，之后一律按相交算
+    int ds_ro_used, dw_used;      // 本通道已提交的绘制：有过只测深度、有过深度写
     int has_ds, ds_used, ndraw;   // 当前通道：挂了深度模板附件、有绘制 / 清除用到它、绘制笔数（读数用）
     int ds_none, ds_next_use;     // nvk_ds_none：当前通道没挂逻辑目标里的深度模板；下一次开通道时那一笔用不用深度模板（缺省 1 = 用）
     int ds_draw_open;             // 正在由绘制开通道（rp_pass_begin）：ds_next_use 只对它算数，清除等别的路径开通道一律按「用」
@@ -398,7 +399,13 @@ static const view_t *att_view_n(const tex_t *t, int has_v, const view_t *v, view
     tmp->set_target = 1; tmp->target = NVN_TEXTURE_TARGET_2D_ARRAY;
     return tmp;
 }
-void rp_pass_note_draw(int note) { P.ndraw++; if (note & RP_NOTE_DS) P.ds_used = 1; if (note & RP_NOTE_SHADER_WRITE) P.sw_pend = 1; }
+void rp_pass_note_draw(int note) {
+    P.ndraw++;
+    if (note & RP_NOTE_DS) P.ds_used = 1;
+    if (note & RP_NOTE_DEPTH_RO) P.ds_ro_used = 1;
+    if (note & RP_NOTE_DEPTH_WRITE) P.dw_used = 1;
+    if (note & RP_NOTE_SHADER_WRITE) P.sw_pend = 1;
+}
 // 深度模板按需（开关 nvk_ds_none，缺省 0）：开通道的那一笔不测深度、不写深度、不用模板时，这个通道不挂深度模板附件
 // （塞尔达全屏后处理通道挂着 720p 深度却从不碰它，每帧白载入白保存；Pura X 的驱动没有 VK_EXT_load_store_op_none，只能不挂）。
 // 管线形状跟着走（pipe_shape / rp_draw 取管线都看 rp_pass_ds_attached），不挂深度的通道用无深度格式的管线。
@@ -408,7 +415,8 @@ static int ds_none_on(void) { static int v = -1; if (v < 0) v = nvn_plat_flag("n
 // 诊断开关 nvk_diag_fs_dontcare（缺省 0，只在测量构建里开，画面可能错）：开通道那一笔像全屏一笔（3–4 顶点、非索引、不混合）时，
 // 它写满四个通道的颜色附件不载入（DONTCARE），量「颜色载入」里全屏后处理那一截值多少。还没证明这一笔盖满整张，所以只是上限。
 void rp_pass_fs_next(int cand, uint32_t color_write_mask) { P.fs_next = cand; P.fs_mask = color_write_mask; }
-void rp_pass_ds_next(nvn_gpu_cmd c, int uses_ds) {
+void rp_pass_ds_next(nvn_gpu_cmd c, int access) {
+    const int uses_ds = access & RP_NOTE_DS;
     P.ds_next_use = uses_ds;
     if (uses_ds && P.open && P.ds_none) rp_pass_end(c);
     // 挂着深度模板、却由一笔不碰深度模板的绘制开头、此后还没有一笔用过的通道：遇到第一笔要用深度模板的绘制时续开（LOAD / STORE），
@@ -418,6 +426,9 @@ void rp_pass_ds_next(nvn_gpu_cmd c, int uses_ds) {
     //   关掉 35/35 出错；光晕每笔单独一个通道也正确。纯 Vulkan 最小复现（ohos/host/ds_first_probe.inc，13 组：清 / 画深度、拷快照、局部）
     //   在同一台设备上全部正确，触发条件尚未定位到驱动或本层的具体一处，所以对所有设备生效、不按设备事实分支。
     if (uses_ds && P.open && P.has_ds && P.ndraw && !P.ds_used) rp_pass_end(c);
+    // 同一附件先只测深度，再首次写深度：让首笔写从载入原附件的新通道开始，保留比较函数、遮挡计数与写入结果。
+    // 真机固定镜头下，仅拆遍就消除了雾区闪烁，恢复原通道后闪烁重现。已经写过深度的通道继续使用。
+    if ((access & RP_NOTE_DEPTH_WRITE) && P.open && P.has_ds && P.ds_ro_used && !P.dw_used) rp_pass_end(c);
 }
 void rp_pass_slot_size(int i, uint32_t *w, uint32_t *h) { level_size(P.rt.color[i], &P.rt.cview[i], P.rt.has_cview[i], w, h); }
 void rp_pass_noatt_size(uint32_t *w, uint32_t *h) { if (P.na_w && P.na_h) { *w = P.na_w; *h = P.na_h; } }
@@ -1490,6 +1501,7 @@ static int pass_begin_colors(nvn_gpu_cmd c, uint8_t colors, int layered, int cle
         if (kept) __atomic_fetch_add(&g_tex_fold_stats.crossed_passes, 1, __ATOMIC_RELAXED);
         rp_tex_clear_active = kept;
     }
+    P.ds_ro_used = P.dw_used = 0;
     P.has_ds = d.depth.view || d.stencil.view; P.ds_used = pcd || pcs; P.ndraw = 0; P.sw_pend = P.sw_split = 0; P.nsb = P.sb_over = 0;
     if (trimmed) rp_perf_add(RP_PERF_P_TRIM, 1);
     if (clear_only && !trimmed && !diag_load && !diag_store && thin_clear_outside(c, &d)) {   // 薄通道 b：只清要清的附件，通道不开
