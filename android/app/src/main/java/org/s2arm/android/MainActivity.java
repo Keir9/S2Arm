@@ -58,6 +58,8 @@ public class MainActivity extends Activity
     private FrameRateOverlay frameRate;
     private TextView games;
     private boolean gameMode;
+    // Accessed only on the Activity main thread. A recreated Activity shares the process observation.
+    private static boolean observedBootCount;
     private GameSession gameSession;
     private PhoneFeedback phoneFeedback;   // game mode: phone six-axis + rumble (#528 item 10)
     private PadFeedback padFeedback;       // game mode: the physical controller's own rumble + six-axis (#528 item 10)
@@ -153,6 +155,7 @@ public class MainActivity extends Activity
                 finish();
                 return;
             }
+            observeBootForStageWatchdog();
             String titleId = getIntent().getStringExtra(GameActivity.TITLE_EXTRA);
             if (titleId == null || !titleId.matches("[0-9A-F]{16}")) {
                 TextView failure = new TextView(this); failure.setTextColor(0xFFFF5252);
@@ -600,6 +603,24 @@ public class MainActivity extends Activity
         android.util.DisplayMetrics metrics = getResources().getDisplayMetrics();
         return NativeBridge.registerHost(spec.user.language, spec.user.region == null ? "" : spec.user.region, spec.user.timezone,
             Math.round(metrics.xdpi), Math.round(metrics.ydpi), spec.consoleMode.nativeValue);
+    }
+
+    private void observeBootForStageWatchdog() {
+        if (observedBootCount || !BuildConfig.DEBUG || !DebugGate.open() ||
+                debugSystemInt("debug.s2a.nvk_stage_watchdog") == 0) return;
+        observedBootCount = true;
+        try {
+            int current = android.provider.Settings.Global.getInt(getContentResolver(),
+                android.provider.Settings.Global.BOOT_COUNT, -1);
+            android.content.SharedPreferences prefs = getSharedPreferences("stage_watchdog", MODE_PRIVATE);
+            int previous = prefs.getInt("boot_count", -1);
+            Log.i("S2Arm", "stage-watchdog boot=" + LastSession.bootRelation(previous, current) +
+                " previous_observed=" + previous + " current=" + current);
+            if (current >= 0 && previous != current && !prefs.edit().putInt("boot_count", current).commit())
+                Log.w("S2Arm", "stage-watchdog could not persist boot count");
+        } catch (RuntimeException unavailable) {
+            Log.w("S2Arm", "stage-watchdog boot=unknown", unavailable);
+        }
     }
 
     private static int debugSystemInt(String key) {

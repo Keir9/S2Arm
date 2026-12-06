@@ -3227,6 +3227,7 @@ nvn_gpu_rc nvn_gpu_open(const nvn_gpu_open_desc *d, nvn_gpu_err *err) {
     if (pthread_create(&g.worker, NULL, worker_main, &g) != 0)
         return fail(err, NVN_GPU_E_DEVICE, "worker 线程创建失败");
     g.worker_started = 1;
+    stage_watch_open();
     // 自校段可能需交给 close 等待；在 open 最后一个可失败的步骤之后才提交。
     report_timestamp_open();
     gpu_time_open();
@@ -3505,6 +3506,7 @@ nvn_gpu_rc nvn_gpu_close(uint64_t timeout_ns, nvn_gpu_err *err) {
     g.close_active = 0;
     if (g_nvn_diag) diag_report_window(1);
     nvn_vk_diag_hooks = (struct nvn_gpu_diag_hooks){0};
+    stage_watch_close();
     g_open = 0;
     return rc(NVN_GPU_OK);
 }
