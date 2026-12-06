@@ -11,6 +11,7 @@
 
 char cs_create_device_why[256];
 uint32_t cs_enabled_ext_count;
+int cs_fault_feature, cs_fault_feature_enabled;
 const char *cs_enabled_ext[32];
 uint32_t cs_queried_fmt_count;
 uint32_t cs_features2_calls, cs_properties2_calls;
@@ -119,6 +120,8 @@ static const char *feature_struct_bad(int st, const struct cs_shape *s) {
         return cs_has_ext(s, "VK_KHR_timeline_semaphore") || eff >= VK_API_VERSION_1_2 ? NULL : "timeline 特性结构（1.2 核心 / VK_KHR_timeline_semaphore）";
     case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES:
         return cs_has_ext(s, "VK_EXT_descriptor_indexing") || eff >= VK_API_VERSION_1_2 ? NULL : "descriptor_indexing 特性结构（1.2 核心 / VK_EXT_descriptor_indexing）";
+    case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT:
+        return cs_has_ext(s, VK_EXT_DEVICE_FAULT_EXTENSION_NAME) ? NULL : "device fault feature without extension";
     case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES_EXT:
         return cs_has_ext(s, VK_EXT_HOST_QUERY_RESET_EXTENSION_NAME) || eff >= VK_API_VERSION_1_2 ? NULL : "host_query_reset 特性结构（1.2 核心 / VK_EXT_host_query_reset）";
     case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_CREATION_CACHE_CONTROL_FEATURES_EXT:
@@ -166,6 +169,12 @@ static void features_chain(void *next, int for_create, const struct cs_shape *s)
         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_EXT:
             // 档案里的位（真机档：device_caps.c 只在特性也开着时把扩展写进 enabledExtensions，转换时据此记 1）
             BIT(((VkPhysicalDeviceSwapchainMaintenance1FeaturesEXT *)b)->swapchainMaintenance1, s->swapchainMaintenance1 && cs_any_ext(s, "VK_EXT_swapchain_maintenance1", "VK_KHR_swapchain_maintenance1"), "swapchainMaintenance1"); break;
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT: {
+            VkPhysicalDeviceFaultFeaturesEXT *f = (void *)b;
+            BIT(f->deviceFault, cs_fault_feature, "deviceFault");
+            BIT(f->deviceFaultVendorBinary, 0, "deviceFaultVendorBinary");
+            if (for_create) cs_fault_feature_enabled = f->deviceFault;
+            break; }
         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES_EXT:
             BIT(((VkPhysicalDeviceHostQueryResetFeaturesEXT *)b)->hostQueryReset, s->hostQueryReset && cs_has_ext(s, VK_EXT_HOST_QUERY_RESET_EXTENSION_NAME), "hostQueryReset"); break;
         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_CREATION_CACHE_CONTROL_FEATURES_EXT:
@@ -219,7 +228,7 @@ VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties2(VkPhysicalDevice p, Vk
 }
 VKAPI_ATTR VkResult VKAPI_CALL vkCreateDevice(VkPhysicalDevice p, const VkDeviceCreateInfo *ci, const VkAllocationCallbacks *a, VkDevice *out) {
     (void)p; (void)a; const struct cs_shape *s = cs_shape();
-    cs_create_device_why[0] = 0; cs_enabled_ext_count = 0;
+    cs_create_device_why[0] = 0; cs_enabled_ext_count = 0; cs_fault_feature_enabled = 0;
     for (uint32_t i = 0; i < ci->enabledExtensionCount; i++) {
         if (cs_enabled_ext_count < 32) cs_enabled_ext[cs_enabled_ext_count++] = ci->ppEnabledExtensionNames[i];
         if (!cs_has_ext(s, ci->ppEnabledExtensionNames[i])) {
@@ -252,9 +261,18 @@ static VKAPI_ATTR void VKAPI_CALL fake_draw_count(VkCommandBuffer c, VkBuffer b,
 static VKAPI_ATTR void VKAPI_CALL fake_reset_query_pool(VkDevice d, VkQueryPool qp, uint32_t first, uint32_t count) {
     (void)d; (void)qp; (void)first; (void)count;
 }
+static VKAPI_ATTR VkResult VKAPI_CALL fake_fault_info(VkDevice d, VkDeviceFaultCountsEXT *counts, VkDeviceFaultInfoEXT *info) {
+    (void)d; (void)counts; (void)info;
+    abort(); // No device loss is injected in the feature-negotiation fixture.
+}
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetDeviceProcAddr(VkDevice d, const char *name) {
     (void)d;
     if (!strcmp(name, "vkCmdDrawIndirectCountKHR") || !strcmp(name, "vkCmdDrawIndexedIndirectCountKHR")) return (PFN_vkVoidFunction)fake_draw_count;
+    if (!strcmp(name, "vkGetDeviceFaultInfoEXT")) {
+        for (uint32_t i = 0; i < cs_enabled_ext_count; i++)
+            if (!strcmp(cs_enabled_ext[i], VK_EXT_DEVICE_FAULT_EXTENSION_NAME)) return (PFN_vkVoidFunction)fake_fault_info;
+        return NULL;
+    }
     if (!strcmp(name, "vkResetQueryPoolEXT")) return (PFN_vkVoidFunction)fake_reset_query_pool;
     return NULL;
 }

@@ -25,11 +25,34 @@ static atomic_int arm_submit, arm_fence;
 static atomic_int returned_loss, gs_writebacks, loss_reports, correct_site, observed, pending, uncertain;
 static atomic_int graphics_lib, non_candidates, bad_digest, recorded_tail, truncation;
 static atomic_int callbacks[4];
+static atomic_int fault_queries, fault_addresses, fault_vendor_codes;
 static char compute_digest[65], vertex_digest[65];
 
 static nvn_gpu_err err;
 #define REQUIRE(x) do { if (!(x)) { fprintf(stderr, "fixture setup failed line %d: %s (%d %s)\n", __LINE__, #x, err.rc.code, err.why); s2a_vk_die(2); } } while (0)
 #define GPU(x) REQUIRE(nvn_gpu_ok(x))
+
+/* The fixture injects loss on a healthy device. Use the real ABI but never
+ * ask that healthy driver for fault records. */
+static VKAPI_ATTR VkResult VKAPI_CALL fixture_fault_info(VkDevice device, VkDeviceFaultCountsEXT *counts,
+                                                         VkDeviceFaultInfoEXT *info) {
+    REQUIRE(device == device_handle && counts->sType == VK_STRUCTURE_TYPE_DEVICE_FAULT_COUNTS_EXT);
+    atomic_fetch_add(&fault_queries, 1);
+    if (!info) {
+        counts->addressInfoCount = 1;
+        counts->vendorInfoCount = 1;
+        counts->vendorBinarySize = 0;
+        return VK_SUCCESS;
+    }
+    REQUIRE(info->sType == VK_STRUCTURE_TYPE_DEVICE_FAULT_INFO_EXT && !info->pVendorBinaryData);
+    REQUIRE(counts->addressInfoCount >= 1 && counts->vendorInfoCount >= 1);
+    info->pAddressInfos[0] = (VkDeviceFaultAddressInfoEXT){
+        .addressType = VK_DEVICE_FAULT_ADDRESS_TYPE_READ_INVALID_EXT,
+        .reportedAddress = 0xabc123, .addressPrecision = 8};
+    info->pVendorInfos[0] = (VkDeviceFaultVendorInfoEXT){.vendorFaultCode = 0xdecaf, .vendorFaultData = 0xbeef};
+    counts->addressInfoCount = counts->vendorInfoCount = 1;
+    return VK_SUCCESS;
+}
 
 static void release_wait(void) {
     pthread_mutex_lock(&fault_mu);
@@ -92,6 +115,8 @@ int nvn_plat_flag(const char *name, int fallback) {
 }
 void nvn_plat_log(int level, const char *cat, const char *line) {
     if (!line) return;
+    if (strstr(line, "address=0xabc123 precision=8")) atomic_fetch_add(&fault_addresses, 1);
+    if (strstr(line, "code=0xdecaf data=0xbeef")) atomic_fetch_add(&fault_vendor_codes, 1);
     if (strstr(line, "device-lost first ")) {
         atomic_fetch_add(&loss_reports, 1);
         const char *site = mode == SUBMIT_LOSS ? "site=queue-submit signal=3 " : "site=wait-fence signal=2 ";
@@ -213,6 +238,7 @@ int main(int argc, char **argv) {
     char why[256] = "";
     if (s2a_vk_device_create(&device, why, sizeof why)) { fprintf(stderr, "fixture device: %s\n", why); return 2; }
     device_handle = device.device;
+    device.get_device_fault_info = mode == CONCURRENT_SUBMIT ? NULL : fixture_fault_info;
     nvn_gpu_open_desc od = {.host_device = &device, .app_label = "device-lost-candidates"};
     GPU(nvn_gpu_open(&od, &err));
 
@@ -263,6 +289,12 @@ int main(int argc, char **argv) {
             atomic_load(&callbacks[2]) == NVN_GPU_DONE_FAILED + 1 && atomic_load(&callbacks[3]) == NVN_GPU_DONE_FAILED + 1);
 
     unsigned failures = 0;
+    const int has_fault = mode != CONCURRENT_SUBMIT;
+    if (fault_queries != 2 * has_fault || fault_addresses != has_fault || fault_vendor_codes != has_fault) {
+        printf("FAIL: driver fault queries/address/vendor expected %d/%d/%d got %d/%d/%d\n",
+               2 * has_fault, has_fault, has_fault, fault_queries, fault_addresses, fault_vendor_codes);
+        failures++;
+    }
     if (atomic_load(&gs_writebacks)) {
         printf("FAIL: DEVICE_LOST must not change the GS verdict, writebacks=%d\n", atomic_load(&gs_writebacks)); failures++;
     }

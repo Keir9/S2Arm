@@ -423,6 +423,7 @@ int s2a_vk_device_create(struct s2a_vk_device *out, char *why, size_t why_size) 
     const int has_hqr = has_device_extension(out->physical, VK_EXT_HOST_QUERY_RESET_EXTENSION_NAME);
     // 设备按 Vulkan 1.1 创建：扩展的 properties2 / maintenance3 依赖由 1.1 满足。
     // 扩展不可枚举时保持未知；仅在列出且物理设备版本满足依赖时查询。
+    VkPhysicalDeviceFaultFeaturesEXT fault = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT};
     char device_fault_why[96];
     out->device_fault_ext_state = extension_state(out->physical, VK_EXT_DEVICE_FAULT_EXTENSION_NAME,
                                                    device_fault_why, sizeof device_fault_why);
@@ -480,6 +481,7 @@ int s2a_vk_device_create(struct s2a_vk_device *out, char *why, size_t why_size) 
             query.pNext = &border;
         }
         if (descriptor_query) { descriptor_supported.pNext = query.pNext; query.pNext = &descriptor_supported; }
+        if (out->device_fault_ext_state == 1) { fault.pNext = query.pNext; query.pNext = &fault; }
         vkGetPhysicalDeviceFeatures2(out->physical, &query);
         if (descriptor_query) {
             out->descriptor_indexing_runtime = descriptor_supported.runtimeDescriptorArray == VK_TRUE;
@@ -528,8 +530,9 @@ int s2a_vk_device_create(struct s2a_vk_device *out, char *why, size_t why_size) 
     const int want_cache_ctl = prop_int("debug.s2a.nvk_pipe_cache_ctl", 1) != 0;
     const int cache_ctl_enable = want_cache_ctl && has_cache_ctl &&
                                  cache_ctl_supported.pipelineCreationCacheControl == VK_TRUE;
-    const char *device_ext[29];
+    const char *device_ext[30];
     uint32_t device_ext_count = 0;
+    if (fault.deviceFault) device_ext[device_ext_count++] = VK_EXT_DEVICE_FAULT_EXTENSION_NAME;
     if (hqr_enable) device_ext[device_ext_count++] = VK_EXT_HOST_QUERY_RESET_EXTENSION_NAME;
     if (out->transform_feedback_enabled) device_ext[device_ext_count++] = VK_EXT_TRANSFORM_FEEDBACK_EXTENSION_NAME;
     // 反馈没有独立的 feature 位。实例仍申请 1.1，物理设备报 1.3 也须实际启用 EXT。
@@ -786,6 +789,11 @@ int s2a_vk_device_create(struct s2a_vk_device *out, char *why, size_t why_size) 
         cache_ctl_enabled.pNext = (void *)device_info.pNext;
         device_info.pNext = &cache_ctl_enabled;
     }
+    if (fault.deviceFault) {
+        fault.deviceFaultVendorBinary = VK_FALSE;
+        fault.pNext = (void *)device_info.pNext;
+        device_info.pNext = &fault;
+    }
     if (gpl.graphicsPipelineLibrary) {
         gpl.pNext = (void *)device_info.pNext;
         device_info.pNext = &gpl;
@@ -804,6 +812,10 @@ int s2a_vk_device_create(struct s2a_vk_device *out, char *why, size_t why_size) 
         device_result = vkCreateDevice(out->physical, &device_info, NULL, &out->device);
     }
     if (device_result != VK_SUCCESS) return fail(why, why_size, "vkCreateDevice failed");
+    if (fault.deviceFault) {
+        out->get_device_fault_info = (PFN_vkGetDeviceFaultInfoEXT)vkGetDeviceProcAddr(out->device, "vkGetDeviceFaultInfoEXT");
+        if (!out->get_device_fault_info) S2A_DLOG("【红】VK_EXT_device_fault 已启用但缺少 vkGetDeviceFaultInfoEXT 入口\n");
+    }
     if (hqr_enable) {
         out->reset_query_pool = (PFN_vkResetQueryPoolEXT)vkGetDeviceProcAddr(out->device, "vkResetQueryPoolEXT");
         out->host_query_reset_enabled = out->reset_query_pool != NULL;
