@@ -91,7 +91,7 @@ static struct pw_state {
     int32_t *order;         // take / 落盘的顺序（uses 降序、同 uses 最近优先）
     uint64_t order_gen, note_gen;
     uint64_t clock;         // 单调使用序号
-    uint64_t dirty;
+    int payload_dirty, heat_dirty;
     struct { uint64_t h; int32_t slot; } memo[NVK_PW_MEMO];
     struct nvk_pipe_warm_stats st;
     uint64_t save_skip;
@@ -602,7 +602,7 @@ static uint32_t pw_insert_locked(const uint8_t *desc, const uint8_t ident[32], u
     g.next[slot] = g.bucket[b];
     g.bucket[b] = (int32_t)slot;
     g.note_gen++;
-    g.dirty = 1;
+    g.payload_dirty = 1;
     pw_memo_touch_locked(h, (int32_t)slot);
     return slot;
 }
@@ -612,7 +612,7 @@ static void pw_touch_locked(uint32_t slot) {
     g.seen[slot] = (uint32_t)++g.clock;
     g.fresh[slot] = 1;   // 命中（含 memo / 桶链 / 标签快路径）也算本轮碰过
     g.recs[slot].uses = g.uses[slot];
-    g.dirty = 1;
+    g.heat_dirty = 1;
 }
 
 // ---- 用例 / 诊断入口 ----
@@ -1088,7 +1088,7 @@ int nvk_pipe_warm_load(void) {
     }
     g.clock = file_cnt;   // 最近序号接着文件里最大的那个往后发（种子滤掉几条时 seen 仍按文件位置算）
     g.loaded = 1;
-    g.dirty = 0;
+    g.payload_dirty = g.heat_dirty = 0;
     g.note_gen = 1;
     g.order_gen = 0;
     g.st.loaded = cnt;
@@ -1100,7 +1100,7 @@ int nvk_pipe_warm_load(void) {
     return (int)cnt;
 }
 
-void nvk_pipe_warm_save(void) {
+static int pipe_warm_save(int periodic) {
     char path[sizeof g.path];
     uint8_t *buf = NULL;
     size_t bytes = 0;
@@ -1111,14 +1111,14 @@ void nvk_pipe_warm_save(void) {
     // writer；快照代际只用于「不许旧快照覆盖新快照」的兜底断言。
     pthread_mutex_lock(&g_save_mu);
     pthread_mutex_lock(&g.mu);
-    if (!g.inited || !g.dirty || !pw_ensure_dir_locked() || g.count == 0) {
+    if (!g.inited || (!g.payload_dirty && (periodic || !g.heat_dirty)) || !pw_ensure_dir_locked() || g.count == 0) {
         g.save_skip++;   // 内容没变 / 没有目录 / 一条都没有：不写盘
         pthread_mutex_unlock(&g.mu);
         pthread_mutex_unlock(&g_save_mu);
-        return;
+        return 0;
     }
     gen = ++g.save_gen;
-    if (g.order_gen != g.note_gen) pw_build_order_locked();
+    if (g.heat_dirty || g.order_gen != g.note_gen) pw_build_order_locked();
     cnt = g.count;
     bytes = NVK_PW_HDR + (size_t)cnt * NVK_PW_ENTRY;
     buf = malloc(bytes);
@@ -1127,7 +1127,7 @@ void nvk_pipe_warm_save(void) {
         g.save_gen--;   // 这份快照不存在了：代际不推进
         pthread_mutex_unlock(&g.mu);
         pthread_mutex_unlock(&g_save_mu);
-        return;
+        return 0;
     }
     memset(buf, 0, NVK_PW_HDR);
     memcpy(buf, k_magic, 8);
@@ -1143,14 +1143,15 @@ void nvk_pipe_warm_save(void) {
             memcpy(buf + o, r->desc, NVK_PW_DESC_BYTES); o += NVK_PW_DESC_BYTES;
             pw_w32(buf + o, g.uses[g.order[k]]); o += 4;
         }
-        uint64_t h = 1469598103934665603ull;
-        for (size_t i = NVK_PW_HDR; i < bytes; i++) h = (h ^ buf[i]) * 1099511628211ull;
-        pw_w64(buf + 24, h);
     }
     memcpy(path, g.path, sizeof path);
-    g.dirty = 0;
+    const int payload_dirty = g.payload_dirty, heat_dirty = g.heat_dirty;
+    g.payload_dirty = g.heat_dirty = 0;
     pthread_mutex_unlock(&g.mu);
 
+    uint64_t h = 1469598103934665603ull;
+    for (size_t i = NVK_PW_HDR; i < bytes; i++) h = (h ^ buf[i]) * 1099511628211ull;
+    pw_w64(buf + 24, h);
     int rc = pw_write_atomic(path, buf, bytes);
     if (rc == 0) {   // 上一版格式的清单（名字里带格式号，不会再读）：新的落盘成功就删，不留在玩家盘上
         char old[sizeof path];
@@ -1165,11 +1166,19 @@ void nvk_pipe_warm_save(void) {
         g.st.save_ok++;
         g.st.saved_bytes = bytes;
         g.st.saved_entries = cnt;
-    } else { g.st.save_fail++; g.dirty = 1; }   // 写失败：留着脏位，下一次 save 再试（失败只计数）
+    } else {
+        g.st.save_fail++;
+        g.payload_dirty |= payload_dirty;
+        g.heat_dirty |= heat_dirty;
+    }
     pthread_mutex_unlock(&g.mu);
     pthread_mutex_unlock(&g_save_mu);
     if (rc != 0) pw_log(1, "管线预热清单写盘失败（%u 条，%zu 字节）：%s", (unsigned)cnt, bytes, path);
+    return rc == 0;
 }
+
+void nvk_pipe_warm_save(void) { (void)pipe_warm_save(0); }
+int nvk_pipe_warm_save_periodic(void) { return pipe_warm_save(1); }
 
 void nvk_pipe_warm_stats(struct nvk_pipe_warm_stats *out) {
     if (!out) return;

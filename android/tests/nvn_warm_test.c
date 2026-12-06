@@ -48,7 +48,8 @@ static atomic_int g_save_delay_us;
 static char g_stop_line[512];
 static atomic_int g_red_seen;
 uint32_t g_nvn_diag;
-static atomic_int g_periodic_lane_logs;
+static atomic_int g_periodic_lane_logs, g_periodic_save_logs;
+static atomic_int g_periodic_prog_calls, g_periodic_pipe_calls;
 static atomic_int g_creation_feedback_reported, g_cache_lane_reported;
 
 enum nvk_pipe_feedback_mode nvn_vk_pipe_creation_stats(struct nvk_pipe_creation_stats out[NVK_PIPE_CREATION_BUCKETS]) {
@@ -72,6 +73,8 @@ void nvn_plat_log(int level, const char *cls, const char *text) {
         strstr(text, "PSO feedback=on") && strstr(text, "gfx_warm=2/1/1/1/100/103/200") &&
         strstr(text, "compute_draw=0/0/0/0/0/0/0"))
         atomic_store(&g_creation_feedback_reported, 1);
+    if (text && strstr(text, "nvk warm 定期落盘"))
+        atomic_fetch_add(&g_periodic_save_logs, 1);
     if (text && strstr(text, "nvk cache_lane phase=periodic"))
         atomic_fetch_add(&g_periodic_lane_logs, 1);
     if (text && strstr(text, "nvk cache_lane phase=final complete=1") &&
@@ -110,11 +113,16 @@ void nvk_prog_warm_save(void) {
     if (d > 0) usleep((useconds_t)d);
     atomic_fetch_add(&g_saved, 1);
 }
+int nvk_prog_warm_save_periodic(void) {
+    atomic_fetch_add(&g_periodic_prog_calls, 1);
+    return 0;
+}
 int nvk_shader_warm_quiesce(uint32_t budget_ms) { (void)budget_ms; atomic_fetch_add(&g_quiesced, 1); return 0; }
 void nvk_prog_warm_stats(struct nvk_prog_warm_stats *o) {
     if (!o) return;
     memset(o, 0, sizeof *o);
     o->loaded = (uint64_t)g_prog_total;
+    o->recorded = (uint64_t)atomic_load(&g_periodic_prog_calls);  // 纯热度每轮也有记录
     o->built = (uint64_t)atomic_load(&g_prog_built);
     o->failed = (uint64_t)atomic_load(&g_prog_failed);
     o->pending = (uint64_t)(g_prog_total - g_prog_taken);
@@ -136,6 +144,10 @@ int nvk_pipe_warm_build(const struct nvk_pipe_rec *rec) {
 }
 void nvk_pipe_warm_note(const nvn_gpu_pipe_desc *d, const uint8_t prog_identity[32]) { (void)d; (void)prog_identity; }
 void nvk_pipe_warm_save(void) { atomic_fetch_add(&g_saved, 1); }
+int nvk_pipe_warm_save_periodic(void) {
+    atomic_fetch_add(&g_periodic_pipe_calls, 1);
+    return getenv("NVK_TEST_PERIODIC_PUBLISH") != NULL;
+}
 void nvk_pipe_warm_stats(struct nvk_pipe_warm_stats *o) {
     if (!o) return;
     memset(o, 0, sizeof *o);
@@ -254,8 +266,10 @@ static void t_order_and_counts(void) {
     }
     if (getenv("NVK_TEST_PERIODIC")) {
         const int64_t deadline = now_ms() + 15000;
-        while (!atomic_load(&g_saved) && now_ms() < deadline) usleep(10000);
-        assert(atomic_load(&g_saved));   // 等真实定期落盘，再检查该轮日志
+        while (!atomic_load(&g_periodic_pipe_calls) && now_ms() < deadline) usleep(10000);
+        assert(atomic_load(&g_periodic_prog_calls) == 1);
+        assert(atomic_load(&g_periodic_pipe_calls) == 1);
+        assert(atomic_load(&g_saved) == 0);   // 定期调度不能提前走停局入口
     }
     // Stop 有界：清单早已跑完，stop 只等线程退出 + 静默 + 等落盘完成（落盘在预热线程上做），必须很快返回。
     int64_t t0 = now_ms();
@@ -264,9 +278,11 @@ static void t_order_and_counts(void) {
     assert(rc == 0);                             // 已静默且清单落盘完成
     assert(dt <= 500);                           // 统一截止内（快落盘：正常个位数毫秒）
     assert(!nvk_warm_active());
-    assert(atomic_load(&g_saved) >= 1);          // 两个 owner 的清单都落盘
-    if (getenv("NVK_TEST_PERIODIC"))
+    assert(atomic_load(&g_saved) == 2);          // 两个 owner 都走停局入口
+    if (getenv("NVK_TEST_PERIODIC")) {
         assert((atomic_load(&g_periodic_lane_logs) > 0) == diag_on(NVN_DIAG_LONGFRAME));
+        assert(atomic_load(&g_periodic_save_logs) == (getenv("NVK_TEST_PERIODIC_PUBLISH") != NULL));
+    }
     assert(atomic_load(&g_quiesced) >= 1);
     assert(atomic_load(&g_red_seen) == 0);       // 快路径不打红
     assert(strstr(g_stop_line, "清单落盘 完成") != NULL);

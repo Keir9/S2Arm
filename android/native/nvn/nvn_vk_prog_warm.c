@@ -147,7 +147,8 @@ static struct {
     struct nvk_prog_rec *plan;
     uint32_t plan_n, plan_i;
     uint32_t limit;
-    int dirty;                    // 上次落盘以来有变化（save 的快路径）
+    int payload_dirty;            // 新条目或载荷变化，定期写
+    int heat_dirty;               // 使用次数与最近序号，随载荷或停局写
     int have_facts;               // 载入过本局有效性事实（save 的头需要它）
     uint8_t profile_sha[32];
     int32_t direct_abi;
@@ -203,7 +204,7 @@ static void reset_locked(void) {
     ix_clear_locked();
     g.plan_n = g.plan_i = 0;
     g.limit = 0;   // 下一局（或下一个 load）按当时的 flag 重读上限
-    g.dirty = 0; g.have_facts = 0; g.max_rank = 0;
+    g.payload_dirty = g.heat_dirty = 0; g.have_facts = 0; g.max_rank = 0;
     memset(g.profile_sha, 0, sizeof g.profile_sha); memset(g.closure_sha, 0, sizeof g.closure_sha); memset(g.device_key, 0, sizeof g.device_key);
     g.direct_abi = 0;
     g.seed_state = -1; g.seed_dir[0] = 0;
@@ -713,7 +714,7 @@ int nvk_prog_warm_load(void) {
     g.st.reident_ms = reident_ms;
     g.st.other_device = (uint64_t)other_device;
     if (from_seed) { g.seed_state = 1; snprintf(g.seed_dir, sizeof g.seed_dir, "%s", seed_dir); }
-    // recorded / dirty / 构建与命中统计属于本局，不因读取成功或失败清零。
+    // recorded / 脏位 / 构建与命中统计属于本局，不因读取成功或失败清零。
     pthread_mutex_unlock(&g.mu);
     free(buf);
     if (input_bad) {
@@ -791,7 +792,7 @@ int nvk_prog_warm_touch(const uint8_t identity[32]) {
         if (s->rec.uses != 0xFFFFFFFFu) s->rec.uses++;
         s->last_use_rank = ++g.max_rank;
         g.st.recorded++;
-        g.dirty = 1;
+        g.heat_dirty = 1;
     }
     pthread_mutex_unlock(&g.mu);
     return have;
@@ -834,17 +835,21 @@ void nvk_prog_warm_note(const struct nvk_prog_rec *rec_in) {
         struct slot *s = &g.v[at];
         if (s->rec.uses != 0xFFFFFFFFu) s->rec.uses++;
         s->last_use_rank = rank;
+        if (s->rec.stage_mask != rec->stage_mask || s->rec.lp_ok != rec->lp_ok ||
+            s->rec.lp_ssbo_window != rec->lp_ssbo_window || memcmp(s->rec.keys, rec->keys, sizeof s->rec.keys))
+            g.payload_dirty = 1;
         s->rec.stage_mask = rec->stage_mask; s->rec.lp_ok = rec->lp_ok;   // 同身份即同状态：旧清单读来的 0 在这里刷新
         s->rec.lp_ssbo_window = rec->lp_ssbo_window;
         memcpy(s->rec.keys, rec->keys, sizeof s->rec.keys);
-        // c1 只在这次快照确实带回来时才覆盖（真实 resolve 有视图；清单加载来的记录没有新视图）。
+        // 缺失的 c1 不覆盖旧值。有效段已在锁外按内容驻留，同地址就是相同字节。
         for (int st = 0; st < NVK_PROG_REC_STAGES; st++)
-            if (rec->c1_ok & (1u << st)) {
+            if ((rec->c1_ok & (1u << st)) && s->rec.c1[st] != rec->c1[st]) {
                 s->rec.c1[st] = rec->c1[st]; s->rec.c1_len[st] = rec->c1_len[st];
                 s->rec.c1_ok |= (uint8_t)(1u << st);
+                g.payload_dirty = 1;
             }
         g.st.recorded++;
-        g.dirty = 1;
+        g.heat_dirty = 1;
         pthread_mutex_unlock(&g.mu);
         free(blank);   // 锁外查时还没有、此刻已有（别的线程先记了）：用表里那份
         return;
@@ -873,7 +878,7 @@ void nvk_prog_warm_note(const struct nvk_prog_rec *rec_in) {
         ix_add_locked(cold);
         g.v[cold].rec.uses = rec->uses ? rec->uses : 1;
         g.st.recorded++;
-        g.dirty = 1;
+        g.payload_dirty = 1;
         pthread_mutex_unlock(&g.mu);
         return;
     }
@@ -883,7 +888,7 @@ void nvk_prog_warm_note(const struct nvk_prog_rec *rec_in) {
     g.n++;
     ix_add_locked(g.n - 1);
     g.st.recorded++;
-    g.dirty = 1;
+    g.payload_dirty = 1;
     pthread_mutex_unlock(&g.mu);
 }
 
@@ -948,13 +953,20 @@ static int write_atomic(const char *dir, const char *path, const uint8_t *buf, s
     return rc ? -1 : 0;
 }
 
-void nvk_prog_warm_save(void) {
+static int prog_warm_save(int periodic) {
     pthread_mutex_lock(&g_save_mu);
     uint8_t *buf = NULL;
     size_t len = 0;
+    int payload_dirty, heat_dirty;
+    uint64_t reset_seq;
     char dir[NVK_PROG_WARM_MAX_PATH] = "", path[NVK_PROG_WARM_MAX_PATH] = "";
     {
         pthread_mutex_lock(&g.mu);
+        if ((!g.payload_dirty && (periodic || !g.heat_dirty)) || !g.n) {
+            pthread_mutex_unlock(&g.mu);
+            pthread_mutex_unlock(&g_save_mu);
+            return 0;
+        }
         if (!g.have_facts) {   // note 可能早于 load（提交线程先记一笔）：落盘时再取一次会话事实
             uint8_t ps[32], cs[32], dk[32];
             int32_t abi = 0;
@@ -962,13 +974,13 @@ void nvk_prog_warm_save(void) {
                 memcpy(g.profile_sha, ps, 32); memcpy(g.closure_sha, cs, 32); memcpy(g.device_key, dk, 32); g.direct_abi = abi; g.have_facts = 1;
             }
         }
-        if (!g.have_facts || !g.dirty || !g.n) { pthread_mutex_unlock(&g.mu); pthread_mutex_unlock(&g_save_mu); return; }
+        if (!g.have_facts) { pthread_mutex_unlock(&g.mu); pthread_mutex_unlock(&g_save_mu); return 0; }
         const char *d = nvn_plat_dir(NVN_PLAT_DIR_CACHE);
         if (!d || !d[0] || snprintf(dir, sizeof dir, "%s", d) >= (int)sizeof dir ||
             warm_path(path, sizeof path, dir)) {
             pthread_mutex_unlock(&g.mu);
             pthread_mutex_unlock(&g_save_mu);
-            return;
+            return 0;
         }
         len = (size_t)NVK_PROG_WARM_HDR_FIELDS + NVK_PROG_WARM_SUM;
         for (uint32_t i = 0; i < g.n; i++) {
@@ -977,7 +989,7 @@ void nvk_prog_warm_save(void) {
             len += 4 + pad4(g.v[i].blank_len);
         }
         buf = (uint8_t *)malloc(len);
-        if (!buf) { pthread_mutex_unlock(&g.mu); pthread_mutex_unlock(&g_save_mu); nvn_plat_log(NVN_PLAT_LOG_RED, "warm", "【红】程序清单落盘：内存不足，本局不写"); return; }
+        if (!buf) { pthread_mutex_unlock(&g.mu); pthread_mutex_unlock(&g_save_mu); nvn_plat_log(NVN_PLAT_LOG_RED, "warm", "【红】程序清单落盘：内存不足，本局不写"); return 0; }
         // 落盘顺序 = 下局预热带顺序：uses 降序、同 uses 最近用过的先。排的是下标表（副本），不改 g.v。
         uint32_t *idx = (uint32_t *)malloc((size_t)g.n * sizeof *idx);
         if (!idx) {
@@ -985,7 +997,7 @@ void nvk_prog_warm_save(void) {
             pthread_mutex_unlock(&g.mu);
             pthread_mutex_unlock(&g_save_mu);
             nvn_plat_log(NVN_PLAT_LOG_RED, "warm", "【红】程序清单落盘：排序下标分配失败（保留旧文件，下次再写）");
-            return;
+            return 0;
         }
         for (uint32_t i = 0; i < g.n; i++) idx[i] = i;
         g_cmp_base = g.v;
@@ -1018,18 +1030,31 @@ void nvk_prog_warm_save(void) {
             memcpy(p, s->blank, s->blank_len); memset(p + s->blank_len, 0, pad4(s->blank_len) - s->blank_len); p += pad4(s->blank_len);
         }
         free(idx);
-        put_u64(&p, fnv1a64(buf, len - NVK_PROG_WARM_SUM));
-        g.dirty = 0;   // 先清：写盘期间新的 note 会重新置 1，下一轮再写
+        payload_dirty = g.payload_dirty;
+        heat_dirty = g.heat_dirty;
+        reset_seq = g.reset_seq;
+        g.payload_dirty = g.heat_dirty = 0;   // 写期间的新变化由下一次保存接手
         pthread_mutex_unlock(&g.mu);
     }
+    uint8_t *checksum = buf + len - NVK_PROG_WARM_SUM;
+    put_u64(&checksum, fnv1a64(buf, len - NVK_PROG_WARM_SUM));
     int rc = write_atomic(dir, path, buf, len);
     free(buf);
     if (!rc) warm_drop_old(dir);
-    pthread_mutex_unlock(&g_save_mu);
     if (rc) {
         pthread_mutex_lock(&g.mu);
-        g.dirty = 1;   // 失败：下一轮定期落盘要重试
+        if (g.reset_seq == reset_seq) {
+            g.payload_dirty |= payload_dirty;
+            g.heat_dirty |= heat_dirty;
+        }
         pthread_mutex_unlock(&g.mu);
+    }
+    pthread_mutex_unlock(&g_save_mu);
+    if (rc) {
         nvn_plat_log(NVN_PLAT_LOG_RED, "warm", "【红】程序清单落盘失败（保留旧文件，下次再写）");
     }
+    return rc == 0;
 }
+
+void nvk_prog_warm_save(void) { (void)prog_warm_save(0); }
+int nvk_prog_warm_save_periodic(void) { return prog_warm_save(1); }

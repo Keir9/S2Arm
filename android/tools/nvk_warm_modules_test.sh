@@ -131,7 +131,7 @@ cases = [
     ('uses-inverted', [(CMP, '        if (*best == UINT32_MAX || g.uses[i] > g.uses[*best] || (g.uses[i] == g.uses[*best] && g.seen[i] < g.seen[*best])) *best = i;\n')],
      ['aging thrash:']),                                                                  # 同一类里挑 uses 最大的
     ('seen-only', [(CMP, '        if (*best == UINT32_MAX || g.seen[i] < g.seen[*best]) *best = i;\n')], ['aging epoch:']),    # 只看最近序号，不看 uses
-    ('tag-touch-not-fresh', [(TAG, '        g.uses[slot1 - 1]++; g.seen[slot1 - 1] = (uint32_t)++g.clock; g.recs[slot1 - 1].uses = g.uses[slot1 - 1]; g.dirty = 1;\n        g.st.tag_hits++;\n')], ['不同']),   # 标签快路径不标碰过
+    ('tag-touch-not-fresh', [(TAG, '        g.uses[slot1 - 1]++; g.seen[slot1 - 1] = (uint32_t)++g.clock; g.recs[slot1 - 1].uses = g.uses[slot1 - 1]; g.heat_dirty = 1;\n        g.st.tag_hits++;\n')], ['不同']),   # 标签快路径不标碰过
 ]
 for name, edits, expects in cases:
     t = text

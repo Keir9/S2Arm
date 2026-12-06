@@ -98,6 +98,7 @@ void nvk_pipe_warm_note(const nvn_gpu_pipe_desc *d, const uint8_t prog_identity[
 int nvk_pipe_warm_note_prog(const nvn_gpu_pipe_desc *d, const struct rp_prog *p, nvn_gpu_pipe np);
 
 void nvk_pipe_warm_save(void);   // 内容没变直接返回；有变化才原子写；失败只计数（下次 save 再试）
+int nvk_pipe_warm_save_periodic(void);   // 只写有载荷变化的清单，成功落盘返回 1
 
 struct nvk_pipe_warm_stats {
     uint64_t save_ok, save_fail;       // 累计已 rename 发布 / 写失败次数（目录 fsync 尽力而为）

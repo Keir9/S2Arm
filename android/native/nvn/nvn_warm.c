@@ -64,8 +64,6 @@ static int g_thread_joinable;     // g_th 可以 join（detach 之后为 0）；
 static int g_stop_requested;      // 已发布过停局请求：落盘执行者只选一次；受 g_mu
 static int g_stop_finished;       // 已判定「静默 + 落盘完成」：重复 Stop 直接返回 0；受 g_mu
 static _Atomic unsigned g_detached;   // 预算内没退出 → detach 交还的次数（读数）
-// 上一次落盘时的记录数：只有「当前这一任落盘者」读写（同一时刻只有一任）
-static uint64_t g_last_saved_rec, g_last_saved_pipe;
 
 struct prog_retry { struct nvk_prog_rec rec; int64_t first_ms; uint8_t used; };
 struct pipe_retry { struct nvk_pipe_rec rec; int64_t first_ms; uint8_t used; };
@@ -184,25 +182,27 @@ static void warm_lane_log(const char *phase, int complete) {
 // 唯一的落盘入口：周期落盘与停局落盘都走这里、同一把锁（同一 owner 的两次 save 不交错写同一个临时文件）。
 // 线程：[预热线程] 或 [一次性 saver]，**绝不在 Stop 调用线程上**——写文件 / fsync / rename / 目录 fsync
 // 都没有截止参数，放在交互线程上就是复核里 900 毫秒的 Stop（会话 700 毫秒硬界限会因此被顶穿）。
-static void warm_persist(int force_log, const char *tag) {
+static void warm_persist(int stopping, const char *tag) {
+    int saved = 0;
     pthread_mutex_lock(&g_save_mu);
-    nvk_prog_warm_save();
-    nvk_pipe_warm_save();
+    if (stopping) {
+        nvk_prog_warm_save();
+        nvk_pipe_warm_save();
+    } else {
+        saved = nvk_prog_warm_save_periodic();
+        saved |= nvk_pipe_warm_save_periodic();
+    }
     pthread_mutex_unlock(&g_save_mu);
+    if (!stopping) warm_lane_log("periodic", 0);
+    if (!stopping && !saved) return;
     struct nvk_prog_warm_stats ps;
     struct nvk_pipe_warm_stats qs;
     memset(&ps, 0, sizeof ps);
     memset(&qs, 0, sizeof qs);
     nvk_prog_warm_stats(&ps);
     nvk_pipe_warm_stats(&qs);
-    if (!force_log) warm_lane_log("periodic", 0);
-    // 周期落盘内容没变就不打（真机上不刷屏）；停局落盘一律打一行（验收读数）。
-    if (force_log || ps.recorded != g_last_saved_rec || qs.recorded != g_last_saved_pipe) {
-        g_last_saved_rec = ps.recorded;
-        g_last_saved_pipe = qs.recorded;
-        warm_log("nvk warm %s落盘：程序记录 %llu 条、管线记录 %llu 条", tag,
-                 (unsigned long long)ps.recorded, (unsigned long long)qs.recorded);
-    }
+    warm_log("nvk warm %s落盘：程序记录 %llu 条、管线记录 %llu 条", tag,
+             (unsigned long long)ps.recorded, (unsigned long long)qs.recorded);
 }
 
 // 停局落盘：由落盘者（预热线程退出前 / 一次性 saver）调用；完成后置标志并唤醒 Stop 的等待者。
@@ -369,7 +369,7 @@ static void *warm_main(void *unused) {
             int64_t now = warm_now_ms();
             if (!drained && now - last_log >= WARM_LOG_MS) { last_log = now; warm_progress("进度"); }
             // 定期落盘：玩家直接杀进程时没有 Stop，本局记录靠这一步落盘（文件有界，原子写；
-            // 内容没变时两个 owner 自己会跳过写盘）。
+            // 只有载荷变更才写盘，热度可等停局保存）。
             if (now >= next_save) {
                 next_save = now + WARM_SAVE_MS;
                 warm_persist(0, "定期");

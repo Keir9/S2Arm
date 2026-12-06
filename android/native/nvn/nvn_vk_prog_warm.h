@@ -100,6 +100,7 @@ int nvk_prog_warm_touch(const uint8_t identity[32]);   // 清单里有这个身�
 
 // 同步落盘（Stop / 会话收尾）。失败只计数，不影响收尾。
 void nvk_prog_warm_save(void);
+int nvk_prog_warm_save_periodic(void);   // 只写有载荷变化的清单，成功落盘返回 1
 
 // 预热线程退出后收拢后台在途工作（后台构建/发布一律不得越过这一步进会话收尾）。
 // 返回 0 = 已静；1 = 预算内没静（已记红，调用方按保留会话处理）。线程：收尾线程。

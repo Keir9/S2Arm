@@ -134,6 +134,78 @@ static size_t ent3(void) {
 static int load_now(void) { return nvk_prog_warm_load(); }
 static void stats_now(struct nvk_prog_warm_stats *s) { nvk_prog_warm_stats(s); }
 
+static int same_file(const char *file, const uint8_t *expected, size_t size) {
+    uint8_t *got = NULL;
+    size_t n = 0;
+    int same = expected && read_file(file, &got, &n) == 0 && n == size && !memcmp(expected, got, n);
+    free(got);
+    return same;
+}
+
+static void check_periodic_save(const char *file) {
+    dir_reset();
+    g_warm_max = 2;
+    struct nvk_prog_rec a = mkrec(1, 3), b = mkrec(2, 3), c = mkrec(3, 3), got;
+    nvk_prog_warm_note(&a);
+    nvk_prog_warm_note(&b);
+    CHECK(nvk_prog_warm_save_periodic() == 1, "periodic program save publishes new payload");
+    uint8_t *before = NULL;
+    size_t n = 0;
+    CHECK(read_file(file, &before, &n) == 0, "new payload creates the program manifest");
+    CHECK(nvk_prog_warm_touch(a.identity), "program touch hits");
+    nvk_prog_warm_note(&a);   // 同样的阶段键、载荷和 c1，仅加热度
+    CHECK(nvk_prog_warm_save_periodic() == 0 && same_file(file, before, n),
+          "periodic program save skips heat and keeps the original file");
+
+    char tmp[640];
+    snprintf(tmp, sizeof tmp, "%s.tmp.%ld", file, (long)getpid());
+    CHECK(mkdir(tmp, 0700) == 0, "obstruct program temp path");
+    nvk_prog_warm_save();   // 收尾有热度要写，写失败后也只剩热度待存
+    CHECK(same_file(file, before, n), "failed heat save preserves program manifest");
+    CHECK(rmdir(tmp) == 0, "release program temp path");
+    CHECK(nvk_prog_warm_save_periodic() == 0 && same_file(file, before, n),
+          "failed heat save does not invent program payload dirty");
+    nvk_prog_warm_save();
+    CHECK(!same_file(file, before, n), "full program save retries the heat update");
+    free(before);
+    nvk_prog_warm_reset();
+    g_warm_max = 2;
+    CHECK(load_now() == 2 && nvk_prog_warm_take(&got) == 1 && rec_is(&got, 1) && got.uses == 3,
+          "full program save persists the new heat order and use count");
+
+    uint8_t c1[NVK_PROG_REC_C1_MIN];
+    memset(c1, 0xb7, sizeof c1);
+    a.c1[0] = c1;
+    nvk_prog_warm_note(&a);
+    CHECK(nvk_prog_warm_save_periodic() == 1, "changed bytes at the same c1 length trigger periodic save");
+    nvk_prog_warm_reset();
+    g_warm_max = 2;
+    CHECK(load_now() == 2 && nvk_prog_warm_take(&got) == 1 && rec_is(&got, 1) && got.c1[0] &&
+          got.c1[0][0] == 0xb7, "periodic program save persists the changed c1");
+    nvk_prog_warm_note(&a);
+    CHECK(nvk_prog_warm_save_periodic() == 0, "equal c1 from a caller snapshot does not change payload");
+
+    before = NULL;
+    CHECK(read_file(file, &before, &n) == 0, "read before program eviction");
+    nvk_prog_warm_note(&c);
+    CHECK(mkdir(tmp, 0700) == 0, "obstruct program eviction save");
+    CHECK(nvk_prog_warm_save_periodic() == 0 && same_file(file, before, n),
+          "failed program payload save preserves old file");
+    CHECK(rmdir(tmp) == 0, "release program eviction save");
+    CHECK(nvk_prog_warm_save_periodic() == 1 && !same_file(file, before, n),
+          "program payload failure retries at the next period");
+    CHECK(nvk_prog_warm_save_periodic() == 0, "successful program save clears dirty flags");
+    free(before);
+    nvk_prog_warm_reset();
+    g_warm_max = 2;
+    CHECK(load_now() == 2 && nvk_prog_warm_contains(a.identity) && nvk_prog_warm_contains(c.identity) &&
+          !nvk_prog_warm_contains(b.identity), "periodic program save persists the eviction");
+    free((void *)a.input);
+    free((void *)b.input);
+    free((void *)c.input);
+    unlink(file);
+}
+
 int main(void) {
     char tmpl[] = "/tmp/nvk-prog-warm-XXXXXX";
     char *dir = mkdtemp(tmpl);
@@ -674,6 +746,7 @@ int main(void) {
         g_compute_warm = -1;
         unlink(file);
     }
+    check_periodic_save(file);
     printf("nvn_vk_prog_warm: %d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
 }
