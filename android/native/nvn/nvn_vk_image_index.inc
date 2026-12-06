@@ -98,7 +98,7 @@ static struct fd_image_index *build_image_index(const struct fd_stage *stage) {
     if (!ids) return NULL;
     struct fd_image_index *index = NULL;
     size_t keys = 0;
-    int strict_ok = 1;
+    int strict_ok = 1, scalar_decorations_ok = 1;
     for (size_t pos = 5; pos < words;) {
         const uint32_t *q = w + pos;
         unsigned count = q[0] >> 16, op = q[0] & 0xffff;
@@ -114,6 +114,8 @@ static struct fd_image_index *build_image_index(const struct fd_stage *stage) {
         case SpvOpTypePointer: if (count >= 4) id = q[1]; break;
         case SpvOpVariable: if (count >= 4) id = q[2]; break;
         case SpvOpDecorate:
+            if (count >= 3 && (q[2] == SpvDecorationBinding || q[2] == SpvDecorationDescriptorSet) && count != 4)
+                scalar_decorations_ok = 0;
             if (count >= 4) {
                 if (!q[1] || q[1] >= bound) { strict_ok = 0; break; }
                 struct image_id *v = &ids[q[1]];
@@ -145,6 +147,17 @@ static struct fd_image_index *build_image_index(const struct fd_stage *stage) {
         // Two variables at the same coordinates cannot prove buffer kind. The
         // declaration reader historically takes the first provable image by ID.
         const uint32_t *q = strict_ok && !slot->occupied ? variable_image(w, ids, bound, id, 1) : NULL;
+        slot->decl.single_combined = 0;
+        if (q && scalar_decorations_ok && q[3] <= SpvDimCube && q[7] == 1) {
+            // variable_image proved the UniformConstant variable and pointer. Require
+            // a direct sampled-image child here, before array types are collapsed.
+            const uint32_t *var = w + ids[id].pos[1];
+            const uint32_t *ptr = w + ids[var[1]].pos[1];
+            size_t child = image_pos(ids, bound, ptr[3], 1);
+            if ((var[0] >> 16) == 4 && (ptr[0] >> 16) == 4 && child &&
+                w[child] == ((3u << 16) | SpvOpTypeSampledImage) && w[child + 2] == q[1])
+                slot->decl.single_combined = 1;
+        }
         slot->sampled_buffer = slot->storage_buffer = -1;
         if (q && q[3] <= SpvDimSubpassData && q[5] <= 1 && q[6] <= 1 && q[7] <= 2 &&
             !(q[3] == SpvDimBuffer && (q[5] || q[6]))) {

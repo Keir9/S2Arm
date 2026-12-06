@@ -29,7 +29,7 @@
 #define FD_MAX_STAGES 6
 #define SUPPORT_DEFAULT_BYTES 2608u
 struct fd_image_declaration {
-    uint8_t known, dim, arrayed, ms, cls;
+    uint8_t known, dim, arrayed, ms, cls, single_combined;
     uint32_t format;
 };
 struct fd_stage {

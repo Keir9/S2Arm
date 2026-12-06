@@ -47,6 +47,15 @@ struct s2a_libpack;   // 不透明句柄（lp_pack 本体在 .c 里，句柄由 
 int s2a_libpack_open(struct s2a_libpack **out, const char *dir);
 void s2a_libpack_close(struct s2a_libpack *lp);
 
+// VS 或 VS+FS 备忘依赖的最多四条记录。fd 借自库句柄，仅在该句柄打开期间使用。
+struct s2a_libpack_ranges {
+    struct { int fd; uint64_t end; } shards[4];
+    unsigned count;
+};
+int s2a_libpack_graphics_ranges(const struct s2a_libpack *lp, const uint8_t keys[][8],
+                                uint32_t stages, struct s2a_libpack_ranges *out);
+int s2a_libpack_ranges_readable(const struct s2a_libpack_ranges *ranges);
+
 // 单段读取：键 + 种类 → 调用方 free 的独立对齐副本。分片在打开时只读映射到关库；未映射的片仍可按段读取。
 // 同一打开句柄可并发读。关库前由调用方结束所有读取；已返回的副本可在关库后继续使用。
 // 返回 0 hit / 1 miss（键或种类不在）/ -1 reject（容器/分片/越界坏）。

@@ -89,6 +89,48 @@ def main():
         assert identity.read_bytes() == bytes.fromhex((ROOT/'android/tests/golden/fill_facts_identity.hex').read_text(encoding='ascii'))
         return 0
 
+    if sys.argv[1:] in (['--lp-prepared'], ['--lp-prepared-tsan'], ['--lp-prepared-bench']):
+        cases = [('scalar', 'sampler2D tex', '', 'texture(tex, uv)'),
+                 ('array', 'sampler2D tex[2]', '', 'texture(tex[int(gl_FragCoord.x) & 1], uv)'),
+                 ('alias', 'sampler2D tex', 'layout(set=0,binding=10) uniform sampler2D aliasTex;',
+                  'texture(tex, uv) + texture(aliasTex, uv)')]
+        fixtures = []
+        for shape, sampler, extra, sample in cases:
+            glsl = out / f'prepared-{shape}.frag'
+            spv = out / f'prepared-{shape}.spv'
+            glsl.write_text(f"""#version 450
+layout(set=0,binding=4) uniform {sampler};
+layout(set=0,binding=16,std430) readonly buffer Constant {{ float bias; }};
+layout(location=0) out vec4 color;
+{extra}
+void main() {{
+    vec2 uv = gl_FragCoord.xy + vec2(bias);
+    color = {sample};
+}}
+""")
+            command = ['glslc', '--target-env=vulkan1.1'] if shutil.which('glslc') else [
+                'glslangValidator', '-V', '--target-env', 'vulkan1.1']
+            subprocess.run([*command, str(glsl), '-o', str(spv)], check=True)
+            fixtures.append((str(spv), shape))
+        mode = sys.argv[1]
+        if mode == '--lp-prepared-bench':
+            measured = run('prepared-bench', ROOT/'android/tests/libpack_prepared_bench.c',
+                           args=('--lp-prepared', *fixtures[0]), extra_flags=('-DS2A_TEST_PREPARED_BENCH',))
+            print(measured.stdout, end='')
+            print(measured.stderr, end='', file=sys.stderr)
+            return measured.returncode
+        flags = ['-fsanitize=thread' if mode.endswith('-tsan') else '-fsanitize=address,undefined']
+        name = mode[2:]
+        results = [run(name, original, args=('--lp-prepared',), extra_flags=flags)]
+        arms = [('--lp-prepared', *fixture) for fixture in fixtures]
+        for args in arms:
+            results.append(subprocess.run([str(out / name), *args],
+                                          capture_output=True, text=True, timeout=30))
+        for result in results:
+            print(result.stdout, end='')
+            print(result.stderr, end='', file=sys.stderr)
+        return int(any(result.returncode for result in results))
+
     if sys.argv[1:] == ['--fu-reflection']:
         import base64
         exe = out/'graphics-fu-reflection'
@@ -948,7 +990,7 @@ def main():
         print(f'PASS: {len(changes)} negative controls')
         return 0
     if sys.argv[1:]:
-        raise ValueError('usage: nvk_shader_pool_test.py [--withdraw | --fact-wide-mutants | --gs-libpack-mutants | --cs-libpack-mutants | --lp-gate-mutants | --compute-warm-mutants | --diag-mutants | --live-compile-mutants | --graphics-image-mutants | --cs-ubo-sampler-mutants]'
+        raise ValueError('usage: nvk_shader_pool_test.py [--withdraw | --fact-wide-mutants | --gs-libpack-mutants | --lp-prepared | --cs-libpack-mutants | --lp-gate-mutants | --compute-warm-mutants | --diag-mutants | --live-compile-mutants | --graphics-image-mutants | --cs-ubo-sampler-mutants]'
                          '（其余参数是 gs_compiler_chain_test.py / tbuf_compiler_chain_test.py 的子命令）')
     # 存储图像的声明（数值类 + SPIR-V Image Format）落程序记录：生产 sampled_decl，手搭 SPIR-V
     exe = out/'image-decl'

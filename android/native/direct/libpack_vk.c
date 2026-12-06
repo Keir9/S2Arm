@@ -125,6 +125,40 @@ static uint64_t lp_key8(const uint8_t key[8]) {
     return k;
 }
 
+int s2a_libpack_graphics_ranges(const struct s2a_libpack *lp, const uint8_t keys[][8],
+                                uint32_t stages, struct s2a_libpack_ranges *out) {
+    out->count = 0;
+    if (stages != 1 && stages != 3) return 0;
+    const unsigned kinds[] = {LP_K_BJSON, LP_K_BSPV};
+    for (unsigned st = 0; stages >> st; ++st) {
+        for (unsigned i = 0; i < 2; ++i) {
+            const lp_rec *r = lp_find(&lp->p, lp_key8(keys[st]), kinds[i]);
+            if (!r || lp_shard(r) >= lp->p.nshard) return 0;
+            const struct lp_shard_mapping *mapping = &lp->shards[lp_shard(r)];
+            const uint64_t size = lp->p.ssize[2 * lp_shard(r)];
+            if (mapping->addr == MAP_FAILED || r->off > size || r->len > size - r->off) return 0;
+            unsigned j = 0;
+            while (j < out->count && out->shards[j].fd != mapping->fd) ++j;
+            if (j == out->count) {
+                out->shards[j].fd = mapping->fd;
+                out->shards[j].end = 0;
+                ++out->count;
+            }
+            if (r->off + r->len > out->shards[j].end) out->shards[j].end = r->off + r->len;
+        }
+    }
+    return 1;
+}
+
+int s2a_libpack_ranges_readable(const struct s2a_libpack_ranges *ranges) {
+    for (unsigned i = 0; i < ranges->count; ++i) {
+        struct stat st;
+        if (fstat(ranges->shards[i].fd, &st) || st.st_size < 0 ||
+            (uint64_t)st.st_size < ranges->shards[i].end) return 0;
+    }
+    return ranges->count != 0;
+}
+
 int s2a_libpack_get(const struct s2a_libpack *lp, const uint8_t key[8], unsigned kind,
                     uint8_t **bytes, size_t *len, char *why, size_t why_size) {
     if (!lp || !lp->p.idx || !key || !bytes || !len) return S2A_LIBPACK_INVALID;
