@@ -471,6 +471,9 @@ nvn_gpu_rc nvn_gpu_pool_update(nvn_gpu_pool_table old, const nvn_gpu_pool_patch 
                               nvn_gpu_pool_table *out, nvn_gpu_err *err) __attribute__((weak));
 // 当前快照保活的真实图像。零槽和类型不符的槽没有唤醒对象。
 nvn_gpu_tex nvn_gpu_pool_texture_at(nvn_gpu_pool_table table, uint32_t index) __attribute__((weak));
+// Borrow the i-th effective image view from this immutable snapshot, including its dummy.
+// Enumeration may collapse duplicate views; NULL ends it. i is not a descriptor index.
+nvn_gpu_view nvn_gpu_pool_access_view(nvn_gpu_pool_table table, uint32_t i) __attribute__((weak));
 nvn_gpu_rc nvn_gpu_pool_bind(nvn_gpu_cmd c, nvn_gpu_stage st, uint32_t ent, nvn_gpu_pool_table table, nvn_gpu_err *err);
 void nvn_gpu_pool_release(nvn_gpu_pool_table table);
 // v21：已建的图像快照是否引用这份贴图（任意子资源）。查实际描述符，包含已替换进去的占位视图。

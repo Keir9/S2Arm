@@ -36,9 +36,10 @@ print(f"DETECTOR layer_api={layer.get('api_version', 'unknown')} supports={key}�
 DETECTOR
 headers="$repo/build/c883-ndk"
 [ -f "$headers/vulkan/vulkan_core.h" ] || { echo '【红】缺真实 NDK 29 Vulkan 头；先由宿主出料' >&2; exit 2; }
-for shader in compute_read_args.comp compute_read_readonly.comp compute_read_payload.comp compute_read_index.comp compute_read_image.comp compute_read_vertex.vert compute_read_buffer.vert compute_read_buffer.frag compute_read_uniform.frag compute_read_texel.frag compute_read_image.frag solid_green.frag; do
+for shader in compute_read_args.comp compute_read_readonly.comp compute_read_payload.comp compute_read_index.comp compute_read_image.comp compute_read_vertex.vert compute_read_buffer.vert compute_read_buffer.frag compute_read_uniform.frag compute_read_texel.frag compute_read_image.frag compute_read_pool.frag compute_read_storage_image.frag solid_green.frag; do
     glslc --target-env=vulkan1.1 "$repo/android/tests/vk/shaders/$shader" -o "$out/shaders/$shader.spv"
 done
+glslc --target-env=vulkan1.1 -DPOOL_SIZE=1 "$repo/android/tests/vk/shaders/compute_read_pool.frag" -o "$out/shaders/compute_read_pool_single.frag.spv"
 glslc --target-env=vulkan1.1 "$repo/android/native/nvn/blit_shaders/fullscreen.vert" -o "$out/shaders/fullscreen.vert.spv"
 inc=(-I "$headers")
 for dir in android/tests/vkhost graphics/nvn graphics/nvn/replay graphics/nvn/gfx/nvn graphics/nvn/gfx/nvn/include android/native android/native/nvn android/native/direct runtime/include; do inc+=(-I "$repo/$dir"); done
@@ -96,7 +97,7 @@ for arm in no-producer manual automatic-env automatic manual-normalized automati
     fi
 done
 # 每个消费者都有同输入、仅关闭跟踪的负控；间接参数在 CPU 写且不相交。
-for kind in vertex index vsbuf fsbuf cbuf cbuf-disjoint cbuf-landed tbuf image image-disjoint; do
+for kind in vertex index vsbuf fsbuf cbuf cbuf-disjoint cbuf-landed tbuf image image-disjoint image-load image-load-disjoint image-pool image-pool-disjoint image-pool-single; do
  for suffix in enabled disabled; do
     arm="$kind-$suffix"; log="$out/dq$dq-$arm.log"
     set +e
@@ -114,6 +115,14 @@ for kind in vertex index vsbuf fsbuf cbuf cbuf-disjoint cbuf-landed tbuf image i
     elif [[ "$arm" == cbuf*-disabled ]]; then
         if [ "$rc" = 0 ] && [ "$hazards" -ge 1 ] && [ "$other" = 0 ] && [ -n "$marker" ] &&
            grep -q 'VK_ACCESS_2_UNIFORM_READ_BIT' "$log" && grep -q 'previously written by vkCmdDispatch' "$log"; then continue; fi
+    elif [[ "$arm" == image-pool-disabled || "$arm" == image-pool-disjoint-disabled ]]; then
+        # VVL 1.4.341 sync_commandbuffer.cpp skips bindings with descriptor count > 1.
+        # The real two-slot case measures publication and pixels. The one-descriptor
+        # TEXP control below must independently provoke the actual sampled-read RAW.
+        if [ "$rc" = 0 ] && [ "$other" = 0 ] && [ -n "$marker" ]; then continue; fi
+    elif [[ "$arm" == image-load*-disabled || "$arm" == image-pool-single-disabled ]]; then
+        if [ "$rc" = 0 ] && [ "$hazards" -ge 1 ] && [ "$other" = 0 ] && [ -n "$marker" ] &&
+           grep -q 'previously written by vkCmdDispatch' "$log"; then continue; fi
     elif [ "$suffix" = disabled ]; then
         if [ "$rc" = 0 ] && [ "$hazards" -ge 1 ] && [ "$other" = 0 ] && [ -n "$marker" ]; then continue; fi
     elif [ "$rc" = 0 ] && [ "$errors" = 0 ] && [ -n "$marker" ]; then continue
@@ -150,4 +159,4 @@ for arm in env manual-env; do
     if [ "$arm" = manual-env ] && ! grep -q 'RAW=0 other_errors=0' <<< "$marker"; then failed=1; echo '【红】文件式配置屏障控制失败'; fi
 done
 [ "$failed" = 0 ] || exit 1
-echo '【绿】计算写→图形读：DQ 关/开各 14 个间接参数臂（含跨段、游戏屏障、再写、只读派发）及 10 种资源读取场景 × 开/关 20 臂，共 68 臂，4096 像素及参数正确，裸 Vulkan 检测器与文件配置对照符合断言'
+echo '【绿】计算写→图形读：DQ 关/开各 14 个间接参数臂（含跨段、游戏屏障、再写、只读派发）及 15 种资源读取场景 × 开/关 30 臂，共 88 臂，4096 像素及参数正确，裸 Vulkan 检测器与文件配置对照符合断言'

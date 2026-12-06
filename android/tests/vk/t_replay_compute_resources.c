@@ -54,6 +54,9 @@ int main(int argc,char **argv){
  cross_segment = stage_landed;  // This arm completes the producer submission before recording the draw.
  int vsbuf=strstr(arm,"vsbuf")!=NULL,fsbuf=strstr(arm,"fsbuf")!=NULL,tbuf=strstr(arm,"tbuf")!=NULL;
  int img=strstr(arm,"image")!=NULL,disjoint=strstr(arm,"disjoint")!=NULL,metadata=!strcmp(arm,"metadata");
+ int image_load = strstr(arm,"image-load") != NULL, pool = strstr(arm,"image-pool") != NULL;
+ int single_pool = strstr(arm,"image-pool-single") != NULL;
+ nvn_gpu_pool_table disjoint_pool = NULL;
  REQUIRE(vertex+index+vsbuf+fsbuf+tbuf+img+cbuf+metadata==1);REQUIRE(!disjoint||img||cbuf);
  struct s2a_vk_device d;char why[256];REQUIRE(!s2a_vk_device_create(&d,why,sizeof why));
  nvn_gpu_open_desc od={0};od.host_device=&d;od.app_label="replay-compute-resources";GPU(nvn_gpu_open(&od,&err));
@@ -82,6 +85,16 @@ int main(int argc,char **argv){
   if(tbuf)graphics.dtt[st][0]=NVN_TEXTURE_TARGET_BUFFER+1;
   if(img)graphics.dtt[st][0]=NVN_TEXTURE_TARGET_2D+1;
  }
+ if (image_load || pool) {
+  graphics.ent[1][0] = entry(pool ? NVN_GPU_RES_TEX : NVN_GPU_RES_IMAGE,
+                             pool ? NVN_RB_TEXP : NVN_RB_IMG, NVN_GPU_ACC_R, NVN_GPU_SH_FS);
+  if (pool) {
+   resource_pool_length = single_pool ? 0 : 1;
+   rp_S.tex_pool_n = resource_pool_length;
+   graphics.ent[1][0].count = resource_pool_length + 1;
+   fs = single_pool ? "compute_read_pool_single.frag" : "compute_read_pool.frag";
+  } else fs = "compute_read_storage_image.frag";
+ }
  graphics.sh[0]=shader(argv[1],vs,NVN_GPU_SH_VS,gl[0].nent?&gl[0]:NULL);
  graphics.sh[1]=shader(argv[1],fs,NVN_GPU_SH_FS,gl[1].nent?&gl[1]:NULL);graphics.color_out_mask=15;
  rp_S.ssbo[5][0].addr=(uint64_t)(uintptr_t)(guest+256);rp_S.ssbo[5][0].size=index?16:64;
@@ -100,6 +113,17 @@ int main(int argc,char **argv){
   samp_par sp={0};sp.minf=NVN_MIN_FILTER_NEAREST;sp.magf=NVN_MAG_FILTER_NEAREST;sp.ws=sp.wt=sp.wr=NVN_WRAP_MODE_CLAMP_TO_EDGE;
   GPU(nvn_gpu_samp_create(&sp,&resource_sampler,&err));
   rp_S.img[5][0]=1;rp_S.tex[1][0]=(1ull<<20)|2;
+  rp_S.img[1][0] = 2;
+  if (pool) {
+   nvn_gpu_pool_item item = {.state=NVN_GPU_POOL_READY, .resource.view=resources[2].view};
+   nvn_gpu_pool_desc desc = {.kind=NVN_GPU_POOL_IMAGE, .count=resource_pool_length, .items=&item,
+                             .dummy.view=resources[single_pool ? 2 : 3].view};
+   GPU(nvn_gpu_pool_create(&desc, &resource_image_pool, &err));
+   if (disjoint) {
+    item.resource.view = resources[3].view;
+    GPU(nvn_gpu_pool_create(&desc, &disjoint_pool, &err));
+   }
+  }
   prog.dtt[0][0]=NVN_TEXTURE_TARGET_2D+1;
  }
  nvn_gpu_tex_desc td={0};td.d.target=NVN_TEXTURE_TARGET_2D;td.d.format=NVN_FORMAT_RGBA8;td.d.width=td.d.height=64;td.d.depth=td.d.levels=1;td.usage=NVN_GPU_TEX_RENDER;
@@ -107,7 +131,7 @@ int main(int argc,char **argv){
  nvn_gpu_buf rb=NULL;GPU(nvn_gpu_buf_create(16384,NVN_GPU_MEM_SHARED,NULL,&rb,&err));GPU(nvn_gpu_cmd_begin(NULL,&active,&err));
  nvn_gpu_buf mirror=NULL;uint64_t off=0;REQUIRE(rp_buf_resolve(active,(uint64_t)(uintptr_t)guest,320,&mirror,&off));
  pass(active,1);rp_pass_flush(active);
- if(img){const uint8_t green[4]={0,255,0,255};NVNcopyRegion r={0};r.width=r.height=r.depth=1;nvn_gpu_tex_upload(active,image_tex,0,1,&r,green,4,4);}
+ if(img){const uint8_t blue[4]={0,0,255,255};NVNcopyRegion r={0};r.width=r.height=r.depth=1;nvn_gpu_tex_upload(active,image_tex,0,1,&r,blue,4,4);}
  p_dispatch dp={0};dp.x=dp.y=dp.z=1;rp_dispatch(active,&dp,NULL);
  if (stage_landed) {
   GPU(nvn_gpu_cmd_commit(active, serial, done, NULL, &err));
@@ -125,6 +149,15 @@ int main(int argc,char **argv){
   rp_draw(active, &dr, NULL, &dr);
   const p_bind_buf overlapping = {.stage = 1, .index = 0, .addr = (uintptr_t)(guest + 256), .size = 64};
   REQUIRE(rp_state_op(OP_BIND_UBO, &overlapping, sizeof overlapping));
+ } else if (disjoint_pool) {
+  nvn_gpu_pool_table overlap_pool = resource_image_pool;
+  resource_image_pool = disjoint_pool;
+  rp_draw(active, &dr, NULL, &dr);
+  resource_image_pool = overlap_pool;
+ } else if (disjoint && image_load) {
+  rp_S.img[1][0] = 3;
+  rp_draw(active, &dr, NULL, &dr);
+  rp_S.img[1][0] = 2;
  } else if(disjoint){rp_S.tex[1][0]=(1ull<<20)|3;rp_draw(active,&dr,NULL,&dr);rp_S.tex[1][0]=(1ull<<20)|2;}
  rp_draw(active,index?NULL:&dr,index?&di:NULL,index?(const void*)&di:(const void*)&dr);
  uint64_t draws=0,skips=0;rp_draw_stats(&draws,&skips);REQUIRE(draws==1u+(unsigned)disjoint&&skips==0);REQUIRE(!nvn_unimpl_kinds());
@@ -143,6 +176,8 @@ int main(int argc,char **argv){
  printf("COMPUTE_RESOURCE arm=%s dq=%d draws=%llu pixel_mismatches=%u compute_barriers=%u\n",arm,dq_mode,(unsigned long long)draws,bad,after-before);
  for(int k=0;k<nw;k++)rp_buf_gpu_write_land(wkey[k],wid[k],0);
  rp_draw_reset();rp_buf_reset();nvn_gpu_shader_release(prog.sh[0]);nvn_gpu_shader_release(graphics.sh[0]);nvn_gpu_shader_release(graphics.sh[1]);
+ if(resource_image_pool) nvn_gpu_pool_release(resource_image_pool);
+ if(disjoint_pool) nvn_gpu_pool_release(disjoint_pool);
  if(img){for(int i=1;i<=3;i++)nvn_gpu_view_release(resources[i].view);nvn_gpu_samp_release(resource_sampler);nvn_gpu_tex_release(image_tex);}
  nvn_gpu_view_release(target_view);nvn_gpu_tex_release(tex);nvn_gpu_buf_release(rb,NULL,NULL);GPU(nvn_gpu_close(5000000000ull,&err));REQUIRE(!s2a_vk_device_destroy(&d,1));return bad?1:0;
 }
