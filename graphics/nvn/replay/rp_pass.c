@@ -427,7 +427,10 @@ void rp_pass_ds_next(nvn_gpu_cmd c, int access) {
     //   在同一台设备上全部正确，触发条件尚未定位到驱动或本层的具体一处，所以对所有设备生效、不按设备事实分支。
     if (uses_ds && P.open && P.has_ds && P.ndraw && !P.ds_used) rp_pass_end(c);
     // 同一附件先只测深度，再首次写深度：让首笔写从载入原附件的新通道开始，保留比较函数、遮挡计数与写入结果。
-    // 真机固定镜头下，仅拆遍就消除了雾区闪烁，恢复原通道后闪烁重现。已经写过深度的通道继续使用。
+    // Adreno 830 入水转动视角后，即使停住，水面雾带仍明灭。Mali-G925 同手法录了 6 秒，所取雾区变化面积峰值为 0.005%。
+    // Adreno 830 同进程固定镜头 25 秒：原行为 → 只拆遍 → 原行为 → 深度比较恒真 → 原行为，雾带相邻帧任一颜色通道差值大于 15 的
+    // 像素占比峰值依次为 6.09%、0.16%、5.90%、0.16%、4.39%。只拆遍时岩石仍正常遮住雾；改为恒真时岩石边缘有雾透出。
+    // 按此规则续开后，默认设置下相同构图复测两段各 8 秒，雾带峰值为 0.304%、0.260%，超过 2% 的帧对均为 0/239。驱动内部成因未证实。
     if ((access & RP_NOTE_DEPTH_WRITE) && P.open && P.has_ds && P.ds_ro_used && !P.dw_used) rp_pass_end(c);
 }
 void rp_pass_slot_size(int i, uint32_t *w, uint32_t *h) { level_size(P.rt.color[i], &P.rt.cview[i], P.rt.has_cview[i], w, h); }
