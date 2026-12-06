@@ -1404,10 +1404,16 @@ extern "C" JNIEXPORT void JNICALL
 Java_org_s2arm_android_NativeBridge_setAudioOutputAllowed(JNIEnv *, jclass, jboolean allowed) {
     s2a_aaudio_set_output_allowed(allowed != JNI_FALSE);
 }
+#if defined(S2A_ANDROID_GAME_RUNTIME) && defined(S2A_ANDROID_DEBUG_ENV) && defined(S2A_ANDROID_VK_BACKEND_NVN_VK)
+extern "C" void nvn_vk_stage_foreground(int visible);
+#endif
 extern "C" JNIEXPORT void JNICALL
 Java_org_s2arm_android_NativeBridge_setForeground(JNIEnv *, jclass, jlong handle, jboolean foreground) {
     if (!handle) return;
     AndroidHost *host = get(handle);
+#if defined(S2A_ANDROID_GAME_RUNTIME) && defined(S2A_ANDROID_DEBUG_ENV) && defined(S2A_ANDROID_VK_BACKEND_NVN_VK)
+    nvn_vk_stage_foreground(foreground != JNI_FALSE);
+#endif
     s2a_aaudio_set_foreground(foreground != JNI_FALSE);
     s2a_capacity_foreground(foreground != JNI_FALSE);
     s2a_adpf_set_foreground(foreground != JNI_FALSE);
