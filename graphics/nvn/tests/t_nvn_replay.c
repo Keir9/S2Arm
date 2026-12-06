@@ -7203,6 +7203,56 @@ static void t_msoff(void) {
     pass_fresh();
 }
 
+// 走真实的深度状态绑定和绘制；替身为两个遮挡槽分别返回 7、11 个样本。
+static void t_depth_ro_to_write(void) {
+    enum { RO, WRITE, ALWAYS_RO, TEST_OFF };
+    static const ds_st states[] = {
+        [RO] = {.dt = 1, .df = NVN_DEPTH_FUNC_LEQUAL},
+        [WRITE] = {.dt = 1, .dw = 1, .df = NVN_DEPTH_FUNC_LEQUAL},
+        [ALWAYS_RO] = {.dt = 1, .df = NVN_DEPTH_FUNC_ALWAYS},
+        [TEST_OFF] = {.dw = 1, .df = NVN_DEPTH_FUNC_LEQUAL},
+    };
+    static const struct { int draws[3], passes; } cases[] = {
+        {{RO, WRITE, WRITE}, 2},
+        {{WRITE, WRITE, WRITE}, 1},
+        {{WRITE, RO, WRITE}, 1},
+        {{ALWAYS_RO, WRITE, WRITE}, 1},
+        {{RO, TEST_OFF, RO}, 1},
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; ++i) {
+        pass_fresh();
+        uint64_t reported[2] = {~0ull, 0};
+        tex_t z = mk_tex(782, 0x10000, NVN_FORMAT_DEPTH24_STENCIL8, 64, 36, 1, 0);
+        stream s = {0}; q_env(&s);
+        q_counter(&s, OP_RESET_COUNTER, NVN_COUNTER_TYPE_SAMPLES_PASSED, NULL);
+        put_set_rt(&s, &g_qrt, &z);
+        for (int j = 0; j < 3; ++j) {
+            p_bind_state *b = put(&s, OP_BIND_STATE, sizeof *b);
+            b->kind = 5;
+            memcpy(b->bytes, &states[cases[i].draws[j]], sizeof(ds_st));
+            q_draw(&s);
+        }
+        q_counter(&s, OP_REPORT_COUNTER, NVN_COUNTER_TYPE_SAMPLES_PASSED, reported);
+        end(&s);
+        int before = g_gdraws;
+        submit1(&s);
+        CHECK(g_gdraws == before + 3);
+        CHECK(g_npd == cases[i].passes);
+        if (cases[i].passes == 2 && g_npd == 2) {
+            CHECK(g_pd[0].occlusion && g_pd[1].occlusion);
+            CHECK(g_pd[1].depth.view && g_pd[1].depth.view == g_pd[0].depth.view);
+            CHECK(g_pd[1].color[0].load == NVN_GPU_LOAD_LOAD && g_pd[1].depth.load == NVN_GPU_LOAD_LOAD);
+            CHECK(g_pd[1].stencil.load == NVN_GPU_LOAD_LOAD);
+        }
+        static const uint64_t slots[] = {7, 11};
+        g_fake_occ = slots; g_fake_nocc = cases[i].passes;
+        fake_complete(NVN_GPU_DONE_OK);
+        g_fake_occ = NULL; g_fake_nocc = 0;
+        CHECK(reported[0] == (cases[i].passes == 2 ? 18u : 7u));
+    }
+    pass_fresh();
+}
+
 static void t_occlusion(void) {
     pass_fresh(); g_rcond = 0; g_gdraws = 0; g_nocc_log = 0; g_tick = 5;
     uint64_t ra[2] = {~0ull, ~0ull}, rb[2] = {~0ull, ~0ull}, rcx[2] = {~0ull, ~0ull};
@@ -11975,6 +12025,7 @@ int main(int argc, char **argv) {
     t_pipeline_ds_dirty_inpass();
     t_report_counter();
     t_report_position();
+    t_depth_ro_to_write();
     t_occlusion();
     t_occl_report_without_reset();
     t_occl_first_reset_cap();

@@ -3321,7 +3321,12 @@ afbc_draw_rebind:;
     rp_pass_want_slice(c, g_prog->layer_sel ? (int)g_layer_cur : -1);   // 选层折叠：这一遍只挂目标第 g_layer_cur 层
     pass_store_order(c, streams);   // 前光栅阶段写与本通道已有访问同址：先结束通道（rp_pass.c rp_pass_sb_hit）
     rp_pass_prepare_draw(c, color_write_mask);   // 有效写掩码与像素区域共同决定这一笔的通道
-    rp_pass_ds_next(c, draw_uses_ds(&rp_S));
+    int depth_access = 0;
+    if (rp_S.ds.dt) {
+        if (rp_S.ds.dw) depth_access = RP_NOTE_DEPTH_WRITE;
+        else if (rp_S.ds.df != NVN_DEPTH_FUNC_ALWAYS) depth_access = RP_NOTE_DEPTH_RO;
+    }
+    rp_pass_ds_next(c, (draw_uses_ds(&rp_S) ? RP_NOTE_DS : 0) | depth_access);
     rp_pass_fs_next(!di && !ind && !mcnt && dr->count >= 3 && dr->count <= 4 && !rp_S.color.blend_en, color_write_mask);   // 诊断 nvk_diag_fs_dontcare
     int cold_active = 0;
     if (g_prog->cold && dr && !di && !ind && !tfc_addr && !quads && !a.ibuf && count &&
@@ -3460,7 +3465,7 @@ afbc_draw_rebind:;
         if (rt->depth) { const tex_t *t = rt->depth;
             s2a_fu_rt_mark_seen(t->serial, t->mem ? (uint64_t)(uintptr_t)t->mem : 0, (uint64_t)t->d.format, ff); }
     }
-    rp_pass_note_draw((rp_S.ds.dt || rp_S.ds.dw || rp_S.ds.st ? RP_NOTE_DS : 0) | (prog_shader_writes(g_prog) ? RP_NOTE_SHADER_WRITE : 0));
+    rp_pass_note_draw(depth_access | (rp_S.ds.dt || rp_S.ds.dw || rp_S.ds.st ? RP_NOTE_DS : 0) | (prog_shader_writes(g_prog) ? RP_NOTE_SHADER_WRITE : 0));
     DT(RP_PERF_D_DRAW);
     if (g_log_left) {
         g_log_left--;
