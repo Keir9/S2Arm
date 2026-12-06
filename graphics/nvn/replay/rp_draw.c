@@ -3259,11 +3259,11 @@ afbc_draw_rebind:;
             g_compute_access.n = 0;   // 同一发布覆盖此前全部计算写；重复读不会再加屏障
         }
     }
-    if (!xfb_prepare(c, rec)) return;
+    if (!xfb_prepare(c, rec)) goto draw_done;
     nvn_gpu_buf tfc_buf = NULL; uint64_t tfc_off = 0;
     if (tfc_addr) {
         rp_pass_flush(c);   // 计数可能就是本通道里刚暂停写进的：结束通道让后端补「捕获写 → 之后读」的屏障
-        if (!rp_buf_resolve(c, tfc_addr, 4, &tfc_buf, &tfc_off)) { skip("transform_feedback_count_unresolved", rec); return; }
+        if (!rp_buf_resolve(c, tfc_addr, 4, &tfc_buf, &tfc_off)) { skip("transform_feedback_count_unresolved", rec); goto draw_done; }
     }
     uint32_t color_write_mask = draw_color_mask(&rp_S, g_prog);   // 既有诊断 nvk_fullmask 在里面：管线与附件选择必须用同一掩码
     // 超集通道（见 rp_pass.c）：这一笔要是不读「超集里多挂、它自己不写」的那些槽的图，就允许挂全部槽、不收通道。

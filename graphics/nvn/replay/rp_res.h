@@ -177,6 +177,7 @@ uint32_t rp_fmt_caps(uint32_t f);
 // 仅供已证明不读取采样器的组合描述符；Vulkan 仍要求描述符里的对象有效。
 nvn_gpu_samp rp_sampler_for_query(void);
 // 整池数组（NVN_RB_TEXP / SAMPP）的池快照：按键缓存、登记纪元变了才重建；NULL = 建不出，*why 是具名跳过的原因。线程：[提交]，开通道前
+// 整笔取表、查依赖与绑定须在同一提交线程的资源借用窗口内；窗口结束后由命令段持有已绑的表。
 nvn_gpu_pool_table rp_pool_table(nvn_gpu_cmd c, int samp, int base, uint32_t n, uint8_t dtt, uint8_t dcls, const char **why);
 // 这张贴图的内容从此以 GPU 为准（当了渲染目标 / 被拷贝写 / 被着色器写）：不再从游戏内存重传。
 void rp_tex_mark_gpu_written(const tex_t *t);
