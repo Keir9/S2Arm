@@ -3946,10 +3946,10 @@ static void pd_vertex_barrier(struct nvn_gpu_cmd_s *c, uint32_t pend) {
 }
 // 开通道前（通道外）：还没对顶点阶段可见的写里有传输 / 计算 / 图形存储写——顶点输入、间接参数、顶点读的缓冲都可能是它们写的——就在这里补；
 //   只剩附件写（链式后处理的常态）先不补，记进 c->pd_begin，通道里遇到顶点前阶段采样图像 / 写的笔（管线 pd_prefrag）再补。
-//   带遮挡查询的通道查询开着时重开不了：有任何待可见的写就在这里一并补掉。
+//   遮挡查询不能在这里拆开；关闭反馈保留时旧通道可能丢弃附件。这两类都在开通道前补。
 static void pd_pass_begin(struct nvn_gpu_cmd_s *c, int occlusion) {
     uint32_t pend = pd_get(c->cb);
-    if (c->pd_reopen_bar || (pend & ~(uint32_t)NVK_PD_W_ATTACH) || (pend && occlusion)) {
+    if (c->pd_reopen_bar || (pend & ~(uint32_t)NVK_PD_W_ATTACH) || (pend && (occlusion || !c->feedback_on))) {
         if (c->pd_reopen_bar) __atomic_fetch_add(&g_pd_bars[1], 1, __ATOMIC_RELAXED); else __atomic_fetch_add(&g_pd_bars[0], 1, __ATOMIC_RELAXED);
         pd_vertex_barrier(c, c->pd_reopen_bar ? (pend | NVK_PD_W_ATTACH) : pend); pend = 0; c->pd_reopen_bar = 0;
     }
@@ -7335,6 +7335,17 @@ static int pass_reopen(struct nvn_gpu_cmd_s *c) {
     return 1;
 }
 
+// 延后到实际消费这笔附件写的绘制。此时反馈视图和绘制区域均已确定。
+static int pd_draw_check(struct nvn_gpu_cmd_s *c, const struct nvn_gpu_pipe_s *p) {
+    if (!c->pd_begin || !p->pd_prefrag) return 1;
+    c->pd_reopen_bar = 1;
+    if (pass_reopen(c)) return 1;
+    __atomic_fetch_add(&g_pd_bars[2], 1, __ATOMIC_RELAXED);
+    if (rc_is(c->sticky, NVN_GPU_OK))
+        set_sticky(c, NVN_GPU_E_ORDER, "附件写对顶点阶段不可见，无法重开渲染通道");
+    return 0;
+}
+
 // 用真实 VkScissor 或清除矩形作最后一道检查。回放前端可能比实际对齐后的区域更保守；
 // Vulkan API 调用之间即使出现内部重开，也只按最后一次实际开遍的范围判断。
 static int pass_ensure_area(struct nvn_gpu_cmd_s *c, VkRect2D rect) {
@@ -8287,6 +8298,7 @@ void nvn_gpu_draw(nvn_gpu_cmd ch, const nvn_gpu_draw_args *a) {
     if (!pass_ensure_area(c, sc)) return;
 
     if (!feedback_prepare(c, 0)) return;
+    if (!pd_draw_check(c, p)) return;
     if (!bind_descriptor_groups(c, p, 0)) return;
     const uint64_t dt1 = dtm ? now_ns() : 0;
     // 以下各项只在和上次真正录进去的不同时才录（#708；影子见 nvn_gpu_cmd_s.es）

@@ -295,6 +295,9 @@ static int feedback_restart(struct nvn_gpu_cmd_s *c, uint16_t read_mask, int cop
     if (cont_ok) occl_spare_reset(c, &cont);   // 通道外：新要的续段块整块重置（重置只能在通道外）
     if (copy) for (struct feedback_copy *f = c->feedback; f != c->feedback_stop; f = f->next)
         if (!feedback_make(c, f)) return 0;
+    // 当前绘制已要求重开，趁通道外发布附件写，避免同一笔为顶点采样再拆一次。
+    if (copy && c->pipe->pd_prefrag && pd_get(c->cb) == NVK_PD_W_ATTACH)
+        c->pd_reopen_bar = 1;
     c->feedback_read_mask = read_mask;
     nvn_gpu_pass_begin(c, &d);
     if (copy) {   // 本笔新拍的快照记下通道序号（读数）

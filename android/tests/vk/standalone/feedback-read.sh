@@ -16,6 +16,11 @@ glslc=${GLSLC:-glslc}
 "$glslc" --target-env=vulkan1.1 -DNO_SAMPLE=1 "$repo/android/tests/vk/shaders/feedback_read.frag" -o "$out/shaders/write_color.frag.spv"
 "$glslc" --target-env=vulkan1.1 -DNO_SAMPLE=1 -DDEPTH_SOURCE=1 "$repo/android/tests/vk/shaders/feedback_read.frag" -o "$out/shaders/write_depth.frag.spv"
 "$glslc" --target-env=vulkan1.1 "$repo/android/native/nvn/blit_shaders/fullscreen.vert" -o "$out/shaders/fullscreen.vert.spv"
+shaders="$repo/android/tests/vk/shaders"
+"$glslc" --target-env=vulkan1.1 "$shaders/prefrag_depth.vert" -o "$out/shaders/prefrag_depth.vert.spv"
+"$glslc" --target-env=vulkan1.1 -DWRITE_RAMP "$shaders/prefrag_depth.frag" -o "$out/shaders/prefrag-ramp.frag.spv"
+"$glslc" --target-env=vulkan1.1 -DSAMPLE_IN_FS "$shaders/prefrag_depth.frag" -o "$out/shaders/prefrag-read.frag.spv"
+"$glslc" --target-env=vulkan1.1 "$shaders/prefrag_depth.frag" -o "$out/shaders/prefrag-pass.frag.spv"
 inc=()
 for d in android/tests/vkhost build/c883-ndk graphics/nvn graphics/nvn/replay graphics/nvn/gfx/nvn graphics/nvn/gfx/nvn/include android/native android/native/nvn android/native/direct runtime/include; do inc+=(-I "$repo/$d"); done
 src=("$repo/android/tests/vk/t_feedback_read.c" "$repo/graphics/nvn/replay/nvn_unimpl.c")
@@ -49,6 +54,20 @@ if [ "${1:-}" = --mask-repro ]; then
     exit 0
 fi
 failed=0
+for stage in fs vs; do
+    for arm in direct0 direct1 detached; do
+        direct=1
+        args=("--prefrag-$stage")
+        case "$arm" in
+            direct0) direct=0 ;;
+            detached) args+=(--detached) ;;
+        esac
+        log="$out/prefrag-$stage-$arm.log"
+        if ! env "${env_gpl[@]}" timeout 120 "$out/test" "$out/shaders" 1 "$direct" 0 "${args[@]}" > "$log" 2>&1; then failed=1; fi
+        cat "$log"
+        if grep -Eq 'Validation Error|VUID-|SYNC-HAZARD-|fixture failed' "$log" || ! grep -q 'bad_pixels=0/16' "$log"; then failed=1; fi
+    done
+done
 configs=('0 -1 0' '1 -1 0' '1 1 0' '1 0 0' '1 -1 1' '1 1 1')
 for config in "${configs[@]}"; do
     read -r dq ro hidden <<< "$config"
