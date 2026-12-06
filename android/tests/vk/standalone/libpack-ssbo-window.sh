@@ -44,8 +44,9 @@ import pathlib, sys
 repo, out, mode = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3]
 if mode == '--negative-cs-gate':
     path, name = repo / 'android/native/gfx_plat/nvk_shader.c', 'nvk_shader_mutant.c'
-    before = 'unaligned ? LIBPACK_SSBO_WINDOW : LIBPACK_ALIGNED, NULL, &pc, &bytes, &len)'
-    after = 'unaligned ? LIBPACK_OTHER_STATE : LIBPACK_ALIGNED, NULL, &pc, &bytes, &len)'
+    # 只替换计算取库的窗口选择，保留调用参数，图形准备复用的尾参不影响这个负控。
+    before = 'libpack_fetch(rq.identity, NULL, 0, rp_S.skey[5], unaligned ? LIBPACK_SSBO_WINDOW : LIBPACK_ALIGNED,'
+    after = 'libpack_fetch(rq.identity, NULL, 0, rp_S.skey[5], unaligned ? LIBPACK_OTHER_STATE : LIBPACK_ALIGNED,'
 elif mode == '--negative-window':
     path, name = repo / 'graphics/nvn/replay/rp_draw.c', 'rp_draw_mutant.c'
     before = 'if (align_down && cp->min_ssbo_align > 1) { const uint64_t r = a & (uint64_t)(cp->min_ssbo_align - 1); a -= r; l += r; }'

@@ -63,6 +63,8 @@ static int fake_gs_fact_deps;
 //   2 = 句柄 72 的查询、来源 unbound（没有这条事实）；3 = 句柄 72 的查询、来源 texture-fact:fs:72:-1（找到了）；4 = 不认得的 request:* 来源
 static int fake_gs_dep_extra;
 static int fixture_fact_wide = -1;    // 事实复用放宽开关（debug.s2a.nvk_fact_wide）：-1 = 取生产缺省（NVK_FACT_WIDE_DEFAULT），1 = 开，0 = 关
+static int fixture_libpack_prepare, fixture_libpack_prepare_off;
+static unsigned fixture_compile_generation = 6;
 static int fixture_alias_flag = -1;   // 结果合并开关（debug.s2a.nvk_alias）：-1 = 取生产缺省，0 = 关
 static int fake_gs_result_tag;        // 非 0：结果里多带一个无关字段，同一份输入的结果字节（摘要）就不同
 static int fixture_depth_zero, fixture_origin_lower_left, shader_load_count, shader_release_count;
@@ -93,6 +95,7 @@ void nvn_plat_safepoint(void) {}
 const char *nvn_plat_dir(int which) { return which == NVN_PLAT_DIR_CACHE ? getenv("S2A_PW_TEST_DIR") : NULL; }
 static int fixture_warm_nowindow, fixture_warm_capture, fixture_no_libpack;
 int nvn_plat_flag(const char *name, int dflt) {
+    if (!strcmp(name, "nvk_libpack_prepared_reuse") && fixture_libpack_prepare_off) return 0;
     if (!strcmp(name, "nvk_libpack_ssbo_window") && fixture_ssbo_window >= 0) return fixture_ssbo_window;
     if (!strcmp(name, "no_libpack") && fixture_no_libpack) return 1;
     if (!strcmp(name, "nvk_warm_capture")) return fixture_warm_capture;
@@ -193,13 +196,13 @@ uint64_t rp_tex_fact_sig(const uint64_t *h, int n, int b, int count) {
     return hash;
 }
 int s2a_direct_provider_compile_context(struct s2a_direct_compile_context *c) {
-    memset(c, 0, sizeof *c); c->session = 4; c->generation = 6; c->direct_abi = 1;
+    memset(c, 0, sizeof *c); c->session = 4; c->generation = fixture_compile_generation; c->direct_abi = 1;
     c->profile_json = external_profile[0] ? external_profile : profile; c->profile_bytes = strlen(c->profile_json); c->profile_hash = external_profile_hash[0] ? external_profile_hash : phash;
     c->translator_closure = external_closure[0] ? external_closure : "closure-test"; c->storage_buffer_offset_alignment = 16; return 0;
 }
 static int32_t fake_compile(uint64_t session, uint64_t gen, s2a_direct_bytes req, s2a_direct_emit_fn emit, void *sink) {
     last_compiler_thread = pthread_self();
-    CHECK(session == 4 && gen == 6, "compile session");
+    CHECK(session == 4 && gen == fixture_compile_generation, "compile session");
     CHECK(req.bytes < sizeof captured, "request fits capture");
     if (req.bytes >= sizeof captured) return -1;
     memcpy(captured, req.data, (size_t)req.bytes); captured[req.bytes] = 0; compiler_calls++;
@@ -2175,10 +2178,115 @@ static void test_libpack_outputs(const uint8_t keys[3][8]) {
     CHECK(!rc && p && p->lib_sourced == (output_fixture_class == 1), "prewarmed integer MRT selects compatible module");
 }
 
+static const char *prepare_shape;
+static void test_prepared_fragment(const uint8_t alternate_vs[8]) {
+    rp_shader_reset();
+    rp_S.bser[2] = 0;
+    bind_pools(100);
+    separate_fixture = 1;
+    fixture_ssbo_align = 16;
+    fake_gs_result_mode = 1;
+    rp_S.tex[1][0] = 78;
+    rp_S.tex[1][7] = 77;
+    rp_S.chmask.mask = 15;
+    rp_S.ssbo[1][0].addr = 0x10000;
+    rp_S.ssbo[1][0].size = 64;
+    struct rp_shader_req q = {.prim=4, .rt_count=1, .rt_format={NVN_FORMAT_RGBA8}};
+    const struct rp_prog *first = NULL, *second = NULL, *p = NULL;
+    shader_load_count = shader_release_count = compiler_calls = 0;
+    CHECK(!rp_shader_resolve(&q, &first) && first && first->lib_sourced && shader_load_count == 2,
+          "%s starts with a two-stage library program", prepare_shape);
+    if (!first) goto done;
+    rp_S.tex[1][7] = 79;
+    CHECK(!rp_shader_resolve(&q, &second) && second && second->lib_sourced &&
+          second != first && memcmp(second->identity, first->identity, 32),
+          "%s unused slot changes only the full identity", prepare_shape);
+    if (!second) goto done;
+    if (strcmp(prepare_shape, "scalar")) {
+        CHECK(shader_load_count == 4 && compiler_calls == 0,
+              "%s uses the original build for every identity, loads=%d", prepare_shape, shader_load_count);
+        goto done;
+    }
+    CHECK(shader_load_count == 2 && compiler_calls == 0 && first->c1[0] &&
+          first->c1[0] == second->c1[0] && first->c1[0][0] == 0x31,
+          "scalar unused slot reuses stage load and the same immutable C1, loads=%d", shader_load_count);
+    CHECK(rp_shader_lib_reject(first) && first->lib_bad && !second->lib_bad,
+          "backend rejection affects only its exact identity");
+    CHECK(!rp_shader_resolve(&q, &p) && p == second && p->lib_sourced && compiler_calls == 0,
+          "other identity continues using its library program");
+    rp_S.tex[1][7] = 77;
+    CHECK(!rp_shader_resolve(&q, &p) && p && !p->lib_sourced && compiler_calls == 1,
+          "the rejected identity returns through live compilation");
+    rp_S.tex[1][7] = 79;
+
+    for (unsigned signedness = 0; signedness < 2; signedness++) {
+        sampled_fixture_format = signedness ? NVN_FORMAT_RGBA8I : NVN_FORMAT_RGBA8UI;
+        const int calls = compiler_calls;
+        CHECK(!rp_shader_resolve(&q, &p) && p && !p->lib_sourced && compiler_calls == calls + 1,
+              "changed used slot float to %s reruns numeric admission", signedness ? "sint" : "uint");
+    }
+    sampled_fixture_format = 0;
+    rp_S.tex[1][0] = 77;   // Same numeric class and sampler-type name, but a rectangle view.
+    int loads = shader_load_count;
+    CHECK(!rp_shader_resolve(&q, &p) && p && shader_load_count == loads + 2,
+          "a changed effective target does not reuse the prepared stages");
+    rp_S.tex[1][0] = 78;
+
+    loads = shader_load_count;
+    // The canonical identity omits component masks. Force a separate identity
+    // with the same used texture facts so we exercise the LibPack memo itself.
+    bind_pools(104);
+    rp_S.chmask.mask = 3;
+    CHECK(!rp_shader_resolve(&q, &p) && p && p->lib_sourced && shader_load_count == loads + 2,
+          "different actual output component writes build their own stages");
+    rp_S.chmask.mask = 15;
+    bind_pools(100);
+    q.rt_format[0] = NVN_FORMAT_RGBA8UI;
+    int calls = compiler_calls;
+    CHECK(!rp_shader_resolve(&q, &p) && p && !p->lib_sourced && compiler_calls == calls + 1,
+          "different output type cannot adopt a Float library program");
+    q.rt_format[0] = NVN_FORMAT_RGBA8;
+
+    rp_S.ssbo[1][0].addr++;
+    calls = compiler_calls;
+    CHECK(!rp_shader_resolve(&q, &p) && p && !p->lib_sourced && compiler_calls == calls + 1,
+          "unaligned used SSBO does not reuse an aligned artifact");
+    rp_S.ssbo[1][0].addr--;
+
+    uint8_t original_vs[8];
+    memcpy(original_vs, rp_S.skey[0], 8);
+    memcpy(rp_S.skey[0], alternate_vs, 8);
+    loads = shader_load_count;
+    CHECK(!rp_shader_resolve(&q, &p) && p && p->lib_sourced && shader_load_count == loads + 2 &&
+          p->c1[0] && p->c1[0][0] == 0x72 && p->c1[0] != second->c1[0],
+          "another captured full stage source retains its own C1");
+    memcpy(rp_S.skey[0], original_vs, 8);
+
+    fixture_compile_generation++;
+    bind_pools(101);   // New full identity; no program-table shortcut around the memo.
+    loads = shader_load_count;
+    CHECK(!rp_shader_resolve(&q, &p) && p && p->lib_sourced && shader_load_count == loads + 2,
+          "provider generation change invalidates prepared stages");
+    const uint64_t hits = s2a_libpack_hits();
+    rp_shader_reset();
+    loads = shader_load_count;
+    CHECK(!rp_shader_resolve(&q, &p) && p && p->lib_sourced && shader_load_count == loads + 2 &&
+          s2a_libpack_hits() == hits, "session reset clears prepared stages and keeps the JSON memo");
+done:
+    rp_shader_reset();
+    CHECK(shader_release_count == shader_load_count,
+          "%s releases each owned shader exactly once (%d/%d)", prepare_shape, shader_release_count, shader_load_count);
+    fake_gs_result_mode = 0;
+    separate_fixture = 0;
+}
+
 static int gs_libpack_test(int diagnose_refusals, int numeric) {
     fake_depth_clip = 1;   // 深度 near=-w 也能用预编库（libpack_state_ok），夹具不带深度零
     rp_shader_reset(); s2a_source_clear(); rp_state_reset(); nvn_unimpl_reset();
-    uint8_t k[3][8]; for (unsigned st = 0; st < 3; st++) gs_source(st, 0, k[st]);
+    uint8_t k[3][8], alternate_vs[8];
+    for (unsigned st = 0; st < 3; st++) gs_source_ex(st, 0, prepare_shape && st == 0 ? 0x31 : 0, k[st]);
+    if (prepare_shape) gs_source_ex(0, 1, 0x72, alternate_vs);
+    if (fixture_libpack_prepare) CHECK(!nvk_shader_open(), "open session for prepared reuse fixture");
     memset(&gs_program, 0, sizeof gs_program); gs_program.magic = MAGIC('P','R','O','G'); gs_program.serial = 101; gs_program.nstage = 3;
     memset(gs_stages, 0xff, sizeof gs_stages); memset(gs_keys, 0, sizeof gs_keys);
     for (unsigned i = 0; i < 3; i++) { gs_stages[i] = (uint8_t)i; memcpy(gs_keys[i], k[i], 8); }
@@ -2202,12 +2310,20 @@ static int gs_libpack_test(int diagnose_refusals, int numeric) {
     snprintf(jfs, sizeof jfs, "{\"stage\":\"ps\",\"dm_ctl\":\"%s\",\"bindings\":[]}", hx[1]);
     snprintf(jg0, sizeof jg0, "{\"stage\":\"gs\",\"dm_ctl\":\"%s\",\"gs_input_topology\":0,\"bindings\":[]}", hx[2]);
     snprintf(jg3, sizeof jg3, "{\"stage\":\"gs\",\"dm_ctl\":\"%s\",\"gs_input_topology\":3,\"bindings\":[]}", hx[2]);
+    if (prepare_shape) {
+        const char *extra = !strcmp(prepare_shape, "alias") ?
+            ",{\"msl_name\":\"fp_alias\",\"kind\":\"tex\",\"reg\":0,\"arg_id\":1}" : "";
+        snprintf(jfs, sizeof jfs,
+            "{\"stage\":\"ps\",\"dm_ctl\":\"%s\",\"bindings\":["
+            "{\"msl_name\":\"fp_t0\",\"kind\":\"tex\",\"reg\":0,\"arg_id\":0}"
+            ",{\"msl_name\":\"fp_s0\",\"kind\":\"sbuf\",\"reg\":0,\"arg_id\":2,\"rw\":false}%s]}", hx[1], extra);
+    }
     if (numeric) snprintf(jfs, sizeof jfs,
         "{\"stage\":\"ps\",\"dm_ctl\":\"%s\",\"bindings\":["
         "{\"msl_name\":\"fp_c3\",\"kind\":\"cbuf\",\"reg\":0,\"arg_id\":0},"
         "{\"msl_name\":\"fp_t_sep\",\"kind\":\"tex\",\"reg\":128,\"arg_id\":1},"
         "{\"msl_name\":\"fp_i0\",\"kind\":\"img\",\"reg\":2,\"arg_id\":2}]}", hx[1]);
-    struct { uint64_t key; uint8_t kind; const uint8_t *d; size_t n; } rec[8] = {
+    struct { uint64_t key; uint8_t kind; const uint8_t *d; size_t n; } rec[10] = {
         {lp_key(k[0]), 1, (const uint8_t *)jvs, strlen(jvs)}, {lp_key(k[0]), 52, (const uint8_t *)spv0, sizeof spv0},
         {lp_key(k[1]), 1, (const uint8_t *)jfs, strlen(jfs)}, {lp_key(k[1]), 52, numeric ? libpack_frag_spv : (const uint8_t *)spv0, numeric ? sizeof libpack_frag_spv : sizeof spv0},
         {lp_key(k[2]), 112, (const uint8_t *)jg0, strlen(jg0)}, {lp_key(k[2]), 115, (const uint8_t *)jg3, strlen(jg3)},
@@ -2218,6 +2334,15 @@ static int gs_libpack_test(int diagnose_refusals, int numeric) {
         0x07230203, 0x00010300, 0, 8, 0, 0x00040047, 4, 30, 37, 0x00030016, 1, 32,
         0x00040020, 3, 1, 1, 0x0004003b, 3, 4, 1,
     };
+    char j_alt[160];
+    if (prepare_shape) {
+        char hx_alt[17];
+        for (int b = 0; b < 8; b++) snprintf(hx_alt + 2 * b, 3, "%02x", alternate_vs[b]);
+        snprintf(j_alt, sizeof j_alt, "{\"stage\":\"vs\",\"dm_ctl\":\"%s\",\"bindings\":[]}", hx_alt);
+        rec[8].key = rec[9].key = lp_key(alternate_vs);
+        rec[8].kind = 1; rec[8].d = (const uint8_t *)j_alt; rec[8].n = strlen(j_alt);
+        rec[9].kind = 52; rec[9].d = (const uint8_t *)spv0; rec[9].n = sizeof spv0;
+    }
     uint32_t output_spv[4096];
     if (output_fixture_path) {
         FILE *file = fopen(output_fixture_path, "rb");
@@ -2232,8 +2357,22 @@ static int gs_libpack_test(int diagnose_refusals, int numeric) {
     if (diagnose_refusals) { rec[3].d=(const uint8_t*)fragment_input; rec[3].n=sizeof fragment_input; }
     for (int i = 0; i < 8; i++) for (int j = i + 1; j < 8; j++)   // (键, 种类) 升序
         if (rec[j].key < rec[i].key || (rec[j].key == rec[i].key && rec[j].kind < rec[i].kind)) { __typeof__(rec[0]) t = rec[i]; rec[i] = rec[j]; rec[j] = t; }
-    uint64_t keys[8]; uint8_t kinds[8]; const uint8_t *data[8]; size_t lens[8];
-    for (int i = 0; i < 8; i++) { keys[i] = rec[i].key; kinds[i] = rec[i].kind; data[i] = rec[i].d; lens[i] = rec[i].n; }
+    const int records = prepare_shape ? 10 : 8;
+    int order[10];
+    for (int i = 0; i < records; i++) {
+        int j = i;
+        while (j && (rec[order[j - 1]].key > rec[i].key ||
+               (rec[order[j - 1]].key == rec[i].key && rec[order[j - 1]].kind > rec[i].kind))) {
+            order[j] = order[j - 1];
+            j--;
+        }
+        order[j] = i;
+    }
+    uint64_t keys[10]; uint8_t kinds[10]; const uint8_t *data[10]; size_t lens[10];
+    for (int i = 0; i < records; i++) {
+        const int j = order[i];
+        keys[i] = rec[j].key; kinds[i] = rec[j].kind; data[i] = rec[j].d; lens[i] = rec[j].n;
+    }
     // 库目录还不在：取程序照常走现编；「出包预编库不在」打一行黄、同一资源根只打一次；程序累计行的库状态 = 不在
     setenv("S2A_SHADER_REVISION_ROOT", root, 1); unsetenv("S2A_DIRECT_CACHE_DIR");
     {
@@ -2252,11 +2391,15 @@ static int gs_libpack_test(int diagnose_refusals, int numeric) {
         CHECK(strstr(tl, "出包预编（库不在）") != NULL, "libpack tally says the library is missing: %s", tl);
         fake_gs_success = 0;
     }
-    CHECK(lp_write(dir, keys, kinds, data, lens, 8) == 0, "libpack GS container written");
+    CHECK(lp_write(dir, keys, kinds, data, lens, records) == 0, "libpack GS container written");
     static const char prof_on[] = "{\"schema\":\"s2a-direct-profile-v1\",\"profileHash\":\"sha256-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"capabilities\":{\"storageBufferOffsetAlignment\":16,\"supportsGeometryShader\":true}}";
     static const char prof_off[] = "{\"schema\":\"s2a-direct-profile-v1\",\"profileHash\":\"sha256-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"capabilities\":{\"storageBufferOffsetAlignment\":16,\"supportsGeometryShader\":false}}";
     snprintf(external_profile, sizeof external_profile, "%s", prof_on);
     fake_gs_success = 1;
+    if (prepare_shape) {
+        test_prepared_fragment(alternate_vs);
+        goto cleanup_gs;
+    }
     if (output_fixture_path) {
         test_libpack_outputs(k);
         goto cleanup_gs;
@@ -2336,6 +2479,31 @@ static int gs_libpack_test(int diagnose_refusals, int numeric) {
         CHECK(gs_loads[NVN_GPU_SH_VS] == 1 && gs_loads[NVN_GPU_SH_FS] == 0 && gs_loads[NVN_GPU_SH_GS] == 0, "libpack VS-only: only the vertex stage loads");
         CHECK(compiler_calls == 0, "libpack VS-only: hit from the library, compiler not called (calls=%d)", compiler_calls);
         CHECK(gs_blob_bytes[NVN_GPU_SH_VS] == sizeof spv0 && gs_blob_bytes[NVN_GPU_SH_FS] == 0, "libpack VS-only: the vertex stage is the library's");
+        if (fixture_libpack_prepare) {
+            // Same VS and library artifact, only the unused combined slot changes.
+            bind_pools(100);
+            separate_fixture = 1;
+            rp_S.tex[0][7] = 77;
+            const struct rp_prog *first = NULL, *second = NULL;
+            CHECK(!rp_shader_resolve(&q, &first) && first && first->lib_sourced,
+                  "prepared reuse first identity resolves from LibPack");
+            rp_S.tex[0][7] = 78;
+            sampled_fixture_format = NVN_FORMAT_RGBA8UI;
+            const int before = shader_load_count;
+            CHECK(!rp_shader_resolve(&q, &second) && second && second->lib_sourced &&
+                  first && second != first && memcmp(first->identity, second->identity, 32),
+                  "unused slot change publishes a different exact identity");
+            if (fixture_libpack_prepare_off) {
+                CHECK(shader_load_count == before + 1,
+                      "explicit off restores another stage load (%d -> %d)", before, shader_load_count);
+            } else {
+                CHECK(shader_load_count == before,
+                      "default reuses prepared stages on unused slot change (%d -> %d)", before, shader_load_count);
+            }
+            sampled_fixture_format = 0;
+            separate_fixture = 0;
+            goto cleanup_gs;
+        }
         // 库件结果备忘（nvk_shader.c lp_memo_*）：程序表清空后同一组阶段键再取（真机上是换了状态的新身份），
         //   不再读库件、不再合成——库自己的命中计数不动，结果仍是库里那份，编译器仍不调
         {
@@ -2908,6 +3076,17 @@ int main(int argc, char **argv) {
         return gs_libpack_test(0, 0);
     }
     if (argc == 2 && !strcmp(argv[1], "--lp-numeric")) return gs_libpack_test(0, 1);
+    if (argc == 4 && !strcmp(argv[1], "--lp-prepared")) {
+        fixture_libpack_prepare = 1;
+        output_fixture_path = argv[2];
+        prepare_shape = argv[3];
+        return gs_libpack_test(0, 0);
+    }
+    if (argc == 2 && (!strcmp(argv[1], "--lp-prepared") || !strcmp(argv[1], "--lp-prepared-off"))) {
+        fixture_libpack_prepare_off = !strcmp(argv[1], "--lp-prepared-off");
+        fixture_libpack_prepare = 1;
+        return gs_libpack_test(0, 0);
+    }
     if (argc == 2 && !strcmp(argv[1], "--gs-libpack")) return gs_libpack_test(0, 0);
     if (argc == 2 && !strcmp(argv[1], "--link-refused-file")) return gs_libpack_test(1, 0);
     if (argc == 2 && !strcmp(argv[1], "--cs-libpack")) return cs_libpack_test();

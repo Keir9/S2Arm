@@ -311,8 +311,10 @@ static const uint32_t *lp_spv_decl(const uint32_t *w, size_t nw, unsigned opcode
     return NULL;
 }
 
-static int lp_spv_single_combined(const uint8_t *spv, size_t n, uint32_t binding) {
+int s2a_libpack_single_combined(const uint8_t *spv, size_t n, uint32_t set, uint32_t binding) {
+    if (!spv || n < 20 || n % 4) return 0;
     const uint32_t *w = (const uint32_t *)spv;
+    if (w[0] != SpvMagicNumber) return 0;
     size_t nw = n / 4;
     uint32_t id = 0;
     for (size_t i = 5; i < nw; ) {
@@ -333,7 +335,7 @@ static int lp_spv_single_combined(const uint8_t *spv, size_t n, uint32_t binding
         if (op == 54) break;
         if (op == 71 && wc >= 3 && w[i + 1] == id) {
             if (w[i + 2] == 34) {   // DescriptorSet
-                if (wc != 4 || w[i + 3] != 0 || ++sets != 1) return 0;
+                if (wc != 4 || w[i + 3] != set || ++sets != 1) return 0;
             } else if (w[i + 2] == 33 && (wc != 4 || ++bindings != 1)) return 0;
         }
         i += wc;
@@ -428,7 +430,7 @@ static int lp_emit_bindings(struct jw *j, struct s2a_jv top, const char *lib_sta
                 if (half > 0) return lp_fail(why, why_size, "%s %s: duplicate sampler half", lib_stage, msl);
                 if (!half && !jf_str(sb, "kind", sk, sizeof sk) && !strcmp(sk, "samp") &&
                     !jf_u32(sb, "reg", &sampler_slot) && lp_separate_c2(msl, handle, slot, sampler_slot)) {
-                    if (arg_id > (UINT32_MAX - (uint32_t)stage_no) / 6 || !lp_spv_single_combined(spv, spv_size, binding))
+                    if (arg_id > (UINT32_MAX - (uint32_t)stage_no) / 6 || !s2a_libpack_single_combined(spv, spv_size, 0, binding))
                         return lp_fail_reflect(why, why_size, "%s %s: expected a single combined image sampler at set 0 binding %u", lib_stage, msl, binding);
                     emitted->uses_v2 = has_sampler_slot = 1;
                 } else if (handle >> 28 || (!half && strcmp(sk, "samp_tex"))) has_slot = 0;
