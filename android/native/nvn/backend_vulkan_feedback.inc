@@ -3,19 +3,20 @@
 // 同一次绘制读写附件：GENERAL 不是像素级反馈保证。照 iOS fb_prepare，
 // 在 draw 前把采样范围存成独立图像；同一逻辑通道下一笔重新取快照。
 // 此处在 nvn_gpu_* 契约之下，使用真实 VkImage / 子资源范围与段完成寿命。
-static int feedback_overlap(struct nvn_gpu_view_s *v, struct nvn_gpu_view_s *a) {
+static int feedback_overlap(struct nvn_gpu_view_s *v, struct nvn_gpu_view_s *a, uint32_t pass_layers) {
     if (!v || !a || !v->tex || !a->tex || v->tex->image != a->tex->image ||
         !(v->aspect & a->tex->aspect) || a->base_level < v->base_level ||
         (uint64_t)a->base_level >= (uint64_t)v->base_level + v->levels) return 0;
-    // view_attachment 挂的是一级一层的 2D 形态；3D 采样形态覆盖该级全部 z。
+    // view_attachment 挂一级，从附件首层起覆盖 framebuffer 的 pass_layers 层。3D 采样覆盖该级全部 z。
     if (v->type == VK_IMAGE_VIEW_TYPE_3D) return 1;
     uint32_t layer = a->tex->target == NVN_TEXTURE_TARGET_3D && a->tex->depth > 1 ? a->att_layer : a->base_layer;
-    return layer >= v->base_layer && (uint64_t)layer < (uint64_t)v->base_layer + v->layers;
+    return (uint64_t)layer < (uint64_t)v->base_layer + v->layers &&
+           (uint64_t)v->base_layer < (uint64_t)layer + pass_layers;
 }
 static int feedback_attached(struct nvn_gpu_cmd_s *c, struct nvn_gpu_view_s *v) {
     const nvn_gpu_pass_desc *d = &c->pass_desc;
-    for (uint32_t i = 0; i < d->ncolor && i < 8; i++) if (feedback_overlap(v, d->color[i].view)) return 1;
-    return feedback_overlap(v, d->depth.view) || feedback_overlap(v, d->stencil.view);
+    for (uint32_t i = 0; i < d->ncolor && i < 8; i++) if (feedback_overlap(v, d->color[i].view, c->pass_layers)) return 1;
+    return feedback_overlap(v, d->depth.view, c->pass_layers) || feedback_overlap(v, d->stencil.view, c->pass_layers);
 }
 // 采用实际建管线的写状态，不把「本笔没有产生像素」猜成只读。
 // 深度模板两面共享一个物理附件；任一面可能写，都不能用 NONE 豁免另一面。
@@ -80,8 +81,8 @@ static int feedback_add(struct nvn_gpu_cmd_s *c, struct nvn_gpu_view_s *v, uint3
     uint16_t attached = 0;
     const nvn_gpu_pass_desc *d = &c->pass_desc;
     for (uint32_t i = 0; i < d->ncolor && i < 8; i++)
-        if (feedback_overlap(v, d->color[i].view)) attached |= 1u << i;
-    if (feedback_overlap(v, d->depth.view) || feedback_overlap(v, d->stencil.view)) attached |= 1u << 8;
+        if (feedback_overlap(v, d->color[i].view, c->pass_layers)) attached |= 1u << i;
+    if (feedback_overlap(v, d->depth.view, c->pass_layers) || feedback_overlap(v, d->stencil.view, c->pass_layers)) attached |= 1u << 8;
     if (!attached) return 1;
     if (from_pool && (attached & writes)) { feedback_pool_skip_note(c, v); *skipped = 1; return 1; }
     if (c->feedback_read_on && !(attached & writes)) {
