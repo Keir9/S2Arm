@@ -444,8 +444,14 @@ s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/prog_facts_mutation_test.py"
 s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/drv_key_trim_mutation_test.py"
 s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/bind_part_mutation_test.py"
 s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/hot_cheap_mutation_test.py"
+# 程序自带常量段 C1 持久缓冲（rp_draw.c c1_buf_get）：每次重建 / 不按程序区分 / 不分阶段 / 收尾不 release，4 个变异各撤一处必红（纯宿主 C）
+s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/c1_persist_mutation_test.py"
+# 段内切片表 256 组 × 2 路（rp_draw.c slc_get_x）：退成 1 路 / 只查第一路 / 写后不看写代号 / 不认写记号回挂，4 个变异各撤一处必红（纯宿主 C）
+s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/slc_2way_mutation_test.py"
 # 计算写集合存储位图（rp_access.h stor_mask）：写时不置位 / 读时散列不一致 / 清空或重置不清位 / 散列取低 6 位全撞槽，各改一处必红（纯宿主 C）
 s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/access_bloom_mutation_test.py"
+# 计算写集合缓冲 / 图像类型门（rp_access.h has_buf / has_img）：写时不置位 / 读侧按错类型排除 / 一律置两个标记 / 清空不清标记，5 个变异各撤一处必红（纯宿主 C）
+s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/access_type_mutation_test.py"
 # 首用 seen 标记按通道 / 帧去重（rp_draw.c rp_pass_gen）：每笔都标 / 再也不标 / 标完不记 / 收通道与换目标不升代际，各改一处必红（纯宿主 C）
 s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/fu_seen_mutation_test.py"
 s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/view_reuse_mutation_test.py"
