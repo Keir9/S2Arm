@@ -109,15 +109,16 @@ void rp_perf_replay(int active) { pf_set_mode(PF_REPLAY, active ? PF_REPLAY : 0)
 //   ② 池查找备忘（rp_entry.c）：主线程用一份普通全局的备忘，不经 _Thread_local（动态装载的库里每次取址都要调 TLS 描述符解析函数）。
 static uint64_t g_pf_own[RP_PERF_N], g_pf_own_last[RP_PERF_N];   // 主线程累计（只增不清）/ 上次取数时读到的值（只在取数线程上动）
 static pthread_t g_hot_owner; static int g_hot_state;     // 0 没认定 / 1 正在认定 / 2 已认定
-static int g_hot_mode = -1; static unsigned g_hot_k;
+static int g_hot_mode = -1; static unsigned g_hot_k;   // g_hot_mode 用 relaxed 原子读写：多线程会同时过 hot_mode（TSan 别报假共享外的真数据竞争）
 // 每 4096 次重读一次开关。抽样计数用普通读写、不用原子加：rp_perf_add / 取视图计数每次都先过这里，多条线程抢一条原子加，
 //   鸿蒙剖析里这一条指令约占回放线程 4.4%（f2c-prof7）。丢几次计数只让重读早晚几次，不影响对错。
 static int hot_mode(void) {
     const unsigned k = __atomic_load_n(&g_hot_k, __ATOMIC_RELAXED); __atomic_store_n(&g_hot_k, k + 1, __ATOMIC_RELAXED);
-    if (g_hot_mode < 0 || !(k & 4095)) g_hot_mode = nvn_plat_flag("nvk_hot_cheap", 0) != 0;
-    return g_hot_mode;
+    int m = __atomic_load_n(&g_hot_mode, __ATOMIC_RELAXED);
+    if (m < 0 || !(k & 4095)) { m = nvn_plat_flag("nvk_hot_cheap", 0) != 0; __atomic_store_n(&g_hot_mode, m, __ATOMIC_RELAXED); }
+    return m;
 }
-void rp_hot_test_reset(void) { g_hot_mode = -1; }   // 用例：换档后立刻重读
+void rp_hot_test_reset(void) { __atomic_store_n(&g_hot_mode, -1, __ATOMIC_RELAXED); }   // 用例：换档后立刻重读
 static void hot_claim(void);
 void rp_hot_test_claim(void) { hot_claim(); }      // 用例：认定当前线程为主线程（生产里由 exec_list 认定）
 int rp_hot_own(void) { return hot_mode() && __atomic_load_n(&g_hot_state, __ATOMIC_ACQUIRE) == 2 && pthread_equal(pthread_self(), g_hot_owner); }
