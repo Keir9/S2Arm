@@ -7812,6 +7812,10 @@ void nvn_gpu_bind(nvn_gpu_cmd ch, nvn_gpu_stage st, const nvn_gpu_binding *b, ui
     if (!b && n) { set_sticky(c, NVN_GPU_E_ARG, "bind 表为空"); return; }
     if (n > 64) { set_sticky(c, NVN_GPU_E_ARG, "一个阶段一次绑定 %u 项，超过上限 64（原先多出来的被悄悄丢掉）", n); return; }
     if ((uint32_t)st > NVN_GPU_SH_CS) { set_sticky(c, NVN_GPU_E_ARG, "bind 阶段越界"); return; }
+    // 同一命令段里重复发同一组绑定（同一程序连着画多笔）：整组按字节比对，
+    // 完全相同就不必逐项 binding_equal / 重写 c->binds / 再 cmd_ref（本段第一次已经记过引用）。
+    if (n == c->nbinds[st] && c->desc_layout == c->pipe->layout &&
+        (!n || !memcmp(b, &c->binds[st][0].b, (size_t)n * sizeof b[0]))) return;
     if (c->desc_layout != c->pipe->layout) c->desc_dirty = 0xfu;
     else {
         uint32_t max = n > c->nbinds[st] ? n : c->nbinds[st];
