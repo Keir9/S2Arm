@@ -14,15 +14,15 @@ to branch on the host.
 Environment:
   S2A_METAL_TOOLCHAIN  directory containing bin/metal and bin/metallib
                        (also accepts a Metal.xctoolchain directory)
-  S2A_DARLING_INSTALL  Darling install prefix (bin/darling, libexec/darling)
+  S2A_DARLING_INSTALL  Darling install prefix (bin/darling-run, bin/darlingserver,
+                       libexec/darling); default: /usr or ~/.local/share/S2Arm/darling
+  S2A_DARLING_ROOT     Darling root to vchroot into
+                       (default: <S2A_DARLING_INSTALL>/libexec/darling)
   S2A_DARLING_GUEST    fixed path the prefix is bound to under proot
                        (default: /opt/s2arm-darling)
-  S2A_DARLING_PREFIX   Darling prefix (DPREFIX); default:
-                       ~/.local/share/S2Arm/darling-prefix
   S2A_DARLING_PROOT    optional proot executable
   S2A_DARLING_BIND     host:guest bind for proot (default:
                        <S2A_DARLING_INSTALL>:<S2A_DARLING_GUEST>)
-  S2A_DARLING_MODE     rootless | nonroot | "" (default: rootless)
   S2A_METAL_SDK_VERSION    reported by --show-sdk-version (default 18.0)
   S2A_METAL_SDK_BUILD      reported by --show-sdk-build-version (default 18A000)
 """
@@ -58,30 +58,22 @@ def _tool_path(tool: str) -> Path:
 def _darling_launcher() -> list[str]:
     install = Path(os.environ.get("S2A_DARLING_INSTALL") or
                    Path.home() / ".local/share/S2Arm/darling")
+    root = os.environ.get("S2A_DARLING_ROOT") or str(install / "libexec/darling")
     guest = os.environ.get("S2A_DARLING_GUEST", "/opt/s2arm-darling")
     proot = os.environ.get("S2A_DARLING_PROOT")
     if proot:
+        # The install prefix is compiled into darling-run/darlingserver; a stable guest path
+        # keeps them working no matter where the AppImage is mounted.
         bind = os.environ.get("S2A_DARLING_BIND") or f"{install}:{guest}"
-        return [proot, "-b", bind, f"{guest}/bin/darling"]
-    launcher = install / "bin/darling"
-    if launcher.is_file():
-        return [str(launcher)]
-    found = shutil.which("darling")
-    if found:
-        return [found]
-    raise SystemExit(f"xcrun(darling): darling launcher not found under {install}")
-
-
-def _darling_env() -> dict[str, str]:
-    env = dict(os.environ)
-    env["DPREFIX"] = (os.environ.get("S2A_DARLING_PREFIX") or
-                      str(Path.home() / ".local/share/S2Arm/darling-prefix"))
-    mode = os.environ.get("S2A_DARLING_MODE", "rootless")
-    if mode == "rootless":
-        env.setdefault("DARLING_ROOTLESS", "1")
-    elif mode == "nonroot":
-        env.setdefault("DARLING_NONROOT", "1")
-    return env
+        return [proot, "-b", bind,
+                f"{guest}/bin/darling-run", "--root", f"{guest}/libexec/darling"]
+    launcher = install / "bin/darling-run"
+    if not launcher.is_file():
+        found = shutil.which("darling-run")
+        if not found:
+            raise SystemExit(f"xcrun(darling): darling-run not found under {install}")
+        launcher = Path(found)
+    return [str(launcher), "--root", root]
 
 
 def _darling_command(tool: str, args: list[str]) -> list[str]:
@@ -132,7 +124,7 @@ def _run_tool(tool: str, args: list[str]) -> int:
             raise SystemExit(f"xcrun(darling): host {tool} not found")
         return subprocess.run([exe, *args]).returncode
     mapped = _map_args(args)
-    return subprocess.run(_darling_command(tool, mapped), env=_darling_env()).returncode
+    return subprocess.run(_darling_command(tool, mapped)).returncode
 
 
 def main(argv: list[str]) -> int:

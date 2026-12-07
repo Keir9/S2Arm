@@ -243,7 +243,7 @@ def env_items(target, shell):
         shim = Path(os.environ.get('S2A_METAL_SHIM') or R / 'tools/darling-metal')
         install = Path(os.environ.get('S2A_DARLING_INSTALL') or Path.home() / '.local/share/S2Arm/darling')
         ok = ((root / 'bin/metal').is_file() and (shim / 'xcrun').is_file()
-              and (install / 'bin/darling').is_file() and (install / 'libexec/darling').is_dir())
+              and (install / 'bin/darling-run').is_file() and (install / 'libexec/darling').is_dir())
         add('metal', ok, f'Darling（{install}）+ Apple Metal Toolchain（{root}）；设置里可一键安装工具链', found=(root / 'bin/metal').is_file())
     else:
         metal = metal_exe()
@@ -704,7 +704,7 @@ def _linux_metal_ready():
     root = Path(os.environ.get('S2A_METAL_TOOLCHAIN') or Path.home() / '.local/share/S2Arm/metal/toolchain')
     shim = Path(os.environ.get('S2A_METAL_SHIM') or R / 'tools/darling-metal')
     install = Path(os.environ.get('S2A_DARLING_INSTALL') or Path.home() / '.local/share/S2Arm/darling')
-    launcher = install / 'bin/darling'
+    launcher = install / 'bin/darling-run'
     return ((root / 'bin/metal').is_file() and (shim / 'xcrun').is_file()
             and launcher.is_file() and (install / 'libexec/darling').is_dir())
 

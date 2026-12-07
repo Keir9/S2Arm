@@ -36,7 +36,7 @@ class LinuxEnv(unittest.TestCase):
             for i in range(7):
                 (root / f"fonts/{i}.bfttf").write_bytes(b"x")
             (root / "darling/bin").mkdir(parents=True)
-            (root / "darling/bin/darling").write_text("", encoding="utf-8")
+            (root / "darling/bin/darling-run").write_text("", encoding="utf-8")
             (root / "darling/libexec/darling").mkdir(parents=True)
             env = {"S2A_METAL_TOOLCHAIN": str(root / "metal"), "S2A_DARLING_INSTALL": str(root / "darling"), "S2A_FONTS": str(root / "fonts")}
             with mock.patch.dict(os.environ, env, clear=False):

@@ -53,10 +53,10 @@ def _toolchain() -> Path:
 
 def _darling() -> str | None:
     install = Path(os.environ.get("S2A_DARLING_INSTALL") or Path.home() / ".local/share/S2Arm/darling")
-    launcher = install / "bin/darling"
+    launcher = install / "bin/darling-run"
     if launcher.is_file() and (install / "libexec/darling").is_dir():
         return str(launcher)
-    return shutil.which("darling")
+    return shutil.which("darling-run")
 
 
 def _free_bytes(path: Path) -> int:
@@ -94,7 +94,7 @@ def _check(request: dict) -> list[dict]:
     checks.append(_item(
         "darling", "Darling（运行 Apple Metal 工具）",
         "ok" if darling else "missing",
-        f"{darling}" if darling else "没找到 darling 启动器（bin/darling + libexec/darling）；离线着色器需要 Darling standalone",
+        f"{darling}" if darling else "没找到 darling-run（bin/darling-run + libexec/darling）；离线着色器需要 Darling standalone",
         source="S2A_DARLING_INSTALL / PATH", code=None if darling else "tool_missing",
         action=None if darling else "安装 Linux 版的 Darling standalone（AppImage 自带）",
         blocking=True, detected=darling))

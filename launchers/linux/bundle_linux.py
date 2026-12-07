@@ -8,7 +8,7 @@
       --shell <预编壳目录> \
       --fonts <7 份 .bfttf 目录> \
       --prepare <Binaries/Prepare 目录> \
-      --darling <Darling 安装前缀（bin/darling + libexec/darling + proot）> \
+      --darling <Darling standalone 安装前缀（bin/darling-run + libexec/darling + 可选 proot）> \
       [--tzdata <output 目录>] [--appimage <输出.AppImage>]
 
 The target must not exist.  ``--launcher`` contains S2Arm plus Avalonia's
@@ -127,8 +127,8 @@ def main(argv=None) -> int:
         shutil.copytree(source_root, destination, symlinks=True)
     else:
         raise SystemExit(f"error: {args.darling} has no root/ or libexec/darling")
-    if not (darling / "bin/darling").is_file():
-        raise SystemExit(f"error: {args.darling} has no bin/darling (Darling launcher)")
+    if not (darling / "bin/darling-run").is_file():
+        raise SystemExit(f"error: {args.darling} has no bin/darling-run (Darling standalone launcher)")
     if not (darling / "proot").is_file():
         say("[bundle] 🟡 没有 proot：AppImage 每次挂载点不同会让 Darling 前缀失效，建议随包带 proot")
 

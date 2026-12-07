@@ -16,14 +16,21 @@ export PYTHONNOUSERSITE=1
 export S2A_FONTS="$R/Fonts"
 export S2A_BASH=/bin/bash
 export S2A_METAL_SHIM="$S2A_ENGINE/tools/darling-metal"
-# Darling 安装前缀（与 Darling 自己的布局一致：bin/darling + libexec/darling 基础系统）。
-# AppImage 里用 proot 把它绑到一个固定路径，前缀里的 overlay 才不会因每次挂载点不同而失效。
-export S2A_DARLING_INSTALL="${S2A_DARLING_INSTALL:-$R/darling}"
-export S2A_DARLING_GUEST="${S2A_DARLING_GUEST:-/opt/s2arm-darling}"
+# Darling 安装前缀（bin/darling-run + bin/darlingserver + libexec/darling 基础系统）。
+# 随包目录有就用随包的；开发机 / 系统安装（Arch 的 darling-bin 等）回落到 /usr。
+if [ -x "$R/darling/bin/darling-run" ]; then
+    export S2A_DARLING_INSTALL="${S2A_DARLING_INSTALL:-$R/darling}"
+elif [ -x /usr/bin/darling-run ]; then
+    export S2A_DARLING_INSTALL="${S2A_DARLING_INSTALL:-/usr}"
+else
+    export S2A_DARLING_INSTALL="${S2A_DARLING_INSTALL:-$R/darling}"
+fi
 export S2A_DARLING_ROOT="${S2A_DARLING_ROOT:-$S2A_DARLING_INSTALL/libexec/darling}"
-export S2A_DARLING_PREFIX="${S2A_DARLING_PREFIX:-$HOME/.local/share/S2Arm/darling-prefix}"
-if [ -x "$R/darling/proot" ]; then
+if [ "$S2A_DARLING_INSTALL" = "$R/darling" ] && [ -x "$R/darling/proot" ]; then
+    # AppImage 的挂载点每次都不同，而 darling-run 的安装前缀编死在二进制里：
+    # 用 proot 把随包目录绑到固定路径，darlingserver 才能找到 mldr 和基础系统。
     export S2A_DARLING_PROOT="$R/darling/proot"
+    export S2A_DARLING_GUEST="${S2A_DARLING_GUEST:-/opt/s2arm-darling}"
     export S2A_DARLING_BIND="$R/darling:$S2A_DARLING_GUEST"
 fi
 export S2A_METAL_TOOLCHAIN="${S2A_METAL_TOOLCHAIN:-$HOME/.local/share/S2Arm/metal/toolchain}"

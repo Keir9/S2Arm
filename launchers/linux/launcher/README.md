@@ -63,7 +63,7 @@ python3 launchers/linux/bundle_linux.py build/linux/S2ArmAppDir \
   --appimage build/linux/S2Arm-x86_64.AppImage
 ```
 
-`--darling` 指向 Darling 安装前缀（含 `bin/darling`、`libexec/darling`、`proot`；`mozilla/darling` 的 `standalone` 构建）。打包时把 `libexec/darling` 放到同一位置，AppImage 里用 proot 把整个前缀绑到 `/opt/s2arm-darling`，前缀（`DPREFIX`）放在 `~/.local/share/S2Arm/darling-prefix`，这样挂载点每次不同也不影响 Darling 的 overlay。
+`--darling` 指向 Darling **standalone** 安装前缀（含 `bin/darling-run`、`bin/darlingserver`、`libexec/darling`，可选 `proot`；来自 [`mozilla/darling` 的 `standalone` 分支](https://github.com/mozilla/darling/tree/standalone)）。AppImage 里用 proot 把整个前缀绑到固定 `/opt/s2arm-darling`，因为 `darling-run` / `darlingserver` 的安装前缀编死在二进制里；系统安装（`/usr`）不需要 proot。
 
 `--ipsw` / `--sevenzip` 可选：放进 `Runtime/tools/` 后，设置页的一键下载才能解开 Apple 的 MetalToolchain 资产。Apple 的工具链不随包分发。
 
