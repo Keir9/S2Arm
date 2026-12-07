@@ -454,6 +454,8 @@ s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/access_bloom_mutation_test.py"
 s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/access_type_mutation_test.py"
 # 首用 seen 标记按通道 / 帧去重（rp_draw.c rp_pass_gen）：每笔都标 / 再也不标 / 标完不记 / 收通道与换目标不升代际，各改一处必红（纯宿主 C）
 s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/fu_seen_mutation_test.py"
+# 提交线程 TLS 快路（rp_exec.c tls_claim_all / rp_entry / rp_res / rp_buf）：claim 记错对象、快路不看提交线程、命中返回别的对象，各改一处必红（纯宿主 C）
+s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/submit_tls_mutation_test.py"
 s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/view_reuse_mutation_test.py"
 # 脏页日志事件序号（nvn_dirty_log_serial）：恒返 0 / 总是 settled / pub 在 ser 前加 / 不发布 pub，4 个变异各撤一处必红
 s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/dirty_log_serial_mutation_test.py"
