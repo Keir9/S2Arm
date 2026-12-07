@@ -211,6 +211,7 @@ typedef struct {
     uint64_t sync, sync_at, logev, rebuild, evin, ev_a, ev_b, cur0, cur1, prev_ser, prev_gap, ev_ser;   // ev_ser：这一轮读到事件的那几次读，读的时候日志序号最大是多少
     int sync_how;
     struct rp_buf_shadow_memo shadow;
+    unsigned gwp_k;   // actr_any 的开关抽样计数（每 4096 次重读 nvk_gwp_seq；每线程一份，不撞全局缓存行）
 } rp_buf_tls_st;
 static _Thread_local rp_buf_tls_st g_buf_tls;
 static _Atomic(rp_buf_tls_st *) g_buf_rt;
@@ -1297,9 +1298,10 @@ int rp_buf_gpu_unlanded(void) { pthread_mutex_lock(&g_bmu); const int n = g_gw_l
 #else
 #define NVK_GWP_SEQ_DEFAULT 0
 #endif
-static _Atomic int g_gwp_seq = -1; static unsigned g_gwp_k;   // 开关 nvk_gwp_seq 的缓存与读取计数（每 4096 次重读，局内可切）
+static _Atomic int g_gwp_seq = -1;   // 开关缓存（每线程 gwp_k 抽样重读，局内可切）
+static int g_gwp_count;              // 只给用例：置 1 后才累计命中读数（生产不写这个原子）
 uint64_t rp_gwp_seq_hits;   // 无锁快照答出的次数（单测用）
-void rp_gwp_seq_test_reset(void) { atomic_store_explicit(&g_gwp_seq, -1, memory_order_relaxed); }
+void rp_gwp_seq_test_reset(void) { atomic_store_explicit(&g_gwp_seq, -1, memory_order_relaxed); g_gwp_count = 1; }
 uint64_t rp_gwp_bloom_rejects;   // Bloom 直接排除的次数（单测用）
 // 1 = 快照稳定且这段一定不在任何有未落地写的池里；0 = 可能在 / 快照正在改 / 跨度太大，交回原判定。
 static int actr_bloom_reject(uint64_t addr, uint64_t len) {
@@ -1319,7 +1321,7 @@ static int actr_bloom_reject(uint64_t addr, uint64_t len) {
 }
 // 不加锁判这段碰不碰有未落地写的池：1 碰、0 不碰、-1 没答出（开关关、快照正在改或表满）由调用方锁内判
 static int actr_any(uint64_t addr, uint64_t len) {
-    const unsigned k = __atomic_load_n(&g_gwp_k, __ATOMIC_RELAXED); __atomic_store_n(&g_gwp_k, k + 1, __ATOMIC_RELAXED);   // 只作抽样重读，丢几次计数无妨，不用原子加
+    const unsigned k = buf_tls_cur()->gwp_k++;   // 每线程一份，只作抽样重读
     int enabled = atomic_load_explicit(&g_gwp_seq, memory_order_relaxed);
     if (enabled < 0 || !(k & 4095)) {
         enabled = nvn_plat_flag("nvk_gwp_seq", NVK_GWP_SEQ_DEFAULT) != 0;
@@ -1336,7 +1338,7 @@ static int actr_any(uint64_t addr, uint64_t len) {
     }
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
     if (__atomic_load_n(&g_actr_seq, __ATOMIC_RELAXED) != q) return -1;
-    __atomic_store_n(&rp_gwp_seq_hits, __atomic_load_n(&rp_gwp_seq_hits, __ATOMIC_RELAXED) + 1, __ATOMIC_RELAXED);   // 单测读数，不用原子加
+    if (g_gwp_count) rp_gwp_seq_hits++;   // 单测读数：只有 rp_gwp_seq_test_reset 打开后才写，生产热路零原子
     return any;
 }
 int rp_buf_gpu_pending(uint64_t addr, uint64_t len) {
