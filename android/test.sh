@@ -435,6 +435,8 @@ s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/bind_dirty_split_mutation_test
 s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/drv0_binst_mutation_test.py"
 s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/bind_part_mutation_test.py"
 s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/hot_cheap_mutation_test.py"
+# 显卡空闲交段指数退避（rp_exec.c sub_split_pass）：去掉上限 / 不退避 / 不重置计数 / 不计数，4 个变异各撤一处必红（纯宿主 C）
+s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/idle_pass_backoff_mutation_test.py"
 s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/view_reuse_mutation_test.py"
 s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/tex_bl_dirty_mutation_test.py"
 s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/ts_true_mutation_test.py"
