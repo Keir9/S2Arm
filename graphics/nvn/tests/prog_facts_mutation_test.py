@@ -70,6 +70,12 @@ mutations = [
      '                if (f->n_tbuf < RP_PROG_FACTS_MAX) f->tbuf[f->n_tbuf] = (uint16_t)(st << 8 | i);', RES_TEST, 'g_fprog.facts.n_tbuf == 2'),
     ('TBUF 表满不标 overflow', '                if (f->n_tbuf < RP_PROG_FACTS_MAX) f->tbuf[f->n_tbuf++] = (uint16_t)(st << 8 | i);\n                else f->overflow = 1;',
      '                if (f->n_tbuf < RP_PROG_FACTS_MAX) f->tbuf[f->n_tbuf++] = (uint16_t)(st << 8 | i);', RES_TEST, 'g_fprog.facts.n_tbuf == RP_PROG_FACTS_MAX'),
+    ('少记 CBUF 项', '                if (f->n_cbuf < RP_PROG_FACTS_MAX) f->cbuf[f->n_cbuf++] = (uint16_t)(st << 8 | i);',
+     '                if (f->n_cbuf < RP_PROG_FACTS_MAX) f->cbuf[f->n_cbuf] = (uint16_t)(st << 8 | i);', RES_TEST, 'g_fprog.facts.n_cbuf == 1'),
+    ('少记 SBUF 项', '                if (f->n_sbuf < RP_PROG_FACTS_MAX) f->sbuf[f->n_sbuf++] = (uint16_t)(st << 8 | i);',
+     '                if (f->n_sbuf < RP_PROG_FACTS_MAX) f->sbuf[f->n_sbuf] = (uint16_t)(st << 8 | i);', RES_TEST, 'g_fprog.facts.n_sbuf == 3'),
+    ('少记 UBOA 项', '                if (f->n_uboa < RP_PROG_FACTS_MAX) f->uboa[f->n_uboa++] = (uint16_t)(st << 8 | i);',
+     '                if (f->n_uboa < RP_PROG_FACTS_MAX) f->uboa[f->n_uboa] = (uint16_t)(st << 8 | i);', RES_TEST, 'g_fprog.facts.n_uboa == 2'),
 ]
 
 

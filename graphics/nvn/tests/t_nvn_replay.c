@@ -6475,6 +6475,7 @@ static void sbuf_case(int stage, int kind, uint64_t addr, uint64_t size, uint32_
     } else {
         q_env(&s);
         g_fprog.nent[1] = 1; g_fprog.ent[1][0].cls = NVN_GPU_RES_SSBO; g_fprog.ent[1][0].src_kind = NVN_RB_SBUFP; g_fprog.ent[1][0].src_reg = 0; g_fprog.ent[1][0].access = NVN_GPU_ACC_R;
+        rp_prog_facts_update(&g_fprog);   // 走 SBUFP 事实列表的快路（列表错了窗口就错）
         p_bind_buf *b = put(&s, OP_BIND_SSBO, sizeof *b); b->stage = 1; b->index = 0; b->addr = addr; b->size = size;
         q_draw(&s);
     }

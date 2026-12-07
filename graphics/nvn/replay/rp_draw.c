@@ -414,6 +414,18 @@ void rp_prog_facts_update(struct rp_prog *p) {
                 if (f->n_tbuf < RP_PROG_FACTS_MAX) f->tbuf[f->n_tbuf++] = (uint16_t)(st << 8 | i);
                 else f->overflow = 1;
             }
+            if (e->src_kind == NVN_RB_CBUF && e->src_reg < 16) {
+                if (f->n_cbuf < RP_PROG_FACTS_MAX) f->cbuf[f->n_cbuf++] = (uint16_t)(st << 8 | i);
+                else f->overflow = 1;
+            }
+            if ((e->src_kind == NVN_RB_SBUFP || e->src_kind == NVN_RB_UBOP) && e->src_reg < 16) {
+                if (f->n_sbuf < RP_PROG_FACTS_MAX) f->sbuf[f->n_sbuf++] = (uint16_t)(st << 8 | i);
+                else f->overflow = 1;
+            }
+            if (e->src_kind == NVN_RB_UBOA || e->src_kind == NVN_RB_SBUFQ) {
+                if (f->n_uboa < RP_PROG_FACTS_MAX) f->uboa[f->n_uboa++] = (uint16_t)(st << 8 | i);
+                else f->overflow = 1;
+            }
         }
     }
     f->ready = 1;
@@ -3088,14 +3100,25 @@ draw_rebind:   // 出库回退落地：g_prog 已换现编版（pso_dirty 已置
         enum { SB_BATCH = 64 };
         uint64_t ba[SB_BATCH], bl[SB_BATCH], bo[SB_BATCH]; nvn_gpu_buf bb[SB_BATCH]; unsigned char bok[SB_BATCH];
         int bs[SB_BATCH], bi[SB_BATCH], nb = 0, over = 0, nov = 0, ov_s[2] = {0, 0}; (void)ov_s;
-        for (int st = 0; st < RP_PROG_STAGES; st++) for (uint32_t i = 0; i < g_prog->nent[st] && i < RP_PROG_ENT_MAX; i++) {
-            const nvn_gpu_layout_ent *e = &rp_prog_ent(g_prog, st)[i];
-            if (e->src_kind != NVN_RB_SBUFP && e->src_kind != NVN_RB_UBOP) continue;
-            const p_bind_buf *sb = e->src_reg < 16 ? (e->src_kind == NVN_RB_UBOP ? &rp_S.ubo[st][e->src_reg] : &rp_S.ssbo[st][e->src_reg]) : NULL;
-            if (!sb || !sb_len(sb, e->src_kind == NVN_RB_SBUFP)) continue;
-            uint64_t wa, wl; (void)sb_window(sb, e->src_kind == NVN_RB_SBUFP, &wa, &wl);   // 与发绑定时同一个窗口（被夹短的记账在发绑定那边）
-            if (nb < SB_BATCH) { bs[nb] = st; bi[nb] = (int)i; ba[nb] = wa; bl[nb] = wl; nb++; }
-            else { over = 1; ov_s[nov & 1] = st; nov++; }
+        if (g_prog->facts.ready && !g_prog->facts.overflow) {
+            for (uint8_t k = 0; k < g_prog->facts.n_sbuf; k++) {   // 注册时算好的 SBUFP/UBOP 项：没有就一次都不扫
+                const int st = g_prog->facts.sbuf[k] >> 8, i = g_prog->facts.sbuf[k] & 0xff;
+                const nvn_gpu_layout_ent *e = &rp_prog_ent(g_prog, st)[i];
+                const p_bind_buf *sb = e->src_kind == NVN_RB_UBOP ? &rp_S.ubo[st][e->src_reg] : &rp_S.ssbo[st][e->src_reg];
+                if (!sb_len(sb, e->src_kind == NVN_RB_SBUFP)) continue;
+                uint64_t wa, wl; (void)sb_window(sb, e->src_kind == NVN_RB_SBUFP, &wa, &wl);
+                bs[nb] = st; bi[nb] = i; ba[nb] = wa; bl[nb] = wl; nb++;
+            }
+        } else {
+            for (int st = 0; st < RP_PROG_STAGES; st++) for (uint32_t i = 0; i < g_prog->nent[st] && i < RP_PROG_ENT_MAX; i++) {
+                const nvn_gpu_layout_ent *e = &rp_prog_ent(g_prog, st)[i];
+                if (e->src_kind != NVN_RB_SBUFP && e->src_kind != NVN_RB_UBOP) continue;
+                const p_bind_buf *sb = e->src_reg < 16 ? (e->src_kind == NVN_RB_UBOP ? &rp_S.ubo[st][e->src_reg] : &rp_S.ssbo[st][e->src_reg]) : NULL;
+                if (!sb || !sb_len(sb, e->src_kind == NVN_RB_SBUFP)) continue;
+                uint64_t wa, wl; (void)sb_window(sb, e->src_kind == NVN_RB_SBUFP, &wa, &wl);   // 与发绑定时同一个窗口（被夹短的记账在发绑定那边）
+                if (nb < SB_BATCH) { bs[nb] = st; bi[nb] = (int)i; ba[nb] = wa; bl[nb] = wl; nb++; }
+                else { over = 1; ov_s[nov & 1] = st; nov++; }
+            }
         }
         struct sm_env sb_env = {0}; const int ss = over ? 0 : same_list(SM_SB, c, (uint32_t)nb, nb, ba, bl, g_prog, &sb_env);
         if (sm_take(SM_SB, ss)) { }   // 上一笔的 g_sb_* 还是这一笔要的（同一程序、同一串窗口、代号没变）
@@ -3127,30 +3150,54 @@ draw_rebind:   // 出库回退落地：g_prog 已换现编版（pso_dirty 已置
     // 「bind 在通道外（非计算管线）」→ 整段提交失败 → 时间线失败终态（真机表现：起局整屏黑，每帧 2 笔重复帧）。
     // 这里的解析发生在开通道之前，绑定阶段只消费结果（不解析、不传输、不切通道）。
     uint64_t ua[SM_NB], ul[SM_NB]; int nu = 0, uover = 0;
-    for (int st = 0; st < RP_PROG_STAGES; st++) for (uint32_t i = 0; i < g_prog->nent[st] && i < RP_PROG_ENT_MAX; i++) {
-        const nvn_gpu_layout_ent *e = &rp_prog_ent(g_prog, st)[i];
-        if (e->src_kind != NVN_RB_CBUF || e->src_reg >= 16) continue;
-        if (nu == SM_NB) { uover = 1; break; }
-        ua[nu] = rp_S.ubo[st][e->src_reg].addr; ul[nu] = rp_S.ubo[st][e->src_reg].size; nu++;
+    if (g_prog->facts.ready && !g_prog->facts.overflow) {
+        for (uint8_t k = 0; k < g_prog->facts.n_cbuf; k++) {
+            const int st = g_prog->facts.cbuf[k] >> 8, i = g_prog->facts.cbuf[k] & 0xff;
+            if (nu == SM_NB) { uover = 1; break; }
+            ua[nu] = rp_S.ubo[st][i].addr; ul[nu] = rp_S.ubo[st][i].size; nu++;
+        }
+    } else {
+        for (int st = 0; st < RP_PROG_STAGES; st++) for (uint32_t i = 0; i < g_prog->nent[st] && i < RP_PROG_ENT_MAX; i++) {
+            const nvn_gpu_layout_ent *e = &rp_prog_ent(g_prog, st)[i];
+            if (e->src_kind != NVN_RB_CBUF || e->src_reg >= 16) continue;
+            if (nu == SM_NB) { uover = 1; break; }
+            ua[nu] = rp_S.ubo[st][e->src_reg].addr; ul[nu] = rp_S.ubo[st][e->src_reg].size; nu++;
+        }
     }
     struct sm_env ub_env = {0}; const int su = uover ? 0 : same_list(SM_UB, c, (uint32_t)nu, nu, ua, ul, g_prog, &ub_env);
     uint8_t pq_was[RP_PROG_STAGES][RP_PROG_ENT_MAX], ok_was[RP_PROG_STAGES][RP_PROG_ENT_MAX]; if (su == 1 && g_sm_mode == 2) { memcpy(pq_was, g_ub_pq, sizeof pq_was); memcpy(ok_was, g_ub_ok, sizeof ok_was); }
     if (!sm_take(SM_UB, su)) {
     for (int st = 0; st < RP_PROG_STAGES; st++) { const size_t n = ent_n(g_prog, st); memset(g_ub_ok[st], 0, n); memset(g_ub_pq[st], 0, n); }
-    same_open(SM_UB, su ? &ub_env : NULL);
-    for (int st = 0; st < RP_PROG_STAGES; st++) for (uint32_t i = 0; i < g_prog->nent[st] && i < RP_PROG_ENT_MAX; i++) {
-        const nvn_gpu_layout_ent *e = &rp_prog_ent(g_prog, st)[i];
-        if (e->src_kind != NVN_RB_CBUF || e->src_reg >= 16) continue;
-        const p_bind_buf *ub = &rp_S.ubo[st][e->src_reg];
-        if (!ub->addr || !ub->size) continue;
-        const uint64_t len = cbuf_len(ub);   // 与发绑定同一口径（#2125：声明 64 KiB，超出按它截短）
-        const nvn_gpu_caps *cp = caps_cached();
-        if (cp->max_ubo_range && len > cp->max_ubo_range) continue;   // 这一笔在 bind_stage_at 开头会被具名跳过，不用预解析
-        const int pend = rp_buf_gpu_pending(ub->addr, len);
-        if (i < RP_PROG_ENT_MAX) g_ub_pq[st][i] = pend ? 2 : 1;
-        if (!pend) continue;   // 没有 GPU 待写回：照旧暂存，不需要镜像
-        nvn_gpu_buf mb; uint64_t mo;
-        if (rp_buf_resolve(c, ub->addr, len, &mb, &mo)) { g_ub_buf[st][i] = mb; g_ub_off[st][i] = mo; g_ub_ok[st][i] = 1; }
+    same_open(SM_UB, uover ? NULL : &ub_env);
+    if (g_prog->facts.ready && !g_prog->facts.overflow) {
+        for (uint8_t k = 0; k < g_prog->facts.n_cbuf; k++) {
+            const int st = g_prog->facts.cbuf[k] >> 8, i = g_prog->facts.cbuf[k] & 0xff;
+            const p_bind_buf *ub = &rp_S.ubo[st][i];
+            if (!ub->addr || !ub->size) continue;
+            const uint64_t len = cbuf_len(ub);
+            const nvn_gpu_caps *cp = caps_cached();
+            if (cp->max_ubo_range && len > cp->max_ubo_range) continue;
+            const int pend = rp_buf_gpu_pending(ub->addr, len);
+            g_ub_pq[st][i] = pend ? 2 : 1;
+            if (!pend) continue;
+            nvn_gpu_buf mb; uint64_t mo;
+            if (rp_buf_resolve(c, ub->addr, len, &mb, &mo)) { g_ub_buf[st][i] = mb; g_ub_off[st][i] = mo; g_ub_ok[st][i] = 1; }
+        }
+    } else {
+        for (int st = 0; st < RP_PROG_STAGES; st++) for (uint32_t i = 0; i < g_prog->nent[st] && i < RP_PROG_ENT_MAX; i++) {
+            const nvn_gpu_layout_ent *e = &rp_prog_ent(g_prog, st)[i];
+            if (e->src_kind != NVN_RB_CBUF || e->src_reg >= 16) continue;
+            const p_bind_buf *ub = &rp_S.ubo[st][e->src_reg];
+            if (!ub->addr || !ub->size) continue;
+            const uint64_t len = cbuf_len(ub);   // 与发绑定同一口径（#2125：声明 64 KiB，超出按它截短）
+            const nvn_gpu_caps *cp = caps_cached();
+            if (cp->max_ubo_range && len > cp->max_ubo_range) continue;   // 这一笔在 bind_stage_at 开头会被具名跳过，不用预解析
+            const int pend = rp_buf_gpu_pending(ub->addr, len);
+            if (i < RP_PROG_ENT_MAX) g_ub_pq[st][i] = pend ? 2 : 1;
+            if (!pend) continue;   // 没有 GPU 待写回：照旧暂存，不需要镜像
+            nvn_gpu_buf mb; uint64_t mo;
+            if (rp_buf_resolve(c, ub->addr, len, &mb, &mo)) { g_ub_buf[st][i] = mb; g_ub_off[st][i] = mo; g_ub_ok[st][i] = 1; }
+        }
     }
     if (su == 1) same_synced(SM_UB);
     if (su == 1 && g_sm_mode == 2) for (int st = 0; st < RP_PROG_STAGES; st++) { const size_t n = ent_n(g_prog, st); if (memcmp(pq_was[st], g_ub_pq[st], n) || memcmp(ok_was[st], g_ub_ok[st], n)) { char why[60]; snprintf(why, sizeof why, "阶段 %d 待写回 / 解析结果不同", st); same_red(SM_UB, why); break; } }
@@ -3162,25 +3209,48 @@ draw_rebind:   // 出库回退落地：g_prog 已换现编版（pso_dirty 已置
     // 这里在开通道之前解析好，发绑定只消费结果。
     // 只清本笔真正会用到的 UBOA / SBUFQ 项：640B 整表 memset 每笔都跑，绝大多数程序没有这类项。
     // bind_stage_at 只在 src_kind == UBOA / SBUFQ 时读 g_uboa_ok，其它项留旧值不会被读。
-    for (int st = 0; st < RP_PROG_STAGES; st++) for (uint32_t i = 0; i < g_prog->nent[st] && i < RP_PROG_ENT_MAX; i++) {
-        const nvn_gpu_layout_ent *e = &rp_prog_ent(g_prog, st)[i];
-        if (e->src_kind != NVN_RB_UBOA && e->src_kind != NVN_RB_SBUFQ) continue;
-        g_uboa_ok[st][i] = 0; g_uboa_why[st][i] = NULL;
-        uint64_t target, qn = 0;
-        const char *why = e->src_kind == NVN_RB_SBUFQ ? sbufq_snapshot(e, st, &target, &qn) : uboa_snapshot(e, st, &target);
-        if (why) { g_uboa_why[st][i] = why; continue; }
-        const uint8_t *pmem = NULL; uint64_t psz = 0;
-        if (!rp_pool_find(target, 1, &pmem, &psz)) { g_uboa_why[st][i] = "storage_buffer_outside_pools"; continue; }
-        uint64_t extent = psz - (target - (uint64_t)(uintptr_t)pmem);
-        const nvn_gpu_caps *cp = caps_cached();
-        if (cp->max_ssbo_range && extent > cp->max_ssbo_range) extent = cp->max_ssbo_range;
-        if (qn && qn < extent) extent = qn;   // SBUFQ：描述符给了大小就只绑这一段
-        if (!extent) { g_uboa_why[st][i] = "storage_buffer_indirect_empty"; continue; }
-        nvn_gpu_buf gb; uint64_t go;
-        if (!rp_buf_resolve(c, target, extent, &gb, &go)) { g_uboa_why[st][i] = "storage_buffer_unresolved"; continue; }
-        const uint32_t al = cp->min_ssbo_align;
-        if (al > 1 && (go & (al - 1))) { g_uboa_why[st][i] = "storage_buffer_offset_unaligned"; continue; }
-        g_uboa_buf[st][i] = gb; g_uboa_off[st][i] = go; g_uboa_len[st][i] = extent; g_uboa_ok[st][i] = 1;
+    if (g_prog->facts.ready && !g_prog->facts.overflow) {
+        for (uint8_t k = 0; k < g_prog->facts.n_uboa; k++) {
+            const int st = g_prog->facts.uboa[k] >> 8, i = g_prog->facts.uboa[k] & 0xff;
+            const nvn_gpu_layout_ent *e = &rp_prog_ent(g_prog, st)[i];
+            g_uboa_ok[st][i] = 0; g_uboa_why[st][i] = NULL;
+            uint64_t target, qn = 0;
+            const char *why = e->src_kind == NVN_RB_SBUFQ ? sbufq_snapshot(e, st, &target, &qn) : uboa_snapshot(e, st, &target);
+            if (why) { g_uboa_why[st][i] = why; continue; }
+            const uint8_t *pmem = NULL; uint64_t psz = 0;
+            if (!rp_pool_find(target, 1, &pmem, &psz)) { g_uboa_why[st][i] = "storage_buffer_outside_pools"; continue; }
+            uint64_t extent = psz - (target - (uint64_t)(uintptr_t)pmem);
+            const nvn_gpu_caps *cp = caps_cached();
+            if (cp->max_ssbo_range && extent > cp->max_ssbo_range) extent = cp->max_ssbo_range;
+            if (qn && qn < extent) extent = qn;
+            if (!extent) { g_uboa_why[st][i] = "storage_buffer_indirect_empty"; continue; }
+            nvn_gpu_buf gb; uint64_t go;
+            if (!rp_buf_resolve(c, target, extent, &gb, &go)) { g_uboa_why[st][i] = "storage_buffer_unresolved"; continue; }
+            const uint32_t al = cp->min_ssbo_align;
+            if (al > 1 && (go & (al - 1))) { g_uboa_why[st][i] = "storage_buffer_offset_unaligned"; continue; }
+            g_uboa_buf[st][i] = gb; g_uboa_off[st][i] = go; g_uboa_len[st][i] = extent; g_uboa_ok[st][i] = 1;
+        }
+    } else {
+        for (int st = 0; st < RP_PROG_STAGES; st++) for (uint32_t i = 0; i < g_prog->nent[st] && i < RP_PROG_ENT_MAX; i++) {
+            const nvn_gpu_layout_ent *e = &rp_prog_ent(g_prog, st)[i];
+            if (e->src_kind != NVN_RB_UBOA && e->src_kind != NVN_RB_SBUFQ) continue;
+            g_uboa_ok[st][i] = 0; g_uboa_why[st][i] = NULL;
+            uint64_t target, qn = 0;
+            const char *why = e->src_kind == NVN_RB_SBUFQ ? sbufq_snapshot(e, st, &target, &qn) : uboa_snapshot(e, st, &target);
+            if (why) { g_uboa_why[st][i] = why; continue; }
+            const uint8_t *pmem = NULL; uint64_t psz = 0;
+            if (!rp_pool_find(target, 1, &pmem, &psz)) { g_uboa_why[st][i] = "storage_buffer_outside_pools"; continue; }
+            uint64_t extent = psz - (target - (uint64_t)(uintptr_t)pmem);
+            const nvn_gpu_caps *cp = caps_cached();
+            if (cp->max_ssbo_range && extent > cp->max_ssbo_range) extent = cp->max_ssbo_range;
+            if (qn && qn < extent) extent = qn;   // SBUFQ：描述符给了大小就只绑这一段
+            if (!extent) { g_uboa_why[st][i] = "storage_buffer_indirect_empty"; continue; }
+            nvn_gpu_buf gb; uint64_t go;
+            if (!rp_buf_resolve(c, target, extent, &gb, &go)) { g_uboa_why[st][i] = "storage_buffer_unresolved"; continue; }
+            const uint32_t al = cp->min_ssbo_align;
+            if (al > 1 && (go & (al - 1))) { g_uboa_why[st][i] = "storage_buffer_offset_unaligned"; continue; }
+            g_uboa_buf[st][i] = gb; g_uboa_off[st][i] = go; g_uboa_len[st][i] = extent; g_uboa_ok[st][i] = 1;
+        }
     }
     nvn_gpu_draw_args a; memset(&a, 0, sizeof a);
     uint64_t indirect_bytes = 0, index_bytes = 0;

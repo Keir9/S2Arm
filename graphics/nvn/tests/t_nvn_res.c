@@ -364,6 +364,7 @@ static void t_res_bind_fast(void) {
     g_fprog.ent[1][0].cls = NVN_GPU_RES_TEX_SAMP; g_fprog.ent[1][0].src_kind = NVN_RB_TEX; g_fprog.ent[1][0].src_reg = 5;
     g_fprog.dtt[1][0] = NVN_TEXTURE_TARGET_2D + 1;
     g_fprog.ent[1][1].cls = NVN_GPU_RES_UBO; g_fprog.ent[1][1].src_kind = NVN_RB_DRV2;
+    rp_prog_facts_update(&g_fprog);   // 让后面几笔走事实列表的快路（同时核对列表与全扫结果一致）
     tex_t rtt = mk_tex(910, 0, NVN_FORMAT_RGBA8, 64, 36, 1, 0);
     tex_t tx = mk_tex(911, 0x4000, NVN_FORMAT_RGBA8, 8, 8, 1, 0), ty = mk_tex(912, 0x5000, NVN_FORMAT_RGBA8, 8, 8, 1, 0);
     samp_par sp; memset(&sp, 0, sizeof sp);
@@ -519,15 +520,18 @@ static void t_res_empty_stage_skip(void) {
 //   超过表长（RP_PROG_FACTS_MAX + 1 个 SBUFP）→ overflow=1，热路径回退扫描。
 static void t_res_prog_facts(void) {
     res_prog_min();
-    g_fprog.nent[0] = 4;
+    g_fprog.nent[0] = 6;
     g_fprog.ent[0][0].cls = NVN_GPU_RES_SSBO; g_fprog.ent[0][0].src_kind = NVN_RB_SBUFP; g_fprog.ent[0][0].src_reg = 1; g_fprog.ent[0][0].access = NVN_GPU_ACC_RW;
     g_fprog.ent[0][1].src_kind = NVN_RB_GMEM; g_fprog.ent[0][1].access = NVN_GPU_ACC_W;
     g_fprog.ent[0][2].src_kind = NVN_RB_DRV0;
     g_fprog.ent[0][3].src_kind = NVN_RB_SBUFQ; g_fprog.ent[0][3].access = NVN_GPU_ACC_W;
-    g_fprog.nent[1] = 3;
+    g_fprog.ent[0][4].cls = NVN_GPU_RES_UBO; g_fprog.ent[0][4].src_kind = NVN_RB_CBUF; g_fprog.ent[0][4].src_reg = 1;
+    g_fprog.ent[0][5].cls = NVN_GPU_RES_SSBO; g_fprog.ent[0][5].src_kind = NVN_RB_UBOP; g_fprog.ent[0][5].src_reg = 2;
+    g_fprog.nent[1] = 4;
     g_fprog.ent[1][0].cls = NVN_GPU_RES_SSBO; g_fprog.ent[1][0].src_kind = NVN_RB_SBUFP; g_fprog.ent[1][0].src_reg = 2; g_fprog.ent[1][0].access = NVN_GPU_ACC_R;
     g_fprog.ent[1][1].cls = NVN_GPU_RES_IMAGE; g_fprog.ent[1][1].src_kind = NVN_RB_IMG; g_fprog.ent[1][1].access = NVN_GPU_ACC_W;
     g_fprog.ent[1][2].cls = NVN_GPU_RES_IMAGE; g_fprog.ent[1][2].src_kind = NVN_RB_IMG; g_fprog.ent[1][2].access = NVN_GPU_ACC_R;
+    g_fprog.ent[1][3].cls = NVN_GPU_RES_UBO; g_fprog.ent[1][3].src_kind = NVN_RB_UBOA; g_fprog.ent[1][3].src_reg = 1;
     g_fprog.nent[2] = 3;
     g_fprog.ent[2][0].src_kind = NVN_RB_IMGU; g_fprog.ent[2][0].access = NVN_GPU_ACC_W;
     g_fprog.ent[2][1].src_kind = NVN_RB_TBUF;
@@ -539,9 +543,12 @@ static void t_res_prog_facts(void) {
     CHECK(g_fprog.facts.n_sbufp == 2 && g_fprog.facts.sbufp[0] == ((0 << 8) | 0) && g_fprog.facts.sbufp[1] == ((1 << 8) | 0));
     CHECK(g_fprog.facts.n_img_write == 1 && g_fprog.facts.img_write[0] == ((1 << 8) | 1));
     CHECK(g_fprog.facts.n_tbuf == 2 && g_fprog.facts.tbuf[0] == ((2 << 8) | 1) && g_fprog.facts.tbuf[1] == ((2 << 8) | 2));
+    CHECK(g_fprog.facts.n_cbuf == 1 && g_fprog.facts.cbuf[0] == ((0 << 8) | 4));
+    CHECK(g_fprog.facts.n_sbuf == 3 && g_fprog.facts.sbuf[0] == ((0 << 8) | 0) && g_fprog.facts.sbuf[1] == ((0 << 8) | 5) && g_fprog.facts.sbuf[2] == ((1 << 8) | 0));
+    CHECK(g_fprog.facts.n_uboa == 2 && g_fprog.facts.uboa[0] == ((0 << 8) | 3) && g_fprog.facts.uboa[1] == ((1 << 8) | 3));
     res_prog_min();
     g_fprog.nent[0] = RP_PROG_FACTS_MAX + 1;
-    for (uint32_t i = 0; i < g_fprog.nent[0]; i++) { g_fprog.ent[0][i].src_kind = NVN_RB_SBUFP; g_fprog.ent[0][i].src_reg = 0; }
+    for (uint32_t i = 0; i < g_fprog.nent[0]; i++) { g_fprog.ent[0][i].src_kind = NVN_RB_SBUFP; g_fprog.ent[0][i].src_reg = 16; }   // 只让 sbufp 列表溢出（sbuf 列表要求 reg < 16）
     rp_prog_facts_update(&g_fprog);
     CHECK(g_fprog.facts.ready && g_fprog.facts.overflow && g_fprog.facts.n_sbufp == RP_PROG_FACTS_MAX);
     res_prog_min();
