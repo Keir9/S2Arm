@@ -1028,6 +1028,73 @@ static int slc_get_x(nvn_gpu_cmd c, uint64_t k0, uint64_t k1, const void *src, n
     return 1;
 }
 static int slc_get(nvn_gpu_cmd c, uint64_t k0, uint64_t k1, const void *src, nvn_gpu_slice *sl) { return slc_get_x(c, k0, k1, src, sl, 0); }
+
+// 细粒度按阶段 UBO 写区间检查：无关 CPU 写不再作废整组绑定沿用
+static int lb_gen_clean(struct rp_rec *const R, int pi) {
+    if (R->lb[pi].gen == rp_cpu_write_gen) return 1;
+    if (!R->lb[pi].wmark || !R->lb[pi].pg) return 0;
+    const uint32_t nent = R->lb[pi].pg->nent[pi];
+    for (uint32_t i = 0; i < nent && i < RP_PROG_ENT_MAX; i++) {
+        if (R->lb[pi].ub_staged[i] &&
+            rp_write_touched(R->lb[pi].wmark, R->lb[pi].ub_a[i], R->lb[pi].ub_s[i]))
+            return 0;
+    }
+    R->lb[pi].gen = rp_cpu_write_gen;
+    R->lb[pi].wmark = rp_write_mark();
+    return 1;
+}
+
+// 着色器自带常量段（NVN_RB_C1）常驻 GPU slab：内容恒定，避免每段每帧重复落暂存区
+enum { C1_SLAB_BYTES = 4 * 1024 * 1024, C1_MAP_N = 1024 };
+static nvn_gpu_buf g_c1_slab;
+static uint8_t *g_c1_slab_cpu;
+static uint64_t g_c1_slab_off;
+static int g_c1_slab_failed;
+static struct {
+    const struct rp_prog *pg;
+    const uint8_t *src;
+    uint32_t pi, raw_len, len;
+    uint64_t off;
+    uint8_t used;
+} g_c1_map[C1_MAP_N];
+static void c1_slab_reset(void) {
+    if (g_c1_slab) { nvn_gpu_buf_release(g_c1_slab, NULL, NULL); g_c1_slab = NULL; }
+    g_c1_slab_cpu = NULL; g_c1_slab_off = 0; g_c1_slab_failed = 0;
+    memset(g_c1_map, 0, sizeof g_c1_map);
+}
+static int c1_slab_get(const struct rp_prog *pg, int pi, const uint8_t *src, uint32_t raw_len, uint32_t len, nvn_gpu_slice *sl) {
+    if (!src || !raw_len || !len || len < raw_len || len > 256 * 1024 || g_c1_slab_failed) return 0;
+    if (!g_c1_slab) {
+        nvn_gpu_err err = {0};
+        if (!nvn_gpu_ok(nvn_gpu_buf_create(C1_SLAB_BYTES, NVN_GPU_MEM_SHARED, NULL, &g_c1_slab, &err)) || !g_c1_slab) { g_c1_slab_failed = 1; return 0; }
+        g_c1_slab_cpu = nvn_gpu_buf_cpu(g_c1_slab);
+        if (!g_c1_slab_cpu) { nvn_gpu_buf_release(g_c1_slab, NULL, NULL); g_c1_slab = NULL; g_c1_slab_failed = 1; return 0; }
+    }
+    uint64_t h = ((uint64_t)(uintptr_t)pg * 11400714819323198485ull) ^ ((uint64_t)(uint32_t)pi << 7) ^ ((uint64_t)(uintptr_t)src >> 4);
+    uint32_t idx = (uint32_t)(h & (C1_MAP_N - 1));
+    for (uint32_t probe = 0; probe < 16; probe++) {
+        uint32_t i = (idx + probe) & (C1_MAP_N - 1);
+        if (g_c1_map[i].used) {
+            if (g_c1_map[i].pg == pg && g_c1_map[i].pi == (uint32_t)pi && g_c1_map[i].src == src && g_c1_map[i].raw_len == raw_len && g_c1_map[i].len == len) {
+                sl->buf = g_c1_slab; sl->off = g_c1_map[i].off; sl->cpu = g_c1_slab_cpu + g_c1_map[i].off; sl->va = 0;
+                return 1;
+            }
+            continue;
+        }
+        const uint64_t align = caps_cached()->min_ubo_align > 256u ? (uint64_t)caps_cached()->min_ubo_align : 256u;
+        const uint64_t off = (g_c1_slab_off + align - 1u) & ~(align - 1u);
+        if (off + len > C1_SLAB_BYTES) return 0;
+        memcpy(g_c1_slab_cpu + off, src, raw_len);
+        if (len > raw_len) memset(g_c1_slab_cpu + off + raw_len, 0, len - raw_len);
+        g_c1_slab_off = off + len;
+        g_c1_map[i].pg = pg; g_c1_map[i].src = src; g_c1_map[i].pi = (uint32_t)pi;
+        g_c1_map[i].raw_len = raw_len; g_c1_map[i].len = len;
+        g_c1_map[i].off = off; g_c1_map[i].used = 1;
+        sl->buf = g_c1_slab; sl->off = off; sl->cpu = g_c1_slab_cpu + off; sl->va = 0;
+        return 1;
+    }
+    return 0;
+}
 #define g_lb (R->lb)
 
 // B3：驱动段暂存的按内容缓存。DRV0（2.5 KB）/ DRV2（0.29 KB）的整段内容只由下面这些输入决定，
@@ -1757,7 +1824,7 @@ static int bind_stage_at(nvn_gpu_cmd c, const struct rp_prog *pg, int pi, int st
         if (gfx && !g_ind_drv_ok[st] && !(st == NVN_GPU_SH_FS && g_cold_drv.buf) && g_bind_keep[pi] && g_lb[pi].ok) {   // #941：本笔用 GPU 写出的 DRV0 的阶段不能沿用
             if (g_lb[pi].c != c) why = RP_PERF_KEEP_F_CMD;
             else if (g_lb[pi].seg != rp_seg_serial()) why = RP_PERF_KEEP_F_SEG;
-            else if (g_lb[pi].gen != rp_cpu_write_gen) why = RP_PERF_KEEP_F_GEN;
+            else if (!lb_gen_clean(R, pi)) why = RP_PERF_KEEP_F_GEN;
             else if (g_lb[pi].reg_gen != rp_tex_reg_gen()) why = RP_PERF_KEEP_F_REG;
             else if (g_lb[pi].pg != pg) why = RP_PERF_KEEP_F_PG;
             else if (g_lb[pi].base_instance != base_instance) why = RP_PERF_KEEP_F_BI;
@@ -1776,10 +1843,13 @@ static int bind_stage_at(nvn_gpu_cmd c, const struct rp_prog *pg, int pi, int st
         if (fast_items_ok(pg, pi, st, tv, ts)) { if (g_pipe_set) rp_perf_add(RP_PERF_KEEP_F_PIPESET, 1); rp_perf_add(RP_PERF_BIND_FAST, 1); return 1; }
         rp_perf_add(RP_PERF_KEEP_F_ITEMS, 1);
     }
-    // 部分沿用：只换了常量缓冲地址的阶段（条件同整组沿用，只差「绑定状态没变」换成「只有常量缓冲地址变了」）
+    // 部分沿用：只换了常量缓冲地址，或仅部分 UBO 内容被 OP_UPDATE_UB 改写的阶段
     const int bpm = gfx ? bind_part_mode() : 0;
-    const int part = bpm && !keep && g_bind_part_dirty[pi] && !g_ind_drv_ok[st] && !(st == NVN_GPU_SH_FS && g_cold_drv.buf) && g_lb[pi].ok && g_lb[pi].c == c && g_lb[pi].seg == rp_seg_serial() &&
-                     g_lb[pi].gen == rp_cpu_write_gen && g_lb[pi].reg_gen == rp_tex_reg_gen() && g_lb[pi].pg == pg && g_lb[pi].base_instance == base_instance;
+    const int part_cand = bpm && !keep && (g_bind_part_dirty[pi] || g_bind_keep[pi]) && !g_ind_drv_ok[st] && !(st == NVN_GPU_SH_FS && g_cold_drv.buf) &&
+                          g_lb[pi].ok && g_lb[pi].c == c && g_lb[pi].seg == rp_seg_serial() &&
+                          g_lb[pi].reg_gen == rp_tex_reg_gen() && g_lb[pi].pg == pg && g_lb[pi].base_instance == base_instance;
+    const int part_clean = part_cand && lb_gen_clean(R, pi);
+    const int part = part_cand && (part_clean || g_lb[pi].wmark != 0);
     static int btm = -1; static unsigned btk; if (btm < 0 || !(++btk & 255)) btm = nvn_plat_flag("nvk_bind_tm", 0) != 0;
     g_btm = btm;
     const uint64_t btm0 = btm ? dt_now() : 0;
@@ -1802,7 +1872,8 @@ static int bind_stage_at(nvn_gpu_cmd c, const struct rp_prog *pg, int pi, int st
             int can = e->src_kind == NVN_RB_SUPPORT || e->src_kind == NVN_RB_DRV0 || e->src_kind == NVN_RB_DRV2 || e->src_kind == NVN_RB_C1;
             if (e->src_kind == NVN_RB_CBUF && i < RP_PROG_ENT_MAX && e->src_reg < 16) {
                 const p_bind_buf *cb = &rp_S.ubo[st][e->src_reg];
-                can = g_lb[pi].ub_staged[i] && g_ub_pq[st][i] == 1 && g_lb[pi].ub_a[i] == cb->addr && g_lb[pi].ub_s[i] == cb->size;
+                can = g_lb[pi].ub_staged[i] && g_ub_pq[st][i] == 1 && g_lb[pi].ub_a[i] == cb->addr && g_lb[pi].ub_s[i] == cb->size &&
+                      (part_clean || !rp_write_touched(g_lb[pi].wmark, cb->addr, (uint32_t)cbuf_len(cb)));
             }
             if (can && n < g_lb[pi].n && g_lb[pi].b[n].ent == (uint16_t)i && g_lb[pi].b[n].cls == e->cls) {
                 if (bpm != 2) { *o = g_lb[pi].b[n]; n++; __atomic_fetch_add(&g_bp[0], 1, __ATOMIC_RELAXED); continue; }
@@ -1975,7 +2046,7 @@ static int bind_stage_at(nvn_gpu_cmd c, const struct rp_prog *pg, int pi, int st
                 //   长度按 16 字节补齐（std140 vec4 数组）；补齐部分是暂存区里的 0，着色器读到的与「越界读 0」一致。
                 const uint32_t c1n = (pg->c1_len[pi] + 15u) & ~15u;
                 { const nvn_gpu_caps *cp = caps_cached(); if (cp->max_ubo_range && c1n > cp->max_ubo_range) return skip("c1_segment_over_ubo_range", rec); }
-                if (!slc_get_x(c, (uint64_t)(uintptr_t)pg ^ (uint64_t)(pi + 1) << 60, c1n, pg->c1[pi], &sl, 1)) return skip("arena_alloc_failed", rec);
+                if (!c1_slab_get(pg, pi, pg->c1[pi], pg->c1_len[pi], c1n, &sl)) { if (!slc_get_x(c, (uint64_t)(uintptr_t)pg ^ (uint64_t)(pi + 1) << 60, c1n, pg->c1[pi], &sl, 1)) return skip("arena_alloc_failed", rec); }
                 o->u.b.buf = sl.buf; o->u.b.off = sl.off; o->u.b.len = c1n; break; }
             case NVN_RB_PUSH: {   // NVN2 推常量槽 src_reg（常量库 c[24 + k]）：本笔之前最后推进来的 256 字节（rp_state.c OP_PUSH_CONST / _PTR 拷进 rp_S.push）。
                 //   同 iOS nvn_mtl.m push_gpu：从没推过的槽读 0；切片按推送序号 push_ver（全局递增，0 = 没推过）去重，同一段里没再推过的槽每笔绑同一片。
@@ -2067,7 +2138,7 @@ static int bind_stage_at(nvn_gpu_cmd c, const struct rp_prog *pg, int pi, int st
     if (gfx) {
         // 和上一笔逐项相同、管线也没重设：后端手里的就是这一组，不用再发
         const int same = keep && !has_tbuf && !npool && g_lb[pi].n == n && !memcmp(g_lb[pi].b, b, (size_t)n * sizeof *b);
-        g_lb[pi].c = c; g_lb[pi].seg = rp_seg_serial(); g_lb[pi].gen = rp_cpu_write_gen; g_lb[pi].reg_gen = rp_tex_reg_gen(); g_lb[pi].pg = pg; g_lb[pi].base_instance = base_instance; g_lb[pi].n = n; g_lb[pi].ok = !has_tbuf && !g_ind_drv_ok[st];   // #941：用 GPU 写出 DRV0 的这一组不留作下一笔沿用；纹素缓冲视图是本笔临时建的，也不留
+        g_lb[pi].c = c; g_lb[pi].seg = rp_seg_serial(); g_lb[pi].gen = rp_cpu_write_gen; g_lb[pi].wmark = rp_write_mark(); g_lb[pi].reg_gen = rp_tex_reg_gen(); g_lb[pi].pg = pg; g_lb[pi].base_instance = base_instance; g_lb[pi].n = n; g_lb[pi].ok = !has_tbuf && !g_ind_drv_ok[st];   // #941：用 GPU 写出 DRV0 的这一组不留作下一笔沿用；纹素缓冲视图是本笔临时建的，也不留
         if (same) { rp_perf_add(RP_PERF_BIND_SKIP, 1); return 1; }
         memcpy(g_lb[pi].b, b, (size_t)n * sizeof *b);
     }
@@ -4321,7 +4392,7 @@ done:
 }
 
 void rp_draw_stats(uint64_t *draws, uint64_t *skips) { if (draws) *draws = g_draws; if (skips) *skips = g_skips; }
-void rp_draw_reset(void) { struct rp_rec *const R = rp_rec_cur; g_prebind.cmd = NULL; g_land_bound = -1; rp_access_reset(&g_compute_access); g_compute_access_on = -1; g_ndispatch_access = 0; g_caps_ok = 0; g_ubf_w = 0; g_ubf_done = 0; g_ubf_top_t = 0; memset(g_ubf, 0, sizeof g_ubf); memset(g_ubf_hot, 0, sizeof g_ubf_hot); g_ubf_steal = -1; g_arena_reason_n = 0; g_arena_reason_full = 0; rp_peek_reset(); g_misc_fast = -1; g_ib_c.ok = 0; g_sup_c.ok = 0;   // 会话重开：能力表重新取
+void rp_draw_reset(void) { struct rp_rec *const R = rp_rec_cur; c1_slab_reset(); g_prebind.cmd = NULL; g_land_bound = -1; rp_access_reset(&g_compute_access); g_compute_access_on = -1; g_ndispatch_access = 0; g_caps_ok = 0; g_ubf_w = 0; g_ubf_done = 0; g_ubf_top_t = 0; memset(g_ubf, 0, sizeof g_ubf); memset(g_ubf_hot, 0, sizeof g_ubf_hot); g_ubf_steal = -1; g_arena_reason_n = 0; g_arena_reason_full = 0; rp_peek_reset(); g_misc_fast = -1; g_ib_c.ok = 0; g_sup_c.ok = 0;   // 会话重开：能力表重新取
     g_spill_on = -1; g_spill_said = 0;
     rp_tm_reset();   // 分时抽样的开关也重新读（#1103）
     memset(g_ind_drv_ok, 0, sizeof g_ind_drv_ok); memset(g_ind_drv, 0, sizeof g_ind_drv); memset(g_lb, 0, sizeof g_lb);   // #941

@@ -680,6 +680,51 @@ static void test_create_budget(void) {
     CHECK(creates == before + 6 && s2a_adpf_session_active());
 }
 
+static void test_adaptive_60fps_headroom(void) {
+    s2a_adpf_test_reset();
+    caps = 0; fail_create = 0; fail_update = 0; fail_report = 0;
+    creates = updates = reports = closes = 0;
+    s2a_adpf_set_foreground(1); s2a_adpf_set_surface(1);
+    thread_id = 42;
+    uint64_t t = 1000000000ULL;
+    const int64_t p60 = 16666667LL;
+    const int64_t tight60 = 12500000LL;
+    const int64_t calm60 = p60 / 16 * 15 + p60 % 16 * 15 / 16;   // 15,625,000 ns
+    // First 59 smooth frames stay on tight 3/4 headroom (12.5 ms).
+    for (uint64_t seq = 1; seq <= 59; seq++) {
+        clock_ns = t; s2a_adpf_work_begin(seq);
+        clock_ns = t + 6000000ULL; s2a_adpf_frame_end(p60, seq);
+        t += (uint64_t)p60;
+    }
+    CHECK(creates == 1 && created_target == tight60 && updates == 0);
+    // 60th smooth frame relaxes target to 15/16 (15.625 ms).
+    clock_ns = t; s2a_adpf_work_begin(60);
+    clock_ns = t + 6000000ULL; s2a_adpf_frame_end(p60, 60);
+    t += (uint64_t)p60;
+    CHECK(updates == 1 && updated_target == calm60);
+    // Single heavy work frame (>9/10 period = 15 ms) snaps immediately back to tight 3/4.
+    clock_ns = t; s2a_adpf_work_begin(61);
+    clock_ns = t + 15500000ULL; s2a_adpf_frame_end(p60, 61);
+    t += (uint64_t)p60;
+    CHECK(updates == 2 && updated_target == tight60);
+    // Holds tight 3/4 across 180 burst frames + 59 calm warmup frames, then relaxes again on frame 240.
+    for (uint64_t i = 0; i < 239; i++) {
+        uint64_t seq = 62 + i;
+        clock_ns = t; s2a_adpf_work_begin(seq);
+        clock_ns = t + 6000000ULL; s2a_adpf_frame_end(p60, seq);
+        t += (uint64_t)p60;
+    }
+    CHECK(updates == 2);
+    clock_ns = t; s2a_adpf_work_begin(301);
+    clock_ns = t + 6000000ULL; s2a_adpf_frame_end(p60, 301);
+    CHECK(updates == 3 && updated_target == calm60);
+    // Late wall interval (>period + 1.5 ms) also snaps immediately back to tight 3/4.
+    t += (uint64_t)p60 + 2500000ULL;
+    clock_ns = t; s2a_adpf_work_begin(302);
+    clock_ns = t + 6000000ULL; s2a_adpf_frame_end(p60, 302);
+    CHECK(updates == 4 && updated_target == tight60);
+}
+
 int main(void) {
     test_lifecycle();
     test_pipeline_refused();
@@ -697,6 +742,7 @@ int main(void) {
     test_api35_legacy_report2();
     test_pipeline_ebusy_circuit_breaker();
     test_create_budget();
+    test_adaptive_60fps_headroom();
     if (failed) { fprintf(stderr, "adpf: %d checks failed\n", failed); return 1; }
     printf("adpf host lifecycle: passed\n"); return 0;
 }

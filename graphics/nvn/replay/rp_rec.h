@@ -28,7 +28,7 @@ struct sub;   // 完成后副作用表（rp_exec.c 内部类型）
 //   cpu：逐项暂存片的 CPU 地址（nvk_bind_part=2 逐项比对内容用）
 struct rp_lb {
     nvn_gpu_cmd c;
-    uint64_t seg, gen, reg_gen;
+    uint64_t seg, gen, reg_gen, wmark;
     const struct rp_prog *pg;
     uint32_t base_instance, n;
     int ok;

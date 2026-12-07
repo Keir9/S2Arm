@@ -307,6 +307,10 @@ static int32_t session_tid;
 static int session_max_cap;   // 系统报告的图形线程上限，普通会话为 0
 static int session_thread_limit;   // 本轮发生降阶时，仅在本会话内沿用成功的额度
 static int64_t session_target;
+// Adaptive 60 FPS target headroom state (protected by mu, reset on session close).
+enum { ADPF_CALM_WARMUP = 60, ADPF_BURST_HOLD = 180 };
+static uint64_t adpf_prev_end_ns;
+static int adpf_calm_streak, adpf_burst_left;
 // One in-flight frame span: the sequence it belongs to, the CLOCK_MONOTONIC
 // instant its first job began, and the tid that ran that job.
 static uint64_t work_seq, work_begin;
@@ -387,6 +391,7 @@ static void close_locked(void) {
     }
     session = NULL; session_tid = 0; session_target = 0; session_max_cap = session_thread_limit = 0;
     nextra = nmembers = 0;
+    adpf_prev_end_ns = 0; adpf_calm_streak = 0; adpf_burst_left = 0;
     clear_work_locked();
 }
 static void fail_locked(uint64_t now) {
@@ -634,7 +639,33 @@ void s2a_adpf_frame_end(int64_t target_ns, uint64_t seq) {
     const uint64_t elapsed = now - began;
     if (elapsed > (uint64_t)INT64_MAX || !backend_init()) { pthread_mutex_unlock(&mu); return; }
     const int cap = backend_caps();
-    const int64_t adpf_target = s2a_adpf_target_ns(target_ns);
+    const int64_t tight_target = s2a_adpf_target_ns(target_ns);
+    int64_t adpf_target = tight_target;
+    // Adaptive 60 FPS target headroom (<=20 ms period): keep tight 3/4 (12.5 ms) during warmup
+    // and burst recovery, then smoothly relax to 15/16 (15.625 ms) once 60 consecutive frames
+    // finish cleanly. Avoids forcing PowerHAL to chase 80 FPS clocks during locked 60 FPS play
+    // while snapping instantly back to 3/4 on any heavy or late frame.
+    if (target_ns > 0 && target_ns <= 20000000LL) {
+        const uint64_t frame_wall_ns = (adpf_prev_end_ns && now > adpf_prev_end_ns) ? (now - adpf_prev_end_ns) : 0;
+        adpf_prev_end_ns = now;
+        const uint64_t late_wall = (uint64_t)target_ns + 1500000ULL;
+        const uint64_t heavy_work = (uint64_t)(target_ns * 9 / 10);
+        if ((frame_wall_ns > late_wall && frame_wall_ns < 200000000ULL) || elapsed > heavy_work) {
+            adpf_calm_streak = 0;
+            adpf_burst_left = ADPF_BURST_HOLD;
+        } else if (adpf_burst_left > 0) {
+            adpf_burst_left--;
+        } else if (adpf_calm_streak < ADPF_CALM_WARMUP) {
+            adpf_calm_streak++;
+        }
+        if (adpf_burst_left == 0 && adpf_calm_streak >= ADPF_CALM_WARMUP) {
+            adpf_target = target_ns / 16 * 15 + target_ns % 16 * 15 / 16;
+        }
+    } else {
+        adpf_prev_end_ns = now;
+        adpf_calm_streak = 0;
+        adpf_burst_left = 0;
+    }
     if (session && session_tid != tid) close_locked();
     if (session && threads_dirty && !(cap & CAP_THREADS)) close_locked();   // API 33 没有 setThreads：换成员只能重建
     if (!session) {

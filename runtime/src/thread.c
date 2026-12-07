@@ -1019,6 +1019,10 @@ static void thread_bind_host(thr_t *t) {
     pthread_setname_np(nm);
 #else
     pthread_setname_np(pthread_self(), nm);
+    extern void s2a_capacity_pin_guest_cluster(void) __attribute__((weak));
+    extern void s2a_capacity_pin_little(void) __attribute__((weak));
+    if (!t->is_main && t->mask == (1ull << 3) && s2a_capacity_pin_little) s2a_capacity_pin_little();
+    else if (s2a_capacity_pin_guest_cluster) s2a_capacity_pin_guest_cluster();
 #endif
  }   // 线程名 = 游戏线程 id（同线程表）：能耗 / sample 拆账直接对上游戏线程
 #if defined(__APPLE__)

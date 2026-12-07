@@ -30,6 +30,7 @@ static bool s2a_debug_entries_open() { const char *v=std::getenv("S2A_TEST_DEBUG
 #include <android/log.h>
 #endif
 #include <map>
+#include <set>
 #include <pthread.h>
 #include <string>
 #include <vector>
@@ -168,6 +169,13 @@ void apply(Slot &s,int role) {
         cap.push_back({static_cast<unsigned>(i),static_cast<unsigned>(v)});
     }
     const auto groups=s2a::capacity_groups(cap);
+    // On 4-tier heterogeneous ARM64 SoCs (e.g. SD8G3: little + 3x midA + 2x midB + prime),
+    // consolidating default "split" roles onto second_tier keeps the prime rail completely idle
+    // while avoiding prime-core DVFS spikes; explicit debug overrides keep raw capacity_cpus().
+    std::set<unsigned> tiers_set;
+    for (const auto &c_ : cap) if (c_.capacity > 0) tiers_set.insert(c_.capacity);
+    const bool consolidate_4tier = !s2a_debug_entries_open() && !std::strcmp(mode,"split") &&
+                                   tiers_set.size() >= 4 && groups.second.size() >= 3;
     // Classify the configured topology before intersecting the role plans with the allowed mask.
     auto intersect_allowed = [&](std::vector<unsigned> ids) {
         ids.erase(std::remove_if(ids.begin(), ids.end(), [&](unsigned cpu) {
@@ -175,12 +183,12 @@ void apply(Slot &s,int role) {
         }),ids.end());
         return ids;
     };
-    auto main=intersect_allowed(s2a::capacity_cpus(cap,mode,0));
+    auto main=intersect_allowed(consolidate_4tier ? groups.second : s2a::capacity_cpus(cap,mode,0));
     if (main.empty() && (!std::strcmp(mode,"split") || !std::strcmp(mode,"split2")) && !groups.second.empty()) {
         const auto top=intersect_allowed(groups.first);
         if (!top.empty()) main={top.back()};
     }
-    const auto record=intersect_allowed(s2a::capacity_cpus(cap,mode,1));
+    const auto record=intersect_allowed(consolidate_4tier ? groups.second : s2a::capacity_cpus(cap,mode,1));
     const auto &selected=role==0 ? main : record;
     const auto original=mask_string(s.original,s.bytes);
     const auto allowed_ids=mask_string(allowed,s.bytes);
@@ -265,6 +273,9 @@ void check_placement(int role) {
     else s.last_drift=actual;
 }
 void *sample_roles(void *arg) {
+#if !defined(S2A_CAPACITY_TEST)
+    s2a_capacity_pin_little();
+#endif
     const uintptr_t generation=reinterpret_cast<uintptr_t>(arg);
     std::unique_lock<std::mutex> lock(mu);
     while (sampling && generation==sampler_generation) {
@@ -324,6 +335,80 @@ extern "C" void s2a_capacity_enter_recorder(int creator) { enter_role(1,true,cre
 // 它建出来的游戏线程会全部挤在那一个核上——游戏的作业系统是「几条线程并行干活、主线程自旋等它们干完」，同核轮转时
 // 自旋的那条把时间片吃掉、干活的排不上（真机取样：一局标题画面 73% 的 CPU 在那个自旋循环里，三条游戏线程的掩码都是同一个核）。
 // 这里把「掩码正好等于某个角色收窄后掩码」的非角色线程放回那个角色原来的宽掩码；别的线程不动。
+namespace {
+struct ClusterPlan {
+    bool ready = false;
+    bool active_4tier = false;
+    std::vector<unsigned> guest_cpus;
+    std::vector<unsigned> little_cpus;
+};
+const ClusterPlan &cluster_plan() {
+    static ClusterPlan plan;
+    static std::once_flag once;
+    std::call_once(once, [&]() {
+        long cpus = sysconf(_SC_NPROCESSORS_CONF);
+        if (cpus <= 0 || cpus > 1024) return;
+        std::vector<s2a::CpuCapacity> cap;
+        std::set<unsigned> tiers;
+        for (long i = 0; i < cpus; ++i) {
+            char path[256];
+#if defined(S2A_CAPACITY_TEST)
+            const char *root = std::getenv("S2A_TEST_CPU_ROOT");
+            std::snprintf(path, sizeof(path), "%s/cpu%ld/cpu_capacity", root ? root : "", i);
+#else
+            std::snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%ld/cpu_capacity", i);
+#endif
+            FILE *f = std::fopen(path, "r");
+            if (!f) return;
+            int v = 0; bool ok = std::fscanf(f, "%d", &v) == 1 && v > 0; std::fclose(f);
+            if (!ok) return;
+            cap.push_back({static_cast<unsigned>(i), static_cast<unsigned>(v)});
+            tiers.insert(static_cast<unsigned>(v));
+        }
+        if (tiers.size() < 2) return;
+        unsigned lo_cap = *tiers.begin();
+        for (const auto &c_ : cap) if (c_.capacity == lo_cap) plan.little_cpus.push_back(c_.id);
+        const auto groups = s2a::capacity_groups(cap);
+        if (tiers.size() >= 4 && groups.second.size() >= 3 && plan.little_cpus.size() >= 2) {
+            plan.active_4tier = true;
+            // All non-prime cores (e.g. 0..6 on SD8G3): parks prime X4 100% while keeping all mid + little cores open.
+            plan.guest_cpus = groups.rest;
+            placement_log("[s2a-capacity] 4-tier energy policy active: guest=%s little=%s (parking prime)",
+                          ids_string(plan.guest_cpus).c_str(), ids_string(plan.little_cpus).c_str());
+        }
+        plan.ready = true;
+    });
+    return plan;
+}
+void apply_cpu_list_self(const std::vector<unsigned> &target) {
+    if (target.empty()) return;
+    long cpus = sysconf(_SC_NPROCESSORS_CONF);
+    if (cpus <= 0 || cpus > 1024) return;
+    size_t bytes = CPU_ALLOC_SIZE(static_cast<size_t>(cpus));
+    cpu_set_t *cur = CPU_ALLOC(static_cast<size_t>(cpus));
+    cpu_set_t *want = CPU_ALLOC(static_cast<size_t>(cpus));
+    if (!cur || !want) { if (cur) CPU_FREE(cur); if (want) CPU_FREE(want); return; }
+    CPU_ZERO_S(bytes, cur); CPU_ZERO_S(bytes, want);
+    if (sched_getaffinity(0, bytes, cur) == 0) {
+        int cnt = 0;
+        for (unsigned id : target) {
+            if (static_cast<long>(id) < cpus && CPU_ISSET_S(id, bytes, cur)) {
+                CPU_SET_S(id, bytes, want); cnt++;
+            }
+        }
+        if (cnt > 0) (void)sched_setaffinity(0, bytes, want);
+    }
+    CPU_FREE(cur); CPU_FREE(want);
+}
+} // namespace
+extern "C" void s2a_capacity_pin_guest_cluster(void) {
+    const auto &p = cluster_plan();
+    if (p.ready && p.active_4tier) apply_cpu_list_self(p.guest_cpus);
+}
+extern "C" void s2a_capacity_pin_little(void) {
+    const auto &p = cluster_plan();
+    if (p.ready && !p.little_cpus.empty()) apply_cpu_list_self(p.little_cpus);
+}
 extern "C" void s2a_capacity_child(void) {
     if(!enabled()) return;
     std::lock_guard<std::mutex> lock(mu);

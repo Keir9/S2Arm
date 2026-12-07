@@ -1315,7 +1315,9 @@ void rp_op_update_ub(const void *a, const void *rec) {
     uint64_t d, n; memcpy(&d, a, 8); memcpy(&n, (const uint8_t *)a + 8, 8);
     if (!n) return;
     if (!in_pool(d, n)) { nvn_unimpl("buf", "update_outside_pools", rec); return; }
-    rp_ub_fill_fence(d, n); memcpy((void *)(uintptr_t)d, (const uint8_t *)a + 16, (size_t)n); rp_cpu_write_gen++; rp_write_note(d, n);
+    const uint8_t *src_ = (const uint8_t *)a + 16;
+    if (!__atomic_load_n(&g_untracked_shadows, __ATOMIC_ACQUIRE) && memcmp((const void *)(uintptr_t)d, src_, (size_t)n) == 0) return;
+    rp_ub_fill_fence(d, n); memcpy((void *)(uintptr_t)d, src_, (size_t)n); rp_cpu_write_gen++; rp_write_note(d, n);
 }
 void rp_op_copy_b2b(const void *a, const void *rec) {
     uint64_t s, d, n; memcpy(&s, a, 8); memcpy(&d, (const uint8_t *)a + 8, 8); memcpy(&n, (const uint8_t *)a + 16, 8);

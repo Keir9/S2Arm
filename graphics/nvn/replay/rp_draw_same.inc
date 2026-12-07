@@ -99,7 +99,8 @@ static void same_dyn_store(nvn_gpu_cmd c, uint32_t tw, uint32_t th) {
     g_sm.dyn_ok = g_sm_mode && !rp_rs_on(); g_sm.dyn_c = c; g_sm.dyn_all = rp_V.all; g_sm.dyn_ver = rp_V.dyn; g_sm.tw = tw; g_sm.th = th; g_sm.origin = rp_origin_lower_left(); g_sm.clamp = rp_S.depth_clamp != 0;
 }
 static void same_report(void) {   // 每 20000 笔一行
-    if (!g_sm_mode || ++g_sm_draws % 20000) return;
+    static int sm_log_on = -1; if (sm_log_on < 0) sm_log_on = nvn_plat_flag("nvk_draw_same_log", 0) != 0;
+    if (!sm_log_on || !g_sm_mode || ++g_sm_draws % 20000) return;
     static const char *const nm[SM_N] = {"顶点流", "存储", "常量待写回", "贴图", "动态"}; static const char *const wn[SMW_N] = {"相同", "首次", "换程序", "输入变", "换段", "换提交", "解析代号", "写代号", "映射", "环境", "视图代号", "不可记"};
     char b[900]; size_t o = (size_t)snprintf(b, sizeof b, "短路判定（每类自开局，档 %d，真短路的类 %#x，红 ", g_sm_mode, g_sm_mask);
     for (int s = 0; s < SM_N; s++) o += (size_t)snprintf(b + o, sizeof b - o, "%s%llu", s ? "/" : "", (unsigned long long)g_sm_reds[s]);

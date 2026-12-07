@@ -9984,11 +9984,11 @@ static void t_bind_reuse(void) {   // 按脏位少发绑定：没变的阶段不
     dn = put(&s, OP_DRAW, sizeof *dn); dn->prim = 4; dn->count = 3;             // ⑤ 绑定状态没动，内容变了
     end(&s);
     // 逐笔看：把整条流拆成五次看不到中间状态，所以在替身的绘制回调之外用「每笔之后的累计」推——这里按最终累计核，期望逐项手算：
-    //   ① 顶点、片元各发 1 次（1,1）；② 都不发（1,1）；③ 顶点换了常量缓冲发 1 次，片元不发（2,1）；④ 同上（3,1）；⑤ 回放时改过缓冲内容：两个阶段都保守重取重发（4,2）——片元那组内容其实一样，由后端按「缓冲 + 偏移 + 长度」判相等。
+    //   ① 顶点、片元各发 1 次（1,1）；② 都不发（1,1）；③ 顶点换了常量缓冲发 1 次，片元不发（2,1）；④ 同上（3,1）；⑤ 回放时改过甲的内容：按阶段细粒度核对写入区，只重发绑定了甲的顶点阶段，无 UBO 的片元阶段直接沿用（4,1）。
     memset(g_bind_calls, 0, sizeof g_bind_calls); uint64_t a_before = g_arena_used;
     submit1(&s); fake_complete(NVN_GPU_DONE_OK);
     CHECK(g_gdraws == 5);
-    CHECK(g_bind_calls[0] == 4 && g_bind_calls[1] == 2);
+    CHECK(g_bind_calls[0] == 4 && g_bind_calls[1] == 1);
     // 暂存区：对齐 64。支持块 2608 → 占到 2624（41 个 64）；甲 64、乙 64、改后的甲 64。④ 回到甲时用的是 ① 那一片，不再落新的：共 2608 + 3 × 64，按 64 对齐后 2624 + 192 = 2816。
     CHECK(g_arena_used - a_before == 2816);
     { uint8_t want[64]; memset(want, 0x33, 64); CHECK(g_fb[0][1].u.b.len == 64 && !memcmp(g_arena + g_fb[0][1].u.b.off, want, 64)); }   // ⑤ 绑的是改过之后的内容

@@ -10,6 +10,8 @@ void s2a_capacity_child(void);   // 新建的游戏线程进游戏代码前：�
 void s2a_capacity_foreground(int foreground);
 void s2a_capacity_check(void);
 void s2a_capacity_stop(void);
+void s2a_capacity_pin_guest_cluster(void);
+void s2a_capacity_pin_little(void);
 #if defined(S2A_CAPACITY_TEST)
 void s2a_capacity_test_reset_mode(void);
 #endif
