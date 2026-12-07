@@ -8,7 +8,11 @@
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/../../../.." && pwd)
 mode=${1:-}
-case "$mode" in ''|--negative-synth|--negative-fetch|--negative-output|--negative-fout-adapt|--negative-clip-control) ;; *) exit 64 ;; esac
+case "$mode" in
+    ''|--negative-synth|--negative-fetch|--negative-output|--negative-fout-adapt|--negative-clip-control) ;;
+    --negative-zremap-off|--negative-zremap-raw|--negative-zremap-memo|--negative-zremap-helper|--negative-zremap-formula|--negative-zremap-warm-raw) ;;
+    *) exit 64 ;;
+esac
 out="$repo/build/vk-libpack-vsdepth"
 mkdir -p "$out/shaders"
 : "${S2A_LAVAPIPE_ICD:?lavapipe required}" "${S2A_VK_LAYER_DIR:?validation required}"
@@ -16,6 +20,20 @@ glslc_bin=${GLSLC:-glslc}
 for s in libpack_depth.vert libpack_clip_control.vert libpack_support.frag; do
     "$glslc_bin" --target-env=vulkan1.1 "$repo/android/tests/vk/shaders/$s" -o "$out/shaders/$s.spv"
 done
+spirv-as --target-env vulkan1.1 "$repo/android/tests/vk/shaders/libpack_vsdepth_remap.vert.spvasm" -o "$out/shaders/libpack_vsdepth_remap.vert.spv"
+# The foreground compiler seam returns an independent reference at z=0.25.
+sed 's/OpConstant %float -0.5$/OpConstant %float 0.25/' "$repo/android/tests/vk/shaders/libpack_vsdepth_remap.vert.spvasm" > "$out/zremap-live.spvasm"
+spirv-as --target-env vulkan1.1 "$out/zremap-live.spvasm" -o "$out/zremap-live.spv"
+python3 - "$out" <<'PYZ'
+import base64
+import json
+from pathlib import Path
+import sys
+d = Path(sys.argv[1])
+stage = dict(stage='vs', spirv=base64.b64encode((d / 'zremap-live.spv').read_bytes()).decode())
+program = dict(contract='s2a-direct-program-content-v1', kind='graphics', stages=[stage], bindings=[])
+(d / 'shaders/zremap-live.json').write_text(json.dumps(dict(schema='s2a-direct-program-v1', content=program)))
+PYZ
 for kind in float uint; do
     variant=0; if [[ $kind == uint ]]; then variant=1; fi
     "$glslc_bin" --target-env=vulkan1.1 "-DMRT_CLASS=$variant" "$repo/android/tests/vk/shaders/libpack_mrt_outputs.frag" -o "$out/shaders/mrt-$kind.spv"
@@ -57,7 +75,7 @@ src=("$repo/android/tests/vk/t_replay_libpack_vsdepth.c" "$repo/graphics/nvn/rep
      "$repo/graphics/nvn/gfx/nvn/nvn_tex.c" "$repo/graphics/nvn/gfx/tex/nvn_deswizzle.c" "$repo/android/native/nvn/nvn_vk_pipe_warm.c")
 binary="$out/test"; log="$out/run.log"
 args=()
-if [ -n "$mode" ]; then
+if [[ "$mode" == --negative-* ]]; then
     python3 - "$repo" "$out" "$mode" <<'PY'
 import pathlib, sys
 repo, out, mode = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3]
@@ -73,6 +91,35 @@ elif mode == '--negative-fout-adapt':
 elif mode == '--negative-fetch':
     path, name = repo / 'android/native/gfx_plat/nvk_shader.c', 'nvk_shader_mutant.c'
     before, after = '(!ckey && stages != 0x1u && stages != 0x3u && stages != 0x7u)', '(!ckey && stages != 0x3u && stages != 0x7u)'
+elif mode == '--negative-zremap-off':
+    path, name = repo / 'android/native/direct/libpack_vk.c', 'libpack_mutant.c'
+    before = 'if (!compute && nvn == 0 && gfx && gfx->zremap) {'
+    after = 'if (0 && !compute && nvn == 0 && gfx && gfx->zremap) {'
+elif mode == '--negative-zremap-raw':
+    path, name = repo / 'android/native/gfx_plat/nvk_shader.c', 'nvk_shader_mutant.c'
+    before = 'if (le) { le->prog.z_raw = (lib_state != LIBPACK_ZREMAP);'
+    after = 'if (le) { le->prog.z_raw = 1;'
+elif mode == '--negative-zremap-memo':
+    path, name = repo / 'android/native/gfx_plat/nvk_shader.c', 'nvk_shader_mutant.c'
+    before = 'memcpy(k + 52, &state, 4);'
+    after = 'if (state == LIBPACK_ZREMAP) state = LIBPACK_ALIGNED;\n    ' + before
+elif mode == '--negative-zremap-warm-raw':
+    path, name = repo / 'android/native/gfx_plat/nvk_shader.c', 'nvk_shader_mutant.c'
+    before = '!bytes && !raw_without_dcc && libpack_fetch('
+    after = '!bytes && (1 || !raw_without_dcc) && libpack_fetch('
+elif mode in ('--negative-zremap-helper', '--negative-zremap-formula'):
+    directory = repo / 'android/native/direct'
+    header = (directory / 'spirv_vs_depth.h').read_text()
+    if mode == '--negative-zremap-helper':
+        target = 'case SpvOpReturn:\n            if (function && function == layout->entry)'
+        replacement = target.replace('== layout', '!= layout')
+    else:
+        target = 'GLSLstd450Fma, z, args.half, half_w,'
+        replacement = 'GLSLstd450Fma, z, args.half, v_w,'
+    assert header.count(target) == 1, (mode, target)
+    (out / 'spirv_vs_depth_mutant.h').write_text(header.replace(target, replacement))
+    path, name = directory / 'libpack_vk.c', 'libpack_mutant.c'
+    before, after = '"spirv_vs_depth.h"', '"spirv_vs_depth_mutant.h"'
 else:
     path, name = repo / 'graphics/nvn/replay/rp_draw.c', 'rp_draw_mutant.c'
     before, after = ' | (clip_neg1 << 2);', ';'
@@ -86,6 +133,8 @@ PY
         --negative-output) src[4]="$out/nvk_shader_mutant.c"; args=(mrt-float) ;;
         --negative-fout-adapt) src[4]="$out/nvk_shader_mutant.c"; args=(mrt-adapt-low) ;;
         --negative-clip-control) src[1]="$out/rp_draw_mutant.c"; args=(--clip-control) ;;
+        --negative-zremap-off|--negative-zremap-helper|--negative-zremap-formula) src[6]="$out/libpack_mutant.c"; args=(--zremap) ;;
+        --negative-zremap-raw|--negative-zremap-memo|--negative-zremap-warm-raw) src[4]="$out/nvk_shader_mutant.c"; args=(--zremap) ;;
     esac
     binary="$out/test-${mode#--}"; log="$out/${mode#--}.log"
 fi
@@ -105,6 +154,7 @@ rc=$?
 set -e
 if [ -z "$mode" ] && [ "$rc" = 0 ]; then
     timeout 120 "$binary" "$out/shaders" --clip-control >> "$log" 2>&1 || rc=$?
+    if [ "$rc" = 0 ]; then timeout 120 "$binary" "$out/shaders" --zremap >> "$log" 2>&1 || rc=$?; fi
 fi
 if [ -n "$mode" ]; then
     # 撤改后必须红在断言上（不是编译 / 设备 / 校验层错）：期望的断言名对不上就不算击中
@@ -113,6 +163,15 @@ if [ -n "$mode" ]; then
         expect='clipControl pass 1 depth pixels differ'
         if ! grep -qx 'libpack clip control: failures=1' "$log"; then cat "$log"; exit 1; fi
     fi
+    case "$mode" in
+        --negative-zremap-memo) expect='zremap: the raw memo did not feed the patched VS' ;;
+        --negative-zremap-warm-raw) expect='zremap: no DCC refuses the raw near=-w warm variant' ;;
+        --negative-zremap-raw)
+            expect='zremap: LibPack EQUAL draw covers all pixels'
+            if ! grep -qE 'UNSUPPORTED.*没开 VK_EXT_depth_clip_control' "$log"; then cat "$log"; exit 1; fi ;;
+        --negative-zremap-off|--negative-zremap-helper|--negative-zremap-formula)
+            expect='zremap: LibPack EQUAL draw covers all pixels' ;;
+    esac
     if [[ $mode == --negative-output ]]; then expect='MRT admission: compatible=0 rc=0 compiler=0'; fi
     if [[ $mode == --negative-fout-adapt ]]; then expect='MRT admission: compatible=1 rc=0 compiler=1'; fi
     if [ "$rc" = 0 ] || ! grep -q 'device: llvmpipe' "$log" || ! grep -q "FAIL .*: $expect" "$log" || grep -qE 'Validation Error|VUID-|SYNC-HAZARD-' "$log"; then cat "$log"; exit 1; fi
@@ -123,7 +182,7 @@ if [ -n "$mode" ]; then
 fi
 cat "$log"
 if [ "$rc" != 0 ] || ! grep -q 'device: llvmpipe' "$log" || ! grep -q 'libpack vs-only depth: failures=0' "$log" ||
-   ! grep -q 'libpack clip control: failures=0' "$log" || grep -qE 'Validation Error|VUID-|SYNC-HAZARD-' "$log"; then
+   ! grep -q 'libpack clip control: failures=0' "$log" || ! grep -q 'libpack zremap: failures=0' "$log" || grep -qE 'Validation Error|VUID-|SYNC-HAZARD-' "$log"; then
     echo '【红】图形 LibPack 只有 vs 的深度程序或同段裁剪模式切换失败，或有 Vulkan 校验错误' >&2; exit 1
 fi
 echo '【绿】图形 LibPack 只有 vs 的深度程序：取库命中、深度读回 0.5、前一笔的片元绑定不带过来，validation 0 条'
@@ -165,4 +224,6 @@ for arm in donor late aligned different reuse; do
     if grep -qE 'Validation Error|VUID-|SYNC-HAZARD-|resolve_fast_path_mismatch|快路径给的程序与慢路径不一致' "$log"; then cat "$log"; exit 1; fi
     grep '^libpack warm .*depth_pixels=16 failures=0$' "$log"
 done
-for mutant in synth fetch output fout-adapt clip-control; do bash "$0" "--negative-$mutant"; done
+for mutant in synth fetch output fout-adapt clip-control zremap-off zremap-raw zremap-memo zremap-helper zremap-formula zremap-warm-raw; do
+    bash "$0" "--negative-$mutant"
+done

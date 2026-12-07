@@ -2,7 +2,7 @@
 """出包时收随包首局预热种子（pack/targets/android/package.py warm_seed）单测：python3 android/tests/pack_warm_seed_test.py
 
 Mac 一键出包与 Windows 编排都只经 package.py 出安卓资源包，种子在这里现收（不再是刷新阶段）。期望全由测试自己算：
-  ① 有来源（S2A_VK_WARM_SOURCES）：资源包多出 shaders/direct/warm-vk/seed/{programs-v5.bin, pipes-v2-352.bin}，程序清单与来源逐字节相同；
+  ① 有来源（S2A_VK_WARM_SOURCES）：资源包多出 shaders/direct/warm-vk/seed/{programs-v6.bin, pipes-v2-352.bin}，程序清单与来源逐字节相同；
      index.tsv 追加这两行（路径 / 字节数 / 手算 sha256），整份按路径排序；manifest.json 与 game-build-artifact.json 的 indexSha256 = 手算 index 的 sha256
   ② 默认来源：没给 S2A_VK_WARM_SOURCES 时读 <S2A_RUN_ROOT>/s2arm/vk_warm/<程序号>/（程序号取产物根 unpack.tsv 的 title_id）
   ③ 没有来源：index.tsv 逐字节不变、没有 warm-vk 目录
@@ -50,7 +50,7 @@ class WarmSeed(unittest.TestCase):
         self.prog, _ = vt.prog_file([1, 2])
         self.pipe = vt.pipe_file([1, 2, 9])
         self.src = os.path.join(self.t, 'src')
-        vt.put(self.src, 'programs-v5.bin', self.prog); vt.put(self.src, 'pipes-v2-352.bin', self.pipe)
+        vt.put(self.src, 'programs-v6.bin', self.prog); vt.put(self.src, 'pipes-v2-352.bin', self.pipe)
 
     def tearDown(self): shutil.rmtree(self.t, ignore_errors=True)
 
@@ -71,12 +71,12 @@ class WarmSeed(unittest.TestCase):
 
     def expect_seeded(self, out):
         seed = os.path.join(self.pack, 'shaders/direct/warm-vk/seed')
-        self.assertEqual(vt.read(os.path.join(seed, 'programs-v5.bin')), self.prog)
+        self.assertEqual(vt.read(os.path.join(seed, 'programs-v6.bin')), self.prog)
         pipe = vt.read(os.path.join(seed, 'pipes-v2-352.bin'))
         self.assertEqual(pipe, vt.pipe_file([1, 2]))   # P9 的程序不在程序清单里：滤掉
         rows = sorted([('ctl/control.nacp', '7', sha(b'N' * 7)),
                        ('shaders/direct/warm-vk/seed/pipes-v2-352.bin', str(len(pipe)), sha(pipe)),
-                       ('shaders/direct/warm-vk/seed/programs-v5.bin', str(len(self.prog)), sha(self.prog))])
+                       ('shaders/direct/warm-vk/seed/programs-v6.bin', str(len(self.prog)), sha(self.prog))])
         want = ''.join('\t'.join(r) + '\n' for r in rows)
         self.assertEqual(self.read_index(), want)
         with open(os.path.join(self.pack, 'manifest.json')) as f: mf = json.load(f)

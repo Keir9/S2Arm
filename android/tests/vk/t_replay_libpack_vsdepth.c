@@ -31,6 +31,7 @@
 #include <sys/stat.h>
 
 static int compile_calls;
+static int test_zremap, force_live;
 static int test_outputs;
 static int test_fout_adapt;
 static int test_fout_adapt_off;
@@ -48,6 +49,7 @@ int nvn_plat_flag(const char *name, int dflt) {
     if (test_fout_adapt_off && !strcmp(name, "nvk_libpack_fout_adapt")) return 0;
     if (warm_mode == WARM_DONOR && !strcmp(name, "nvk_lp_used_slots")) return 0;
     if (warm_mode && !strcmp(name, "nvk_resolve_check")) return 1;
+    if (force_live && !strcmp(name, "no_libpack")) return 1;
     return backend_fixture_flag(name, dflt);
 }
 const char *nvn_plat_dir(int which) { return which == NVN_PLAT_DIR_CACHE && warm_cache[0] ? warm_cache : NULL; }
@@ -104,8 +106,8 @@ uint64_t rp_tex_fact_sig(const uint64_t *h, int n, int b, int count) { (void)h; 
 void rp_tex_mark_gpu_written(const tex_t *t) { (void)t; }
 int rp_tex_debug_state(uint64_t s) { (void)s; return 0; }
 nvn_gpu_tex rp_tex_backend_by_serial(uint64_t s) { (void)s; return NULL; }
-const p_set_rt *rp_pass_target(void) { return pass_mode ? &target_depth : &target_color; }
-int rp_pass_slot_attached(int i) { return !pass_mode && i == 0; }
+const p_set_rt *rp_pass_target(void) { return pass_mode == 1 ? &target_depth : &target_color; }
+int rp_pass_slot_attached(int i) { return pass_mode != 1 && i == 0; }
 void rp_pass_slot_size(int i, uint32_t *w, uint32_t *h) { (void)i; *w = *h = 4; }
 void rp_pass_noatt_size(uint32_t *w, uint32_t *h) { *w = *h = 4; }   // 只有深度的通道没有颜色槽：帧缓冲按 4×4
 void rp_pass_note_draw(int d) { (void)d; }
@@ -138,15 +140,16 @@ int rp_pass_begin(nvn_gpu_cmd c) {
     pass_cmd = c;
     pass_began++;
     nvn_gpu_pass_desc pass = {0};
-    if (!pass_mode) {
+    if (pass_mode != 1) {
         pass.ncolor = 1; pass.color[0].view = color_view;
         pass.color[0].load = NVN_GPU_LOAD_CLEAR; pass.color[0].store = NVN_GPU_STORE_STORE;
-    } else {
-        pass.depth.view = depth_view; pass.depth.load = NVN_GPU_LOAD_CLEAR; pass.depth.store = NVN_GPU_STORE_STORE; pass.clear_depth = 1.0f;
+    }
+    if (pass_mode) {
+        pass.depth.view = depth_view; pass.depth.load = pass_mode == 2 ? NVN_GPU_LOAD_LOAD : NVN_GPU_LOAD_CLEAR; pass.depth.store = NVN_GPU_STORE_STORE; pass.clear_depth = 1.0f;
     }
     pass.w = pass.h = 4; pass.layers = 1; nvn_gpu_pass_begin(c, &pass); return 1;
 }
-static const char profile_json[] = "{\"schema\":\"s2a-direct-profile-v1\",\"profileHash\":\"sha256-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"capabilities\":{\"storageBufferOffsetAlignment\":16}}";
+static const char profile_json[] = "{\"schema\":\"s2a-direct-profile-v1\",\"profileHash\":\"sha256-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"capabilities\":{\"storageBufferOffsetAlignment\":16,\"reduceShaderPrecision\":false}}";
 int s2a_direct_provider_compile_context(struct s2a_direct_compile_context *c) {
     memset(c, 0, sizeof *c); c->session = 4; c->generation = 6; c->direct_abi = 1;
     c->profile_json = profile_json; c->profile_bytes = sizeof profile_json - 1; c->profile_hash = warm_mode ? profile_hash : "";
@@ -155,9 +158,9 @@ int s2a_direct_provider_compile_context(struct s2a_direct_compile_context *c) {
 // 只有采集暖种的一臂需要普通编译成品，其余臂都应该从库或暖种取程序。
 static int32_t compiled_result(uint64_t session, uint64_t generation, s2a_direct_bytes req, s2a_direct_emit_fn emit, void *sink) {
     (void)session; (void)generation; (void)req; compile_calls++;
-    if (!test_outputs && warm_mode != WARM_DONOR) return -1;
+    if (!force_live && !test_outputs && warm_mode != WARM_DONOR) return -1;
     char path[1100]; size_t n=0;
-    snprintf(path, sizeof path, "%s/%s", case_dir, test_outputs ? "mrt-ordinary.json" : "warm-ordinary.json");
+    snprintf(path, sizeof path, "%s/%s", case_dir, force_live ? "zremap-live.json" : test_outputs ? "mrt-ordinary.json" : "warm-ordinary.json");
     uint8_t *data=read_file(path,&n);
     if (!data) return -1;
     int rc=emit(sink,(s2a_direct_bytes){data,n}); free(data); return rc;
@@ -272,7 +275,7 @@ static int warm_paths(void) {
     if (n < 0 || (size_t)n >= sizeof parent) return -1;
     snprintf(cohort, sizeof cohort, "%s/seed", parent);
     snprintf(warm_cache, sizeof warm_cache, "%s/nowindow", cohort);
-    snprintf(warm_manifest, sizeof warm_manifest, "%s/programs-v5.bin", cohort);
+    snprintf(warm_manifest, sizeof warm_manifest, "%s/programs-v6.bin", cohort);
     return mkdir(parent, 0700) || mkdir(cohort, 0700) || mkdir(warm_cache, 0700) ||
         setenv("S2A_DIRECT_CACHE_DIR", warm_cache, 1) ? -1 : 0;
 }
@@ -384,13 +387,93 @@ static void test_warm_depth(nvn_gpu_tex depth) {
            warm_mode, created, __atomic_load_n(&g_plc_rec.gp_libraries, __ATOMIC_RELAXED) - libraries_before, g_fail);
 }
 
+static void zremap_draws(nvn_gpu_tex color, nvn_gpu_tex depth) {
+    const p_draw draw = {.prim = 4, .count = 3, .instances = 1};
+    const struct rp_shader_req color_req = {.prim = 4, .rt_count = 1, .rt_format = {NVN_FORMAT_RGBA8}};
+    const struct rp_shader_req depth_req = {.prim = 4};
+    const struct rp_prog *raw = NULL, *patched = NULL, *live = NULL;
+    nvn_gpu_caps caps;
+    nvn_gpu_caps_get(&caps);
+    CHECK(!(caps.caps & NVN_GPU_CAP_DEPTH_CLIP_CTL), "zremap: fixture presents no depth clip control");
+    guest_depth_zero = 1;
+    CHECK(!rp_shader_resolve(&color_req, &raw) && raw && raw->lib_sourced && raw->z_raw,
+          "zremap: near=0 seeds the raw VS+FS memo");
+    guest_depth_zero = 0;
+    if (rp_shader_resolve(&color_req, &patched) || !patched || !patched->lib_sourced) {
+        CHECK(0, "zremap: near=-w program comes from LibPack");
+        return;
+    }
+    CHECK(raw && patched != raw && patched->sh[0] != raw->sh[0], "zremap: the raw memo did not feed the patched VS");
+    const p_bind_program_id unbind = {NULL, 0, 2u, 0};
+    const p_bind_program_id rebind = {&guest_program, guest_program.serial, 2u, 0};
+    CHECK(rp_state_op(OP_BIND_PROGRAM, &unbind, sizeof unbind + 8), "zremap: unbind FS for prepass");
+    force_live = 1;
+    CHECK(!rp_shader_resolve(&depth_req, &live) && live && !live->lib_sourced && compile_calls == 1,
+          "zremap: prepass uses exactly one foreground compiler result");
+    nvn_gpu_buf readback = make_buf(128, NVN_GPU_MEM_SHARED, NULL);
+    memset(buf_cpu(readback), 0xee, 128);
+    nvn_gpu_cmd cmd = begin_cmd();
+    rp_dirty_all();
+    pass_began = 0;
+    pass_mode = 1;
+    rp_draw(cmd, &draw, NULL, &draw);
+    CHECK(pass_began == 1, "zremap: ordinary prepass opens");
+    if (pass_began) {
+        rp_pass_flush(cmd);
+        nvn_gpu_copy_tex_buf(cmd, depth, 0, 0, NULL, readback, 0, 16, 64);
+    }
+    force_live = 0;
+    CHECK(rp_state_op(OP_BIND_PROGRAM, &rebind, sizeof rebind + 8), "zremap: bind library FS");
+    ds_st ds = {.dt = 1, .df = NVN_DEPTH_FUNC_EQUAL};
+    p_bind_state bs = {5, {0}};
+    memcpy(bs.bytes, &ds, sizeof ds);
+    CHECK(rp_state_op(OP_BIND_STATE, &bs, sizeof bs), "zremap: bind EQUAL without depth writes");
+    target_color.depth = &depth_tex;
+    pass_began = 0;
+    pass_mode = 2;
+    rp_draw(cmd, &draw, NULL, &draw);
+    if (pass_began) {
+        rp_pass_flush(cmd);
+        nvn_gpu_copy_tex_buf(cmd, color, 0, 0, NULL, readback, 64, 16, 64);
+    }
+    nvn_gpu_err e = {0};
+    CHECK(OK(nvn_gpu_cmd_commit(cmd, 1, on_done, NULL, &e)), "zremap: commit %s", e.why);
+    CHECK(OK(nvn_gpu_fence_wait(1, S2A_TEST_FENCE_NS, &e)), "zremap: wait %s", e.why);
+    unsigned depths = 0, colors = 0;
+    const uint8_t red[] = {255, 0, 0, 255};
+    const uint8_t *bytes = buf_cpu(readback);
+    for (unsigned i = 0; i < 16; i++) {
+        float z;
+        memcpy(&z, bytes + 4 * i, 4);
+        depths += z == 0.25f;
+        colors += !memcmp(bytes + 64 + 4 * i, red, sizeof red);
+    }
+    printf("libpack zremap depth=%u/16 equal_color=%u/16 compiler=%d\n", depths, colors, compile_calls);
+    CHECK(depths == 16, "zremap: independent live prepass wrote 0.25 to all pixels");
+    CHECK(colors == 16, "zremap: LibPack EQUAL draw covers all pixels");
+    CHECK(compile_calls == 1, "zremap: only the prepass compiled live");
+    nvn_gpu_buf_release(readback, NULL, NULL);
+
+    struct nvk_prog_rec seed = {.identity = {0xd1}, .stage_mask = 3, .lp_ok = 2, .depth_neg1 = 1};
+    memcpy(seed.keys, guest_keys, 2 * sizeof seed.keys[0]);
+    const struct rp_prog *prebuilt = NULL;
+    CHECK(nvk_prog_warm_build(&seed) < 0 && !rp_shader_prog_by_identity(seed.identity, &prebuilt),
+          "zremap: no DCC refuses the raw near=-w warm variant");
+    seed.identity[0] = 0xd2;
+    seed.lp_zremap = 1;
+    CHECK(!nvk_prog_warm_build(&seed) && rp_shader_prog_by_identity(seed.identity, &prebuilt) &&
+          prebuilt && prebuilt->lib_sourced && !prebuilt->z_raw && prebuilt->sh[0] == patched->sh[0],
+          "zremap: v6 warm plan publishes the same remapped VS with z_raw clear");
+}
+
 int main(int argc, char **argv) {
+    test_zremap = argc == 3 && !strcmp(argv[2], "--zremap");
     const int clip_control = argc == 3 && !strcmp(argv[2], "--clip-control");
     test_fout_adapt_off = argc == 3 && !strcmp(argv[2], "mrt-adapt-low-off");
     test_fout_adapt = test_fout_adapt_off || (argc == 3 && (!strcmp(argv[2], "mrt-adapt-low") || !strcmp(argv[2], "mrt-adapt-high")));
     test_outputs = test_fout_adapt || (argc == 3 && (!strcmp(argv[2], "mrt-float") || !strcmp(argv[2], "mrt-uint")));
     if (argc != 2 && argc != 3) return 2;
-    if (argc == 3 && !clip_control && !test_outputs) {
+    if (argc == 3 && !clip_control && !test_outputs && !test_zremap) {
         if (!strcmp(argv[2], "warm-donor")) warm_mode = WARM_DONOR;
         else if (!strcmp(argv[2], "warm-reuse")) warm_mode = WARM_REUSE;
         else if (!strcmp(argv[2], "warm-late")) warm_mode = WARM_LATE;
@@ -401,7 +484,7 @@ int main(int argc, char **argv) {
     case_dir = argv[1];
     char path[1100];
     size_t vs_n = 0, fs_n = 0;
-    snprintf(path, sizeof path, "%s/%s.vert.spv", argv[1], clip_control ? "libpack_clip_control" : "libpack_depth");
+    snprintf(path, sizeof path, "%s/%s.vert.spv", argv[1], test_zremap ? "libpack_vsdepth_remap" : clip_control ? "libpack_clip_control" : "libpack_depth");
     uint8_t *vs_spv = read_file(path, &vs_n);
     snprintf(path, sizeof path, "%s/%s.spv", argv[1], test_fout_adapt_off ? "mrt-adapt-low" : test_outputs ? argv[2] : "libpack_support.frag"); uint8_t *fs_spv = read_file(path, &fs_n);
     if (!vs_spv || !fs_spv) return 2;
@@ -414,12 +497,13 @@ int main(int argc, char **argv) {
         memcpy(guest_keys[st], digest, 8); guest_stages[st] = (uint8_t)st;
     }
     char why[256] = {0}; if (s2a_vk_device_create(&g_dev, why, sizeof why)) { fprintf(stderr, "device: %s\n", why); return 2; }
+    if (test_zremap) g_dev.depth_clip_control_enabled = 0;
     printf("device: %s (%s)\n", g_dev.properties.deviceName, g_dev.driver_name);
     memset(&g_desc, 0, sizeof g_desc); g_desc.host_device = &g_dev; g_desc.app_label = "libpack-vsdepth";
     if (!open_backend()) return 1;
-    make_library(clip_control ? "clip-control" : "vsonly", vs_spv, vs_n, fs_spv, fs_n);
+    make_library(test_zremap ? "zremap" : clip_control ? "clip-control" : "vsonly", vs_spv, vs_n, fs_spv, fs_n);
     rp_shader_reset(); rp_state_reset();
-    if (test_outputs && nvk_shader_open()) return 1;
+    if ((test_outputs || test_zremap) && nvk_shader_open()) return 1;
     p_bind_program_id bind = {&guest_program, guest_program.serial, clip_control ? 1u : 0x1fu, 0};
     CHECK(rp_state_op(OP_BIND_PROGRAM, &bind, sizeof bind + 8), "OP_BIND_PROGRAM accepted");
     dpool_t tp = {0}, sp = {0}; tp.n = 7; sp.n = 9; p_set_pool t = {&tp}, sm = {&sp};
@@ -443,6 +527,21 @@ int main(int argc, char **argv) {
     p_bind_state bs = {5, {0}}; memcpy(bs.bytes, &ds, sizeof ds);
     CHECK(rp_state_op(OP_BIND_STATE, &bs, sizeof bs), "depth state accepted");
 
+    if (test_zremap) {
+        zremap_draws(ctex, dtex);
+        nvk_shader_stop();
+        rp_draw_reset();
+        rp_shader_reset();
+        nvn_gpu_view_release(color_view); nvn_gpu_view_release(depth_view);
+        nvn_gpu_tex_release(ctex); nvn_gpu_tex_release(dtex);
+        nvn_gpu_err e = {0};
+        CHECK(OK(nvn_gpu_close(5000000000ull, &e)), "zremap: close session");
+        s2a_vk_device_destroy(&g_dev, 1);
+        free(vs_spv); free(fs_spv);
+        printf("libpack zremap: failures=%d\n", g_fail);
+        return g_fail ? 1 : 0;
+    }
+
     if (clip_control) {
         nvn_gpu_caps caps;
         nvn_gpu_caps_get(&caps);
@@ -452,6 +551,7 @@ int main(int argc, char **argv) {
         clip_control_draws(dtex, 1, 0);
         clip_control_draws(dtex, 2, 1);
         CHECK(s2a_libpack_hits() > hits && compile_calls == 0, "clip control uses LibPack vertex shader");
+        CHECK(s2a_libpack_vs_depth_patches() == 0, "clip control uses zero vertex rewrites");
         nvn_gpu_view_release(color_view); nvn_gpu_view_release(depth_view);
         nvn_gpu_tex_release(ctex); nvn_gpu_tex_release(dtex);
         nvn_gpu_err e = {0};

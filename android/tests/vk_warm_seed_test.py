@@ -49,7 +49,7 @@ def blank_input(n, size=None):   # 规范输入原文（存盘形式）：工具
 
 
 def prog_file(ids, profile='profile-A', closure='closure-A', corrupt=False, input_len=None):
-    hdr = struct.pack('<IIII', 0x31575053, 5, 112, len(ids)) + hashlib.sha256(profile.encode()).digest() + struct.pack('<i', 7) + sha8(closure) + device_key(profile)
+    hdr = struct.pack('<IIII', 0x31575053, 6, 112, len(ids)) + hashlib.sha256(profile.encode()).digest() + struct.pack('<i', 7) + sha8(closure) + device_key(profile)
     assert len(hdr) == 92
     def entry(n):
         x = blank_input(n)
@@ -57,7 +57,7 @@ def prog_file(ids, profile='profile-A', closure='closure-A', corrupt=False, inpu
         return (ident(n) + struct.pack('<I', 3) + bytes(40) + b'\x03\x02\x00\x00' + struct.pack('<IIIIIIQ', 0x100, 0x100, 0, 0, 0, 9, 1) + bytes([n]) * 0x200   # 112 字节头 + 两段 0x100 的 c1
                 + struct.pack('<I', il) + x + bytes(-len(x) % 4))
     b = hdr + b''.join(entry(n) for n in ids)
-    return b + struct.pack('<Q', fnv(b) ^ (1 if corrupt else 0)), 'programs-v5.bin'
+    return b + struct.pack('<Q', fnv(b) ^ (1 if corrupt else 0)), 'programs-v6.bin'
 
 
 DESC = 352   # nvn_vk_pipe_warm.h NVK_PW_DESC_BYTES

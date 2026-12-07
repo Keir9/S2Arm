@@ -1018,6 +1018,10 @@ static int lp_stage_ssbo_window(struct s2a_jv top, const struct s2a_libpack_gfx 
 
 #include "libpack_fout.h"
 #include "libpack_c0_reads.h"
+#include "spirv_vs_depth.h"
+
+static _Atomic uint64_t g_vs_depth_patches;
+uint64_t s2a_libpack_vs_depth_patches(void) { return atomic_load(&g_vs_depth_patches); }
 
 static void lp_adapt_fragment(const struct s2a_libpack_color_outputs *color, uint8_t **spv, size_t *size) {
     struct s2a_frag_outputs base;
@@ -1076,6 +1080,27 @@ static int lp_stage_emit(struct s2a_libpack *lp, const uint8_t key[8], unsigned 
             { lp_fail(why, why_size, "%s %s gs_input_topology is not %d", khex, jname, gs_topology); goto done; }
         if (sn < 20 || (sn & 3) || *(const uint32_t *)spv != 0x07230203u)
             { lp_fail_reflect(why, why_size, "%s %s is not a SPIR-V module", khex, sname); goto done; }
+        if (!compute && nvn == 0 && gfx && gfx->zremap) {
+            struct s2a_jv caps;
+            uint32_t reduced;
+            if (!gfx->profile_json ||
+                s2a_jv_obj_find((struct s2a_jv){gfx->profile_json, gfx->profile_bytes}, "capabilities", &caps) ||
+                jf_bool(caps, "reduceShaderPrecision", &reduced)) {
+                lp_fail(why, why_size, "%s %s: vsdepth_precision_profile", khex, sname);
+                goto done;
+            }
+            uint32_t *patched;
+            size_t patched_bytes;
+            const char *reason = s2a_spirv_vs_depth((const uint32_t *)spv, sn, reduced, &patched, &patched_bytes);
+            if (reason) {
+                lp_fail(why, why_size, "%s %s: %s", khex, sname, reason);
+                goto done;
+            }
+            free(spv);
+            spv = (uint8_t *)patched;
+            sn = patched_bytes;
+            atomic_fetch_add_explicit(&g_vs_depth_patches, 1, memory_order_relaxed);
+        }
         if (nvn == 1 && gfx) lp_adapt_fragment(gfx->color_outputs, &spv, &sn);
         const int stage_no = lp_stage_no(st);
         {
@@ -1282,6 +1307,10 @@ int s2a_libpack_program_v1(const struct s2a_libpack *lp_c, const uint8_t keys[6]
         if (why && why_size) snprintf(why, why_size, "stages=0x%x is not a vs, vs+fs or vs+gs+fs program", stages);
         atomic_fetch_add(&g_misses, 1);
         return S2A_LIBPACK_MISS;
+    }
+    if (gfx && gfx->zremap && ((stages != 0x1 && stages != 0x3) || gfx->require_ssbo_window)) {
+        atomic_fetch_add(&g_rejects, 1);
+        return lp_fail(why, why_size, "vsdepth_program_shape");
     }
     // 几何程序：设备没开 geometryShader 照旧 miss（现编同判据：profile 的 supportsGeometryShader）；
     //   输入图元挑同号那份 _vg<t>，邻接 / 没有来源 miss（现编也还没接邻接）
