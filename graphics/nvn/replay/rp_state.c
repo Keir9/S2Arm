@@ -157,8 +157,6 @@ static int state_apply(struct rp_state *S, struct rp_target *R, int live, uint8_
             return 1; }
         case OP_BIND_VATTR: {
             const p_bind_vattr *b = a; va_st at[16]; if (b->n < 0 || b->n > 16) return 1;
-            // 原样重绑（游戏每笔都重发同一组属性）：canon 幂等，raw 与已存的 canonical 值逐字相同就没有变化，省掉拷贝 + 逐项 canon + 再比较
-            if (S->nattr == b->n && !memcmp(S->attr, b->st, 4 * (size_t)b->n)) return 1;
             memcpy(at, b->st, 4 * (size_t)b->n); for (int i = 0; i < b->n; i++) at[i].fmt = nvn_vattr_fmt_canon(at[i].fmt);
             if (S->nattr != b->n || memcmp(S->attr, at, 4 * (size_t)b->n)) { memcpy(S->attr, at, 4 * (size_t)b->n); S->nattr = b->n; PSO_DIRTY(); VERL(vbuf); }
             return 1; }

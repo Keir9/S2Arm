@@ -1006,7 +1006,7 @@ static void t_vattr_repeat(void) {   // 顶点属性原样重绑：不拷贝 / �
     CHECK(rp_state_op(OP_BIND_VATTR, &r, sizeof r) == 1 && rp_pso_dirty == 0);   // 原样（非 canonical raw）再绑：旧路 canon 后相等
     va_st b1 = {.fmt = 0x19, .offset = 4, .stream = 2}; memcpy(&r.st[1], &b1, 4);
     rp_pso_dirty = 0;
-    CHECK(rp_state_op(OP_BIND_VATTR, &r, sizeof r) == 1 && rp_pso_dirty == 0);   // raw == 已存 canonical：快路直接返回
+    CHECK(rp_state_op(OP_BIND_VATTR, &r, sizeof r) == 1 && rp_pso_dirty == 0);   // raw == 已存 canonical：canon 后相等，不置脏
     b1.offset = 8; memcpy(&r.st[1], &b1, 4);
     rp_pso_dirty = 0;
     CHECK(rp_state_op(OP_BIND_VATTR, &r, sizeof r) == 1 && rp_pso_dirty == 1 && rp_S.attr[1].offset == 8);   // 改一项必须脏
