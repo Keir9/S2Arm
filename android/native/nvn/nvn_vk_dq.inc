@@ -27,7 +27,7 @@
 #define DQ_CMDS(X) \
     X(vkCmdPipelineBarrier) X(vkCmdCopyBuffer) X(vkCmdCopyBufferToImage) X(vkCmdCopyImageToBuffer) X(vkCmdCopyImage) X(vkCmdBlitImage) X(vkCmdFillBuffer) X(vkCmdUpdateBuffer) \
     X(vkCmdClearColorImage) X(vkCmdClearDepthStencilImage) X(vkCmdClearAttachments) X(vkCmdResolveImage) X(vkCmdBeginRenderPass) X(vkCmdEndRenderPass) X(vkCmdBeginRendering) \
-    X(vkCmdEndRendering) X(vkCmdBindPipeline) X(vkCmdBindDescriptorSets) X(vkCmdBindVertexBuffers) X(vkCmdBindIndexBuffer) X(vkCmdSetViewport) X(vkCmdSetScissor) \
+    X(vkCmdEndRendering) X(vkCmdBindPipeline) X(vkCmdBindDescriptorSets) X(vkUpdateDescriptorSets) X(vkCmdBindVertexBuffers) X(vkCmdBindIndexBuffer) X(vkCmdSetViewport) X(vkCmdSetScissor) \
     X(vkCmdSetBlendConstants) X(vkCmdSetStencilReference) X(vkCmdSetStencilCompareMask) X(vkCmdSetStencilWriteMask) X(vkCmdSetDepthBias) X(vkCmdSetLineWidth) X(vkCmdDraw) \
     X(vkCmdPushConstants) X(vkCmdDrawIndexed) X(vkCmdDrawIndirect) X(vkCmdDrawIndexedIndirect) X(vkCmdDispatch) X(vkCmdDispatchIndirect) X(vkCmdResetQueryPool) \
     X(vkCmdWriteTimestamp) X(vkCmdBindTransformFeedbackBuffersEXT) X(vkCmdBeginTransformFeedbackEXT) X(vkCmdEndTransformFeedbackEXT) X(vkCmdDrawIndirectByteCountEXT) X(vkCmdDrawIndirectCount) X(vkCmdDrawIndexedIndirectCount) X(vkCmdBeginQuery) X(vkCmdEndQuery)
@@ -192,6 +192,7 @@ typedef struct { VkRenderPassBeginInfo bi; VkRenderPassAttachmentBeginInfo ab; i
 typedef struct { VkRenderingInfo ri; int has_d, has_s; VkRenderingAttachmentInfo d, s; } a_rbegin;
 typedef struct { VkPipelineBindPoint bp; VkPipeline p; } a_bindpipe;
 typedef struct { VkPipelineBindPoint bp; VkPipelineLayout l; uint32_t first, n, ndyn; } a_sets;
+typedef struct { VkDevice dev; uint32_t nwrite; uint32_t pad; } a_updesc;   // 后面跟 nwrite 个 VkWriteDescriptorSet，再跟按值拷进来的 info / view 数组；指针暂存成相对本记录 payload 的偏移
 typedef struct { uint32_t first, n; } a_range;
 typedef struct { VkBuffer b; VkDeviceSize off; VkIndexType t; } a_index;
 typedef struct { float c[4]; } a_blend;
@@ -293,6 +294,16 @@ static void dq_run(const dq_rec_hdr *h) {
         a.ri.pDepthAttachment = a.has_d ? &a.d : NULL; a.ri.pStencilAttachment = a.has_s ? &a.s : NULL; r_vkCmdBeginRendering(cb, &a.ri); break; }
     case OP_vkCmdEndRendering: r_vkCmdEndRendering(cb); break;
     case OP_vkCmdBindPipeline: { const a_bindpipe *a = (const void *)p; r_vkCmdBindPipeline(cb, a->bp, a->p); break; }
+    case OP_vkUpdateDescriptorSets: {
+        const a_updesc *a = (const void *)p;
+        VkWriteDescriptorSet *w = (VkWriteDescriptorSet *)(void *)(p + sizeof *a);
+        for (uint32_t i = 0; i < a->nwrite; i++) {
+            if (w[i].pBufferInfo) w[i].pBufferInfo = (const VkDescriptorBufferInfo *)(const void *)(p + (uintptr_t)w[i].pBufferInfo);
+            if (w[i].pImageInfo) w[i].pImageInfo = (const VkDescriptorImageInfo *)(const void *)(p + (uintptr_t)w[i].pImageInfo);
+            if (w[i].pTexelBufferView) w[i].pTexelBufferView = (const VkBufferView *)(const void *)(p + (uintptr_t)w[i].pTexelBufferView);
+        }
+        r_vkUpdateDescriptorSets(a->dev, a->nwrite, w, 0, NULL);
+        break; }
     case OP_vkCmdBindDescriptorSets: { const a_sets *a = (const void *)p; const VkDescriptorSet *s = (const void *)(p + sizeof *a);
         r_vkCmdBindDescriptorSets(cb, a->bp, a->l, a->first, a->n, s, a->ndyn, a->ndyn ? (const uint32_t *)(s + a->n) : NULL); break; }
     case OP_vkCmdBindVertexBuffers: { const a_range *a = (const void *)p; const VkBuffer *b = (const void *)(p + sizeof *a);
@@ -566,6 +577,39 @@ direct: DQ_DIRECT(vkCmdBeginRendering, cb, ri);
 W_NOARG(vkCmdEndRenderPass) W_NOARG(vkCmdEndRendering)
 static DQ_U VKAPI_ATTR void VKAPI_CALL w_vkCmdBindPipeline(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipeline pl) {
     { DQ_BEGIN(OP_vkCmdBindPipeline, a_bindpipe, 0); *a = (a_bindpipe){bp, pl}; (void)at_; dq_rec_end(base_); return; } direct: DQ_DIRECT(vkCmdBindPipeline, cb, bp, pl); }
+static DQ_U VKAPI_ATTR void VKAPI_CALL w_vkUpdateDescriptorSets(VkDevice dev, uint32_t nwrite, const VkWriteDescriptorSet *wr, uint32_t ncopy, const VkCopyDescriptorSet *cp) {
+    VkCommandBuffer cb = VK_NULL_HANDLE;
+    if (!nwrite || ncopy || !wr) goto direct;
+    size_t extra = sizeof(a_updesc) + (size_t)nwrite * sizeof(VkWriteDescriptorSet);
+    for (uint32_t i = 0; i < nwrite; i++) {
+        if (wr[i].pNext) goto direct;
+        const uint32_t c = wr[i].descriptorCount;
+        if (wr[i].pBufferInfo) extra += (size_t)c * sizeof(VkDescriptorBufferInfo);
+        else if (wr[i].pImageInfo) extra += (size_t)c * sizeof(VkDescriptorImageInfo);
+        else if (wr[i].pTexelBufferView) extra += (size_t)c * sizeof(VkBufferView);
+    }
+    { DQ_BEGIN(OP_vkUpdateDescriptorSets, a_updesc, extra - sizeof(a_updesc));
+      a->dev = dev; a->nwrite = nwrite; (void)at_;
+      VkWriteDescriptorSet *dst = (VkWriteDescriptorSet *)(void *)(a + 1);
+      uint8_t *pos = (uint8_t *)(dst + nwrite);
+      for (uint32_t i = 0; i < nwrite; i++) {
+          dst[i] = wr[i]; dst[i].pNext = NULL;
+          const uint32_t c = wr[i].descriptorCount;
+          if (wr[i].pBufferInfo) {
+              uint8_t *at = pos; memcpy(at, wr[i].pBufferInfo, (size_t)c * sizeof(VkDescriptorBufferInfo)); pos += (size_t)c * sizeof(VkDescriptorBufferInfo);
+              dst[i].pBufferInfo = (const VkDescriptorBufferInfo *)(uintptr_t)(at - (uint8_t *)a);
+          } else if (wr[i].pImageInfo) {
+              uint8_t *at = pos; memcpy(at, wr[i].pImageInfo, (size_t)c * sizeof(VkDescriptorImageInfo)); pos += (size_t)c * sizeof(VkDescriptorImageInfo);
+              dst[i].pImageInfo = (const VkDescriptorImageInfo *)(uintptr_t)(at - (uint8_t *)a);
+          } else if (wr[i].pTexelBufferView) {
+              uint8_t *at = pos; memcpy(at, wr[i].pTexelBufferView, (size_t)c * sizeof(VkBufferView)); pos += (size_t)c * sizeof(VkBufferView);
+              dst[i].pTexelBufferView = (const VkBufferView *)(uintptr_t)(at - (uint8_t *)a);
+          }
+      }
+      (void)pos;
+      dq_rec_end(base_); return; }
+direct: DQ_DIRECT(vkUpdateDescriptorSets, dev, nwrite, wr, ncopy, cp);
+}
 static DQ_U VKAPI_ATTR void VKAPI_CALL w_vkCmdBindDescriptorSets(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipelineLayout l, uint32_t first, uint32_t n, const VkDescriptorSet *s, uint32_t nd, const uint32_t *d) {
     { DQ_BEGIN(OP_vkCmdBindDescriptorSets, a_sets, DQ_ARR(VkDescriptorSet, s, n) + DQ_ARR(uint32_t, d, nd)); *a = (a_sets){bp, l, first, n, d ? nd : 0};
       dq_put(&at_, s, DQ_ARR(VkDescriptorSet, s, n)); dq_put(&at_, d, DQ_ARR(uint32_t, d, nd)); dq_rec_end(base_); return; }
@@ -765,6 +809,7 @@ int nvn_vk_dbg_dq_thread_cpu_ns(uint64_t *ns) {   // 用例读：录制线程至
 #define vkCmdCopyBufferToImage w_vkCmdCopyBufferToImage
 #define vkCmdCopyBuffer w_vkCmdCopyBuffer
 #define vkCmdBindDescriptorSets w_vkCmdBindDescriptorSets
+#define vkUpdateDescriptorSets w_vkUpdateDescriptorSets
 #define vkCmdSetViewport w_vkCmdSetViewport
 #define vkCmdSetStencilWriteMask w_vkCmdSetStencilWriteMask
 #define vkCmdSetStencilReference w_vkCmdSetStencilReference
