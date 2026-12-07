@@ -39,9 +39,10 @@ struct rp_prog_facts {
     uint8_t shader_writes;  // 任一布局项写着色器存储（prog_shader_writes 的判据）
     uint8_t has_img;        // 任一 NVN_RB_IMG 项（rp_fu_storage_bound 用）
     uint8_t any_pre_write;  // 前光栅阶段有说不清范围的写（GMEM / IMG* / SBUFQ）
-    uint8_t n_sbufp, n_img_write;
+    uint8_t n_sbufp, n_img_write, n_tbuf;
     uint16_t sbufp[RP_PROG_FACTS_MAX];      // 所有 NVN_RB_SBUFP 项：(阶段 << 8) | 布局项号
     uint16_t img_write[RP_PROG_FACTS_MAX];  // 有写访问位的 NVN_RB_IMG 项
+    uint16_t tbuf[RP_PROG_FACTS_MAX];       // 纹素缓冲临时视图项（texel_tmp）：(阶段 << 8) | 布局项号；逐笔收尾按它释放
 };
 struct rp_prog {
     nvn_gpu_shader sh[RP_PROG_STAGES];                        // 0 顶点 1 片元 2 几何 3 细分控制 4 细分求值

@@ -385,6 +385,7 @@ static void rp_fu_skip_note(int kind) {
 }
 // 程序布局的不可变事实：每笔绘制原本要按「阶段 × 布局项」重扫几遍的判据，在这里一次算好。
 // 注册 / 编译完成后由来源调用；没调的（测试手工拼的程序）ready=0，热路径回退扫描。
+static int texel_tmp(const nvn_gpu_layout_ent *e);   // 定义在本文件后面：TBUF / IMAGE_TBUF 的临时视图
 void rp_prog_facts_update(struct rp_prog *p) {
     struct rp_prog_facts *f = &p->facts;
     memset(f, 0, sizeof *f);
@@ -408,6 +409,10 @@ void rp_prog_facts_update(struct rp_prog *p) {
             } else if (pre && w && (e->src_kind == NVN_RB_GMEM || e->src_kind == NVN_RB_IMG ||
                                     e->src_kind == NVN_RB_IMGU || e->src_kind == NVN_RB_IMGA || e->src_kind == NVN_RB_SBUFQ)) {
                 f->any_pre_write = 1;
+            }
+            if (texel_tmp(e)) {
+                if (f->n_tbuf < RP_PROG_FACTS_MAX) f->tbuf[f->n_tbuf++] = (uint16_t)(st << 8 | i);
+                else f->overflow = 1;
             }
         }
     }
@@ -3834,8 +3839,15 @@ afbc_draw_rebind:;
 #undef dyn
 draw_done:
     g_cold_drv.buf = NULL;
-    for (int st = 0; st < RP_PROG_STAGES; st++) for (uint32_t i = 0; i < g_prog->nent[st]; i++)
-        if (texel_tmp(&rp_prog_ent(g_prog, st)[i]) && tv[st][i]) nvn_gpu_view_release(tv[st][i]);
+    if (g_prog->facts.ready && !g_prog->facts.overflow) {
+        for (uint8_t k = 0; k < g_prog->facts.n_tbuf; k++) {   // 注册时算好的纹素缓冲项：没有就一次都不扫
+            const unsigned st = g_prog->facts.tbuf[k] >> 8, i = g_prog->facts.tbuf[k] & 0xffu;
+            if (tv[st][i]) nvn_gpu_view_release(tv[st][i]);
+        }
+    } else {
+        for (int st = 0; st < RP_PROG_STAGES; st++) for (uint32_t i = 0; i < g_prog->nent[st]; i++)
+            if (texel_tmp(&rp_prog_ent(g_prog, st)[i]) && tv[st][i]) nvn_gpu_view_release(tv[st][i]);
+    }
     if (prebind && prebind_complete) {
         const int valid = npending ? rp_sample_pin_end(&prebind_stamp, pending, npending) : reuse;
         if (!npending) rp_view_pin_end();

@@ -1209,8 +1209,8 @@ static _Atomic uint64_t g_lp_link_refused;   // 出包预编程序因两段接�
 // v26 的 64 位程序对象为 12560 字节。新增的普通程序固定开销只包括指针和阶段元数据。
 // 回放核心与 S2Harmony 合成一份后 13432 字节（原 12656）：内部分辨率的片元取图证明 rs_norm / rs_si 各 [3][128]（768）、
 //   选层折叠 layer_sel、顶点存储拆分 vac 指针。rs 两表按内联阶段数（3）开，细分阶段不占（读处只看片元阶段）。
-//   程序静态事实 facts（SBUFP / IMG 可写项各 24 项，见 rp_shader.h）再加 104 字节：注册时算一次，热路径不再逐项扫。
-_Static_assert(sizeof(void *) != 8 || sizeof(struct rp_prog) <= 13536, "rp_prog inline layout grew");
+//   程序静态事实 facts（SBUFP / IMG 可写 / TBUF 临时视图项各 24 项，见 rp_shader.h）再加 152 字节：注册时算一次，热路径不再逐项扫。
+_Static_assert(sizeof(void *) != 8 || sizeof(struct rp_prog) <= 13584, "rp_prog inline layout grew");
 static int lp_fixed_binding(const nvn_gpu_layout_ent *ent, struct fd_stage *stage) {
     if (ent->count != 1) return 0;
     switch (ent->src_kind) {

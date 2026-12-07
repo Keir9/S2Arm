@@ -528,19 +528,27 @@ static void t_res_prog_facts(void) {
     g_fprog.ent[1][0].cls = NVN_GPU_RES_SSBO; g_fprog.ent[1][0].src_kind = NVN_RB_SBUFP; g_fprog.ent[1][0].src_reg = 2; g_fprog.ent[1][0].access = NVN_GPU_ACC_R;
     g_fprog.ent[1][1].cls = NVN_GPU_RES_IMAGE; g_fprog.ent[1][1].src_kind = NVN_RB_IMG; g_fprog.ent[1][1].access = NVN_GPU_ACC_W;
     g_fprog.ent[1][2].cls = NVN_GPU_RES_IMAGE; g_fprog.ent[1][2].src_kind = NVN_RB_IMG; g_fprog.ent[1][2].access = NVN_GPU_ACC_R;
-    g_fprog.nent[2] = 1;
+    g_fprog.nent[2] = 3;
     g_fprog.ent[2][0].src_kind = NVN_RB_IMGU; g_fprog.ent[2][0].access = NVN_GPU_ACC_W;
+    g_fprog.ent[2][1].src_kind = NVN_RB_TBUF;
+    g_fprog.ent[2][2].cls = NVN_GPU_RES_IMAGE_TBUF; g_fprog.ent[2][2].src_kind = NVN_RB_IMG;
     memset(&g_fprog.facts, 0, sizeof g_fprog.facts);
     rp_prog_facts_update(&g_fprog);
     CHECK(g_fprog.facts.ready && !g_fprog.facts.overflow);
     CHECK(g_fprog.facts.shader_writes == 1 && g_fprog.facts.has_img == 1 && g_fprog.facts.any_pre_write == 1);
     CHECK(g_fprog.facts.n_sbufp == 2 && g_fprog.facts.sbufp[0] == ((0 << 8) | 0) && g_fprog.facts.sbufp[1] == ((1 << 8) | 0));
     CHECK(g_fprog.facts.n_img_write == 1 && g_fprog.facts.img_write[0] == ((1 << 8) | 1));
+    CHECK(g_fprog.facts.n_tbuf == 2 && g_fprog.facts.tbuf[0] == ((2 << 8) | 1) && g_fprog.facts.tbuf[1] == ((2 << 8) | 2));
     res_prog_min();
     g_fprog.nent[0] = RP_PROG_FACTS_MAX + 1;
     for (uint32_t i = 0; i < g_fprog.nent[0]; i++) { g_fprog.ent[0][i].src_kind = NVN_RB_SBUFP; g_fprog.ent[0][i].src_reg = 0; }
     rp_prog_facts_update(&g_fprog);
     CHECK(g_fprog.facts.ready && g_fprog.facts.overflow && g_fprog.facts.n_sbufp == RP_PROG_FACTS_MAX);
+    res_prog_min();
+    g_fprog.nent[0] = RP_PROG_FACTS_MAX + 1;
+    for (uint32_t i = 0; i < g_fprog.nent[0]; i++) { g_fprog.ent[0][i].src_kind = NVN_RB_TBUF; }
+    rp_prog_facts_update(&g_fprog);
+    CHECK(g_fprog.facts.ready && g_fprog.facts.overflow && g_fprog.facts.n_tbuf == RP_PROG_FACTS_MAX);
     res_prog_min();
 }
 

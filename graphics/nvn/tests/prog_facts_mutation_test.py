@@ -66,6 +66,10 @@ mutations = [
     ('少算前光栅说不清的写', '                f->any_pre_write = 1;', '                f->any_pre_write = 0;', RES_TEST, 'g_fprog.facts.any_pre_write == 1'),
     ('表满不标 overflow', '                if (f->n_sbufp < RP_PROG_FACTS_MAX) f->sbufp[f->n_sbufp++] = (uint16_t)(st << 8 | i);\n                else f->overflow = 1;',
      '                if (f->n_sbufp < RP_PROG_FACTS_MAX) f->sbufp[f->n_sbufp++] = (uint16_t)(st << 8 | i);', RES_TEST, 'g_fprog.facts.overflow'),
+    ('少记 TBUF 项', '                if (f->n_tbuf < RP_PROG_FACTS_MAX) f->tbuf[f->n_tbuf++] = (uint16_t)(st << 8 | i);',
+     '                if (f->n_tbuf < RP_PROG_FACTS_MAX) f->tbuf[f->n_tbuf] = (uint16_t)(st << 8 | i);', RES_TEST, 'g_fprog.facts.n_tbuf == 2'),
+    ('TBUF 表满不标 overflow', '                if (f->n_tbuf < RP_PROG_FACTS_MAX) f->tbuf[f->n_tbuf++] = (uint16_t)(st << 8 | i);\n                else f->overflow = 1;',
+     '                if (f->n_tbuf < RP_PROG_FACTS_MAX) f->tbuf[f->n_tbuf++] = (uint16_t)(st << 8 | i);', RES_TEST, 'g_fprog.facts.n_tbuf == RP_PROG_FACTS_MAX'),
 ]
 
 
