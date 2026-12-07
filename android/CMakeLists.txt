@@ -194,6 +194,20 @@ if(ANDROID)
     endif()
     # NDK 29 defaults to 16 KB ELF alignment; keep it explicit for this library.
     target_link_options(s2arm_android PRIVATE -Wl,-z,max-page-size=16384 -Wl,-z,defs)
+    # Bind in-library strong function calls locally while preserving weak interposition and exports.
+    target_link_options(s2arm_android PRIVATE -Wl,-Bsymbolic-non-weak-functions)
+    set(s2a_symbolic_check "${CMAKE_CURRENT_SOURCE_DIR}/core-link/check_symbolic.py")
+    set(s2a_ndk_api "${CMAKE_SYSTEM_VERSION}")
+    if(DEFINED ANDROID_PLATFORM_LEVEL)
+        set(s2a_ndk_api "${ANDROID_PLATFORM_LEVEL}")
+    endif()
+    set_property(TARGET s2arm_android APPEND PROPERTY LINK_DEPENDS "${s2a_symbolic_check}")
+    add_custom_command(TARGET s2arm_android POST_BUILD
+        COMMAND "${Python3_EXECUTABLE}" "${s2a_symbolic_check}"
+            --nm "${CMAKE_NM}" --readelf "${CMAKE_READELF}"
+            --sysroot-libs "${CMAKE_SYSROOT}/usr/lib/aarch64-linux-android/${s2a_ndk_api}"
+            "$<TARGET_FILE:s2arm_android>"
+        VERBATIM COMMENT "Audit Android symbol binding and NDK export collisions")
     target_compile_definitions(s2arm_android PRIVATE $<$<CONFIG:Debug>:S2A_CAPACITY_WRAP=1>)
     target_link_options(s2arm_android PRIVATE $<$<CONFIG:Debug>:-Wl,--wrap=pthread_create>)
     # 外挂 Vulkan 驱动：libadrenotools（BSD-2-Clause）与它的 hook 库。刻意做成三个独立的
