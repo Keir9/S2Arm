@@ -7297,6 +7297,30 @@ static void t_c1_slab_no_leak(void) {
     g_buf_cpu_auto = 0;
     free(progs); free(data);
 }
+// 同一程序跨 slab 边界：先把 slab0 顶到只剩 256B，再让两阶段程序把 stage0 放在 slab0 尾部、
+// stage1 溢进 slab1。两阶段必须各拿各的 slab 句柄 + 偏移，不能共用第 0 块（否则 stage1 读到别的程序）。
+static void t_c1_slab_cross(void) {
+    enum { SLAB = 1 << 20, TAIL = 256, LEN = 64 };
+    static uint8_t filler[SLAB - TAIL];
+    static _Alignas(16) uint8_t d0[LEN], d1[LEN];
+    for (size_t i = 0; i < sizeof filler; i++) filler[i] = (uint8_t)(i * 13 + 7);
+    for (int i = 0; i < LEN; i++) { d0[i] = (uint8_t)(0xA0 + i); d1[i] = (uint8_t)(0x50 + i); }
+    static struct rp_prog fillp, p;
+    memset(&fillp, 0, sizeof fillp); memset(&p, 0, sizeof p);
+    fillp.c1[1] = filler; fillp.c1_len[1] = (uint32_t)sizeof filler; fillp.c1_ok = 2;
+    p.c1[0] = d0; p.c1_len[0] = LEN; p.c1[1] = d1; p.c1_len[1] = LEN; p.c1_ok = 3;
+    pass_fresh(); g_buf_cpu_auto = 1; rp_test_c1_slab_max = 8;
+    nvn_gpu_slice sf = {0}, s0 = {0}, s1 = {0};
+    CHECK(rp_test_c1_buf(NULL, &fillp, 1, &sf) == 1);
+    CHECK(rp_test_c1_buf(NULL, &p, 0, &s0) == 1);
+    CHECK(rp_test_c1_buf(NULL, &p, 1, &s1) == 1);
+    CHECK(s0.buf && s1.buf && s0.buf != s1.buf);          // 跨块：不许共用第 0 块
+    CHECK(s0.buf && s0.buf->cpu && s0.off + LEN <= s0.buf->bytes && !memcmp(s0.buf->cpu + s0.off, d0, LEN));
+    CHECK(s1.buf && s1.buf->cpu && s1.off + LEN <= s1.buf->bytes && !memcmp(s1.buf->cpu + s1.off, d1, LEN));
+    CHECK(s0.off == SLAB - TAIL && s1.off == 0);           // 手算：stage0 正好占 slab0 尾部，stage1 在 slab1 开头
+    CHECK(rp_test_c1_entries() == 2);
+    pass_fresh(); g_buf_cpu_auto = 0;
+}
 // slab 建不出来 / 硬帽压到 0：无缝回退 slc_get_x（stable 片），画面内容一致，不 skip。
 static void t_c1_slab_fallback(void) {
     static _Alignas(16) uint8_t c1[2304]; for (int i = 0; i < 2304; i++) c1[i] = (uint8_t)(i * 11 + 5);
@@ -12289,6 +12313,7 @@ int main(int argc, char **argv) {
     t_c1_persist();
 #ifdef S2A_GPU_LAND_TEST
     t_c1_slab_no_leak();
+    t_c1_slab_cross();
     t_c1_slab_fallback();
 #endif
     t_bind_reuse();
