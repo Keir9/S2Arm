@@ -625,6 +625,24 @@ enum { WB_REG_MAX = 64, WB_RANGE_MAX = 64 };
 
 // 冗余状态消除：影子整份作废（之后每一项第一次用到都照发）
 static void es_reset(struct nvn_gpu_cmd_s *c) { memset(&c->es, 0, sizeof c->es); }
+#ifdef S2A_VK_DQ_TEST
+static uint32_t g_stencil_calls, g_stencil_merged;
+void nvn_gpu_vk_test_stencil_reset(void) { g_stencil_calls = g_stencil_merged = 0; }
+uint32_t nvn_gpu_vk_test_stencil_calls(void) { return g_stencil_calls; }
+uint32_t nvn_gpu_vk_test_stencil_merged(void) { return g_stencil_merged; }
+#endif
+// 只发真正变化的模板字段；前后两面值相同就合成 FRONT_AND_BACK 一条。
+static inline void stencil_emit(VkCommandBuffer cb, VkStencilFaceFlags face, int field, uint32_t v) {
+#ifdef S2A_VK_DQ_TEST
+    g_stencil_calls++;
+    if (face == VK_STENCIL_FACE_FRONT_AND_BACK) g_stencil_merged++;
+#endif
+    switch (field) {
+    case 0: vkCmdSetStencilCompareMask(cb, face, v); break;
+    case 1: vkCmdSetStencilWriteMask(cb, face, v); break;
+    default: vkCmdSetStencilReference(cb, face, v); break;
+    }
+}
 
 
 
@@ -8600,15 +8618,20 @@ void nvn_gpu_draw(nvn_gpu_cmd ch, const nvn_gpu_draw_args *a) {
             stv[f][1] = c->has_dyn ? c->dyn.st_wmask[f] & 0xffu : 0xffu;
             stv[f][2] = c->has_dyn ? c->dyn.st_ref[f] & 0xffu : 0u;
         }
-        if (!c->es.st_ok || memcmp(c->es.st, stv, sizeof stv)) {
-            for (int f = 0; f < 2; f++) {
-                VkStencilFaceFlags face = f ? VK_STENCIL_FACE_BACK_BIT : VK_STENCIL_FACE_FRONT_BIT;
-                vkCmdSetStencilCompareMask(c->cb, face, stv[f][0]);
-                vkCmdSetStencilWriteMask(c->cb, face, stv[f][1]);
-                vkCmdSetStencilReference(c->cb, face, stv[f][2]);
+        int any = 0;
+        for (int k = 0; k < 3; k++) {
+            const uint32_t fv = stv[0][k], bv = stv[1][k];
+            const int fc = !c->es.st_ok || c->es.st[0][k] != fv;
+            const int bc = !c->es.st_ok || c->es.st[1][k] != bv;
+            if (!fc && !bc) continue;
+            any = 1;
+            if (fv == bv) stencil_emit(c->cb, VK_STENCIL_FACE_FRONT_AND_BACK, k, fv);
+            else {
+                if (fc) stencil_emit(c->cb, VK_STENCIL_FACE_FRONT_BIT, k, fv);
+                if (bc) stencil_emit(c->cb, VK_STENCIL_FACE_BACK_BIT, k, bv);
             }
-            memcpy(c->es.st, stv, sizeof stv); c->es.st_ok = 1; c->es_count[ES_ST]++;
         }
+        if (any) { memcpy(c->es.st, stv, sizeof stv); c->es.st_ok = 1; c->es_count[ES_ST]++; }
     }
     // 深度偏移（NVN SetPolygonOffsetClamp：factor 乘斜率、units 乘最小可分辨深度差、clamp 限幅）。管线没开偏移时这三个量不起作用，照发 0。
     if (!dyn_same) {

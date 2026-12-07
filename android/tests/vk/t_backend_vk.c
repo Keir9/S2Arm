@@ -449,6 +449,9 @@ extern uint32_t nvn_gpu_vk_test_cmd_nrefs(nvn_gpu_cmd c);   // #1194：一段命
 extern uint32_t nvn_gpu_vk_test_cmd_refseen_hits(nvn_gpu_cmd c);   // #1194：这一段里备忘命中（直接返回）了几次
 extern void nvn_gpu_vk_test_ref_seen(int on);               // #1194：对照档：0 = 备忘关（每次都走原路径），1 = 产品行为
 extern void nvn_gpu_vk_test_emit_counts(nvn_gpu_cmd c, uint32_t out[9]);   // #708：管线、视口、裁剪、混合常量、模板、深度偏移、顶点缓冲、索引缓冲、push 各录了几次
+extern void nvn_gpu_vk_test_stencil_reset(void);
+extern uint32_t nvn_gpu_vk_test_stencil_calls(void);
+extern uint32_t nvn_gpu_vk_test_stencil_merged(void);
 extern void nvn_gpu_vk_test_set_fault(int mode);
 extern void nvn_gpu_vk_test_device_lost(int on);
 extern void nvn_gpu_vk_test_diag_timing(int on, uint64_t draw_log_ns);   // C207：直接开 / 关诊断计时，并改逐笔读数的周期（0 = 还原 5 秒）
@@ -8717,17 +8720,23 @@ static void c85_redundant_state(const char *dir) {
     C85_EXPECT("①b 连续同笔（不重设动态 / 顶点流）", 1, 1, 1, 1, 1, 1, 1, 1, 0);
     dyn.sc[0] = 16; nvn_gpu_set_dyn(c, &dyn); nvn_gpu_draw(c, &da);
     C85_EXPECT("② 只改裁剪", 1, 1, 2, 1, 1, 1, 1, 1, 0);
-    dyn.st_ref[0] = 1; nvn_gpu_set_dyn(c, &dyn); nvn_gpu_draw(c, &da);
+    dyn.st_ref[0] = 1; nvn_gpu_vk_test_stencil_reset(); nvn_gpu_set_dyn(c, &dyn); nvn_gpu_draw(c, &da);
     C85_EXPECT("②b 只改模板参考值", 1, 1, 2, 1, 2, 1, 1, 1, 0);
+    CHECK(nvn_gpu_vk_test_stencil_calls() == 1 && nvn_gpu_vk_test_stencil_merged() == 0,
+          "C85 ②b 只改前面参考值：期望 1 条正面、0 条合并，实际 %u / %u", nvn_gpu_vk_test_stencil_calls(), nvn_gpu_vk_test_stencil_merged());
+    nvn_gpu_vk_test_stencil_reset(); dyn.st_ref[0] = dyn.st_ref[1] = 2; nvn_gpu_set_dyn(c, &dyn); nvn_gpu_draw(c, &da);
+    C85_EXPECT("②c 前后参考值相同合并", 1, 1, 2, 1, 3, 1, 1, 1, 0);
+    CHECK(nvn_gpu_vk_test_stencil_calls() == 1 && nvn_gpu_vk_test_stencil_merged() == 1,
+          "C85 ②c 前后参考值相同：期望 1 条 FRONT_AND_BACK、1 条合并，实际 %u / %u", nvn_gpu_vk_test_stencil_calls(), nvn_gpu_vk_test_stencil_merged());
     nvn_gpu_set_vbuf(c, 0, vb, 16); da.ioff = 6; nvn_gpu_draw(c, &da); da.ioff = 0;
-    C85_EXPECT("③ 只换顶点 / 索引偏移", 1, 1, 2, 1, 2, 1, 2, 2, 0);
+    C85_EXPECT("③ 只换顶点 / 索引偏移", 1, 1, 2, 1, 3, 1, 2, 2, 0);
     nvn_gpu_clear cl; memset(&cl, 0, sizeof cl); cl.color = 0; cl.color_mask = 0xf; cl.stencil_mask = 0xff; cl.x = 0; cl.y = 0; cl.w = 8; cl.h = 8;
     nvn_gpu_clear_rect(c, &cl); nvn_gpu_set_pipe(c, pipe); nvn_gpu_draw(c, &da);
-    C85_EXPECT("④ 矩形清除之后", 2, 2, 3, 2, 3, 2, 3, 3, 0);
+    C85_EXPECT("④ 矩形清除之后", 2, 2, 3, 2, 4, 2, 3, 3, 0);
     nvn_gpu_pass_end(c);
     p.color[0].load = NVN_GPU_LOAD_LOAD; nvn_gpu_pass_begin(c, &p);
     nvn_gpu_set_pipe(c, pipe); nvn_gpu_set_dyn(c, &dyn); nvn_gpu_draw(c, &da);
-    C85_EXPECT("⑤ 新通道", 3, 3, 4, 3, 4, 3, 4, 4, 0);
+    C85_EXPECT("⑤ 新通道", 3, 3, 4, 3, 5, 3, 4, 4, 0);
     nvn_gpu_pass_end(c);
     nvn_gpu_rc r = nvn_gpu_cmd_commit(c, 140, on_done, NULL, &e);
     CHECK(OK(r), "C85 commit（计数段）：%d %s", r.code, e.why);
