@@ -2,7 +2,7 @@
 """程序自带常量段（C1）持久缓冲（rp_draw.c c1_buf_get，Wave P1）的点变异：
 每个变异体在 build/ 下的副本里只重编 rp_draw.c 再链接，源码树不动。
   · t_c1_persist：同一程序第二次起复用同一块缓冲（顶点/片元各一块、互不串），换程序不串槽，会话收尾各 release 一次。
-  · 负对照：重复插表 / 失败不回退 / 硬帽失效 三种都必须红；1,024 程序 × 5 轮只建一块 slab。
+  · 负对照：重复插表 / 失败不回退 / 硬帽失效 / 跨 slab 阶段共用第 0 块，四种都必须红；1,024 程序 × 5 轮只建一块 slab。
 用法：python3 c1_persist_mutation_test.py
 """
 import os
@@ -28,6 +28,9 @@ mutations = [
     ('同一程序每次访问都重复插表', [(FIND, '        if (0) return e;   // 变异：不认已有条目')], ENTRIES),
     ('建不出来也不回退', [(FALLBACK, '    return 0;   // 变异：不回退 slc_get_x')], DRAW),
     ('硬帽失效（满了还建）', [(CAP, '    /* 变异：不判硬帽 */')], DRAW),
+    ('跨 slab 阶段共用第 0 块', [('            e->slab[k] = kb; e->off[k] = ko; e->len[k] = nk;',
+                                  '            e->slab[k] = e->slab[0] ? e->slab[0] : kb; e->off[k] = ko; e->len[k] = nk;   // 变异：阶段共用第 0 块')],
+     's0.buf && s1.buf && s0.buf != s1.buf'),
 ]
 
 others = ['graphics/nvn/tests/t_nvn_replay.c', 'graphics/nvn/tests/nvn_clear_view_unused.c',

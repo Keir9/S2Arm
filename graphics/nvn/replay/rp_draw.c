@@ -152,7 +152,7 @@ static inline uint64_t cbuf_len(const p_bind_buf *ub) {
 // （键 = program 指针，永不淘汰、绝不重复建块）：命中只加载 used + pg + 偏移，无锁、不遍历链表、不碰 struct rp_prog。
 // 表满 / slab 帽满 / 建块失败一律静默回退 slc_get_x（stable 片），绝不 skip 这一笔。
 // slab 在会话收尾 rp_draw_reset 统一 release；表清零。
-struct c1_ent { const struct rp_prog *pg; nvn_gpu_buf slab; uint64_t off[RP_PROG_STAGES]; uint32_t len[RP_PROG_STAGES]; uint8_t used; };
+struct c1_ent { const struct rp_prog *pg; nvn_gpu_buf slab[RP_PROG_STAGES]; uint64_t off[RP_PROG_STAGES]; uint32_t len[RP_PROG_STAGES]; uint8_t used; };   // 每个阶段记自己落在那块 slab（跨 slab 边界时不能共用第 0 块）
 enum { C1_TABLE_N = 4096, C1_SLAB_BYTES = 1 << 20, C1_SLAB_MAX = 8, C1_ALIGN = 256 };
 struct c1_slab { nvn_gpu_buf buf; uint8_t *cpu; uint32_t used; };
 static struct c1_ent g_c1_tab[C1_TABLE_N];
@@ -209,7 +209,7 @@ static int c1_buf_get(nvn_gpu_cmd c, const struct rp_prog *pg, int st, nvn_gpu_s
     if (!ok) return 0;
     {
         struct c1_ent *e = c1_find(pg);
-        if (e && e->slab && e->len[st] == n) { *sl = (nvn_gpu_slice){e->slab, e->off[st], NULL, 0}; return 1; }
+        if (e && e->slab[st] && e->len[st] == n) { *sl = (nvn_gpu_slice){e->slab[st], e->off[st], NULL, 0}; return 1; }
         pthread_mutex_lock(&g_c1_mu);
         e = c1_find(pg);
         if (!e) {
@@ -217,33 +217,31 @@ static int c1_buf_get(nvn_gpu_cmd c, const struct rp_prog *pg, int st, nvn_gpu_s
             uint32_t i = c1_slot(pg);
             while (__atomic_load_n(&g_c1_tab[i].used, __ATOMIC_RELAXED)) i = (i + 1) & (C1_TABLE_N - 1);
             e = &g_c1_tab[i];
-            e->pg = pg; e->slab = NULL;
-            for (int k = 0; k < RP_PROG_STAGES; k++) { e->off[k] = 0; e->len[k] = 0; }
+            e->pg = pg;
+            for (int k = 0; k < RP_PROG_STAGES; k++) { e->slab[k] = NULL; e->off[k] = 0; e->len[k] = 0; }
             g_c1_n++;
         }
-        if (e->slab && e->len[st] == n) {   // 另一线程刚建好
-            nvn_gpu_slice got = {e->slab, e->off[st], NULL, 0};
+        if (e->slab[st] && e->len[st] == n) {   // 另一线程刚建好
+            nvn_gpu_slice got = {e->slab[st], e->off[st], NULL, 0};
             pthread_mutex_unlock(&g_c1_mu); *sl = got; return 1;
         }
-        // 一个程序的所有阶段合并：第一次访问时把该程序有的 C1 阶段全部拷进同一个 slab（同一块缓冲，不同偏移）
-        nvn_gpu_buf slab = NULL;
+        // 一个程序的所有阶段：第一次访问时把该程序有的 C1 阶段全部拷进 slab（可能跨块，逐阶段记自己的句柄 + 偏移）
+        int failed = 0;
         for (int k = 0; k < RP_PROG_STAGES; k++) {
             if (!(pg->c1_ok >> k & 1) || !pg->c1[k] || !pg->c1_len[k]) continue;
             const uint32_t nk = (pg->c1_len[k] + 15u) & ~15u;
             nvn_gpu_buf kb = NULL; uint64_t ko = 0;
-            if (!c1_slab_copy(pg->c1[k], nk, &kb, &ko)) { slab = NULL; break; }
-            if (!slab) slab = kb;
-            e->off[k] = ko; e->len[k] = nk;
+            if (!c1_slab_copy(pg->c1[k], nk, &kb, &ko)) { failed = 1; break; }
+            e->slab[k] = kb; e->off[k] = ko; e->len[k] = nk;
         }
-        if (!slab || e->len[st] != n) {
+        if (failed || !e->slab[st] || e->len[st] != n) {
             // 建不出来 / 阶段长度对不上：条目保持未发布状态（used 仍 0），回退；下次再试
-            for (int k = 0; k < RP_PROG_STAGES; k++) { e->off[k] = 0; e->len[k] = 0; }
-            e->slab = NULL; g_c1_n--;
+            for (int k = 0; k < RP_PROG_STAGES; k++) { e->slab[k] = NULL; e->off[k] = 0; e->len[k] = 0; }
+            g_c1_n--;
             pthread_mutex_unlock(&g_c1_mu); goto fallback;
         }
-        e->slab = slab;
         __atomic_store_n(&e->used, 1, __ATOMIC_RELEASE);
-        nvn_gpu_slice got = {e->slab, e->off[st], NULL, 0};
+        nvn_gpu_slice got = {e->slab[st], e->off[st], NULL, 0};
         pthread_mutex_unlock(&g_c1_mu); *sl = got; return 1;
     }
 fallback:
