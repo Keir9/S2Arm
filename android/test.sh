@@ -465,6 +465,8 @@ s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/view_reuse_mutation_test.py"
 s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/dirty_log_serial_mutation_test.py"
 # 每笔 resolve 的地址换算 / 序号查存储备忘（C 波方案 2）：别名代际 / 长度、序号 g_ser_gen，3 个变异各撤一处必红
 s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/resolve_memo_mutation_test.py"
+# 贴图事实签名内容备忘：handles 摘要 / reg_gen / 池基址三个键各撤一处必红
+s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/tex_fact_sig_mutation_test.py"
 s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/tex_bl_dirty_mutation_test.py"
 s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/ts_true_mutation_test.py"
 # ReadTexels 读 GPU 内容（rp_read_texels.inc / 旁路段 / rp_entry 分支）：等之前的活、提交锁、行距片距、READBACK 与块对齐、栅栏推进、提交内拒绝、修前，各撤一处必红（纯宿主 C）

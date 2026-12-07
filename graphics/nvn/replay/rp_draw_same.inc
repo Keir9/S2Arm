@@ -47,7 +47,7 @@ static uint64_t g_sm_took[5];
 static inline int sm_take(int s, int same) { if (same == 1 && sm_short(s)) { g_sm_took[s]++; return 1; } return 0; }   // 这一笔这一类真沿用了（计数给用例）
 void rp_draw_same_stats(uint64_t took[5], uint64_t same[5], uint64_t *draws) { for (int i = 0; i < 5; i++) { took[i] = g_sm_took[i]; same[i] = g_sm_n[i][SMW_SAME]; } *draws = g_sm_draws; }   // 帧回放读数：累计（读方取差）
 static int sm_note(int s, int w) { g_sm_n[s][w]++; return w == SMW_SAME; }
-static void same_red(int s, const char *why) {
+static void __attribute__((noinline, cold)) same_red(int s, const char *why) {
     static const char *const nm[SM_N] = {"顶点流", "存储缓冲", "常量缓冲待写回", "贴图采样器", "动态状态"};
     if (g_sm_reds[s]++ >= 32) return;
     char b[900]; snprintf(b, sizeof b, "【红】短路判定说「相同」而完整结果不同：%s；程序 %02x%02x%02x%02x/%02x%02x%02x%02x（本类第 %llu 次）：%s", nm[s], rp_S.skey[0][0], rp_S.skey[0][1], rp_S.skey[0][2], rp_S.skey[0][3], rp_S.skey[1][0], rp_S.skey[1][1], rp_S.skey[1][2], rp_S.skey[1][3], (unsigned long long)g_sm_reds[s], why);

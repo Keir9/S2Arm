@@ -1448,7 +1448,7 @@ static uint64_t g_fu_seen_gen, g_fu_seen_frame;
 static unsigned g_sup_c_hits;
 unsigned rp_test_sup_hits(void) { return g_sup_c_hits; }
 #endif
-static int skip(const char *why, const void *rec) {
+static int __attribute__((noinline, cold)) skip(const char *why, const void *rec) {
     nvn_unimpl("draw", why, rec); g_skips++;
     if (g_log_left) { g_log_left--; char b[96]; snprintf(b, sizeof b, "跳过一笔：%s", why); nvn_plat_log(NVN_PLAT_LOG_INFO, "draw", b); }
     return 0;
@@ -2299,9 +2299,9 @@ static int bind_stage_at(struct rp_rec *R, nvn_gpu_cmd c, const struct rp_prog *
                 uint64_t tsm[2] = {0, 0}; float tsv = 1.0f;   // 取图倍率：倍率表精确的项按所绑贴图的存储比例写（rs_tex_scales）；关着时恒为空
                 if (rs_on) (void)rs_tex_scales(pg, st, tsm, &tsv);
                 // 这块内容只取决于长度、这两位与比例：同一次提交的同一段里填过一份就接着用（每笔每阶段新建一份 2.6 KB 是回放里的固定开销）
-                static struct { nvn_gpu_cmd c; uint64_t sub; uint32_t bytes, flags; float rs, tsv; uint64_t tsm[2]; nvn_gpu_slice sl; } sup[4]; static int sup_next;
+                static struct { nvn_gpu_cmd c; uint64_t sub; uint32_t bytes, flags; float rs, tsv; uint64_t tsm[2]; nvn_gpu_slice sl; } sup[16]; static int sup_next;
                 { int hit = -1; uint64_t sub = rp_seg_serial();
-                  for (int k = 0; k < 4; k++) if (sup[k].c == c && sup[k].sub == sub && sup[k].bytes == pg->support_bytes && sup[k].flags == flags && sup[k].rs == rsc && sup[k].tsv == tsv && sup[k].tsm[0] == tsm[0] && sup[k].tsm[1] == tsm[1]) hit = k;
+                  for (int k = 0; k < 16; k++) if (sup[k].c == c && sup[k].sub == sub && sup[k].bytes == pg->support_bytes && sup[k].flags == flags && sup[k].rs == rsc && sup[k].tsv == tsv && sup[k].tsm[0] == tsm[0] && sup[k].tsm[1] == tsm[1]) hit = k;
                   if (hit >= 0) { o->u.b.buf = sup[hit].sl.buf; o->u.b.off = sup[hit].sl.off; o->u.b.len = pg->support_bytes; break; } }
                 if (!alloc_copy(c, pg->support_bytes, NULL, &sl)) return skip("arena_alloc_failed", rec);
                 if (SB_S2A_FLAGS + 4 <= pg->support_bytes) memcpy(sl.cpu + SB_S2A_FLAGS, &flags, 4);
@@ -2312,7 +2312,7 @@ static int bind_stage_at(struct rp_rec *R, nvn_gpu_cmd c, const struct rp_prog *
                     if (SB_RENDER_SCALE + k * 16 + 4 <= pg->support_bytes) memcpy(sl.cpu + SB_RENDER_SCALE + k * 16, v, 4);
                     if (SB_RENDER_SCALE_Y + k * 16 + 4 <= pg->support_bytes) memcpy(sl.cpu + SB_RENDER_SCALE_Y + k * 16, v, 4);
                 }
-                sup[sup_next].c = c; sup[sup_next].sub = rp_seg_serial(); sup[sup_next].bytes = pg->support_bytes; sup[sup_next].flags = flags; sup[sup_next].rs = rsc; sup[sup_next].tsv = tsv; sup[sup_next].tsm[0] = tsm[0]; sup[sup_next].tsm[1] = tsm[1]; sup[sup_next].sl = sl; sup_next = (sup_next + 1) & 3;
+                sup[sup_next].c = c; sup[sup_next].sub = rp_seg_serial(); sup[sup_next].bytes = pg->support_bytes; sup[sup_next].flags = flags; sup[sup_next].rs = rsc; sup[sup_next].tsv = tsv; sup[sup_next].tsm[0] = tsm[0]; sup[sup_next].tsm[1] = tsm[1]; sup[sup_next].sl = sl; sup_next = (sup_next + 1) & 15;
                 o->u.b.buf = sl.buf; o->u.b.off = sl.off; o->u.b.len = pg->support_bytes; break; }
             case NVN_RB_DRV0: {
                 if (st == NVN_GPU_SH_FS && g_cold_drv.buf) {

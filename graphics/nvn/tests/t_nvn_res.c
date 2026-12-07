@@ -266,6 +266,35 @@ static void t_res_tex_unarmed(void) {
     }
 }
 
+// 贴图事实签名：同组 handles 在登记代号没变时走内容备忘；换视图格式 / 注销 / 换池基址必须变签名。
+static void t_res_tex_fact_sig(void) {
+    res_fresh();
+    tex_t t = mk_tex(9101, 0x2000, NVN_FORMAT_RGBA8, 8, 8, 1, 0);
+    view_t v = {0}; v.set_format = 1; v.format = NVN_FORMAT_RGBA8;
+    nvn_be_reg_tex(3, &t, &v);
+    uint64_t h[1] = {3};
+    const uint64_t s1 = rp_tex_fact_sig(h, 1, 0, 16);
+    CHECK(rp_tex_fact_sig(h, 1, 0, 16) == s1);                   // 备忘命中
+    view_t v2 = v; v2.format = NVN_FORMAT_RGBA8UI;
+    nvn_be_reg_tex(3, &t, &v2);
+    CHECK(rp_tex_fact_sig(h, 1, 0, 16) != s1);                   // 换视图格式必须变
+    nvn_be_reg_tex(3, NULL, NULL);
+    CHECK(rp_tex_fact_sig(h, 1, 0, 16) != s1);                   // 注销必须变
+    tex_t t6 = mk_tex(9102, 0x3000, NVN_FORMAT_RGBA8, 8, 8, 1, 0);
+    tex_t t7 = mk_tex(9103, 0x4000, NVN_FORMAT_RGBA32F, 8, 8, 1, 0);
+    nvn_be_reg_tex(6, &t6, NULL); nvn_be_reg_tex(7, &t7, NULL);
+    uint64_t h6[1] = {6}, h7[1] = {7};
+    const uint64_t s6 = rp_tex_fact_sig(h6, 1, 0, 16), s7 = rp_tex_fact_sig(h7, 1, 0, 16);
+    CHECK(s6 != s7);                                            // 换 handles 必须变
+    CHECK(rp_tex_fact_sig(h6, 1, 0, 16) == s6 && rp_tex_fact_sig(h7, 1, 0, 16) == s7);
+    uint64_t hu[1] = {5};                                        // 未登记槽：5 < 4 假、5 < 68 真；4 与 68 落同一备忘格
+    const uint64_t p4 = rp_tex_fact_sig(hu, 1, 0, 4);
+    const uint64_t p68 = rp_tex_fact_sig(hu, 1, 0, 68);
+    CHECK(p4 != p68);                                           // 换池基址必须变
+    CHECK(rp_tex_fact_sig(hu, 1, 0, 4) == p4);                   // 池基址进备忘键（同格也不得串）
+    res_fresh();
+}
+
 // ---------- ② B1 整组沿用 + B3 驱动段按内容命中（rp_draw.c）----------
 // 连续四笔同一程序、同一 base_instance：
 //   ① 首次：三个阶段各发一次绑定（完整构造）；
@@ -1307,6 +1336,7 @@ int main(int argc, char **argv) {
     for (int mode = -1; mode <= 1; mode++) bc_auto_workload(mode);
     t_res_tex_epoch_unrelated();
     t_res_tex_unarmed();
+    t_res_tex_fact_sig();
     t_linear_unarmed_retry();
     t_res_resolve_memos();
     t_res_cbuf_item_slot();

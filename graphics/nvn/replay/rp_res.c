@@ -2500,7 +2500,7 @@ static int pin_lf_on(void) { if (g_pin_lf < 0 || !(++g_pin_lfk & 255)) g_pin_lf 
 //   线程没开窗口却收窗口 = 多收了一次（会把别人开着的窗口提前收到 0、放掉人家还要用的视图）；临时视图被别的线程的收尾放掉 = 跨线程收尾。
 //   两种都报红（首 8 次与 2 的幂次），带收尾方调用点（相对 rp_view_pin_end 的偏移，按导出符号换算）与全局深度。
 void rp_view_pin_end(void);
-static void pin_red(const char *what, unsigned long k, const void *ra, const char *more) {
+static void __attribute__((noinline, cold)) pin_red(const char *what, unsigned long k, const void *ra, const char *more) {
     if (k > 8 && (k & (k - 1))) return;
     char b[320]; snprintf(b, sizeof b, "【红】钉住窗口：%s（第 %lu 次；收尾方 rp_view_pin_end%+lld；全局深度 %u%s）", what, k,
                           (long long)((intptr_t)ra - (intptr_t)(void *)&rp_view_pin_end), (unsigned)PIN_DEPTH(), more ? more : "");
@@ -3037,6 +3037,10 @@ int rp_view_track_reuse(const struct rp_view_track *t) {   // 钉住窗口里调
     for (int i = 0; i < t->n; i++) __atomic_store_n(&g_vf_seen[t->slot[i]], (uint32_t)tok, __ATOMIC_SEQ_CST);
     return __atomic_load_n(&g_memo_gen, __ATOMIC_SEQ_CST) == g_vm_key[2];   // 先立记号、再核作废代号（同备忘命中）
 }
+static void __attribute__((noinline, cold)) vr_log_mismatch(int id, uint8_t dtt, uint8_t dcls, uint64_t serial, uint64_t uid) {
+    char b[200]; snprintf(b, sizeof b, "【红】取视图沿用：号 %d 声明 %u/%u 沿用的视图与按原路取到的不同（序号 %llu 存储 %llu）", id, (unsigned)dtt, (unsigned)dcls, (unsigned long long)serial, (unsigned long long)uid);
+    nvn_plat_log(NVN_PLAT_LOG_RED, "tex", b);
+}
 nvn_gpu_view rp_view_by_id_decl(int id, uint8_t dtt, uint8_t dcls, int elem, nvn_gpu_cmd c, tex_t *t_out) {
 #ifdef S2A_TEST_TREG_SCRUB
     rp_test_scalar_lookup(0);
@@ -3067,10 +3071,7 @@ nvn_gpu_view rp_view_by_id_decl(int id, uint8_t dtt, uint8_t dcls, int elem, nvn
             atomic_fetch_add_explicit(&g_vr_chk, 1, memory_order_relaxed);
             vt_bad();   // 比对档按原路取：这一笔不给短路判定记视图（同不走备忘）
             nvn_gpu_view raw = view_by_id_decl_raw(id, dtt, dcls, elem, c, t_out);
-            if (raw != e->view && atomic_fetch_add(&g_vr_bad, 1) < 8) {
-                char b[200]; snprintf(b, sizeof b, "【红】取视图沿用：号 %d 声明 %u/%u 沿用的视图与按原路取到的不同（序号 %llu 存储 %llu）", id, (unsigned)dtt, (unsigned)dcls, (unsigned long long)e->serial, (unsigned long long)e->uid);
-                nvn_plat_log(NVN_PLAT_LOG_RED, "tex", b);
-            }
+            if (raw != e->view && atomic_fetch_add(&g_vr_bad, 1) < 8) vr_log_mismatch(id, dtt, dcls, e->serial, e->uid);
             return raw;
         }
         if (live) { vt_view(e->slot, e->cpu); const int own_ = rp_hot_own(); VM_CNT(g_vm_hit, g_vm_hit_own); if (nr) VM_CNT(g_vr_hit, g_vr_hit_own);
@@ -3230,10 +3231,30 @@ static nvn_gpu_view view_by_id_decl(int id, uint8_t dtt, uint8_t dcls, int elem,
 
 // 一组贴图槽的「编译事实」摘要：每槽取绑定贴图的有效格式、有效目标、深度（没登记的槽取「在不在池范围里」）。
 // 着色器来源拿它判断「这些槽对编译来说跟上次一样」，一次加锁看完一组，不必逐槽取快照。
+// 一组贴图槽的事实摘要备忘：同一组 handles 在登记代号没变时直接答，不再拿 g_rmu 逐槽哈希。
+//   键 = handles 的双 64 位摘要 + n + tex_base + tex_pool_n + rp_tex_reg_gen；摘要只用于选格 / 快速判等，
+//   真正的返回值仍然来自原来的一次完整计算，所以不会改变语义。g_treg 的所有内容改动都推进 reg_gen。
+enum { TEX_SIG_MEMO_N = 64 };
+struct tex_sig_memo { uint64_t h1, h2, reg_gen, sig; int n, base, pool; uint8_t used; };
+static _Thread_local struct tex_sig_memo g_tex_sig_memo[TEX_SIG_MEMO_N];
+static void tex_sig_key(const uint64_t *h, int n, uint64_t *a, uint64_t *b) {
+    uint64_t x = 0x9E3779B97F4A7C15ull ^ (uint64_t)(uint32_t)n;
+    uint64_t y = 0xC2B2AE3D27D4EB4Full ^ (uint64_t)(uint32_t)n;
+    for (int i = 0; i < n; i++) {
+        x = (x ^ h[i]) * 0x100000001B3ull;
+        y = (y + h[i] + 0x9E3779B97F4A7C15ull) * 0xFF51AFD7ED558CCDull; y ^= y >> 29;
+    }
+    *a = x; *b = y;
+}
 uint64_t rp_tex_fact_sig(const uint64_t *handles, int n, int tex_base, int tex_pool_n) {
+    uint64_t h1, h2; tex_sig_key(handles, n, &h1, &h2);
+    const uint64_t rg0 = rp_tex_reg_gen();
+    struct tex_sig_memo *m = &g_tex_sig_memo[(h1 ^ (h2 >> 32) ^ (uint64_t)(uint32_t)n ^ (uint64_t)(uint32_t)tex_base ^ (uint64_t)(uint32_t)tex_pool_n) & (TEX_SIG_MEMO_N - 1)];
+    if (m->used && m->h1 == h1 && m->h2 == h2 && m->n == n && m->base == tex_base && m->pool == tex_pool_n && m->reg_gen == rg0 && rp_tex_reg_gen() == rg0) return m->sig;
     uint64_t hsh = 1469598103934665603ull;
     #define SIG_MIX(v) do { hsh ^= (uint64_t)(v); hsh *= 1099511628211ull; } while (0)
     pthread_mutex_lock(&g_rmu);
+    const uint64_t rg = rp_tex_reg_gen();
     for (int i = 0; i < n; i++) {
         long id = handles[i] ? (long)(handles[i] & 0xFFFFF) : (long)tex_base;
         if (id >= 0 && id < g_ntreg && g_treg[id].ok) { const treg_t *r = &g_treg[id];
@@ -3242,6 +3263,7 @@ uint64_t rp_tex_fact_sig(const uint64_t *handles, int n, int tex_base, int tex_p
     }
     pthread_mutex_unlock(&g_rmu);
     #undef SIG_MIX
+    m->h1 = h1; m->h2 = h2; m->reg_gen = rg; m->n = n; m->base = tex_base; m->pool = tex_pool_n; m->sig = hsh; m->used = 1;
     return hsh;
 }
 

@@ -871,6 +871,7 @@ static void mirror_note_read(struct mirror *m, uint64_t lo, uint64_t hi) {
     struct read_set *x = &m->reads; const uint64_t sub = rp_sub_serial();
     if (x->sub != sub) { x->sub = sub; x->n = 0; x->all = 0; }
     if (x->all) return;
+    if (x->n && x->r[x->n - 1].lo <= lo && hi <= x->r[x->n - 1].hi) return;   // 顺序读：已被最后一个区间覆盖，不再二分 / 合并
     uint32_t a = 0, b = x->n;   // a：第一个 hi + 1 >= lo 的区间（与 [lo, hi] 重叠或相邻的最左一个）
     while (a < b) { const uint32_t c = (a + b) / 2; if (x->r[c].hi + 1 < lo) a = c + 1; else b = c; }
     uint32_t e = a;             // [a, e)：要并进来的区间
