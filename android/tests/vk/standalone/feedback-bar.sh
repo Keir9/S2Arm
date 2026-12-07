@@ -21,10 +21,17 @@ for d in android/tests/vkhost build/c883-ndk graphics/nvn graphics/nvn/replay gr
 src=("$repo/android/tests/vk/t_feedback_bar.c" "$repo/graphics/nvn/replay/nvn_unimpl.c")
 for f in android/native/nvn/backend_vulkan.c android/native/nvn/nvn_pipe_flight.c android/native/nvn/nvn_vk_pipe_once.c android/native/direct/vk_device.c android/native/direct/gs_path.c android/native/capprobe/capprobe_host.c android/native/nvn/nvn_vk_format.c graphics/nvn/gfx/nvn/nvn_fmt_expand.c android/native/nvn/nvn_vk_bcdec.c android/native/nvn/nvn_vk_driver_cache.c runtime/src/s2a_sha256.c; do src+=("$repo/$f"); done
 wrap=()
-for fn in vkCreateImageView vkCreateFramebuffer vkCmdBeginRenderPass vkUpdateDescriptorSets vkCmdBindDescriptorSets vkCmdDraw vkCmdCopyImage vkGetDeviceProcAddr vkDestroyImageView vkWaitForFences; do wrap+=(-Wl,--wrap="$fn"); done
+for fn in vkCreateImageView vkCreateFramebuffer vkCmdBeginRenderPass vkUpdateDescriptorSets vkCmdBindDescriptorSets vkCmdDraw vkCmdCopyImage vkCmdPipelineBarrier vkGetDeviceProcAddr vkDestroyImageView vkWaitForFences; do wrap+=(-Wl,--wrap="$fn"); done
 build() {   # build <输出> [backend_vulkan.c 所在目录]
     local o=$1 dir=${2:-} s=()
-    for f in "${src[@]}"; do [ -n "$dir" ] && [ "$f" = "$repo/android/native/nvn/backend_vulkan.c" ] && f="$dir/backend_vulkan.c"; s+=("$f"); done
+    for f in "${src[@]}"; do
+        if [ "$f" = "$repo/android/native/nvn/backend_vulkan.c" ]; then
+            local backend="${dir:-$repo/android/native/nvn}/backend_vulkan.c"
+            printf '#include "%s"\n#include "%s"\n' "$backend" "$repo/android/tests/vk/feedback_copy_plan.inc" > "$o-backend.c"
+            f="$o-backend.c"
+        fi
+        s+=("$f")
+    done
     local flags=()
     if [ "${3:-}" = collisions ]; then flags+=(-DS2A_TEST_FBW_ONE_BUCKET); fi
     cc "${flags[@]}" -D_POSIX_C_SOURCE=200809L -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter \

@@ -24,6 +24,38 @@ static unsigned failures, begins, ncases;
 #define REQUIRE(x) do { if(!(x)){fprintf(stderr,"fixture failed line %d: %s rc=%d why=%s\n",__LINE__,#x,err.rc.code,err.why);s2a_vk_die(2);} } while(0)
 #define GPU(x) REQUIRE(nvn_gpu_ok(x))
 #include "feedback_observer.h"
+// Record the driver command stream, including commands fetched through the DQ loader.
+static unsigned barrier_serial, full_barriers, full_at_copy[16], copy_serial[16], region_count[16], copied_mips[16];
+extern __typeof__(vkCmdPipelineBarrier) __real_vkCmdPipelineBarrier;
+VKAPI_ATTR void VKAPI_CALL __wrap_vkCmdPipelineBarrier(VkCommandBuffer cmd, VkPipelineStageFlags src,
+    VkPipelineStageFlags dst, VkDependencyFlags flags, uint32_t nm, const VkMemoryBarrier *m,
+    uint32_t nb, const VkBufferMemoryBarrier *b, uint32_t ni, const VkImageMemoryBarrier *im) {
+    pthread_mutex_lock(&observed_mu);
+    barrier_serial++;
+    if (src == VK_PIPELINE_STAGE_ALL_COMMANDS_BIT && dst == VK_PIPELINE_STAGE_ALL_COMMANDS_BIT &&
+        !flags && nm == 1 && !nb && !ni && m->srcAccessMask == VK_ACCESS_MEMORY_WRITE_BIT &&
+        m->dstAccessMask == (VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT))
+        full_barriers++;
+    pthread_mutex_unlock(&observed_mu);
+    __real_vkCmdPipelineBarrier(cmd, src, dst, flags, nm, m, nb, b, ni, im);
+}
+_Static_assert(__builtin_types_compatible_p(__typeof__(&__wrap_vkCmdPipelineBarrier), PFN_vkCmdPipelineBarrier), "barrier signature");
+static PFN_vkVoidFunction batch_command(const char *name) {
+    return strcmp(name, "vkCmdPipelineBarrier") == 0 ? (PFN_vkVoidFunction)__wrap_vkCmdPipelineBarrier : NULL;
+}
+static void on_copy(uint32_t n, const VkImageCopy *regions) {
+    unsigned i = observed_copies - 1;
+    REQUIRE(i < 16);
+    copy_serial[i] = barrier_serial;
+    full_at_copy[i] = full_barriers;
+    region_count[i] = n;
+    copied_mips[i] = 0;
+    for (uint32_t j = 0; j < n; j++) {
+        const uint32_t level = regions[j].srcSubresource.mipLevel;
+        REQUIRE(level < 32);
+        copied_mips[i] |= 1u << level;
+    }
+}
 static void on_begin(const VkRenderPassBeginInfo *p){(void)p;begins++;}
 const char *const *nvn_plat_vk_instance_exts(uint32_t *n){*n=0;return NULL;}
 VkResult nvn_plat_vk_surface_create(VkInstance i,void *w,VkSurfaceKHR *s){(void)i;(void)w;*s=VK_NULL_HANDLE;return VK_ERROR_EXTENSION_NOT_PRESENT;}
@@ -77,10 +109,10 @@ static void run_case(struct s2a_vk_device *device,const char *dir,int which) {
     nvn_gpu_pipe pipe=NULL;GPU(nvn_gpu_pipe_get(&pd,NVN_GPU_PIPE_SYNC,&pipe,&err));
     nvn_gpu_tex image=NULL;nvn_gpu_view att=NULL,sample=NULL;
     nvn_gpu_tex_desc td={0};td.d.target=NVN_TEXTURE_TARGET_2D;td.d.format=NVN_FORMAT_RGBA8;td.d.width=td.d.height=4;
-    td.d.depth=1;td.d.levels=1;td.usage=NVN_GPU_TEX_RENDER|NVN_GPU_TEX_SAMPLED;
+    td.d.depth=1;td.d.levels=mixed ? 2 : 1;td.usage=NVN_GPU_TEX_RENDER|NVN_GPU_TEX_SAMPLED;
     view_t av={0};av.set_layers=1;av.nlayers=1;av.set_target=1;av.target=NVN_TEXTURE_TARGET_2D;
     GPU(nvn_gpu_tex_create(&td,&image,&err));GPU(nvn_gpu_view_create(image,&av,&att,&err));
-    view_t v={0};v.set_levels=1;v.nlevels=1;GPU(nvn_gpu_view_create(image,&v,&sample,&err));
+    view_t v={0};v.set_levels=1;v.nlevels=td.d.levels;GPU(nvn_gpu_view_create(image,&v,&sample,&err));
     samp_par sp={0};nvn_gpu_samp sampler=NULL;GPU(nvn_gpu_samp_create(&sp,&sampler,&err));
     unsigned char sentinel[144];memset(sentinel,0xa5,sizeof sentinel);nvn_gpu_buf rb=NULL;GPU(nvn_gpu_buf_create(sizeof sentinel,NVN_GPU_MEM_SHARED,sentinel,&rb,&err));
     nvn_gpu_cmd cmd=NULL;GPU(nvn_gpu_cmd_begin(NULL,&cmd,&err));
@@ -203,6 +235,17 @@ static void run_case(struct s2a_vk_device *device,const char *dir,int which) {
         if(mixed && (bytes[64+i*4]<63 || bytes[64+i*4]>64 || bytes[65+i*4] || bytes[66+i*4] || bytes[67+i*4]!=255))pixel_bad++;
     }
     for(unsigned i=mixed?128:64;i<sizeof sentinel;i++)if(bytes[i]!=0xa5)pixel_bad++;
+    if (mixed) {
+        // Both draws sample the two independent attachments. All mips of a snapshot
+        // fit in one command, with no barrier between the two independent copies.
+        unsigned packed = 0;
+        for (unsigned i = 0; i < observed_copies; i++)
+            if (region_count[i] == 2 && copied_mips[i] == 3) packed++;
+        unsigned shared = observed_copies == 4 && copy_serial[0] == copy_serial[1] &&
+                          copy_serial[2] == copy_serial[3] && copy_serial[1] < copy_serial[2];
+        printf("feedback-copy-batch dq=%d copies=%u/4 packed=%u/4 shared=%u/1\n", dq_mode, observed_copies, packed, shared);
+        failures += packed != 4 || !shared;
+    }
     const unsigned copy_bad=observed_copies!=copies_want,begins_bad=begins!=begins_want,overlap_bad=observed_overlap!=0;
     printf("feedback-bar dq=%d case=%s draws=%u red=%u copies=%u/%u begins=%u/%u live-overlap=%u pixel-bad=%u copy-bad=%u begins-bad=%u overlap-bad=%u\n",
            dq_mode,names[which],draws,bytes[0],observed_copies,copies_want,begins,begins_want,observed_overlap,pixel_bad,copy_bad,begins_bad,overlap_bad);
@@ -220,13 +263,65 @@ static void run_case(struct s2a_vk_device *device,const char *dir,int which) {
     nvn_gpu_buf_release(rb,NULL,NULL);nvn_gpu_shader_release(vs);nvn_gpu_shader_release(fs);GPU(nvn_gpu_close(5000000000ull,&err));
     REQUIRE(observed_early_destroy==0);
 }
+// The public sampled DS descriptor selects one aspect. Exercise a dual-aspect
+// transfer and backing alias combinations directly on real Vulkan images.
+int feedback_test_copy_plan(nvn_gpu_cmd cmd, nvn_gpu_tex images[5], nvn_gpu_buf result);
+static void run_copy_controls(struct s2a_vk_device *device) {
+    observer_reset();
+    nvn_gpu_open_desc od = {.host_device=device, .app_label="feedback-copy-controls"};
+    GPU(nvn_gpu_open(&od, &err));
+    nvn_gpu_tex images[5];
+    nvn_gpu_tex_desc td = {0};
+    td.d.target = NVN_TEXTURE_TARGET_2D;
+    td.d.format = NVN_FORMAT_DEPTH32F_STENCIL8;
+    td.d.width = td.d.height = 4;
+    td.d.depth = 1;
+    td.d.levels = 2;
+    td.usage = NVN_GPU_TEX_RENDER | NVN_GPU_TEX_SAMPLED;
+    for (unsigned i = 0; i < 5; i++) GPU(nvn_gpu_tex_create(&td, &images[i], &err));
+    unsigned char init[3 * 128];
+    memset(init, 0xcc, sizeof init);
+    nvn_gpu_buf rb;
+    GPU(nvn_gpu_buf_create(sizeof init, NVN_GPU_MEM_SHARED, init, &rb, &err));
+    nvn_gpu_cmd cmd;
+    GPU(nvn_gpu_cmd_begin(NULL, &cmd, &err));
+    REQUIRE(feedback_test_copy_plan(cmd, images, rb));
+    GPU(nvn_gpu_cmd_commit(cmd, 1, done, NULL, &err));
+    GPU(nvn_gpu_fence_wait(1, S2A_TEST_FENCE_NS, &err));
+    REQUIRE(observed_copies == 7);
+    for (unsigned i = 0; i < observed_copies; i++) {
+        REQUIRE(region_count[i] == 4 && copied_mips[i] == 3);
+        if (i == 1) REQUIRE(copy_serial[i] == copy_serial[i-1]);
+        // Nonadjacent WAW, then RAW, WAR, shared source, and an intervening clear.
+        if (i >= 2) REQUIRE(full_at_copy[i] >= full_at_copy[i-1] + 2);
+    }
+    const unsigned char *bytes = nvn_gpu_buf_cpu(rb);
+    for (unsigned img = 0; img < 3; img++) {
+        for (unsigned mip = 0; mip < 2; mip++) {
+            const unsigned offset = 128 * img + 80 * mip, pixels = mip ? 4 : 16;
+            const float red = (img == 2 ? .75f : .125f) + .0625f * mip;
+            const unsigned stencil = (img == 2 ? 0xa0 : 0x10) + mip;
+            for (unsigned j = 0; j < pixels; j++) {
+                float depth;
+                memcpy(&depth, bytes + offset + 4*j, sizeof depth);
+                REQUIRE(depth == red && bytes[offset + 4*pixels + j] == stencil);
+            }
+        }
+        for (unsigned i = 100; i < 128; i++) REQUIRE(bytes[128*img + i] == 0xcc);
+    }
+    for (unsigned i = 0; i < 5; i++) nvn_gpu_tex_release(images[i]);
+    nvn_gpu_buf_release(rb, NULL, NULL);
+    GPU(nvn_gpu_close(5000000000ull, &err));
+    printf("feedback-copy-controls dq=%d copies=7 regions=28 ds-mips=2 WAW/RAW/WAR/shared/clear=pass\n", dq_mode);
+}
 int main(int argc,char **argv) {
     if(argc!=3 && (argc!=4 || strcmp(argv[3],"--collisions")))return 2;
     setvbuf(stdout,NULL,_IOLBF,0);
     dq_mode=atoi(argv[2]);REQUIRE(dq_mode==0||dq_mode==1);
-    observed_on_begin=on_begin;
+    observed_on_begin=on_begin; observed_on_copy=on_copy; observed_command=batch_command;
     struct s2a_vk_device device;char why[256];
     if(s2a_vk_device_create(&device,why,sizeof why)){fprintf(stderr,"%s\n",why);return 2;}
+    if (argc == 3) run_copy_controls(&device);
     const int start = argc == 4 ? C_COLLIDE_ONE : 0;
     const int end = argc == 4 ? C_N : C_COLLIDE_ONE;
     for(int c=start;c<end;c++)run_case(&device,argv[1],c);

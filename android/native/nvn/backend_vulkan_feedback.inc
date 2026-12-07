@@ -117,10 +117,10 @@ static struct nvn_gpu_tex_s *feedback_snap_reuse(struct nvn_gpu_cmd_s *c, struct
 // 起因：段内复用（上面的 feedback_snap_reuse）只在同一个提交段里查，段一完成快照随段引用销毁，下一段同一张源图又整张新建。
 //   一台骁龙 8 至尊版手机（Adreno 830）初始山洞场景 simpleperf 30 秒：游戏线程 47% 的样本在
 //   nvn_gpu_tex_create → vkAllocateMemory → kgsl_sharedmem_alloc → ioctl（高通驱动每次分配都进内核并清零），来源就是这里每段新建的快照图。
-// 寿命：快照图只被它所在的那一段引用（cmd_ref REF_TEX；建它的 feedback_make 末尾已 release，released = 1）。段完成时 finish_cmd
+// 寿命：快照图只被它所在的那一段引用（cmd_ref REF_TEX；建它的 feedback_alloc_view 末尾已 release，released = 1）。段完成时 finish_cmd
 //   （executed = 1 只在完成线程等到栅栏之后）给它记 fb_ready，随后归还最后一份引用：unref_locked 看到 released && refs == 0，
 //   先问 fbpool_put_locked——收下就不销毁，图连同显存、默认视图原样留在 g.texs 上。所以池里的图 GPU 一定已经用完。
-//   提交线程 feedback_make 取图、完成线程放回，两边都在 g_mu 下动池。取出后图回到「刚建好、本函数持一份建图所有权」的状态
+//   提交线程 feedback_alloc_view 取图、完成线程放回，两边都在 g_mu 下动池。取出后图回到「刚建好、本函数持一份建图所有权」的状态
 //   （released = 0），与新建走同一条路：cmd_ref 进本段、末尾 release。
 // 形状键 = 建它时的整份建图请求（目标 / NVN 格式 / 宽高深 / 级数 / 样本数 / 用途位含 VIEW_FMT）：nvn_gpu_tex_create 在一个会话里
 //   是这份请求的确定函数，Vulkan 格式、面、层数、usage、MUTABLE / 格式列表、内存类型都随之相同；取图时再核一遍与源图的
@@ -176,7 +176,7 @@ void nvn_vk_fbpool_stat(uint64_t out[5]) {
     for (int i = 0; i < 3; i++) out[i] = __atomic_load_n(&g_fbpool_cnt[i], __ATOMIC_RELAXED);
     pthread_mutex_lock(&g_mu); out[3] = g_fbpool_n; out[4] = g_fbpool_bytes; pthread_mutex_unlock(&g_mu);
 }
-static int feedback_make(struct nvn_gpu_cmd_s *c, struct feedback_copy *f) {
+static int feedback_alloc_view(struct nvn_gpu_cmd_s *c, struct feedback_copy *f) {
     struct nvn_gpu_view_s *v = f->source;
     struct nvn_gpu_tex_s *s = v->tex;
     struct nvn_gpu_tex_s *t = feedback_snap_reuse(c, f, s);
@@ -214,8 +214,16 @@ static int feedback_make(struct nvn_gpu_cmd_s *c, struct feedback_copy *f) {
     if (vr != VK_SUCCESS) {
         set_sticky(c, NVN_GPU_E_UNSUPPORTED, "feedback vkCreateImageView failed %d", vr); if (fresh) nvn_gpu_tex_release(t); return 0;
     }
-    xfer_images_begin(c, s, t, 0);
-    if (!rc_is(c->sticky, NVN_GPU_OK)) { if (fresh) nvn_gpu_tex_release(t); return 0; }
+    if (fresh) nvn_gpu_tex_release(t); // cmd_ref keeps the image alive through the fence.
+    return 1;
+}
+
+static void feedback_copy_regions(struct nvn_gpu_cmd_s *c, struct feedback_copy *f) {
+    struct nvn_gpu_view_s *v = f->source;
+    struct nvn_gpu_tex_s *s = v->tex;
+    // A uint32_t extent has at most 32 mip levels. A format is color or depth/stencil.
+    VkImageCopy regions[32 * 2];
+    uint32_t n = 0;
     for (uint32_t lv = v->base_level; lv < v->base_level + v->levels; lv++) {
         // 3D 图像的 arrayLayer 必须为 0；范围位于 z，保留整级的全部切片。
         const int image3d = s->target == NVN_TEXTURE_TARGET_3D;
@@ -226,15 +234,53 @@ static int feedback_make(struct nvn_gpu_cmd_s *c, struct feedback_copy *f) {
             copy.srcSubresource = (VkImageSubresourceLayers){aspect, lv, image3d ? 0 : v->base_layer, image3d ? 1 : v->layers};
             copy.dstSubresource = copy.srcSubresource;
             copy.extent = (VkExtent3D){w ? w : 1, h ? h : 1, z ? z : 1};
-            vkCmdCopyImage(c->cb, s->image, xfer_layout(VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL),
-                          t->image, xfer_layout(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL), 1, &copy);
-            if (g_draw_tm) __atomic_fetch_add(&g_feedback_stats[1], 1, __ATOMIC_RELAXED);
+            regions[n++] = copy;
         }
     }
-    xfer_images_end(c, s, t);
-    f->epoch = c->fb_epoch; f->epoch_cs = c->fb_epoch_cs; f->wseq = fb_img_seq_now();   // 拷贝已录（它给快照图记的那笔写在这之前）：之后再有写才算脏（见 feedback_borrow）
-    if (fresh) nvn_gpu_tex_release(t); // cmd 引用保活到 fence；raw view 在 finish_cmd 中先释放
-    return rc_is(c->sticky, NVN_GPU_OK);
+    vkCmdCopyImage(c->cb, s->image, xfer_layout(VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL),
+                   f->snap->image, xfer_layout(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL), n, regions);
+    if (g_draw_tm) __atomic_fetch_add(&g_feedback_stats[1], 1, __ATOMIC_RELAXED);
+    f->epoch = c->fb_epoch;
+    f->epoch_cs = c->fb_epoch_cs;
+    f->wseq = fb_img_seq_now(); // Capture immediately: a later copy may overwrite this backing.
+}
+
+// Only extend a run of copies on distinct physical images. Keep the original
+// barriers at a shared backing or a layout transition, including between two views
+// of the same source. No other command is recorded inside a run.
+static int feedback_can_append(struct nvn_gpu_cmd_s *c, struct feedback_copy *first, struct feedback_copy *f) {
+    const VkImage src = f->source->tex->image, dst = f->snap->image;
+    if (lay_cur(c, f->source->tex) != VK_IMAGE_LAYOUT_GENERAL || lay_cur(c, f->snap) != VK_IMAGE_LAYOUT_GENERAL)
+        return 0;
+    for (struct feedback_copy *p = first; p != f; p = p->next) {
+        VkImage read = p->source->tex->image, write = p->snap->image;
+        if (read == src || read == dst || write == src || write == dst) return 0;
+    }
+    return 1;
+}
+
+static int feedback_record_copies(struct nvn_gpu_cmd_s *c, struct feedback_copy *first, struct feedback_copy *stop) {
+    while (first != stop) {
+        struct nvn_gpu_tex_s *src = first->source->tex, *dst = first->snap;
+        xfer_images_begin(c, src, dst, 0);
+        if (!rc_is(c->sticky, NVN_GPU_OK)) return 0;
+        struct feedback_copy *f = first;
+        do {
+            feedback_copy_regions(c, f);
+            f = f->next;
+        } while (g.xfer_general && f != stop && feedback_can_append(c, first, f));
+        xfer_images_end(c, src, dst);
+        if (!rc_is(c->sticky, NVN_GPU_OK)) return 0;
+        first = f;
+    }
+    return 1;
+}
+
+static int feedback_make_all(struct nvn_gpu_cmd_s *c) {
+    // Allocate before recording. cmd_ref owns each image, even on a partial failure.
+    for (struct feedback_copy *f = c->feedback; f != c->feedback_stop; f = f->next)
+        if (!feedback_alloc_view(c, f)) return 0;
+    return feedback_record_copies(c, c->feedback, c->feedback_stop);
 }
 // ---- 到屏障才重拍（11-29 真机固定起点 A/B 达标后缺省开、删开关：帧时中位 55.6 → 35.8 ms）----
 // NVN 下游戏边写一张图边采样它、中间没发让贴图写可见的屏障（纹理失效 / 片元顺序）时，读到旧值是硬件允许的结果
@@ -305,8 +351,7 @@ static int feedback_restart(struct nvn_gpu_cmd_s *c, uint16_t read_mask, int cop
     if (reuse) pass_prefix_dependency(c);
     else nvn_gpu_pass_end(c); // CLEAR / 前面几笔写已落地；只读的新物理通道从 LOAD 开始（活动的遮挡查询在这里结束）
     if (cont_ok) occl_spare_reset(c, &cont);   // 通道外：新要的续段块整块重置（重置只能在通道外）
-    if (copy) for (struct feedback_copy *f = c->feedback; f != c->feedback_stop; f = f->next)
-        if (!feedback_make(c, f)) return 0;
+    if (copy && !feedback_make_all(c)) return 0;
     // 当前绘制已要求重开，趁通道外发布附件写，避免同一笔为顶点采样再拆一次。
     if (copy && c->pipe->pd_prefrag && pd_get(c->cb) == NVK_PD_W_ATTACH)
         c->pd_reopen_bar = 1;

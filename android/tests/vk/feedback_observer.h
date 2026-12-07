@@ -23,6 +23,7 @@ static VkDescriptorSet observed_bound[16];
 // snapshot tests leave them NULL and keep their existing alias assertions.
 static void (*observed_on_begin)(const VkRenderPassBeginInfo *);
 static void (*observed_on_draw)(void);
+static void (*observed_on_copy)(uint32_t, const VkImageCopy *);
 static unsigned (*observed_sample_sets)(void);
 static PFN_vkVoidFunction (*observed_command)(const char *);
 static void observer_reset(void) {
@@ -102,6 +103,7 @@ OBS_TYPE(vkCmdDraw);
 OBS_REAL(vkCmdCopyImage);
 VKAPI_ATTR void VKAPI_CALL __wrap_vkCmdCopyImage(VkCommandBuffer c,VkImage src,VkImageLayout sl,VkImage dst,VkImageLayout dl,uint32_t n,const VkImageCopy *r) {
     pthread_mutex_lock(&observed_mu);observed_copies++;
+    if (observed_on_copy) observed_on_copy(n, r);
     unsigned i=0;while(i<observed_ntargets&&observed_copy_targets[i]!=dst)i++;
     if(i==observed_ntargets){REQUIRE(i<32);observed_copy_targets[observed_ntargets++]=dst;}
     pthread_mutex_unlock(&observed_mu);__real_vkCmdCopyImage(c,src,sl,dst,dl,n,r);
