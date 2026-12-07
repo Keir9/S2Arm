@@ -134,7 +134,7 @@ static void run_case(struct s2a_vk_device *device,const char *dir,int which) {
     int control=which==0||which==4||which==6;unsigned copy_bad=observed_copies!=(skip?0:control?0:which==9?1:which==17?2*draws:draws);   // 17：每笔两个视图各拷一份
     unsigned overlap_want=skip?(which==10?4:2):0,overlap_bad=observed_overlap!=overlap_want;   // 缺省下描述符里仍是原图：10 的两个槽都是附件，15 / 19 只有槽 1 是
     unsigned begins_bad=0;if(which==10||which==15||which==19)begins_bad=skip?begins!=3:begins<=3;   // 缺省：2 次清屏 + 1 次主通道，没有反馈重开；旧行为每笔多重开一次
-    if(which==16||which==17)begins_bad=begins!=5;   // 池里登记的是「本笔没写」的附件：缺省与旧行为一样照旧拷快照、拆通道（只免「写着的」）
+    if(which==16||which==17)begins_bad=begins!=4;   // 池里登记的是「本笔没写」的附件：缺省与旧行为一样照旧拷快照、拆通道（只免「写着的」）
     // 免拷逐条日志限流：每个（管线、图）首次一行——两笔 draw 只记一行；有快照的案例一行都不记
     unsigned logs_bad=skip_logs!=(skip?1u:0u);
     printf("feedback dq=%d case=%d draws=%u live-overlap=%u copies=%u copy-bad=%u begins=%u begins-bad=%u overlap-bad=%u pixel-bad=%u skip-logs=%u logs-bad=%u\n",dq_mode,which,draws,observed_overlap,observed_copies,copy_bad,begins,begins_bad,overlap_bad,pixels_bad,skip_logs,logs_bad);

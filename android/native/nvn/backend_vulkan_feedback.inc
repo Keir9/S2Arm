@@ -289,10 +289,12 @@ static int feedback_restart(struct nvn_gpu_cmd_s *c, uint16_t read_mask, int cop
     // 读回时并回原槽（occl_spare_*），样本数连续。不截断查询后假报成功：续段槽要不到（保险丝到顶 / 分配或建池失败）时，
     // 只这一个查询续不下去（occl_spare_reserve 已记下，它的读数按未完成处理），拆通道照做、整段不失败。
     // occl_spare_reserve 只在主机侧预留、不录命令，所以放在拆通道之前。
+    const int pending = c->pending_pass.renderPass != VK_NULL_HANDLE;
+    const int reuse = pending && c->feedback_read_mask == read_mask;
     const int32_t occ = c->q_active;
     struct occl_cont cont = {0};
-    const int cont_ok = occ >= 0 && occl_spare_reserve(c, occ, &cont);
-    if (g_draw_tm) __atomic_fetch_add(&g_feedback_stats[2], 1, __ATOMIC_RELAXED);
+    const int cont_ok = !pending && occ >= 0 && occl_spare_reserve(c, occ, &cont);
+    if (!pending && g_draw_tm) __atomic_fetch_add(&g_feedback_stats[2], 1, __ATOMIC_RELAXED);
     nvn_gpu_pass_desc d = c->pass_desc;
     d.area_w = d.area_h = 0;
     for (uint32_t i = 0; i < d.ncolor && i < 8; i++) if (d.color[i].view) {
@@ -300,7 +302,8 @@ static int feedback_restart(struct nvn_gpu_cmd_s *c, uint16_t read_mask, int cop
     }
     if (d.depth.view) d.depth.load = NVN_GPU_LOAD_LOAD;
     if (d.stencil.view) d.stencil.load = NVN_GPU_LOAD_LOAD;
-    nvn_gpu_pass_end(c); // CLEAR / 前面几笔写已落地；只读的新物理通道从 LOAD 开始（活动的遮挡查询在这里结束）
+    if (reuse) pass_prefix_dependency(c);
+    else nvn_gpu_pass_end(c); // CLEAR / 前面几笔写已落地；只读的新物理通道从 LOAD 开始（活动的遮挡查询在这里结束）
     if (cont_ok) occl_spare_reset(c, &cont);   // 通道外：新要的续段块整块重置（重置只能在通道外）
     if (copy) for (struct feedback_copy *f = c->feedback; f != c->feedback_stop; f = f->next)
         if (!feedback_make(c, f)) return 0;
@@ -308,7 +311,17 @@ static int feedback_restart(struct nvn_gpu_cmd_s *c, uint16_t read_mask, int cop
     if (copy && c->pipe->pd_prefrag && pd_get(c->cb) == NVK_PD_W_ATTACH)
         c->pd_reopen_bar = 1;
     c->feedback_read_mask = read_mask;
-    pass_begin_held(c, &d, 1);   // 附件沿用本通道已登记的句柄（见 pass_begin_held）
+    if (reuse) {
+        // 仍是同一组附件与 LOAD/STORE。快照拷贝已把源恢复为 GENERAL，首绘使用原先保活的 framebuffer。
+        c->pending_pass.renderArea = (VkRect2D){{0, 0}, {d.w, d.h}};
+        c->pass_desc.area_w = c->pass_desc.area_h = 0;
+    } else {
+        pass_begin_held(c, &d, 1);
+        if (pending && occ >= 0 && rc_is(c->sticky, NVN_GPU_OK)) {
+            c->q_active = occ;   // 原声明槽尚未开过，不占续段槽
+            pass_begin_query(c);
+        }
+    }
     if (copy) {   // 本笔新拍的快照记下通道序号（读数）
         int n = 0;
         for (struct feedback_copy *f = c->feedback; f != c->feedback_stop; f = f->next) { f->pass_serial = c->fb_pass_serial; n++; }

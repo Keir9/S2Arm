@@ -181,18 +181,19 @@ static void run_case(struct s2a_vk_device *device,const char *dir,int which) {
     REQUIRE(nvn_gpu_fence_failed()==0);REQUIRE(observed_draws==draws+(which==C_CLEAR || which==C_CLEAR_OTHER || which==C_PARTIAL || mixed || depth));   // 通道内清除由后端画一笔整屏三角形（nvn_gpu_clear_rect），也经过 vkCmdDraw
     const unsigned char *bytes=nvn_gpu_buf_cpu(rb);
     // 红通道期望区间（8 位 unorm 取整差 1 以内）：0.25 → 64，0.5 → 127–128，0.75 → 191–192
-    unsigned lo=191, hi=192, copies_want=2, begins_want=5;
+    unsigned lo=191, hi=192, copies_want=2, begins_want=4;   // 两个初始化 CLEAR，首张快照在物理开遍前拍
     switch (which) {
     case C_REPASS: case C_COLLIDE_ONE: case C_EVICT_OLD:
         lo=127; hi=128; copies_want=1; break;
     case C_BORROW: case C_THREE: case C_CLEAR_OTHER: case C_BAD_CLEAR:
-        lo=127; hi=128; copies_want=1; begins_want=4; break;
+        lo=127; hi=128; copies_want=1; begins_want=3; break;
     case C_CLEAR: case C_DEPTH: lo=63; hi=64; break;
-    case C_XCLEAR: case C_LOAD_CLEAR: case C_EVICT_WRITTEN:
-        lo=63; hi=64; begins_want=6; break;
-    case C_EVICT_UNKNOWN: case C_CS: begins_want=6; break;
+    case C_XCLEAR: case C_EVICT_WRITTEN:
+        lo=63; hi=64; break;
+    case C_LOAD_CLEAR:
+        lo=63; hi=64; begins_want=5; break;   // 第二个逻辑遍必须先清屏、再取源
     case C_MIXED: copies_want=4; break;  // 一图脏，两张都要重拍
-    case C_ALT: lo=hi=255; copies_want=3; begins_want=6; break;
+    case C_ALT: lo=hi=255; copies_want=3; begins_want=5; break;
     }
     unsigned pixel_bad=0;
     for(unsigned i=0;i<16;i++) {

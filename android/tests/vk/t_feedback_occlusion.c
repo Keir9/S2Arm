@@ -41,6 +41,24 @@ void nvn_plat_log(int l, const char *c, const char *s) { (void)l; fprintf(stderr
 // if the command did not request them. Include continuation slots and both queues.
 static unsigned clear_passes, non_general;
 static _Atomic unsigned queries, wrong_flags;
+static _Atomic unsigned physical_passes, copies, first_copy_passes, first_copy_queries;
+static PFN_vkCmdBeginRenderPass real_begin_pass;
+static PFN_vkCmdCopyImage real_copy_image;
+static VKAPI_ATTR void VKAPI_CALL observe_pass(VkCommandBuffer cb, const VkRenderPassBeginInfo *info,
+                                               VkSubpassContents contents) {
+    atomic_fetch_add(&physical_passes, 1);
+    real_begin_pass(cb, info, contents);
+}
+static VKAPI_ATTR void VKAPI_CALL observe_copy(VkCommandBuffer cb, VkImage src, VkImageLayout sl,
+                                               VkImage dst, VkImageLayout dl, uint32_t n, const VkImageCopy *r) {
+    if (!atomic_fetch_add(&copies, 1)) {
+        atomic_store(&first_copy_passes, atomic_load(&physical_passes));
+        atomic_store(&first_copy_queries, atomic_load(&queries));
+    }
+    real_copy_image(cb, src, sl, dst, dl, n, r);
+}
+_Static_assert(__builtin_types_compatible_p(__typeof__(&observe_pass), PFN_vkCmdBeginRenderPass), "NDK pass begin");
+_Static_assert(__builtin_types_compatible_p(__typeof__(&observe_copy), PFN_vkCmdCopyImage), "NDK image copy");
 static VkQueryControlFlags expected_flags;
 static PFN_vkCmdBeginQuery real_begin_query;
 static VKAPI_ATTR void VKAPI_CALL observe_query(VkCommandBuffer cb, VkQueryPool pool,
@@ -52,6 +70,14 @@ static VKAPI_ATTR void VKAPI_CALL observe_query(VkCommandBuffer cb, VkQueryPool 
 extern __typeof__(vkGetDeviceProcAddr) __real_vkGetDeviceProcAddr;
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL __wrap_vkGetDeviceProcAddr(VkDevice dev, const char *name) {
     PFN_vkVoidFunction fn = __real_vkGetDeviceProcAddr(dev, name);
+    if (fn && !strcmp(name, "vkCmdBeginRenderPass")) {
+        real_begin_pass = (PFN_vkCmdBeginRenderPass)fn;
+        return (PFN_vkVoidFunction)observe_pass;
+    }
+    if (fn && !strcmp(name, "vkCmdCopyImage")) {
+        real_copy_image = (PFN_vkCmdCopyImage)fn;
+        return (PFN_vkVoidFunction)observe_copy;
+    }
     if (fn && !strcmp(name, "vkCmdBeginQuery")) {
         real_begin_query = (PFN_vkCmdBeginQuery)fn;
         return (PFN_vkVoidFunction)observe_query;
@@ -74,11 +100,12 @@ _Static_assert(__builtin_types_compatible_p(__typeof__(&observe_query), PFN_vkCm
 _Static_assert(__builtin_types_compatible_p(__typeof__(&__wrap_vkCreateRenderPass), PFN_vkCreateRenderPass), "NDK pass");
 
 // 完成回调里把读数拷出来（d->occlusion 只在回调期间有效）
-static struct { _Atomic int n; uint32_t status, nocc; uint64_t occ[8]; char why[200]; } g_done;
+static struct { _Atomic int n; uint32_t status, nocc, valid_timestamp; uint64_t occ[8]; char why[200]; } g_done;
 static void done(void *u, const nvn_gpu_done *d) {
     (void)u;
     g_done.status = d->status;
     g_done.nocc = d->nocclusion;
+    g_done.valid_timestamp = d->ntimestamps == 1 && d->timestamps && d->timestamps[0].valid;
     memset(g_done.occ, 0, sizeof g_done.occ);
     if (d->occlusion) memcpy(g_done.occ, d->occlusion, (d->nocclusion < 8 ? d->nocclusion : 8) * sizeof g_done.occ[0]);
     snprintf(g_done.why, sizeof g_done.why, "%s", d->why ? d->why : "");
@@ -125,7 +152,9 @@ static unsigned expected_red(unsigned draws) {   // 每笔：读快照 + 0.25 �
     return v;
 }
 
-static void run_case(struct s2a_vk_device *device, const char *dir, const struct occ_case *k) {
+enum prefix_case { MATERIALIZED_CLEAR, LAZY_LOAD, LAZY_MASKED_CLEAR, LAZY_TIMESTAMP };
+
+static void run_case(struct s2a_vk_device *device, const char *dir, const struct occ_case *k, enum prefix_case load_prefix) {
     nvn_gpu_open_desc od = {0};
     od.host_device = device; od.app_label = "feedback-occlusion";
     GPU(nvn_gpu_open(&od, &err));
@@ -165,6 +194,9 @@ static void run_case(struct s2a_vk_device *device, const char *dir, const struct
     (void)nvn_gpu_vk_test_occl_skip_begin(k->skip_begin);
     (void)nvn_gpu_vk_test_occl_declared_miss(k->declared_miss);   // 读回在完成回调之前，回调之后才恢复
     const uint64_t lost0 = nvn_unimpl_count("gpu", "occlusion_continuation_lost"), miss0 = nvn_unimpl_count("gpu", "occlusion_continuation_part_missing"), used0 = used_now();
+    atomic_store(&physical_passes, 0);
+    atomic_store(&copies, 0);
+    const unsigned queries_before = atomic_load(&queries);
     GPU(nvn_gpu_cmd_begin(&cd, &cmd, &err));
     for (unsigned i = 0; i < 2; i++) {   // 两张都清成 0.25 红（通道不声明遮挡）
         nvn_gpu_pass_desc p = {0};
@@ -174,6 +206,12 @@ static void run_case(struct s2a_vk_device *device, const char *dir, const struct
     }
     nvn_gpu_pass_desc p = {0};   // 主通道声明遮挡计数
     p.ncolor = 1; p.color[0].view = views[0]; p.color[0].load = NVN_GPU_LOAD_LOAD; p.color[0].store = NVN_GPU_STORE_STORE;
+    // 续段保险丝 / 跨块夹具需要一个已经物化的首段；用相同底色的 CLEAR 保持原样本与像素。
+    if (!load_prefix) {
+        p.color[0].load = NVN_GPU_LOAD_CLEAR;
+        p.color[0].clear.f[0] = .25f;
+        p.color[0].clear.f[3] = 1;
+    }
     p.w = p.h = 4; p.layers = 1; p.occlusion = 1;
     nvn_gpu_pass_begin(cmd, &p);
     nvn_gpu_set_pipe(cmd, pipe);
@@ -185,14 +223,22 @@ static void run_case(struct s2a_vk_device *device, const char *dir, const struct
     nvn_gpu_bind(cmd, NVN_GPU_SH_FS, b, 2);
     nvn_gpu_draw_args a = {0};
     a.prim = 4; a.count = 3; a.instances = 1;
+    const unsigned guest_timestamp = load_prefix == LAZY_TIMESTAMP;
     unsigned total = k->plain;
     // 每笔前发一次游戏的贴图可见性屏障：本夹具测的是「每笔重拍、拆通道时遮挡查询怎么续接」，到屏障才重拍（t_feedback_bar.c）下没有屏障会借上一份快照、不拆通道
     for (unsigned i = 0; i < k->plain; i++) { nvn_gpu_note_texture_barrier(cmd); nvn_gpu_draw(cmd, &a); }
     for (unsigned s = 0; s < k->nslot; s++) {
         nvn_gpu_occlusion(cmd, (int32_t)s);
+        if (guest_timestamp) nvn_gpu_timestamp(cmd, 0, NVN_COUNTER_TYPE_TIMESTAMP_TOP);
         for (unsigned i = 0; i < k->draws[s]; i++) { nvn_gpu_note_texture_barrier(cmd); nvn_gpu_draw(cmd, &a); }
         nvn_gpu_occlusion(cmd, -1);
         total += k->draws[s];
+    }
+    const unsigned masked_clear = load_prefix == LAZY_MASKED_CLEAR;
+    if (masked_clear) {
+        nvn_gpu_clear clear = {.color = 0, .color_mask = 2, .w = 2, .h = 4};
+        clear.value.f[1] = 1.0f;
+        nvn_gpu_clear_rect(cmd, &clear);
     }
     nvn_gpu_pass_end(cmd);
     nvn_gpu_copy_tex_buf(cmd, images[0], 0, 0, NULL, rb, 0, 16, 64);
@@ -224,12 +270,33 @@ static void run_case(struct s2a_vk_device *device, const char *dir, const struct
     const unsigned lost = (unsigned)(nvn_unimpl_count("gpu", "occlusion_continuation_lost") - lost0), miss = (unsigned)(nvn_unimpl_count("gpu", "occlusion_continuation_part_missing") - miss0);
     if (lost != k->want_lost) { bad++; EXPECT(0, "「续不下去」计数应增加 %u，实为 %u", k->want_lost, lost); }
     if (miss != k->want_miss) { bad++; EXPECT(0, "「有一段没读到」计数应增加 %u，实为 %u", k->want_miss, miss); }
-    const long wu = want_used(k), used = (long)(used_now() - used0);
+    if (load_prefix) {
+        // 两个有副作用的 CLEAR 遍必须保留。此后每笔反馈一次拷贝、一个绘制遍；
+        // 首次拷贝之前，不能为了全 LOAD 或逻辑遮挡开物理遍或物理查询。
+        const unsigned passes = atomic_load(&physical_passes);
+        const unsigned copied = atomic_load(&copies);
+        const unsigned expected_passes = 2 + total + masked_clear + guest_timestamp;
+        const unsigned query_count = atomic_load(&queries) - queries_before;
+        EXPECT(passes == expected_passes, "lazy prefix: physical passes expected=%u actual=%u", expected_passes, passes);
+        EXPECT(copied == total, "snapshot copies expected=%u actual=%u", total, copied);
+        if (total) {
+            EXPECT(atomic_load(&first_copy_passes) == 2, "physical begins before snapshot expected=2 actual=%u",
+                   atomic_load(&first_copy_passes));
+            EXPECT(atomic_load(&first_copy_queries) == queries_before, "query began before first snapshot");
+        }
+        EXPECT(query_count == total + guest_timestamp, "physical query begins expected=%u actual=%u",
+               total + guest_timestamp, query_count);
+        EXPECT(g_done.valid_timestamp == guest_timestamp, "guest timestamp expected=%u actual=%u",
+               guest_timestamp, g_done.valid_timestamp);
+        printf("lazy prefix: %s physical-passes=%u snapshots=%u physical-queries=%u valid-timestamp=%u\n",
+               k->name, passes, copied, query_count, g_done.valid_timestamp);
+    }
+    const long wu = load_prefix ? (total ? (long)total - 1 : 0) : want_used(k), used = (long)(used_now() - used0);
     if (wu >= 0 && used != wu) { bad++; EXPECT(0, "续段开出次数应增加 %ld，实为 %ld", wu, used); }
     const unsigned char *bytes = nvn_gpu_buf_cpu(rb);
     const unsigned red = expected_red(total);
     unsigned pixels_bad = 0;
-    for (unsigned i = 0; i < 16; i++) if (bytes[i * 4] != red || bytes[i * 4 + 1] != 0 || bytes[i * 4 + 2] != 0 || bytes[i * 4 + 3] != 255) pixels_bad++;
+    for (unsigned i = 0; i < 16; i++) if (bytes[i * 4] != red || bytes[i * 4 + 1] != (masked_clear && i % 4 < 2 ? 255 : 0) || bytes[i * 4 + 2] != 0 || bytes[i * 4 + 3] != 255) pixels_bad++;
     for (unsigned i = 64; i < 80; i++) if (bytes[i] != 0xa5) pixels_bad++;
     if (pixels_bad) { bad++; EXPECT(0, "像素不符 %u 处（期望红 %u）", pixels_bad, red); }
     printf("feedback-occlusion case=%s dq=%d stale=%d draws=%u samples(期望→真结果)=%s lost=%u miss=%u red=%u pixel-bad=%u bad=%u\n", k->name, dq_mode, stale_properties, total, got[0] ? got : "-", lost, miss, red, pixels_bad, bad);
@@ -261,13 +328,24 @@ int main(int argc, char **argv) {
         {"一个续段没回来：这个查询读 0 不留部分和，下一个查询照常", 2, 0, 2, {5, 2}, 0, 3, 0, 0, 1, 0},
         {"声明槽那一段没回来：这个查询读 0，名下的续段不再并进来", 1, 0, 1, {3}, 0, 0, 0, 0, 1, 1},
     };
-    for (unsigned i = 0; i < sizeof cases / sizeof cases[0]; i++) run_case(&device, argv[1], &cases[i]);
+    for (unsigned i = 0; i < sizeof cases / sizeof cases[0]; i++) run_case(&device, argv[1], &cases[i], MATERIALIZED_CLEAR);
+    const struct occ_case load_cases[] = {
+        {"全 LOAD，逻辑查询内首笔反馈，第二笔重拍", 1, 0, 1, {2}, 0, 0, -1, 0, 0, 0},
+        {"全 LOAD，零绘制查询保留原像素", 1, 0, 1, {0}, 0, 0, -1, 0, 0, 0},
+    };
+    device.load_store_op_none_enabled = 0;
+    for (unsigned i = 0; i < sizeof load_cases / sizeof load_cases[0]; i++)
+        run_case(&device, argv[1], &load_cases[i], LAZY_LOAD);
+    const struct occ_case masked = {"全 LOAD，空查询结束后首笔为遮罩清屏", 1, 0, 1, {0}, 0, 0, -1, 0, 0, 0};
+    run_case(&device, argv[1], &masked, LAZY_MASKED_CLEAR);
+    const struct occ_case timestamp = {"全 LOAD，零绘制查询内发客体戳", 1, 0, 1, {0}, 0, 0, -1, 0, 0, 0};
+    run_case(&device, argv[1], &timestamp, LAZY_TIMESTAMP);
     EXPECT(clear_passes && !non_general, "clear passes=%u non-GENERAL=%u", clear_passes, non_general);
     EXPECT(atomic_load(&queries) && !atomic_load(&wrong_flags), "query begins=%u expected flags=%u wrong=%u",
            atomic_load(&queries), expected_flags, atomic_load(&wrong_flags));
     printf("observed clear passes=%u non-GENERAL=%u query begins=%u flags=%u wrong=%u\n",
            clear_passes, non_general, atomic_load(&queries), expected_flags, atomic_load(&wrong_flags));
     REQUIRE(!s2a_vk_device_destroy(&device, 1));
-    printf("feedback-occlusion cases=%u failures=%u chunk=%u\n", (unsigned)(sizeof cases / sizeof cases[0]), failures, K);
+    printf("feedback-occlusion cases=%u failures=%u chunk=%u\n", (unsigned)(sizeof cases / sizeof cases[0] + sizeof load_cases / sizeof load_cases[0] + 2), failures, K);
     return failures ? 1 : 0;
 }

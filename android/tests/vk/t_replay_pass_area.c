@@ -229,11 +229,12 @@ static void run_case(enum scenario kind, uint64_t signal) {
         d.color[0].load = NVN_GPU_LOAD_CLEAR; d.color[0].clear.f[2] = d.color[0].clear.f[3] = 1;
         nvn_gpu_pass_begin(active, &d); nvn_gpu_pass_end(active);
         d.color[0].load = NVN_GPU_LOAD_LOAD;
-        if (enabled) { d.area_x = small.x; d.area_y = small.y; d.area_w = small.w; d.area_h = small.h; }
+        // 首绘裁剪落在请求区内，使 MSAA 守卫单独决定物理 renderArea。
+        // 四边多留两像素，色块边界只由片元着色器决定，整面解析仍逐像素核对。
+        const p_scissor bounds = {small.x - 2, small.y - 2, small.w + 4, small.h + 4};
+        if (enabled) { d.area_x = bounds.x; d.area_y = bounds.y; d.area_w = bounds.w; d.area_h = bounds.h; }
         nvn_gpu_pass_begin(active, &d);
-        // 由 shader 按像素产生与 small 一致的写入区域，独立验证整面解析。
-        // 用固定功能裁剪画 MSAA 边缘会把样本覆盖的驱动差异混进这一遍的区域判据。
-        draw(msaa_pipe, vb_high, NULL, 0);
+        draw(msaa_pipe, vb_high, &bounds, 0);
         nvn_gpu_pass_end(active);
         out = make_tex(W, H, NVN_FORMAT_RGBA8, NVN_GPU_TEX_RENDER);
         out_view = make_view(out);
