@@ -47,18 +47,29 @@ int nvn_plat_flag(const char *name, int dflt);
 //   缓存建时不设 EXTERNALLY_SYNCHRONIZED（plc_open），按规范由驱动内部同步，同一缓存可多线程同时建（图形管线早就这么并发建）。
 #define NVK_WARM_COMPUTE_PAR_DEFAULT 0
 #define NVK_WARM_GATE_MS_DEFAULT 60000
-// 取贴图视图备忘（nvk_view_memo，rp_res.c）的缺省值：鸿蒙开（#190：Pura X 静止同包只切此项各 3 局 25.1 → 26.9 帧），其余平台没有同口径读数，缺省关。
-#if defined(__OHOS__)
+// 取贴图视图备忘（nvk_view_memo，rp_res.c）的缺省值：鸿蒙开（#190：Pura X 静止同包只切此项各 3 局 25.1 → 26.9 帧），安卓 7012 起开，其余平台没有同口径读数，缺省关。
+#if defined(__OHOS__) || defined(__ANDROID__)
 #define NVK_VIEW_MEMO_DEFAULT 1
 #else
 #define NVK_VIEW_MEMO_DEFAULT 0
 #endif
 
-// 管线里 UBO 超过设备动态上限时挑几个做动态（nvk_dyn_ubo_part，backend_vulkan.c）的缺省值：鸿蒙开，其余平台没有读数，缺省关。
-#if defined(__OHOS__)
+// 管线里 UBO 超过设备动态上限时挑几个做动态（nvk_dyn_ubo_part，backend_vulkan.c）的缺省值：鸿蒙开，安卓 7012 起开，其余平台没有读数，缺省关。
+#if defined(__OHOS__) || defined(__ANDROID__)
 #define NVK_DYN_UBO_PART_DEFAULT 1
 #else
 #define NVK_DYN_UBO_PART_DEFAULT 0
+#endif
+
+// 取视图备忘的两路组相联 / 窄作废 / 不拿锁的缺省值（rp_res.c）：安卓 7012 起开；其余平台保持原来的直接映射 / 关 / 拿锁。
+#if defined(__ANDROID__)
+#define NVK_VIEW_MEMO_WAYS_DEFAULT 2
+#define NVK_VIEW_REUSE_DEFAULT 1
+#define NVK_PIN_LOCKFREE_DEFAULT 1
+#else
+#define NVK_VIEW_MEMO_WAYS_DEFAULT 1
+#define NVK_VIEW_REUSE_DEFAULT 0
+#define NVK_PIN_LOCKFREE_DEFAULT 0
 #endif
 
 // 一笔绘制「和上一笔一样」的段短路（nvk_draw_same，rp_draw_same.inc）的缺省值：鸿蒙开、其余关。
