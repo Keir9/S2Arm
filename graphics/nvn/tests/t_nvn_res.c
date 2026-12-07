@@ -962,6 +962,7 @@ static void t_linear_in_render_pool(void) {
 }
 
 int main(int argc, char **argv) {
+    rp_perf_refresh();
     if (argc > 1 && (!strcmp(argv[1], "--bc-byte-equal") || !strcmp(argv[1], "--bc-byte-equal-negative"))) {
         t_res_bc_byte_equal(!strcmp(argv[1], "--bc-byte-equal"));
         printf("BC source equality: %d checks, %d failures\n", g_checks, g_fail);
