@@ -17,7 +17,20 @@ OUT.mkdir(parents=True, exist_ok=True)
 CC = os.environ.get('CC', 'cc')
 DRAW = 'graphics/nvn/replay/rp_draw.c'
 
-PREP = 'if (rp_buf_resolve(c, ub->addr, len, &mb, &mo)) { g_ub_buf[st][i] = mb; g_ub_off[st][i] = mo; g_ub_ok[st][i] = 1; }'
+PREP_ELSE = """            if (!pend) continue;   // 没有 GPU 待写回：照旧暂存，不需要镜像
+            nvn_gpu_buf mb; uint64_t mo;
+            if (rp_buf_resolve(c, ub->addr, len, &mb, &mo)) { g_ub_buf[st][i] = mb; g_ub_off[st][i] = mo; g_ub_ok[st][i] = 1; }"""
+PREP_FACTS = """            g_ub_ep[st][i] = g_ub_gen; g_ub_ok[st][i] = 0; g_ub_pq[st][i] = pend ? 2 : 1;
+            if (!pend) continue;
+            nvn_gpu_buf mb; uint64_t mo;
+            if (rp_buf_resolve(c, ub->addr, len, &mb, &mo)) { g_ub_buf[st][i] = mb; g_ub_off[st][i] = mo; g_ub_ok[st][i] = 1; }"""
+
+
+def no_prep(block):
+    return block.replace('if (rp_buf_resolve(', 'if (0 && rp_buf_resolve(', 1)
+
+
+PREP = [(PREP_ELSE, no_prep(PREP_ELSE)), (PREP_FACTS, no_prep(PREP_FACTS))]
 # 图形阶段「只用准备阶段给的镜像、不在通道内现场解析」的限定（#2380 起在 cbuf_mirror 里；带上下一行注释，这行在文件里不唯一）
 GUARD = '''    if (st < RP_PROG_STAGES) {
         // Resolving again inside a graphics pass could end it via rp_xfer_cmd.'''
@@ -27,13 +40,27 @@ HOLD = '''                    if (!ub->addr || !ub->size) continue;
                     if (!rp_buf_gpu_pending(ub->addr, ub->size)) continue;   // 没有 GPU 待写回：照旧暂存，不需要镜像'''
 
 mutations = [
-    ('撤掉准备阶段的预解析（回到修前：发绑定时才发现待写回）', [(PREP, 'if (0 && rp_buf_resolve(c, ub->addr, len, &mb, &mo)) { g_ub_buf[st][i] = mb; g_ub_off[st][i] = mo; g_ub_ok[st][i] = 1; }')],
+    ('撤掉准备阶段的预解析（回到修前：发绑定时才发现待写回）', PREP,
      'uniform_gpu_pending_unprepared") == 0'),   # 撤掉预解析后：主场景这一笔走「不解析 + 记账」兜底
     ('准备阶段解析不出来时又允许在通道内现场解析（去掉「只许计算阶段」的限定）',
-     [(PREP, 'if (0 && rp_buf_resolve(c, ub->addr, len, &mb, &mo)) { g_ub_buf[st][i] = mb; g_ub_off[st][i] = mo; g_ub_ok[st][i] = 1; }'),
+     [*PREP,
       (GUARD, '''    if (0) {
         // Resolving again inside a graphics pass could end it via rp_xfer_cmd.''')],   # 去掉限定：图形阶段没准备也落到 rp_buf_resolve 现场解析
      'uniform_gpu_pending_unprepared") == 1'),   # 去掉限定后：兜底场景会在通道内解析，记账没了
+    ('撤掉「全进程零待写回」整段快路',
+     [('if (g_ub_none_pending) return CBUF_STAGED;', 'if (0) return CBUF_STAGED;')],
+     'rp_test_gpu_pending_calls() == 0'),   # 撤掉后：零待写回这一笔仍会逐槽查 pending
+    ('撤掉「这一槽预解析已问过、没有待写回」的前置结论',
+     [('g_ub_pq[st][entry] == 1) return CBUF_STAGED;', 'g_ub_pq[st][entry] == 9) return CBUF_STAGED;')],
+     'rp_test_gpu_pending_calls() == 1'),   # 撤掉后：发绑定 / 屏障又各查一遍
+    ('落地后仍用预解析时的镜像（不重查 pending）',
+     [('    if (!rp_buf_gpu_pending(ub->addr, len)) return CBUF_STAGED;',
+       '    if (0) return CBUF_STAGED;')],
+     'g_fb[1][0].u.b.buf == &g_arena_buf'),   # 落地后应回暂存，变异体仍交镜像
+    ('拿上一笔的镜像（去掉预解析代际）',
+     [('entry >= RP_PROG_ENT_MAX || g_ub_ep[st][entry] != g_ub_gen || !g_ub_ok[st][entry]',
+       'entry >= RP_PROG_ENT_MAX || !g_ub_ok[st][entry]')],
+     'rp_test_cbuf_mirror(NULL, 0, 0, ub4, 256, 0) == 2'),   # 代际不符应报未准备，变异体交旧镜像
 ]
 others = ['graphics/nvn/tests/t_nvn_replay.c', 'graphics/nvn/tests/nvn_clear_view_unused.c',
           *('graphics/nvn/replay/' + x for x in ('rp_exec.c','rp_split.c', 'rp_copy_t2b.c', 'rp_clear_tex.c', 'rp_draw_tex.c', 'rp_state.c', 'rp_entry.c', 'rp_res.c', 'rp_buf.c', 'rp_pass.c', 'rp_present.c', 'nvn_unimpl.c')),

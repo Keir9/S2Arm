@@ -756,6 +756,8 @@ void nvn_gpu_dispatch(nvn_gpu_cmd c, nvn_gpu_pipe cp, uint32_t x, uint32_t y, ui
 void nvn_gpu_set_dyn(nvn_gpu_cmd c, const nvn_gpu_dyn *d) { (void)c; g_set_dyns++; g_last_dyn = *d; }
 void nvn_gpu_set_vbuf(nvn_gpu_cmd c, uint32_t stream, nvn_gpu_buf b, uint64_t off) { (void)c; if (g_order_active && stream == 0) { g_order_vbuf = b; g_order_voff = off; } if (g_nvb < 4) { g_vb[g_nvb].stream = stream; g_vb[g_nvb].off = off; } g_nvb++; }
 static int g_bind_calls[5];   // 图形各阶段各发了几次绑定
+// 用例钩子：某个图形阶段绑定发完后，把一笔登记好的 GPU 写落地（核「预解析 2 → 发绑定前 1」）
+static int g_land_after_bind_stage = -1; static uint64_t g_land_after_bind_key, g_land_after_bind_id;
 void nvn_gpu_bind(nvn_gpu_cmd c, nvn_gpu_stage st, const nvn_gpu_binding *b, uint32_t n) { (void)c;
     for (uint32_t i = 0; i < n; i++) if (b[i].cls == NVN_GPU_RES_TBUF && b[i].u.view) {
         nvn_gpu_view v = b[i].u.view; g_tbuf_binds[st]++;
@@ -769,7 +771,12 @@ void nvn_gpu_bind(nvn_gpu_cmd c, nvn_gpu_stage st, const nvn_gpu_binding *b, uin
     CHECK(st >= NVN_GPU_SH_VS && st <= NVN_GPU_SH_TES);
     if (st < NVN_GPU_SH_VS || st > NVN_GPU_SH_TES) return;
     if (!g_pass_open) g_bind_outside++;
-    int i = (int)st; g_bind_calls[i]++; g_nfb[i] = n; memcpy(g_fb[i], b, (n < 16 ? n : 16) * sizeof *b); }
+    int i = (int)st; g_bind_calls[i]++; g_nfb[i] = n; memcpy(g_fb[i], b, (n < 16 ? n : 16) * sizeof *b);
+    if ((int)st == g_land_after_bind_stage && g_land_after_bind_id) {
+        extern void rp_buf_gpu_write_land(uint64_t, uint64_t, int);
+        rp_buf_gpu_write_land(g_land_after_bind_key, g_land_after_bind_id, 0);
+        g_land_after_bind_stage = -1; g_land_after_bind_id = 0;
+    } }
 void nvn_gpu_draw(nvn_gpu_cmd c, const nvn_gpu_draw_args *a) {
 #ifdef S2A_TEST_TREG_SCRUB
     if (g_prebind_observe_draw) g_prebind_observe_draw();
@@ -12035,6 +12042,92 @@ static void t_graphics_cbuf_prep_before_pass(void) {
     CHECK(g_draw_outside == 0);
     CHECK(g_gdraws == 2);
     CHECK(nvn_unimpl_count("draw", "uniform_gpu_pending_unprepared") == 0);   // 准备阶段给了镜像
+    CHECK(g_nfb[1] == 1 && g_fb[1][0].u.b.buf && g_fb[1][0].u.b.buf != &g_arena_buf);   // 有未落地写：绑的是镜像
+
+#ifdef S2A_GPU_LAND_TEST
+    // 预解析问过「这一槽没有待写回」后，发绑定不再问第二遍（同一笔不会冒出新的写）。
+    // 另放一笔别的地址的未落地写，让「全进程零待写回」快路不成立，只看逐槽结论。
+    {   g_gdraws = 0; g_bind_outside = 0; g_draw_outside = 0; g_pass_ends = 0; g_arena_used = 0;
+        pass_fresh(); memset(g_pmem, 0, sizeof g_pmem); nvn_be_pool_add(g_pmem, sizeof g_pmem);
+        const uint64_t ub2 = (uint64_t)(uintptr_t)g_pmem + PG;
+        memset(g_pmem + PG, 0x33, 512);
+        uint64_t kx = 0; const uint64_t idx = rp_buf_gpu_write_note(ub2 + 2 * PG, 64, &kx); CHECK(idx != 0);
+        stream s = {0}; q_env(&s);
+        g_fprog.nent[0] = 1; g_fprog.ent[0][0].cls = NVN_GPU_RES_UBO; g_fprog.ent[0][0].src_kind = NVN_RB_CBUF;
+        p_bind_program_id *id = put(&s, OP_BIND_PROGRAM, sizeof *id); id->prog = &pg; id->serial = pg.serial; id->stages = 0x1f;
+        p_bind_buf *b = put(&s, OP_BIND_UBO, sizeof *b); b->stage = 0; b->index = 0; b->addr = ub2; b->size = 256;
+        q_draw(&s); end(&s);
+        extern void rp_test_gpu_pending_calls_reset(void); extern int rp_test_gpu_pending_calls(void);
+        rp_test_gpu_pending_calls_reset();
+        submit1(&s); fake_complete(NVN_GPU_DONE_OK);
+        CHECK(g_gdraws == 1);
+        CHECK(g_nfb[0] == 1 && g_fb[0][0].u.b.buf == &g_arena_buf);   // 没有待写回：暂存
+        CHECK(rp_test_gpu_pending_calls() == 1);   // 只有预解析问一次；发绑定 / 屏障都复用这一槽的结论
+        rp_buf_gpu_write_land(kx, idx, 0);
+    }
+
+    // 预解析时这一槽有 GPU 待写回（pq=2），发绑定前落地（2→1）：必须回到暂存，不能用上一刻的镜像。
+    {   g_gdraws = 0; g_bind_outside = 0; g_draw_outside = 0; g_pass_ends = 0; g_arena_used = 0;
+        pass_fresh(); memset(g_pmem, 0, sizeof g_pmem); nvn_be_pool_add(g_pmem, sizeof g_pmem);
+        const uint64_t ub0 = (uint64_t)(uintptr_t)g_pmem + PG, ub1 = ub0 + PG;
+        memset(g_pmem + PG, 0x11, 512); memset(g_pmem + 2 * PG, 0x22, 512);
+        uint64_t k1 = 0; const uint64_t id1 = rp_buf_gpu_write_note(ub1, 256, &k1); CHECK(id1 != 0);
+        stream s = {0}; q_env(&s);
+        g_fprog.nent[0] = 1; g_fprog.ent[0][0].cls = NVN_GPU_RES_UBO; g_fprog.ent[0][0].src_kind = NVN_RB_CBUF;
+        g_fprog.nent[1] = 1; g_fprog.ent[1][0].cls = NVN_GPU_RES_UBO; g_fprog.ent[1][0].src_kind = NVN_RB_CBUF;
+        p_bind_program_id *id = put(&s, OP_BIND_PROGRAM, sizeof *id); id->prog = &pg; id->serial = pg.serial; id->stages = 0x1f;
+        p_bind_buf *b = put(&s, OP_BIND_UBO, sizeof *b); b->stage = 0; b->index = 0; b->addr = ub0; b->size = 256;
+        b = put(&s, OP_BIND_UBO, sizeof *b); b->stage = 1; b->index = 0; b->addr = ub1; b->size = 256;
+        q_draw(&s); end(&s);
+        g_land_after_bind_stage = NVN_GPU_SH_VS; g_land_after_bind_key = k1; g_land_after_bind_id = id1;
+        submit1(&s);
+        g_land_after_bind_stage = -1; g_land_after_bind_id = 0;
+        fake_complete(NVN_GPU_DONE_OK);
+        CHECK(g_gdraws == 1);
+        CHECK(g_nfb[1] == 1 && g_fb[1][0].u.b.buf == &g_arena_buf);   // 落地后走暂存，不是预解析时的镜像
+        CHECK(nvn_unimpl_count("draw", "uniform_gpu_pending_unprepared") == 0);
+    }
+
+    // 全进程零未落地 GPU 写：整段预解析不跑，发绑定也不查 pending。
+    {   g_gdraws = 0; g_bind_outside = 0; g_draw_outside = 0; g_pass_ends = 0; g_arena_used = 0;
+        pass_fresh(); memset(g_pmem, 0, sizeof g_pmem); nvn_be_pool_add(g_pmem, sizeof g_pmem);
+        const uint64_t ub3 = (uint64_t)(uintptr_t)g_pmem + PG;
+        memset(g_pmem + PG, 0x44, 512);
+        extern int rp_test_gw_live(void); extern void rp_test_gpu_pending_calls_reset(void); extern int rp_test_gpu_pending_calls(void);
+        CHECK(rp_test_gw_live() == 0);
+        stream s = {0}; q_env(&s);
+        g_fprog.nent[0] = 1; g_fprog.ent[0][0].cls = NVN_GPU_RES_UBO; g_fprog.ent[0][0].src_kind = NVN_RB_CBUF;
+        p_bind_program_id *id = put(&s, OP_BIND_PROGRAM, sizeof *id); id->prog = &pg; id->serial = pg.serial; id->stages = 0x1f;
+        p_bind_buf *b = put(&s, OP_BIND_UBO, sizeof *b); b->stage = 0; b->index = 0; b->addr = ub3; b->size = 256;
+        q_draw(&s); end(&s);
+        rp_test_gpu_pending_calls_reset();
+        submit1(&s); fake_complete(NVN_GPU_DONE_OK);
+        CHECK(g_gdraws == 1);
+        CHECK(g_nfb[0] == 1 && g_fb[0][0].u.b.buf == &g_arena_buf);   // 暂存
+        CHECK(rp_test_gpu_pending_calls() == 0);   // none_pending：预解析、发绑定、屏障都没查
+    }
+
+    // 代际：上一笔给这一槽备过镜像，这一笔没写它（零待写回推进代际），之后又出现新待写回。
+    // 计算 / 顶点转计算版没有预解析，代际不符必须报未准备，不能拿上一笔的镜像。
+    {   g_gdraws = 0; g_bind_outside = 0; g_draw_outside = 0; g_pass_ends = 0; g_arena_used = 0;
+        pass_fresh(); memset(g_pmem, 0, sizeof g_pmem); nvn_be_pool_add(g_pmem, sizeof g_pmem);
+        const uint64_t ub4 = (uint64_t)(uintptr_t)g_pmem + PG;
+        memset(g_pmem + PG, 0x55, 512);
+        uint64_t k4 = 0; const uint64_t id4 = rp_buf_gpu_write_note(ub4, 256, &k4); CHECK(id4 != 0);
+        {   stream s = {0}; q_env(&s);   // 第一笔：有镜像，ok[0][0]=1
+            g_fprog.nent[0] = 1; g_fprog.ent[0][0].cls = NVN_GPU_RES_UBO; g_fprog.ent[0][0].src_kind = NVN_RB_CBUF;
+            p_bind_program_id *id = put(&s, OP_BIND_PROGRAM, sizeof *id); id->prog = &pg; id->serial = pg.serial; id->stages = 0x1f;
+            p_bind_buf *b = put(&s, OP_BIND_UBO, sizeof *b); b->stage = 0; b->index = 0; b->addr = ub4; b->size = 256;
+            q_draw(&s); end(&s); submit1(&s); }
+        rp_buf_gpu_write_land(k4, id4, 0);
+        {   stream s = {0}; q_env(&s);   // 第二笔：没有待写回，预解析跳过并推进代际，不写这一槽
+            q_draw(&s); end(&s); submit1(&s); fake_complete(NVN_GPU_DONE_OK); }
+        uint64_t k5 = 0; const uint64_t id5 = rp_buf_gpu_write_note(ub4, 256, &k5); CHECK(id5 != 0);   // 又有新待写回
+        extern int rp_test_cbuf_mirror(nvn_gpu_cmd, int, unsigned, uint64_t, uint32_t, int);
+        CHECK(rp_test_cbuf_mirror(NULL, 0, 0, ub4, 256, 0) == 2);   // 2 = 未准备：代际不符，旧 ok 不算
+        rp_buf_gpu_write_land(k5, id5, 0);
+    }
+
 
     // 兜底：准备阶段解析失败（替身钩子）时，图形阶段不许在通道内解析，只能暂存 + 具名记账。
     // 修前的写法会在这里现场解析，兜底场景就没有这笔账了。
@@ -12054,6 +12147,7 @@ static void t_graphics_cbuf_prep_before_pass(void) {
         fake_complete(NVN_GPU_DONE_OK);
         CHECK(nvn_unimpl_count("draw", "uniform_gpu_pending_unprepared") == 1);   // 具名记账：图形阶段不现场解析
         CHECK(g_bind_outside == 0 && g_draw_outside == 0); }
+#endif
 
     g_snap_prog = NULL; pass_fresh();
 }

@@ -17,8 +17,8 @@ CC = os.environ.get('CC', 'cc')
 RES = 'graphics/nvn/replay/rp_draw.c'
 
 mutations = [
-    ('不核写代号','g_lb[pi].gen == rp_cpu_write_gen && g_lb[pi].reg_gen == rp_tex_reg_gen() && g_lb[pi].pg == pg && g_lb[pi].base_instance == base_instance;','g_lb[pi].reg_gen == rp_tex_reg_gen() && g_lb[pi].pg == pg && g_lb[pi].base_instance == base_instance;'),
-    ('不核 base instance','g_lb[pi].pg == pg && g_lb[pi].base_instance == base_instance;','g_lb[pi].pg == pg;'),
+    ('不核写代号','g_lb[pi].gen == rp_cpu_write_gen && g_lb[pi].reg_gen == rp_tex_reg_gen() && g_lb[pi].pg == pg &&\n                     (!prog_stage_reads_drv0(pg, pi) || g_lb[pi].base_instance == base_instance);','g_lb[pi].reg_gen == rp_tex_reg_gen() && g_lb[pi].pg == pg &&\n                     (!prog_stage_reads_drv0(pg, pi) || g_lb[pi].base_instance == base_instance);'),
+    ('不核 base instance','g_lb[pi].gen == rp_cpu_write_gen && g_lb[pi].reg_gen == rp_tex_reg_gen() && g_lb[pi].pg == pg &&\n                     (!prog_stage_reads_drv0(pg, pi) || g_lb[pi].base_instance == base_instance);','g_lb[pi].gen == rp_cpu_write_gen && g_lb[pi].reg_gen == rp_tex_reg_gen() && g_lb[pi].pg == pg;'),
     ('不核常量地址','g_lb[pi].ub_a[i] == cb->addr && ',''),
     ('不核常量长度','&& g_lb[pi].ub_s[i] == cb->size;',';'),
     ('存储缓冲脏也算部分沿用','g_bind_part_dirty[st] = !rp_args_dirty[st] && rp_bind_dirty[st];','g_bind_part_dirty[st] = 1;'),

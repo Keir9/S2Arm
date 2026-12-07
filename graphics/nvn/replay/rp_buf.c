@@ -150,6 +150,11 @@ static int land_noresync_on(void) {
 }
 #ifdef S2A_GPU_LAND_TEST
 int rp_test_gw_live(void) { return __atomic_load_n(&g_gw_live, __ATOMIC_ACQUIRE); }
+#ifdef S2A_GPU_LAND_TEST
+static uint64_t g_test_pending_calls;
+void rp_test_gpu_pending_calls_reset(void) { __atomic_store_n(&g_test_pending_calls, 0, __ATOMIC_RELAXED); }
+int rp_test_gpu_pending_calls(void) { return (int)__atomic_load_n(&g_test_pending_calls, __ATOMIC_RELAXED); }
+#endif
 void rp_test_gw_merge_reload(void) { __atomic_store_n(&g_gw_merge_on, -1, __ATOMIC_RELAXED); }   // 单测换开关值后让下一次登记立刻重读
 int rp_test_gw_get(uint64_t pool_key, int i, uint64_t *off, uint64_t *len) {   // 这个池登记表第 i 条的区间；返回表里的条数（池没有镜像 = -1）
     pthread_mutex_lock(&g_bmu);
@@ -1341,7 +1346,11 @@ static int actr_any(uint64_t addr, uint64_t len) {
     if (g_gwp_count) rp_gwp_seq_hits++;   // 单测读数：只有 rp_gwp_seq_test_reset 打开后才写，生产热路零原子
     return any;
 }
+int rp_buf_gpu_pending_any(void) { return __atomic_load_n(&g_gw_live, __ATOMIC_ACQUIRE) != 0; }
 int rp_buf_gpu_pending(uint64_t addr, uint64_t len) {
+#ifdef S2A_GPU_LAND_TEST
+    __atomic_add_fetch(&g_test_pending_calls, 1, __ATOMIC_RELAXED);
+#endif
     if (!len || !__atomic_load_n(&g_gw_live, __ATOMIC_ACQUIRE)) return 0;
     addr = buf_address(addr, len);
     if (actr_bloom_reject(addr, len)) return 0;   // 一定不在有未落地写的池里：一次加载 + 位与，不碰 g_bmu
