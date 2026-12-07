@@ -7874,6 +7874,7 @@ static int binding_equal(const nvn_gpu_binding *a, const nvn_gpu_binding *b) {
 }
 
 void nvn_gpu_bind(nvn_gpu_cmd ch, nvn_gpu_stage st, const nvn_gpu_binding *b, uint32_t n) {
+    DQ_BATCH_SCOPE();   // 一笔 API 里的 vkCmd 记录共用一次生产者锁，读完 / 写完一次发布
     struct nvn_gpu_cmd_s *c = ch;
     if (!c || !rc_is(c->sticky, NVN_GPU_OK)) return;
     if (!c->in_pass && (!c->pipe || c->pipe->pass)) { set_sticky(c, NVN_GPU_E_ORDER, "bind 在通道外（非计算管线）"); return; }
