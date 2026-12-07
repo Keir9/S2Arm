@@ -1664,7 +1664,7 @@ enum cbuf_source { CBUF_STAGED, CBUF_MIRROR, CBUF_UNPREPARED, CBUF_UNBINDABLE };
 
 // A completion may land the write between draw preparation and binding. Both
 // descriptor binding and hazard tracking must choose the current source.
-static enum cbuf_source cbuf_mirror(nvn_gpu_cmd c, int st, unsigned entry,
+static inline enum cbuf_source cbuf_mirror(nvn_gpu_cmd c, int st, unsigned entry,
                                     const p_bind_buf *ub, nvn_gpu_binding *binding, int cache_ok) {
     const uint64_t len = cbuf_len(ub);
     // cache_ok：图形阶段，预解析结果属于这一笔。预解析时已经问过「有没有待写回」：
@@ -2075,7 +2075,9 @@ static int cbuf_bind_one(struct rp_rec *R, nvn_gpu_cmd c, const struct rp_prog *
     if (cp->max_ubo_range && len > cp->max_ubo_range) return skip("uniform_buffer_exceeds_device_range", rec);
     if (!rp_pool_find(ub->addr, len, NULL, NULL)) return skip("uniform_buffer_outside_pools", rec);
     rp_perf_add(RP_PERF_UBO_N, 1); rp_perf_add(RP_PERF_UBO_KB, len >> 10);
-    const enum cbuf_source source = cbuf_mirror(c, st, i, ub, o, gfx);
+    // 全进程零未落地写且这一笔预解析有效：cbuf_mirror 只可能回暂存，直接免掉调用帧。
+    const enum cbuf_source source = (gfx && g_ub_cache_valid && g_ub_none_pending && g_sm_mode != 2)
+                                        ? CBUF_STAGED : cbuf_mirror(c, st, i, ub, o, gfx);
     if (source == CBUF_MIRROR) {
         rp_perf_add(RP_PERF_UBO_MIRROR_N, 1);
         if (g_btm) g_bt[4] += dt_now() - cbuf_t0;
@@ -3655,9 +3657,11 @@ afbc_draw_rebind:;
         for (int st = 0; st < RP_PROG_STAGES && !need; st++) for (uint32_t i = 0; i < g_prog->nent[st] && !need; i++) {
             const nvn_gpu_layout_ent *e = &pe[st][i];
             if (e->src_kind == NVN_RB_CBUF) {
-                nvn_gpu_binding mirror;
-                if (cbuf_mirror(c, st, i, &rp_S.ubo[st][e->src_reg], &mirror, 1) == CBUF_MIRROR)
-                    ACCESS_READ(compute_read_buf(mirror.u.b.buf, mirror.u.b.off, mirror.u.b.len));
+                if (!(g_ub_cache_valid && g_ub_none_pending && g_sm_mode != 2)) {   // 零待写回：没有镜像可读，免掉调用帧
+                    nvn_gpu_binding mirror;
+                    if (cbuf_mirror(c, st, i, &rp_S.ubo[st][e->src_reg], &mirror, 1) == CBUF_MIRROR)
+                        ACCESS_READ(compute_read_buf(mirror.u.b.buf, mirror.u.b.off, mirror.u.b.len));
+                }
                 continue;
             }
             if (!(e->access & NVN_GPU_ACC_R)) continue;

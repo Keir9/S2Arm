@@ -48,7 +48,9 @@ mutations = [
         // Resolving again inside a graphics pass could end it via rp_xfer_cmd.''')],   # 去掉限定：图形阶段没准备也落到 rp_buf_resolve 现场解析
      'uniform_gpu_pending_unprepared") == 1'),   # 去掉限定后：兜底场景会在通道内解析，记账没了
     ('撤掉「全进程零待写回」整段快路',
-     [('if (g_ub_none_pending) return CBUF_STAGED;', 'if (0) return CBUF_STAGED;')],
+     [('if (g_ub_none_pending) return CBUF_STAGED;', 'if (0) return CBUF_STAGED;'),
+      ('gfx && g_ub_cache_valid && g_ub_none_pending && g_sm_mode != 2', '0'),
+      ('!(g_ub_cache_valid && g_ub_none_pending && g_sm_mode != 2)', '(1)')],
      'rp_test_gpu_pending_calls() == 0'),   # 撤掉后：零待写回这一笔仍会逐槽查 pending
     ('撤掉「这一槽预解析已问过、没有待写回」的前置结论',
      [('g_ub_pq[st][entry] == 1) return CBUF_STAGED;', 'g_ub_pq[st][entry] == 9) return CBUF_STAGED;')],
