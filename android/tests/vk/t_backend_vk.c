@@ -8713,17 +8713,21 @@ static void c85_redundant_state(const char *dir) {
     nvn_gpu_set_pipe(c, pipe); nvn_gpu_set_dyn(c, &dyn); nvn_gpu_set_vbuf(c, 0, vb, 0); nvn_gpu_draw(c, &da);
     nvn_gpu_set_pipe(c, pipe); nvn_gpu_set_dyn(c, &dyn); nvn_gpu_set_vbuf(c, 0, vb, 0); nvn_gpu_draw(c, &da);
     C85_EXPECT("① 两笔相同", 1, 1, 1, 1, 1, 1, 1, 1, 0);
+    nvn_gpu_draw(c, &da);   // 不重设动态 / 顶点流：dyn_gen 与 vbuf_mask 快路必须仍不重发
+    C85_EXPECT("①b 连续同笔（不重设动态 / 顶点流）", 1, 1, 1, 1, 1, 1, 1, 1, 0);
     dyn.sc[0] = 16; nvn_gpu_set_dyn(c, &dyn); nvn_gpu_draw(c, &da);
     C85_EXPECT("② 只改裁剪", 1, 1, 2, 1, 1, 1, 1, 1, 0);
+    dyn.st_ref[0] = 1; nvn_gpu_set_dyn(c, &dyn); nvn_gpu_draw(c, &da);
+    C85_EXPECT("②b 只改模板参考值", 1, 1, 2, 1, 2, 1, 1, 1, 0);
     nvn_gpu_set_vbuf(c, 0, vb, 16); da.ioff = 6; nvn_gpu_draw(c, &da); da.ioff = 0;
-    C85_EXPECT("③ 只换顶点 / 索引偏移", 1, 1, 2, 1, 1, 1, 2, 2, 0);
+    C85_EXPECT("③ 只换顶点 / 索引偏移", 1, 1, 2, 1, 2, 1, 2, 2, 0);
     nvn_gpu_clear cl; memset(&cl, 0, sizeof cl); cl.color = 0; cl.color_mask = 0xf; cl.stencil_mask = 0xff; cl.x = 0; cl.y = 0; cl.w = 8; cl.h = 8;
     nvn_gpu_clear_rect(c, &cl); nvn_gpu_set_pipe(c, pipe); nvn_gpu_draw(c, &da);
-    C85_EXPECT("④ 矩形清除之后", 2, 2, 3, 2, 2, 2, 3, 3, 0);
+    C85_EXPECT("④ 矩形清除之后", 2, 2, 3, 2, 3, 2, 3, 3, 0);
     nvn_gpu_pass_end(c);
     p.color[0].load = NVN_GPU_LOAD_LOAD; nvn_gpu_pass_begin(c, &p);
     nvn_gpu_set_pipe(c, pipe); nvn_gpu_set_dyn(c, &dyn); nvn_gpu_draw(c, &da);
-    C85_EXPECT("⑤ 新通道", 3, 3, 4, 3, 3, 3, 4, 4, 0);
+    C85_EXPECT("⑤ 新通道", 3, 3, 4, 3, 4, 3, 4, 4, 0);
     nvn_gpu_pass_end(c);
     nvn_gpu_rc r = nvn_gpu_cmd_commit(c, 140, on_done, NULL, &e);
     CHECK(OK(r), "C85 commit（计数段）：%d %s", r.code, e.why);
@@ -11897,6 +11901,12 @@ int main(int argc, char **argv) {
     }
     if (argc > 5 && !strcmp(argv[2], "--c89-child")) return c89_child_main(argv);   // C89 里被 SIGKILL 的那一局：由 c89_midrun_save 起
     printf("device: %s (%s)\n", g_dev.properties.deviceName, g_dev.driver_name);
+    if (argc > 2 && !strcmp(argv[2], "--dyn-gen-only")) {   // 只跑 C85：动态状态代际 / 顶点流位图的冗余状态计数
+        c85_redundant_state(argv[1]);
+        printf("DYN_GEN failures=%d\n", g_fail);
+        s2a_vk_device_destroy(&g_dev, 1);
+        return g_fail ? 1 : 0;
+    }
 #ifdef S2A_PIPE_CACHE_TAIL_TEST
     if (argc > 2 && !strcmp(argv[2], "--pipe-cache-tail")) {
         g_desc.host_device = &g_dev;

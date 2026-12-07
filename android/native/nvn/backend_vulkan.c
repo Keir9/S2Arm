@@ -531,7 +531,9 @@ struct nvn_gpu_cmd_s {
     uint32_t pass_natt;
     nvn_gpu_dyn dyn;
     int has_dyn;
+    uint64_t dyn_gen;   // nvn_gpu_set_dyn 每写一次加一：绘制用它跳过三组动态量的逐字节比较
     struct { nvn_gpu_buf buf; uint64_t off; } vbuf[16];
+    uint16_t vbuf_mask;   // 位 s = 第 s 条顶点流已绑（buf != 0）
     // 变换反馈（v30 nvn_gpu_xfb_set）：want = 游戏要求捕获；active = 本通道里 vkCmdBeginTransformFeedbackEXT 生效中；
     //   bar = 本通道捕获过，结束通道后补屏障；fresh = 下次开始时从绑定起点写的槽；mask = 绑了的槽
     nvn_gpu_xfb_desc xfb;
@@ -568,6 +570,7 @@ struct nvn_gpu_cmd_s {
     struct {
         VkPipeline gpipe;                                  // 绑着的图形管线（空 = 不知道）
         uint8_t vp_ok, sc_ok, bc_ok, st_ok, db_ok, ib_ok;
+        uint64_t dyn_gen; VkPipeline dyn_pipe;   // 动态状态代际 / 上次发这三组时的管线（管线键里的深度偏移开关会变）
         VkViewport vp; VkRect2D sc; float bc[4]; uint32_t st[2][3]; float db[3];
         uint16_t vb_ok; VkBuffer vb[16]; VkDeviceSize vboff[16];
         VkBuffer ib; VkDeviceSize ioff; VkIndexType it;
@@ -7830,6 +7833,7 @@ void nvn_gpu_set_dyn(nvn_gpu_cmd ch, const nvn_gpu_dyn *d) {
     if (!d) { set_sticky(c, NVN_GPU_E_ARG, "set_dyn 为空"); return; }
     c->dyn = *d;
     c->has_dyn = 1;
+    c->dyn_gen++;
 }
 
 void nvn_gpu_set_vbuf(nvn_gpu_cmd ch, uint32_t stream, nvn_gpu_buf bh, uint64_t off) {
@@ -7838,6 +7842,8 @@ void nvn_gpu_set_vbuf(nvn_gpu_cmd ch, uint32_t stream, nvn_gpu_buf bh, uint64_t 
     if (stream >= 16) { set_sticky(c, NVN_GPU_E_ARG, "顶点流 %u 越界", stream); return; }
     c->vbuf[stream].buf = bh;
     c->vbuf[stream].off = off;
+    if (bh) c->vbuf_mask |= (uint16_t)(1u << stream);
+    else c->vbuf_mask &= (uint16_t)~(1u << stream);
     if (bh) cmd_ref(c, bh, REF_BUF);
 }
 
@@ -7892,63 +7898,68 @@ void nvn_gpu_bind(nvn_gpu_cmd ch, nvn_gpu_stage st, const nvn_gpu_binding *b, ui
     if (!b && n) { set_sticky(c, NVN_GPU_E_ARG, "bind 表为空"); return; }
     if (n > 64) { set_sticky(c, NVN_GPU_E_ARG, "一个阶段一次绑定 %u 项，超过上限 64（原先多出来的被悄悄丢掉）", n); return; }
     if ((uint32_t)st > NVN_GPU_SH_CS) { set_sticky(c, NVN_GPU_E_ARG, "bind 阶段越界"); return; }
+    struct nvn_gpu_pipe_s *const p = c->pipe;
+    const uint32_t snent = p->stage_nent[st];
+    const nvn_gpu_layout_ent *const sents = p->stage_ents[st];
+    const int pmask = c->pool_active;   // 本段有没有池表绑定；没有就整段跳过逐项池表检查
     // 同一命令段里重复发同一组绑定（同一程序连着画多笔）：整组按字节比对，
     // 完全相同就不必逐项 binding_equal / 重写 c->binds / 再 cmd_ref（本段第一次已经记过引用）。
-    if (n == c->nbinds[st] && c->desc_layout == c->pipe->layout &&
+    if (n == c->nbinds[st] && c->desc_layout == p->layout &&
         (!n || !memcmp(b, &c->binds[st][0].b, (size_t)n * sizeof b[0]))) return;
-    if (c->desc_layout != c->pipe->layout) c->desc_dirty = 0xfu;
+    if (c->desc_layout != p->layout) c->desc_dirty = 0xfu;
     else {
         uint32_t max = n > c->nbinds[st] ? n : c->nbinds[st];
         for (uint32_t i = 0; i < max; i++) {
             const nvn_gpu_binding *old = i < c->nbinds[st] ? &c->binds[st][i].b : NULL, *next = i < n ? &b[i] : NULL;
             if (old && next && binding_equal(old, next)) continue;
-            if (old && next && c->pipe->stage_dyn[st] && old->cls == NVN_GPU_RES_UBO && next->cls == NVN_GPU_RES_UBO && old->ent == next->ent && old->elem == next->elem
-                && old->ent < c->pipe->stage_nent[st] && c->pipe->stage_dyn[st][old->ent] >= 0 && old->u.b.buf == next->u.b.buf && old->u.b.len == next->u.b.len
+            if (old && next && p->stage_dyn[st] && old->cls == NVN_GPU_RES_UBO && next->cls == NVN_GPU_RES_UBO && old->ent == next->ent && old->elem == next->elem
+                && old->ent < snent && p->stage_dyn[st][old->ent] >= 0 && old->u.b.buf == next->u.b.buf && old->u.b.len == next->u.b.len
                 && ((old->u.b.off ^ next->u.b.off) & ~g_dyn_lo_mask) == 0) {   // 偏移的高位（缺省高 32 位）在描述符里（write_binds），不同就是内容变了，走脏组
                 c->dyn_dirty = 1;   // 动态 UBO 只换了偏移的低 32 位：组内容没变，不重写，只用新偏移重绑（见 bind_descriptor_groups）
                 __atomic_fetch_add(&g_dyn_fast, 1, __ATOMIC_RELAXED);
                 continue;
             }
-            if (old && old->ent < c->pipe->stage_nent[st]) c->desc_dirty |= 1u << c->pipe->stage_ents[st][old->ent].set;
-            if (next && next->ent < c->pipe->stage_nent[st]) c->desc_dirty |= 1u << c->pipe->stage_ents[st][next->ent].set;
+            if (old && old->ent < snent) c->desc_dirty |= 1u << sents[old->ent].set;
+            if (next && next->ent < snent) c->desc_dirty |= 1u << sents[next->ent].set;
         }
     }
     uint32_t count = 0;
     for (uint32_t i = 0; i < n && i < 64; i++) {
-        if (b[i].ent < 64 && c->pool_binds[st][b[i].ent]) {
+        if (pmask && b[i].ent < 64 && c->pool_binds[st][b[i].ent]) {
             set_sticky(c, NVN_GPU_E_LAYOUT, "普通绑定与池表使用相同布局项"); return;
         }
-        if (c->pipe->stage_nent[st] && b[i].ent >= c->pipe->stage_nent[st]) {
+        if (snent && b[i].ent >= snent) {
             set_sticky(c, NVN_GPU_E_LAYOUT, "绑定项 %u 的 ent %u 越界", i, b[i].ent);
             return;
         }
-        const nvn_gpu_layout_ent *e = c->pipe->stage_nent[st] ? &c->pipe->stage_ents[st][b[i].ent] : NULL;
+        const nvn_gpu_layout_ent *e = snent ? &sents[b[i].ent] : NULL;
         if (e && e->cls != b[i].cls) { set_sticky(c, NVN_GPU_E_LAYOUT, "绑定项 %u 类别 %u != 布局 %u", i, b[i].cls, e->cls); return; }
-        struct nvn_gpu_tex_s *bt = bind_tex_of(&b[i]);
+        const uint32_t bcls = b[i].cls;
+        struct nvn_gpu_tex_s *bt = (bcls == NVN_GPU_RES_TEX || bcls == NVN_GPU_RES_TEX_SAMP || bcls == NVN_GPU_RES_IMAGE) ? bind_tex_of(&b[i]) : NULL;
         if (bt && bt->samples == 1 && (bt->target == NVN_TEXTURE_TARGET_2D_MULTISAMPLE || bt->target == NVN_TEXTURE_TARGET_2D_MULTISAMPLE_ARRAY)) {
             set_sticky(c, NVN_GPU_E_UNSUPPORTED, "msaa_sampled_single: 多重采样纹理降为单采样后不能作为多采样着色器输入"); return;
         }
         c->binds[st][count].b = b[i];
-        if (b[i].cls == NVN_GPU_RES_TEX_SAMP) {
+        if (bcls == NVN_GPU_RES_TEX_SAMP) {
             if (!b[i].u.ts.view || !b[i].u.ts.samp) {
                 set_sticky(c, NVN_GPU_E_LAYOUT, "TEX_SAMP 绑定缺 view 或 samp");
                 return;
             }
             cmd_ref(c, b[i].u.ts.view, REF_VIEW);
             cmd_ref(c, b[i].u.ts.samp, REF_SAMP);
-        } else if (b[i].cls == NVN_GPU_RES_TEX && b[i].u.view) cmd_ref(c, b[i].u.view, REF_VIEW);
-        else if (b[i].cls == NVN_GPU_RES_SAMP && b[i].u.samp) cmd_ref(c, b[i].u.samp, REF_SAMP);
-        else if (b[i].cls == NVN_GPU_RES_IMAGE) {
+        } else if (bcls == NVN_GPU_RES_TEX && b[i].u.view) cmd_ref(c, b[i].u.view, REF_VIEW);
+        else if (bcls == NVN_GPU_RES_SAMP && b[i].u.samp) cmd_ref(c, b[i].u.samp, REF_SAMP);
+        else if (bcls == NVN_GPU_RES_IMAGE) {
             if (!b[i].u.view || !(b[i].u.view->usage & VK_IMAGE_USAGE_STORAGE_BIT)) {
                 set_sticky(c, NVN_GPU_E_LAYOUT, "IMAGE 绑定需要具有存储用途的视图");
                 return;
             }
             cmd_ref(c, b[i].u.view, REF_VIEW);
         }
-        else if (b[i].cls == NVN_GPU_RES_TBUF || b[i].cls == NVN_GPU_RES_IMAGE_TBUF) {
-            if (!cmd_ref_texel_view(c, b[i].u.view, b[i].cls)) return;
+        else if (bcls == NVN_GPU_RES_TBUF || bcls == NVN_GPU_RES_IMAGE_TBUF) {
+            if (!cmd_ref_texel_view(c, b[i].u.view, bcls)) return;
         }
-        else if ((b[i].cls == NVN_GPU_RES_UBO || b[i].cls == NVN_GPU_RES_SSBO) && b[i].u.b.buf) cmd_ref(c, b[i].u.b.buf, REF_BUF);
+        else if ((bcls == NVN_GPU_RES_UBO || bcls == NVN_GPU_RES_SSBO) && b[i].u.b.buf) cmd_ref(c, b[i].u.b.buf, REF_BUF);
         count++;
     }
     c->nbinds[st] = count;
@@ -8574,10 +8585,15 @@ void nvn_gpu_draw(nvn_gpu_cmd ch, const nvn_gpu_draw_args *a) {
     //   上游校验层 #10897 / #11945）。这类管线不设，并把影子作废：下一条正常管线照常重发，不依赖切管线时这几项是否保留。
     const int frag_state = !p->key.rast_discard;
     if (!frag_state) { c->es.bc_ok = 0; c->es.st_ok = 0; }
-    const float bc[4] = {c->dyn.blend_color[0], c->dyn.blend_color[1], c->dyn.blend_color[2], c->dyn.blend_color[3]};
-    if (frag_state && (!c->es.bc_ok || memcmp(c->es.bc, bc, sizeof bc))) { vkCmdSetBlendConstants(c->cb, bc); memcpy(c->es.bc, bc, sizeof bc); c->es.bc_ok = 1; c->es_count[ES_BC]++; }
+    // 同一笔动态状态没再写、管线也没换：三组影子一定还是上次发出去的值，逐字节比较全省。
+    const int dyn_same = c->has_dyn && c->es.dyn_gen == c->dyn_gen && c->es.dyn_pipe == p->pipe &&
+                         c->es.bc_ok && c->es.st_ok && c->es.db_ok && frag_state;
+    if (frag_state && !dyn_same) {
+        const float bc[4] = {c->dyn.blend_color[0], c->dyn.blend_color[1], c->dyn.blend_color[2], c->dyn.blend_color[3]};
+        if (!c->es.bc_ok || memcmp(c->es.bc, bc, sizeof bc)) { vkCmdSetBlendConstants(c->cb, bc); memcpy(c->es.bc, bc, sizeof bc); c->es.bc_ok = 1; c->es_count[ES_BC]++; }
+    }
     // 模板的三个动态量：下标 0 = 正面、1 = 背面（NVN 的面位）。没发过动态状态时用 NVN 缺省（掩码全开、参考值 0）
-    if (frag_state) {
+    if (frag_state && !dyn_same) {
         uint32_t stv[2][3];
         for (int f = 0; f < 2; f++) {
             stv[f][0] = c->has_dyn ? c->dyn.st_vmask[f] & 0xffu : 0xffu;
@@ -8595,17 +8611,18 @@ void nvn_gpu_draw(nvn_gpu_cmd ch, const nvn_gpu_draw_args *a) {
         }
     }
     // 深度偏移（NVN SetPolygonOffsetClamp：factor 乘斜率、units 乘最小可分辨深度差、clamp 限幅）。管线没开偏移时这三个量不起作用，照发 0。
-    {
+    if (!dyn_same) {
         const p_poly_offset *po = &c->dyn.po;
         int on = c->has_dyn && (p->key.poly.offset_en & (1u << p->key.poly.mode));
         if (on && po->clamp != 0.0f && !g.dev->core_features.depthBiasClamp) { set_sticky(c, NVN_GPU_E_UNSUPPORTED, "深度偏移带限幅（clamp=%g），设备没有 depthBiasClamp", (double)po->clamp); return; }
         const float db[3] = {on ? po->units : 0.0f, on ? po->clamp : 0.0f, on ? po->factor : 0.0f};
         if (!c->es.db_ok || memcmp(c->es.db, db, sizeof db)) { vkCmdSetDepthBias(c->cb, db[0], db[1], db[2]); memcpy(c->es.db, db, sizeof db); c->es.db_ok = 1; c->es_count[ES_DB]++; }
     }
+    c->es.dyn_gen = c->dyn_gen; c->es.dyn_pipe = p->pipe;
     const uint64_t dt2 = dtm ? now_ns() : 0;
     uint32_t changed_vbuf = 0;
-    for (uint32_t s = 0; s < 16; s++) {
-        if (!c->vbuf[s].buf) continue;
+    for (uint32_t m = c->vbuf_mask; m; m &= m - 1) {
+        const uint32_t s = (uint32_t)__builtin_ctz(m);
         VkBuffer vb = c->vbuf[s].buf->buffer;
         VkDeviceSize off = c->vbuf[s].off;
         if ((c->es.vb_ok >> s & 1) && c->es.vb[s] == vb && c->es.vboff[s] == off) continue;
