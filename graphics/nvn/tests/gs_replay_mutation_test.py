@@ -17,8 +17,8 @@ mutations = [
      'st == 5 || g_bind_vac ? NVN_GPU_SH_CS : st == 2 ? NVN_GPU_SH_FS : (nvn_gpu_stage)st', 'g_bind_calls[NVN_GPU_SH_GS] == 2'),
     ('gs-pipeline', 'for (int st = 0; st < RP_PROG_STAGES; st++) pd.st[st].sh = pg->sh[st];',
      'for (int st = 0; st < 2; st++) pd.st[st].sh = pg->sh[st];', 'g_last_pdesc.st[NVN_GPU_SH_GS].sh'),
-    ('gs-bind-omitted', 'for (int st = 0; st < RP_PROG_STAGES; st++) if (!bind_stage',
-     'for (int st = 0; st < 2; st++) if (!bind_stage', 'g_bind_calls[NVN_GPU_SH_GS] == 2'),
+    ('gs-bind-omitted', 'for (int st = 0; st < RP_PROG_STAGES; st++)\n        if (!bind_stage_at',
+     'for (int st = 0; st < 2; st++)\n        if (!bind_stage_at', 'g_bind_calls[NVN_GPU_SH_GS] == 2'),
     # 带 GS 的三角带：带索引的也要按 GL 序展开；不展开（按原生三角带画）必须红在带索引用例上
     ('gs-topology', 'prim = prim_shape(prim, gs, ind != 0, restart, &quads);', 'prim = prim_shape(prim, gs && !di, ind != 0, restart, &quads);', 'g_gdraws == 6 && g_last_da.prim == 4'),
     # #696：GS 的三角带按 GL 序展开；换成 Vulkan 原生序（奇三角形 (i, i+2, i+1)）必须红在展开序上
