@@ -90,6 +90,16 @@ static const p_bind_handles *bh_fresh(const p_bind_handles *b, int is_samp, int 
 #define ARGS(st) do { const int st_ = (st); if (live) rp_args_dirty[st_] = 1; if (chg && st_ < 3) *chg |= RP_CHG_PIPE; } while (0)
 #define ARGS_ALL() do { if (live) args_dirty_all(); if (chg) *chg |= RP_CHG_PIPE; } while (0)
 #define LIVE_UNIMPL(...) LIVE(nvn_unimpl(__VA_ARGS__))
+// 顶点属性记录只有 4 字节 x n：逐项比较由编译器内联，不再为「原样重绑」多调一次 memcmp
+// （7028 分时里 state_apply 的 memcmp 从 0.09 涨到 0.16，主要就是这条快路在 miss 时又比了一次）。
+static inline int va_eq(const va_st *a, const va_st *b, int n) {
+    for (int i = 0; i < n; i++) { uint32_t x, y; memcpy(&x, &a[i], 4); memcpy(&y, &b[i], 4); if (x != y) return 0; }
+    return 1;
+}
+static inline int va_raw_eq(const va_st *a, const uint32_t *raw, int n) {   // 录制记录里是裸 32 位字
+    for (int i = 0; i < n; i++) { uint32_t x; memcpy(&x, &a[i], 4); if (x != raw[i]) return 0; }
+    return 1;
+}
 static int state_apply(struct rp_state *S, struct rp_target *R, int live, uint8_t *chg, uint32_t op, const void *a, uint32_t size) {
     switch (op) {
         case OP_SCISSOR: if (!R->has_sc || memcmp(&R->sc, a, sizeof R->sc)) VERL(dyn);
@@ -158,9 +168,9 @@ static int state_apply(struct rp_state *S, struct rp_target *R, int live, uint8_
         case OP_BIND_VATTR: {
             const p_bind_vattr *b = a; va_st at[16]; if (b->n < 0 || b->n > 16) return 1;
             // 原样重绑（游戏每笔都重发同一组属性）：canon 幂等，raw 与已存的 canonical 值逐字相同就没有变化，省掉拷贝 + 逐项 canon + 再比较
-            if (S->nattr == b->n && !memcmp(S->attr, b->st, 4 * (size_t)b->n)) return 1;
+            if (S->nattr == b->n && va_raw_eq(S->attr, b->st, b->n)) return 1;
             memcpy(at, b->st, 4 * (size_t)b->n); for (int i = 0; i < b->n; i++) at[i].fmt = nvn_vattr_fmt_canon(at[i].fmt);
-            if (S->nattr != b->n || memcmp(S->attr, at, 4 * (size_t)b->n)) { memcpy(S->attr, at, 4 * (size_t)b->n); S->nattr = b->n; PSO_DIRTY(); VERL(vbuf); }
+            if (S->nattr != b->n || !va_eq(S->attr, at, b->n)) { memcpy(S->attr, at, 4 * (size_t)b->n); S->nattr = b->n; PSO_DIRTY(); VERL(vbuf); }
             return 1; }
         case OP_BIND_VSTREAM: { const p_bind_vstream *b = a; if (b->n < 0 || b->n > 16) return 1;
             if (S->nstream != b->n || memcmp(S->stream, b->st, 8 * (size_t)b->n)) { memcpy(S->stream, b->st, 8 * (size_t)b->n); S->nstream = b->n; PSO_DIRTY(); VERL(vbuf); }
