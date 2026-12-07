@@ -468,6 +468,33 @@ static atomic_int g_nchk;   // 判过的检查数：汇总行打出来，绿要�
     } while (0)
 #define OK(r) ((r).code == NVN_GPU_OK)
 
+#ifdef S2A_VK_DQ_TEST
+extern uint8_t *dq_test_ring_place(uint8_t *ring, size_t ring_size, uint64_t w, const uint8_t *src, size_t len, uint64_t *w_after);
+// DQ 收批的落环：整批一次预留、尾 wrap、16B 对齐、跨 wrap 保序。纯函数，不碰真实环与录制线程。
+static void t_dq_ring_place(void) {
+    uint8_t ring[4096]; memset(ring, 0xcc, sizeof ring);
+    uint8_t rec[96]; for (int i = 0; i < 96; i++) rec[i] = (uint8_t)(i * 7 + 1);
+    uint64_t w = 0;
+    uint8_t *p = dq_test_ring_place(ring, sizeof ring, w, rec, 64, &w);
+    CHECK(p == ring && w == 64 && !memcmp(ring, rec, 64), "DQ ring: 整批直接放入");
+    w = sizeof ring - 32;
+    p = dq_test_ring_place(ring, sizeof ring, w, rec, 64, &w);
+    CHECK(p == ring && w == (uint64_t)sizeof ring + 64, "DQ ring: 尾 wrap 后从 0 放（w=%llu）", (unsigned long long)w);
+    CHECK(!memcmp(ring, rec, 64), "DQ ring: wrap 后内容保序");
+    const uint32_t *h = (const uint32_t *)(const void *)(ring + sizeof ring - 32);
+    CHECK(h[0] == 0 && h[1] == 32, "DQ ring: 尾 wrap 头 op=%u size=%u", h[0], h[1]);
+    w = 128;
+    p = dq_test_ring_place(ring, sizeof ring, w, rec, 48, &w);
+    CHECK(((uintptr_t)p & 15u) == 0 && w == 176, "DQ ring: 16B 对齐（p=%p w=%llu）", (void *)p, (unsigned long long)w);
+    memset(ring, 0, sizeof ring);
+    w = sizeof ring - 48;
+    p = dq_test_ring_place(ring, sizeof ring, w, rec, 32, &w);
+    CHECK(p == ring + sizeof ring - 48 && w == sizeof ring - 16, "DQ ring: 跨 wrap 前一条");
+    p = dq_test_ring_place(ring, sizeof ring, w, rec + 32, 64, &w);
+    CHECK(p == ring && w == (uint64_t)sizeof ring + 64 && !memcmp(ring, rec + 32, 64), "DQ ring: 跨 wrap 后一条保序");
+}
+#endif
+
 struct done_rec { uint64_t signal; uint32_t status; int code; };
 static struct done_rec g_done[64];
 static atomic_int g_ndone;
@@ -11780,6 +11807,9 @@ static void test_land_direct(const char *dir, int explicit_off) {
 
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);   // 经 tee 的管道默认整块缓冲：超时被杀时最后一行不是卡点；按行刷新才看得出卡在哪
+#ifdef S2A_VK_DQ_TEST
+    t_dq_ring_place();   // DQ 收批落环的纯函数单测：不依赖 Vulkan 设备，先跑
+#endif
     g_memo_on = getenv("S2A_TEST_DESC_MEMO") ? atoi(getenv("S2A_TEST_DESC_MEMO")) != 0 : 1;   // 备忘这一遍开 / 关：没设 = 生产缺省（开）
     if (getenv("S2A_TEST_COUNT_ONLY")) return c658_main(argc, argv);
     if (getenv("S2A_TEST_ERROR697_ONLY")) return error697_only();
