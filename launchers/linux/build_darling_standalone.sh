@@ -1,0 +1,105 @@
+#!/bin/bash
+# SPDX-License-Identifier: Apache-2.0
+# Build and install Darling's standalone mode (mozilla/darling#standalone) for S2Arm.
+#
+#   bash launchers/linux/build_darling_standalone.sh [--source <dir>] [--prefix <dir>] [--jobs N]
+#
+# The standalone branch adds `darling-run`: no setuid, no namespaces, no mounts, no launchd and
+# no prefix. S2Arm uses it to run Apple's Metal compiler without Wine:
+#
+#   <prefix>/bin/darling-run --root <prefix>/libexec/darling <metal> ...
+#
+# Notes learned on the first build (EndeavourOS, 2026-12):
+#  - The fork keeps upstream's relative submodule URLs (`../darling-foo.git`), which resolve to
+#    github.com/mozilla/darling-foo for most submodules that do not exist there. Rewrite them to
+#    github.com/darlinghq/* before `git submodule update`, otherwise git asks for credentials.
+#  - Only libcxx and darlingserver are real mozilla forks in .gitmodules; keep their URLs.
+#  - `-DCOMPONENTS=system` is enough: metal links CoreFoundation + libSystem + libbz2 + libc++.
+#  - `-DTARGET_i386=OFF` avoids the 32-bit multilib requirement.
+set -euo pipefail
+
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+SOURCE=${S2A_DARLING_SRC:-$ROOT/build/linux/darling-src}
+PREFIX=${S2A_DARLING_PREFIX_INSTALL:-$HOME/.local/share/S2Arm/darling}
+JOBS=${JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)}
+BRANCH=standalone
+REPO=https://github.com/mozilla/darling.git
+
+while [ $# -gt 0 ]; do
+    case $1 in
+        --source) SOURCE=$2; shift 2 ;;
+        --prefix) PREFIX=$2; shift 2 ;;
+        --jobs) JOBS=$2; shift 2 ;;
+        -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
+        *) echo "unknown argument: $1" >&2; exit 2 ;;
+    esac
+done
+
+say() { echo "[darling] $*"; }
+
+if ! command -v git-lfs >/dev/null 2>&1; then
+    say "warning: git-lfs is not installed; submodules that use LFS may be checked out as pointers"
+fi
+if [ -x "$PREFIX/bin/darling-run" ] && [ -d "$PREFIX/libexec/darling/usr/libexec/darling" ]; then
+    say "already installed: $PREFIX/bin/darling-run"
+    exit 0
+fi
+
+if [ ! -d "$SOURCE/.git" ]; then
+    say "clone $REPO ($BRANCH) -> $SOURCE"
+    mkdir -p "$(dirname "$SOURCE")"
+    GIT_CLONE_PROTECTION_ACTIVE=false git clone --depth 1 -b "$BRANCH" "$REPO" "$SOURCE"
+fi
+
+say "rewrite relative submodule URLs to github.com/darlinghq"
+python3 - "$SOURCE" <<'PY'
+import re
+import sys
+from pathlib import Path
+
+source = Path(sys.argv[1])
+modules = source / ".gitmodules"
+text = modules.read_text(encoding="utf-8")
+# Relative URLs resolve against mozilla/darling; most of those repos only exist under darlinghq.
+text = re.sub(r"(url = )\.\./(\S+)", r"\1https://github.com/darlinghq/\2", text)
+modules.write_text(text, encoding="utf-8")
+print("relative urls left:", text.count("url = ../"))
+PY
+
+say "fetch submodules (this is the long part)"
+git -C "$SOURCE" submodule sync --recursive >/dev/null
+GIT_TERMINAL_PROMPT=0 GIT_ASKPASS=/bin/true \
+    git -C "$SOURCE" submodule update --init --recursive --depth 1 --jobs "$JOBS"
+
+# An interrupted checkout leaves the index populated but the working tree empty (seen on libcxx).
+for directory in "$SOURCE"/src/external/*/; do
+    if [ -d "$directory/.git" ] && [ ! -e "$directory/CMakeLists.txt" ]; then
+        name=$(basename "$directory")
+        if git -C "$SOURCE" ls-tree HEAD "src/external/$name" | grep -q 160000; then
+            say "restore empty submodule: $name"
+            git -C "$directory" checkout -f HEAD
+        fi
+    fi
+done
+
+say "configure (components=system, no i386, no Swift/Metal)"
+mkdir -p "$SOURCE/build"
+(
+    cd "$SOURCE/build"
+    cmake .. -GNinja \
+        -DTARGET_i386=OFF \
+        -DCOMPONENTS=system \
+        -DCMAKE_INSTALL_PREFIX="$PREFIX" \
+        -DSWIFT_TOOLCHAIN=OFF \
+        -DCOMPILE_PY2_BYTECODE=OFF \
+        -DENABLE_METAL=OFF
+)
+
+say "build -j$JOBS"
+ninja -C "$SOURCE/build" -j"$JOBS"
+say "install -> $PREFIX"
+ninja -C "$SOURCE/build" install
+
+say "verify"
+"$PREFIX/bin/darling-run" --root "$PREFIX/libexec/darling" /bin/bash -c 'echo darling-run-ok'
+say "done: $PREFIX"

@@ -41,6 +41,31 @@ dotnet publish launchers/linux/launcher/App/S2Arm.Linux.csproj -c Release -r lin
 
 发布目录需要 `Engine/`、`Runtime/`（含 `s2arm_env.sh`）、`Shell/`、`Fonts/`、`darling/`（见 `launchers/linux/bundle_linux.py`）。
 
+## Darling standalone（离线着色器运行环境）
+
+S2Arm 用的是 [`mozilla/darling` 的 `standalone` 分支](https://github.com/mozilla/darling/tree/standalone)：它多一个 `darling-run`，无 setuid、无 namespace、无 launchd、无 prefix，直接服务单个 Mach-O 进程。Apple 的 `metal` / `metallib` 在这个模式下可以直接跑：
+
+```bash
+D="$HOME/.local/share/S2Arm/darling"
+M="$HOME/.local/share/S2Arm/metal/toolchain"
+
+"$D/bin/darling-run" --root "$D/libexec/darling" "$M/bin/metal" --version
+"$D/bin/darling-run" --root "$D/libexec/darling" "$M/bin/metal" \
+  -target air64-apple-ios18.0 -c test.metal -o test.air
+"$D/bin/darling-run" --root "$D/libexec/darling" "$M/bin/metallib" test.air -o test.metallib
+```
+
+构建由 `launchers/linux/build_darling_standalone.sh` 一条命令完成（装到 home，不需要 sudo）：
+
+```bash
+bash launchers/linux/build_darling_standalone.sh
+# 可选：--source <源码目录> --prefix <安装目录> --jobs N
+```
+
+脚本会处理 fork 的 submodule 地址：`.gitmodules` 里的相对地址 `../darling-*` 在 mozilla 下大多不存在，要改成 `darlinghq/*`（只有 `libcxx`、`darlingserver` 是真 fork，保留 mozilla）。配置用 `-DTARGET_i386=OFF -DCOMPONENTS=system`，`system` 已经够：`metal` 只链 CoreFoundation + libSystem + libbz2 + libc++。
+
+装好后 `s2arm_env.sh` 会自动认 `~/.local/share/S2Arm/darling`、`/usr` 或随包目录；也可以显式设 `S2A_DARLING_INSTALL` / `S2A_DARLING_ROOT`。
+
 ## 打包（x86_64 Linux）
 
 ```sh

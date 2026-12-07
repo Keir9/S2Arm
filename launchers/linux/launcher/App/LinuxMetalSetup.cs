@@ -19,8 +19,8 @@ public sealed partial class EnvironmentWindow
         panel.Children.Add(Label(L("离线着色器", "Offline shaders"), 16));
         panel.Children.Add(new TextBlock
         {
-            Text = L("出 iPhone 包时预先编好 Metal 着色器，首局不卡。需要一次下载 Apple 的 Metal Toolchain（约 112 MB），由 Apple 提供并受 Apple 许可约束。",
-                     "Precompile Metal shaders while packing so the first launch does not stutter. This downloads Apple's Metal Toolchain (about 112 MB) once; Apple provides it under Apple's licence."),
+            Text = L("出 iPhone 包时预先编好 Metal 着色器，首局不卡。需要一次下载 Apple 的 Metal Toolchain（约 672 MB，解压后约 240 MB），由 Apple 提供并受 Apple 许可约束。",
+                     "Precompile Metal shaders while packing so the first launch does not stutter. This downloads Apple's Metal Toolchain (about 672 MB downloaded, about 240 MB installed) once; Apple provides it under Apple's licence."),
             FontSize = 13, Foreground = Brush.Parse("#A8A6A1"), TextWrapping = TextWrapping.Wrap
         });
         var status = new TextBlock { FontSize = 13, Foreground = Ink, TextWrapping = TextWrapping.Wrap };
@@ -90,7 +90,7 @@ public sealed partial class EnvironmentWindow
             status.Text = L("应用内置引擎缺少下载器，请安装最新版 S2Arm。", "The bundled engine has no downloader; install the latest S2Arm.");
             return;
         }
-        status.Text = L("正在下载并解压…（约 112 MB）", "Downloading and unpacking… (about 112 MB)");
+        status.Text = L("正在下载并解压…（约 672 MB，解压后约 240 MB）", "Downloading and unpacking… (about 672 MB downloaded, about 240 MB installed)");
         var info = new ProcessStartInfo(python)
         {
             UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true,

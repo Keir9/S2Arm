@@ -105,8 +105,10 @@ def _extract_minimal(dmg: Path, work: Path) -> tuple[Path, Path]:
         "Metal.xctoolchain/usr/metal/current",
         "Metal.xctoolchain/usr/metal/*/bin/metal",
         "Metal.xctoolchain/usr/metal/*/bin/air-lld",
-        "Metal.xctoolchain/usr/metal/*/lib/clang/*/include/*",
-        "Metal.xctoolchain/usr/metal/*/lib/clang/*/lib/darwin/libmetal_rt_osx.a",
+        # All clang resources: headers and every libmetal_rt_*/libair_rt_* for ios/osx/tvos/...
+        # (extracting only libmetal_rt_osx.a makes `metal -target air64-apple-ios...` fail to open
+        #  libmetal_rt_ios.a).
+        "Metal.xctoolchain/usr/metal/*/lib/clang/*",
         "Metal.xctoolchain/ToolchainInfo.plist",
     ]
     _run([seven, "x", "-y", f"-o{out}", str(dmg), *patterns])

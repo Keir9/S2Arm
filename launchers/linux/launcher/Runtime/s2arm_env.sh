@@ -8,7 +8,11 @@ if [ -n "${S2A_UI_RUNTIME:-}" ]; then
 else
     R=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 fi
-export S2A_ENGINE="$R/Engine"
+if [ -n "${S2A_UI_ENGINE:-}" ]; then
+    export S2A_ENGINE="$(CDPATH= cd -- "$S2A_UI_ENGINE" && pwd)"
+else
+    export S2A_ENGINE="$R/Engine"
+fi
 export S2A_RUNTIME="$R/Runtime"
 # 同 macOS 适配层：不读用户 site-packages，也不用手动 PYTHONHOME（随包 Python 自己知道 prefix；设错反而起不来）。
 unset PYTHONPATH PYTHONHOME 2>/dev/null || true
@@ -22,6 +26,8 @@ if [ -x "$R/darling/bin/darling-run" ]; then
     export S2A_DARLING_INSTALL="${S2A_DARLING_INSTALL:-$R/darling}"
 elif [ -x /usr/bin/darling-run ]; then
     export S2A_DARLING_INSTALL="${S2A_DARLING_INSTALL:-/usr}"
+elif [ -x "$HOME/.local/share/S2Arm/darling/bin/darling-run" ]; then
+    export S2A_DARLING_INSTALL="${S2A_DARLING_INSTALL:-$HOME/.local/share/S2Arm/darling}"
 else
     export S2A_DARLING_INSTALL="${S2A_DARLING_INSTALL:-$R/darling}"
 fi
