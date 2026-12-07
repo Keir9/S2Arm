@@ -305,8 +305,7 @@ void rp_prog_facts_update(struct rp_prog *p) {
     f->ready = 1;
 }
 // 本笔会不会写 storage 的保守口径（还没有这笔程序的反射时用）：transform feedback / 绑了 SSBO / 程序声明了存储图像 → 不可丢。
-static int rp_fu_storage_bound(void) {
-    struct rp_rec *const R = rp_rec_cur;
+static int rp_fu_storage_bound(struct rp_rec *R) {
     if (rp_S.tf_on) return 1;
     for (int st = 0; st < 6; st++)
         for (int i = 0; i < 16; i++)
@@ -329,14 +328,12 @@ static int rp_fu_storage_bound(void) {
 #define g_sbo_n    (R->sbo_n)
 #define g_sbo_wany (R->sbo_wany)
 static uint64_t sb_len(const p_bind_buf *sb, int ssbo);
-static void sbo_add(uint64_t lo, uint64_t n, int w) {
-    struct rp_rec *const R = rp_rec_cur;
+static void sbo_add(struct rp_rec *R, uint64_t lo, uint64_t n, int w) {
     if (!n) return;
     if (g_sbo_n == SBO_MAX) { if (w) g_sbo_wany = 1; return; }   // 记不下的写按「说不清」算，宁可多拆一次
     g_sbo_lo[g_sbo_n] = lo; g_sbo_hi[g_sbo_n] = lo + n; g_sbo_w[g_sbo_n] = (uint8_t)(w != 0); g_sbo_n++;
 }
-static void pass_store_order(nvn_gpu_cmd c, uint32_t streams) {
-    struct rp_rec *const R = rp_rec_cur;
+static void pass_store_order(struct rp_rec *R, nvn_gpu_cmd c, uint32_t streams) {
     g_sbo_n = 0; g_sbo_wany = 0; int any_w = 0;
     const struct rp_prog_facts *f = &g_prog->facts;
     if (f->ready && !f->overflow) {   // 注册时算好的布局事实：只走真实存在的 SBUFP 项
@@ -348,7 +345,7 @@ static void pass_store_order(nvn_gpu_cmd c, uint32_t streams) {
             const uint64_t n = sb ? sb_len(sb, 1) : 0;
             if (!n) continue;
             const int pre_w = st != NVN_GPU_SH_FS && (e->access & NVN_GPU_ACC_W);
-            sbo_add(sb->addr, n, pre_w); any_w |= pre_w;
+            sbo_add(R, sb->addr, n, pre_w); any_w |= pre_w;
         }
     } else {
         for (int st = 0; st < RP_PROG_STAGES; st++) for (uint32_t i = 0; i < g_prog->nent[st] && i < RP_PROG_ENT_MAX; i++) {
@@ -358,19 +355,19 @@ static void pass_store_order(nvn_gpu_cmd c, uint32_t streams) {
                 const p_bind_buf *sb = e->src_reg < 16 ? &rp_S.ssbo[st][e->src_reg] : NULL;
                 const uint64_t n = sb ? sb_len(sb, 1) : 0;   // 游戏绑的那一段（不是对齐后的宿主窗口：对齐补出来的余数不是这块缓冲的）
                 if (!n) continue;   // 没绑真实内存（空缓冲照画，见 sb_unmapped）：不碰游戏内存
-                sbo_add(sb->addr, n, pre_w); any_w |= pre_w;
+                sbo_add(R, sb->addr, n, pre_w); any_w |= pre_w;
             } else if (pre_w && (e->src_kind == NVN_RB_GMEM || e->src_kind == NVN_RB_IMG || e->src_kind == NVN_RB_IMGU || e->src_kind == NVN_RB_IMGA || e->src_kind == NVN_RB_SBUFQ)) {
                 g_sbo_wany = 1;
             }
         }
     }
-    for (int i = 0; i < 16; i++) if (streams >> i & 1) sbo_add(nvn_ga2ca(rp_S.vbuf[i].address), rp_S.vbuf[i].size, 0);
+    for (int i = 0; i < 16; i++) if (streams >> i & 1) sbo_add(R, nvn_ga2ca(rp_S.vbuf[i].address), rp_S.vbuf[i].size, 0);
     if (!(any_w || g_sbo_wany) || !rp_pass_has_draws()) return;
     int hit = g_sbo_wany;
     for (int k = 0; k < g_sbo_n && !hit; k++) if (g_sbo_w[k]) hit = rp_pass_sb_hit(g_sbo_lo[k], g_sbo_hi[k]);
     if (hit) rp_pass_order_split(c);
 }
-static void pass_store_note(void) { struct rp_rec *const R = rp_rec_cur; for (int k = 0; k < g_sbo_n; k++) rp_pass_sb_note(g_sbo_lo[k], g_sbo_hi[k]); }
+static void pass_store_note(struct rp_rec *R) { for (int k = 0; k < g_sbo_n; k++) rp_pass_sb_note(g_sbo_lo[k], g_sbo_hi[k]); }
 // 程序的着色器会不会写存储缓冲 / 存储图像（布局项的写访问位；同 iOS nvn_mtl.m swrite_note 的判据）。回放层按它记「通道里有着色器写」（rp_pass_note_draw），
 // 游戏随后发顺序屏障时据此在下一笔绘制前拆通道（rp_pass.c rp_pass_barrier）。
 static int prog_shader_writes(const struct rp_prog *pg) {
@@ -442,8 +439,7 @@ static int fu_target_why(const tex_t *t, uint64_t frame, int reflect) {
     if (!s2a_fu_rt_seen_steady(t->serial, sk, (uint64_t)t->d.format, frame)) return RP_FU_NO_STEADY;
     return RP_FU_NO_OK;
 }
-static int rp_fu_skip_why(const p_set_rt *rt, const nvn_gpu_pipe_desc *pd, int writes) {
-    struct rp_rec *const R = rp_rec_cur;
+static int rp_fu_skip_why(struct rp_rec *R, const p_set_rt *rt, const nvn_gpu_pipe_desc *pd, int writes) {
     if (!rt) return RP_FU_NO_TARGET;
     static int occl_on = -1; if (occl_on < 0) occl_on = nvn_plat_flag("nvk_fu_occl", NVK_FU_OCCL_DEFAULT) != 0;
     if (occl_on ? (rp_occl_live && rp_occl_live()) : (rp_occl_want && rp_occl_want())) return RP_FU_NO_OCCL;   // 复位前没人读的计数照跳（rp_exec.c rp_occl_live）
@@ -457,7 +453,7 @@ static int rp_fu_skip_why(const p_set_rt *rt, const nvn_gpu_pipe_desc *pd, int w
             if (pd->st[st].sh != g_prog->sh[st] || (g_prog->fu_storage_stages & bit) ||
                 !(g_prog->fu_readonly_stages & bit)) return RP_FU_NO_STORAGE;
         }
-    } else if (nvk_fu_reflect_on ? rp_fu_storage_bound() : writes) return RP_FU_NO_STORAGE;
+    } else if (nvk_fu_reflect_on ? rp_fu_storage_bound(R) : writes) return RP_FU_NO_STORAGE;
     const uint64_t frame = rp_frame();
     int targets = 0;
     for (int i = 0; i < rt->n && i < 8; i++) {
@@ -510,12 +506,13 @@ static void rp_fu_claim_note(uint64_t ns) {
 uint64_t rp_fu_claim_count(void) { return g_fu_claim_n; }   // 单测读数
 // 还没有程序反射时也必须保护可能的写入和查询。逐槽检查实际绑定，不借上一笔程序的反射（S2Harmony #288）。
 static int rp_live_compile_defer_frame(uint64_t *frame) {
+    struct rp_rec *const R = rp_rec_cur;   // 首用延后这一条不常来：入口取一次即可
     if (!rp_fu_enabled() || !rp_occl_want || rp_occl_want() ||
         !s2a_fu_rt_fresh_now || !s2a_fu_rt_seen_steady) return 0;
     for (unsigned st = 0; st < sizeof rp_S.img / sizeof rp_S.img[0]; st++)
         for (unsigned slot = 0; slot < sizeof rp_S.img[0] / sizeof rp_S.img[0][0]; slot++)
             if (rp_S.img[st][slot]) return 0;
-    if (rp_fu_skip_why(rp_pass_target(), NULL, rp_fu_storage_bound())) return 0;   // 还没有管线描述：反射开时按不可跳（保守）
+    if (rp_fu_skip_why(R, rp_pass_target(), NULL, rp_fu_storage_bound(R))) return 0;   // 还没有管线描述：反射开时按不可跳（保守）
     *frame = rp_frame();
     return 1;
 }
@@ -721,7 +718,7 @@ static nvn_gpu_rc rp_draw_pipe_async(const nvn_gpu_pipe_desc *pd, const p_set_rt
     rp_peek_note_use(pd, ident);   // 首遇推演读数：这条是不是推演踢出去的（推演窗口外一句返回）
     // 后端缓存里有就直接用（同 kick 的第一步）；没有才判这笔可不可跳：不可跳的按急活踢（回放线程反正要等它，后台取到时升档）
     if (nvn_gpu_pipe_lookup && nvn_gpu_pipe_lookup(pd, &cached)) { *out = cached; return rp_fu_ok(); }
-    const int why_not = rp_fu_skip_why(rt, pd, rp_fu_storage_write());   // S2Arm：带管线描述（反射判只读阶段）；S2Harmony #369：判定提到踢后台之前
+    const int why_not = rp_fu_skip_why(R, rt, pd, rp_fu_storage_write());   // S2Arm：带管线描述（反射判只读阶段）；S2Harmony #369：判定提到踢后台之前
     const int may_skip = !why_not;
     int k = !may_skip && nvn_vk_pipe_demand_kick_urgent ? nvn_vk_pipe_demand_kick_urgent(pd, ident, &cached, NULL) : nvn_vk_pipe_demand_kick(pd, ident, &cached);
     if (k == RP_FU_DEMAND_READY) { *out = cached; return rp_fu_ok(); }
@@ -1856,6 +1853,7 @@ static int vac_dispatch(nvn_gpu_cmd c, const struct rp_prog *gp, const p_draw *d
 #define g_spill     (R->spill)
 #define g_spill_len (R->spill_len)   // 本次派发的共享内存溢出缓冲（rp_dispatch 分配，绑定时用；0 = 没有）
 static int g_spill_on = -1, g_spill_said;   // 平台开关 nvk_spill（缺省开；关时 spill 程序的派发报名跳过，真机 A/B 用）；会话内前 64 次 spill 派发各记一行
+static int bind_stage(struct rp_rec *R, nvn_gpu_cmd c, const struct rp_prog *pg, int st, uint32_t base_instance, const nvn_gpu_view *tv, const nvn_gpu_samp *ts, const void *rec) { return bind_stage_at(R, c, pg, st, st, base_instance, tv, ts, NULL, rec); }
 // NVN2 推常量槽里的存储缓冲（NVN_RB_SBUFQ）：槽 src_reg 内 src_off 处 {8 字节地址, 4 字节大小}（地址同 iOS nvn_mtl.m SBUFQ；
 //   大小同 NVN 存储描述符 / SBUFP 口径：0 = 地址所在池的剩余长度）。数据在推送时已拷进 rp_S.push，不碰游戏内存、没有 GPU 待写回的问题。
 //   可写的要登记 GPU 写回，大小说不清（0 / 槽内放不下）不猜整池，具名跳过
@@ -3442,7 +3440,7 @@ afbc_draw_rebind:;
     rp_pass_want_layered(c, g_prog->layer_out);   // 写层号的程序按分层通道画（八方旅人 32x32x32 调色 LUT：每个实例写一层）
     if (g_prog->adv_blend) rp_pass_force_feedback();   // 高级混合：片元读本笔之前的颜色附件，快照每笔重拍（不等游戏屏障）
     rp_pass_want_slice(c, g_prog->layer_sel ? (int)g_layer_cur : -1);   // 选层折叠：这一遍只挂目标第 g_layer_cur 层
-    pass_store_order(c, streams);   // 前光栅阶段写与本通道已有访问同址：先结束通道（rp_pass.c rp_pass_sb_hit）
+    pass_store_order(R, c, streams);   // 前光栅阶段写与本通道已有访问同址：先结束通道（rp_pass.c rp_pass_sb_hit）
     rp_pass_prepare_draw(c, color_write_mask);   // 有效写掩码与像素区域共同决定这一笔的通道
     int depth_access = 0;
     if (rp_S.ds.dt) {
@@ -3464,7 +3462,7 @@ afbc_draw_rebind:;
         cold_active = cold_prepare(c, &recipe, &direct);
     }
     if (!rp_pass_begin(c)) { skip("pass_begin_failed", rec); goto draw_done; }
-    pass_store_note();
+    pass_store_note(R);
     if (afbc_before != afbc_generation()) goto afbc_draw_retry;
     DT(RP_PERF_D_PASS);   // 开通道单独记；打印时与取管线合成原来那一项，另出一行细分
     for (int st = 0; st < RP_PROG_STAGES; st++) { g_bind_keep[st] = !rp_args_dirty[st] && !rp_bind_dirty[st]; g_bind_part_dirty[st] = !rp_args_dirty[st] && rp_bind_dirty[st]; }
@@ -3571,8 +3569,7 @@ afbc_draw_rebind:;
     DT(RP_PERF_D_DYN);
     // 每个阶段都要发，程序里没有的阶段发零条：后端按阶段留着上一笔的绑定，不清掉的话「上一笔有片元、这一笔只有顶点」
     // 会带着旧的片元绑定去配没有片元布局的管线，后端报布局错、整段作废
-    for (int st = 0; st < RP_PROG_STAGES; st++)
-        if (!bind_stage_at(R, c, g_prog, st, st, base_instance, tv[st], ts[st], NULL, rec)) goto draw_done;
+    for (int st = 0; st < RP_PROG_STAGES; st++) if (!bind_stage(R, c, g_prog, st, base_instance, tv[st], ts[st], rec)) goto draw_done;
     DT(RP_PERF_D_BIND);   // 首版每笔都整组重发（support / c0 每笔在暂存区里新建）；按脏位省重发是后面的事
     a.prim = prim; a.count = count; a.instances = (uint32_t)(di ? di->instances : dr->instances); if (!a.instances) a.instances = 1; a.base_instance = base_instance;
     if (tfc_addr) { a.xfb_cnt = tfc_buf; a.xfb_cnt_off = tfc_off; a.xfb_stride = rp_S.stream[0].stride; }

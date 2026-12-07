@@ -1,6 +1,7 @@
 // 回放主循环与提交（对齐 nvn_mtl.m：nvn_be_exec @14491、nvn_be_sub_begin @1171、nvn_be_sub_commit @2210、nvn_xqueue.inc xq_piece @106）。
 // 一次游戏提交 = 一段后端命令 = 一个栅栏值；绘制攒在段里，不逐笔提交，CPU 不等完成。
 // 「GPU 完成后才可见」的 CPU 副作用（事件值、计数器）挂在本段的完成回调里做。
+#define RP_PERF_NO_INLINE   // 本文件留一个外部 rp_perf_add 符号给不内联的宿主替身；热路径调用走头文件内联
 #include "rp_exec.h"
 #include "rp_res.h"
 #include "rp_state.h"
@@ -78,13 +79,14 @@ long rp_sub_tid(void) { return atomic_load_explicit(&g_sub_tid, memory_order_rel
 static uint64_t g_pf[RP_PERF_N];
 enum { PF_DIAG = 1, PF_HITCH = 2, PF_REPLAY = 4, PF_TOTAL = PF_DIAG | PF_REPLAY };
 static _Atomic unsigned g_pf_mode;
+int rp_perf_active;       // 诊断全关时热路径只做一次 relaxed 读 + 分支；宿主用例在构造里置 1，会话重开只开不关
 
 // 属性只在提交 / 上屏边界读，热路径读一个已发布的掩码。帧回放单独持有采集许可。
 static void pf_set_mode(unsigned mask, unsigned bits) {
     unsigned prev = atomic_load_explicit(&g_pf_mode, memory_order_relaxed);
     for (;;) {
         const unsigned next = (prev & ~mask) | bits;
-        if (prev == next || atomic_compare_exchange_weak_explicit(&g_pf_mode, &prev, next, memory_order_relaxed, memory_order_relaxed)) return;
+        if (prev == next || atomic_compare_exchange_weak_explicit(&g_pf_mode, &prev, next, memory_order_relaxed, memory_order_relaxed)) { if (next) __atomic_store_n(&rp_perf_active, 1, __ATOMIC_RELAXED); return; }
     }
 }
 int rp_perf_refresh(void) {
@@ -179,11 +181,12 @@ static void fr_perf_project(int i, uint64_t v) {
 // 弱链接[replay]：s2a_trace_count
 void nvn_vk_frame_log_fence_wait(uint64_t wait_ns) __attribute__((weak));
 static void fl_fence(uint64_t ns) { if (nvn_vk_frame_log_fence_wait) nvn_vk_frame_log_fence_wait(ns); }
-void rp_perf_add(int i, uint64_t v) {
+void rp_perf_add_slow(int i, uint64_t v) {   // 5 秒窗口 + 帧级分项（后者只在 nvk_hitch_log 打开时记）
     const unsigned mode = atomic_load_explicit(&g_pf_mode, memory_order_relaxed);
     if (mode & PF_TOTAL) pf_write(i, v);
     if (mode & PF_HITCH) fr_perf_project(i, v);
 }
+void rp_perf_add(int i, uint64_t v) { if (__atomic_load_n(&rp_perf_active, __ATOMIC_RELAXED)) rp_perf_add_slow(i, v); }   // 外部调用方（不内联的宿主替身）
 // GPU 忙时估算：每段完成时按完成顺序累计「显卡真正在跑」的区间（判 GPU 到底忙多久、是不是墙）。
 // busy += done_i - max(commit_i, done_{i-1})（第一段：done_0 - commit_0）。commit 在提交前取，done 在完成回调里取；
 // 完成回调线程与提交线程都碰 g_busy_last_done，用一把锁串起来（每段一次，量级可忽略）。
@@ -650,7 +653,12 @@ int rp_cold_submit_scope(nvn_gpu_cmd cmd, nvn_gpu_cmd *pre) {
     return 1;
 }
 
+static void perf_flags_refresh(void) {   // 诊断开关只在会话开头读一次；帧回放另在入口强制打开
+    const unsigned mode = (nvn_plat_flag("nvk_diag", 0) ? PF_DIAG : 0) | (nvn_plat_flag("nvk_hitch_log", 0) ? PF_HITCH : 0);
+    pf_set_mode(PF_DIAG | PF_HITCH, mode);
+}
 void rp_exec_reset(void) {   // 会话收尾：遮挡计数与条件渲染的账清掉
+    perf_flags_refresh();
     __atomic_store_n(&g_bad_readback_fence, 0, __ATOMIC_RELEASE);
     g_occ_used = g_occ_counting = g_occ_seg = g_occ_pass = 0; g_occ_cur = -1; g_occ_next = 0; g_occ_acc = 0;
     g_rc_skip = g_rc_active = 0; g_rc_npend = g_rc_nsub = 0; if (g_rc_occ) memset(g_rc_occ, 0, (size_t)g_rc_ocap * 8); g_rc_on = 0;
@@ -661,6 +669,8 @@ static int g_split_pass_thr;       // 开关 nvk_split_pass：开提交时读一
 void nvn_be_sub_begin(void) {
     rp_perf_refresh();
     struct rp_rec *const R = rp_rec_cur;
+    static int perf_init;
+    if (!perf_init) { perf_init = 1; perf_flags_refresh(); }   // 第一次提交前把诊断门定下来（诊断包第一局也记）
     g_sub_begin_ns = now_ns();
     rp_tex_hold_begin();   // 同下一行：别的线程销毁贴图 / 池不当场放后端贴图（rp_res.c tex_handle_release）
     rp_buf_hold_begin();   // 回放窗口开：到 nvn_be_sub_commit 收尾之前，别的线程销毁池不当场放镜像缓冲（rp_buf.c）
