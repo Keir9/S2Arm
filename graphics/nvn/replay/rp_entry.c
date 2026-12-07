@@ -54,12 +54,12 @@ static int pool_reserve_locked(void) {   // caller holds g_mu：保证还能再�
 static volatile uint64_t g_pool_epoch = 1;
 // 上次命中的池（无锁读）：用奇偶序号做 seqlock，读侧看到序号变化就放弃快路——
 // 只靠「代际 + 两个字段」会被撕裂读（新起点配旧长度）误判成命中，进而把地址解析到错的池上。
-static volatile uint64_t g_pool_lh_seq;
+static _Atomic uint64_t g_pool_lh_seq;
 // [lo, lim): the interval this entry truly answers for. lim = the next pool start (UINT64_MAX for the last pool);
 // lo = the greatest end among the pools the binary search passed over after the hit (none of them can cover an
 // address at or past its end). Without them the fast path would answer addresses past a nested pool with the
 // outer pool, or fall back to the locked search on every nested lookup.
-static struct { uint64_t a, n, lo, lim, epoch; } g_pool_lh;
+static struct { _Atomic uint64_t a, n, lo, lim, epoch; } g_pool_lh;
 // 线程内备忘（#974 问 3，维护者答「做」）：上面「上次命中的池」全局只有一格，而一笔绘制要在顶点池 / 常量缓冲池 / 索引池之间来回，
 // 那一格几乎总被别的池占着，多数查找仍然抢全局锁 + 二分（真机取样：rp_pool_find 占回放线程 2.6%，每帧约 4500 段）。
 // 每个线程多记 16 个池，命中时不抢锁、不碰任何共享的缓存行。
@@ -132,9 +132,14 @@ static int pool_find_locked(uint64_t addr, uint64_t len, const uint8_t **mem, ui
     if (mem) *mem = g_pool[ci].mem;
     if (size) *size = sz;
     const uint64_t ep = __atomic_load_n(&g_pool_epoch, __ATOMIC_RELAXED);
-    __atomic_add_fetch(&g_pool_lh_seq, 1, __ATOMIC_RELEASE);   // 奇数：正在写
-    g_pool_lh.a = b; g_pool_lh.n = sz; g_pool_lh.lo = alo; g_pool_lh.lim = lim; g_pool_lh.epoch = ep;
-    __atomic_add_fetch(&g_pool_lh_seq, 1, __ATOMIC_RELEASE);   // 偶数：写完
+    atomic_fetch_add_explicit(&g_pool_lh_seq, 1, memory_order_relaxed);   // 奇数：正在写
+    atomic_thread_fence(memory_order_release);
+    atomic_store_explicit(&g_pool_lh.a, b, memory_order_relaxed);
+    atomic_store_explicit(&g_pool_lh.n, sz, memory_order_relaxed);
+    atomic_store_explicit(&g_pool_lh.lo, alo, memory_order_relaxed);
+    atomic_store_explicit(&g_pool_lh.lim, lim, memory_order_relaxed);
+    atomic_store_explicit(&g_pool_lh.epoch, ep, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_pool_lh_seq, 1, memory_order_release);   // 偶数：发布完整快照
     if (__atomic_load_n(&g_pool_memo_on, __ATOMIC_RELAXED) > 0) {   // 备忘开着才记（关着时行为与改动前完全一致）
         pool_tls *const t = pool_tls_cur();
         t->memo[t->put++ & (POOL_MEMO_N - 1)] = (pool_memo){b, sz, alo, lim, ep};
@@ -143,10 +148,16 @@ static int pool_find_locked(uint64_t addr, uint64_t len, const uint8_t **mem, ui
 }
 static int pool_find_fast(pool_tls *const t, uint64_t addr, uint64_t len, const uint8_t **mem, uint64_t *size) {   // 快路：不抢锁；代际一致才认
     const uint64_t ep = __atomic_load_n(&g_pool_epoch, __ATOMIC_ACQUIRE);
-    const uint64_t s1 = __atomic_load_n(&g_pool_lh_seq, __ATOMIC_ACQUIRE);
+    const uint64_t s1 = atomic_load_explicit(&g_pool_lh_seq, memory_order_acquire);
     if (s1 & 1) return 0;                                   // 正在写：这一笔走锁内二分
-    uint64_t a = g_pool_lh.a, n = g_pool_lh.n, lo = g_pool_lh.lo, lim = g_pool_lh.lim, cep = g_pool_lh.epoch;
-    const uint64_t s2 = __atomic_load_n(&g_pool_lh_seq, __ATOMIC_ACQUIRE);
+    const uint64_t a = atomic_load_explicit(&g_pool_lh.a, memory_order_relaxed);
+    const uint64_t n = atomic_load_explicit(&g_pool_lh.n, memory_order_relaxed);
+    const uint64_t lo = atomic_load_explicit(&g_pool_lh.lo, memory_order_relaxed);
+    const uint64_t lim = atomic_load_explicit(&g_pool_lh.lim, memory_order_relaxed);
+    const uint64_t cep = atomic_load_explicit(&g_pool_lh.epoch, memory_order_relaxed);
+    // 任一字段若读到新一轮写入，两端栅栏使末次序号检查必能拒绝旧偶数。
+    atomic_thread_fence(memory_order_acquire);
+    const uint64_t s2 = atomic_load_explicit(&g_pool_lh_seq, memory_order_relaxed);
     if (s1 != s2 || cep != ep) return 0;
     if (!a) return 0;
     if (addr < lo || addr >= lim) return 0;   // outside the answer interval: the locked search decides
