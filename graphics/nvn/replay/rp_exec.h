@@ -274,6 +274,15 @@ void rp_buf_shadow_memo_stats(uint64_t *hits, uint64_t *lookups);
 int rp_buf_shadow_memo_probe(const void *mem, uint64_t size);   // 宿主用例：只看影子备忘这一格是否仍有效，不查哈希表
 void rp_pool_front_test_off(int off);   // 宿主用例：绕开前置备忘，核旧三层自己的读数
 int rp_pool_front_probe(uint64_t addr, uint64_t len);   // 宿主用例：只看前置备忘这一格是否仍有效，不查后面的层
+// 每笔 resolve 的地址换算 / 序号查存储备忘（C 波方案 2）：宿主用例直接核命中与失效；统计只给用例读。
+void rp_alias_memo_stats(uint64_t *hits, uint64_t *lookups);
+void rp_alias_memo_test_reset(void);
+int rp_alias_memo_probe(uint64_t addr, uint64_t len);
+uint64_t rp_alias_test_resolve(uint64_t addr, uint64_t len);
+void rp_serial_memo_stats(uint64_t *hits, uint64_t *lookups);
+void rp_serial_memo_test_reset(void);
+int rp_serial_memo_probe(uint64_t serial);
+const void *rp_serial_test_resolve(uint64_t serial);
 // 改 / 拷游戏内存的三条命令遇到还没落地的 GPU 写时改在 GPU 上按提交顺序做（#1022）；返回 0 = 不需要 / 做不了，调用方照旧走 CPU 版
 int rp_op_update_ub_gpu(nvn_gpu_cmd c, const void *a, const void *rec); int rp_op_copy_b2b_gpu(nvn_gpu_cmd c, const void *a, const void *rec); int rp_op_clear_buf_gpu(nvn_gpu_cmd c, const p_clear_buf *cb, const void *rec);
 uint64_t rp_sub_fence(void);        // 正在回放的这次提交最后一段的栅栏值
