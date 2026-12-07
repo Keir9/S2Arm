@@ -740,11 +740,13 @@ static void sub_split(void) {
     pf_add(RP_PERF_SEG_CUT_DRAWS, 1);
     seg_cut(g_occ_seg);
 }
-// 显卡空闲时通道中间交段（本地；开关改名 nvk_split_idle_pass 笔，缺省 64；0 = 关。原名 nvk_split_pass 让给上游的 pass_split：按笔数切超长通道）：Pura X 塞尔达 8.6 → 13.4 帧。长局里林克间歇发红是游戏低血量（半颗心）的闪烁，关着时同样有（连拍对照）。显卡空着、回放还在一个长通道里录（换目标处才能交，长通道录完之前显卡一直空等）时，
+// 显卡空闲时通道中间交段（本地；开关改名 nvk_split_idle_pass 笔，缺省 64；0 = 关。原名 nvk_split_pass 让给上游的 pass_split：按笔数切超长通道）：
+// Pura X 塞尔达 8.6 → 13.4 帧。长局里林克间歇发红是游戏低血量（半颗心）的闪烁，关着时同样有（连拍对照）。显卡空着、回放还在一个长通道里录（换目标处才能交，长通道录完之前显卡一直空等）时，
 // 收掉这个通道交段，下一笔在新段里按同一组目标重开通道（附件一律 STORE / LOAD，清除已在前半个通道落地）。
+// 阈值按指数退避：第 1 次 64 笔，之后 128 / 256 / 512 笔；每次提交最多切 rp_split_idle_pass_max（缺省 4）次，约 960 笔后不再切，避免细碎段把 TBDR 存载税放大。
 // 只在绘制之间、没有攒着的多笔间接绘制组时调；做法同第一次遮挡复位的就地交段（occ_first_reset_cut）。
 int rp_split_idle_pass_draws = -1;   // 用例改它；-1 = 读开关 nvk_split_idle_pass（缺省 64）。整次提交只交一段（rp_split_draws / nvk_split 为 0）时也不在通道中间交
-int rp_split_idle_pass_max = 8;      // 每次提交里显卡空闲通道中交段最多切几次（防碎片爆炸）
+int rp_split_idle_pass_max = 4;      // 每次提交里显卡空闲通道中交段最多切几次（防碎片爆炸）
 static void sub_split_pass(void) {
     struct rp_rec *const R = rp_rec_cur;
     static int thr_flag = -1; if (thr_flag < 0) thr_flag = nvn_plat_flag("nvk_split_idle_pass", NVK_SPLIT_IDLE_PASS_DEFAULT);
@@ -759,8 +761,10 @@ static void sub_split_pass(void) {
     //   只挡槽位余量（给本次提交后面还要开的槽留 16 个）。
     if (!rp_pass_split_ok()) return;
     if (g_occ_seg && g_occ_next + 16 >= OCC_SLOTS) return;
+    // 指数退避：第 1 次 64 笔，之后 128 / 256 / 512 笔；显卡空得久时用越来越大的段覆盖整条大通道，少付 TBDR 存载税。
+    const uint64_t eff_thr = (uint64_t)thr << (g_idle_pass_cuts < 6 ? g_idle_pass_cuts : 6);
     uint64_t nd = 0, ns = 0; rp_draw_stats(&nd, &ns);
-    if (nd - g_split_base < (uint64_t)thr || !gpu_idle()) return;
+    if (nd - g_split_base < eff_thr || !gpu_idle()) return;
     if (!nvn_gpu_cmd_pass_cut_ok(g_cmd)) { pf_add(RP_PERF_SPLIT_PASS_FB, 1); return; }   // 后端：活动查询 / 多重采样 / 未录完的快照，保守不交
     g_split_base = nd; pf_add(RP_PERF_SPLIT_PASS, 1); g_idle_pass_cuts++;
     rp_pass_end(g_cmd);   // 只收通道，挂起的清除照旧留着折进之后的通道（同换目标处交段：sub_split）

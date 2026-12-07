@@ -6916,6 +6916,31 @@ static void t_split_limits(int idle) {
     }
 }
 
+
+// 指数退避：同一提交里每交一段就让它做完（fake_complete），显卡一直空着。
+// 期望按手算：64、+128、+256、+512 → 主段累计 64 / 192 / 448 / 960；满 4 次后不再切，最后一段 2064。
+extern int rp_split_idle_pass_max;
+static void t_split_pass_backoff(void) {
+    const int keep_idle = rp_split_idle_pass_draws, keep_split = rp_split_draws, keep_max = rp_split_idle_pass_max;
+    const int keep_pass_thr = rp_split_pass_draws;
+    pass_fresh(); g_gdraws = 0; g_ncd = 0; g_npd = 0; g_npend = 0;
+    rp_split_idle_pass_draws = 64; rp_split_draws = 1000000; rp_split_pass_draws = 1000000;   // 关掉上游两套按笔数切，只量本地空闲交段
+    CHECK(rp_split_idle_pass_max == 4);                       // 每次提交最多切 4 次
+    tex_t A = mk_tex(171, 0, NVN_FORMAT_RGBA8, 16, 16, 1, 0); const tex_t *a_[1] = {&A};
+    stream h = {0}; q_env(&h); put_set_rt_n(&h, a_, 1, NULL); end(&h);
+    stream d = {0}; q_draw(&d); end(&d);
+    nvn_be_sub_begin();
+    nvn_be_exec(h.b); fake_complete(NVN_GPU_DONE_OK);
+    for (int i = 0; i < 2064; i++) { nvn_be_exec(d.b); fake_complete(NVN_GPU_DONE_OK); }   // 每笔之后让已交的段做完
+    nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+    printf("split-idle backoff: draws=%d segs=%d cd=%d,%d,%d,%d,%d passes=%d\n", g_gdraws, g_ncd,
+           g_cd[0], g_cd[1], g_cd[2], g_cd[3], g_cd[4], g_npd);
+    CHECK(g_gdraws == 2064 && g_ncd == 5 && g_npd == 5);
+    CHECK(g_cd[0] == 64 && g_cd[1] == 192 && g_cd[2] == 448 && g_cd[3] == 960 && g_cd[4] == 2064);
+    rp_split_idle_pass_draws = keep_idle; rp_split_draws = keep_split; rp_split_idle_pass_max = keep_max; rp_split_pass_draws = keep_pass_thr;
+    pass_fresh();
+}
+
 // 显卡空闲时通道中间交段（本地 nvk_split_idle_pass，原名 nvk_split_pass 让给上游 pass_split）：显卡空着（之前交的段都做完了）、一个通道里录够阈值笔数时收通道交段，下一笔按同一组目标重开、附件 LOAD。
 // 替身的段要等 fake_complete 才算做完，所以一次提交里只在第一次够阈值时交（交出去之后显卡就「忙」了）。
 // 反馈快照沿用中（后端说不能断）不交；整次提交只交一段（rp_split_draws = 0）时也不交。
@@ -12515,6 +12540,7 @@ int main(int argc, char **argv) {
     t_pass_bc_shadow_3d();
     t_autoflush();
     t_split_pass();
+    t_split_pass_backoff();
     t_split_pass_occl();
     t_split_long_pass();
     t_pass_fresh_zero();

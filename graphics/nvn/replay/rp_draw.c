@@ -124,7 +124,6 @@ enum { SB_RENDER_SCALE = 192, SB_S2A_FLAGS = 1392, SB_S2A_POINT = 1408, SB_RENDE
 enum { DRV0_BYTES = 0xA00 };
 static const int k_drv0_base[5] = {0x110, 0x510, 0x410, 0x210, 0x310};   // 各图形阶段的存储缓冲表起点
 
-static int flag_read(const char *name);   // 开关缓存（定义见下）
 int rp_pool_find(uint64_t addr, uint64_t len, const uint8_t **mem, uint64_t *size);   // rp_entry.c
 extern int s2a_nvn_rast_flip;   // hle_nvn.c：当前提交队列的正面光栅翻转位（建队列时按窗口原点定）
 // 管线预热清单（安卓后端件 android/native/nvn/nvn_vk_pipe_warm.c）：真实创建成功后记一条配方，下一局
@@ -1132,7 +1131,8 @@ static int slc_get_x(nvn_gpu_cmd c, uint64_t k0, uint64_t k1, const void *src, n
     const uint64_t h = k0 * 0x9E3779B97F4A7C15ull ^ k1;
     const uint32_t set = (uint32_t)(h >> 40) & (SLC_SET_N - 1);
     const uint64_t sg = rp_seg_serial();
-    const int genv = flag_read("nvk_slc_gen");
+    static int genv = -1; static unsigned gk;   // 与 bind_fast_mode / drv_memo_mode 同款：每 256 次重读一次
+    if (genv < 0 || !(++gk & 255)) genv = nvn_plat_flag("nvk_slc_gen", 1) != 0;
     struct slc_ent *e = NULL;
     int way = -1;
     for (int w = 0; w < SLC_WAYS; w++) if (slc_key_same(&g_slc[set][w], c, sg, k0, k1)) { way = w; break; }

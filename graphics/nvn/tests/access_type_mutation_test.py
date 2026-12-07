@@ -29,8 +29,8 @@ mutations = [
     ('写图像不置 has_img', 'if (s->aspects) w->has_img = 1; else w->has_buf = 1;', 'if (s->aspects) (void)0; else w->has_buf = 1;'),
     ('图像读按缓冲标记排除', 'return w->has_img && rp_access_read(w, r);', 'return w->has_buf && rp_access_read(w, r);'),
     ('一律置两个标记', 'if (s->aspects) w->has_img = 1; else w->has_buf = 1;', 'w->has_img = w->has_buf = 1;'),
-    ('清空不清类型标记', 'static inline void rp_access_clear(struct rp_compute_access *w) { w->n = 0; w->has_img = w->has_buf = 0; }',
-     'static inline void rp_access_clear(struct rp_compute_access *w) { w->n = 0; }'),
+    ('清空不清类型标记', 'static inline void rp_access_clear(struct rp_compute_access *w) { w->n = 0; w->stor_mask = 0; w->has_img = w->has_buf = 0; }',
+     'static inline void rp_access_clear(struct rp_compute_access *w) { w->n = 0; w->stor_mask = 0; }'),
 ]
 
 
