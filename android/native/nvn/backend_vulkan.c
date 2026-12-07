@@ -10755,7 +10755,18 @@ void nvn_gpu_note_texture_barrier(nvn_gpu_cmd ch) { struct nvn_gpu_cmd_s *c = ch
 // 契约 v31（同步自 S2Harmony）：鸿蒙后端用这两项管反馈快照的沿用期。安卓后端的反馈机制（backend_vulkan_feedback.inc）自己在屏障里处理，
 // 这里不记账；通道中间不收通道交段（返回 0），回放侧 nvk_split_idle_pass 的切分在安卓上不生效。
 void nvn_gpu_barrier_note(nvn_gpu_cmd ch, uint32_t nvn_bits) { (void)ch; (void)nvn_bits; }
-int nvn_gpu_cmd_pass_cut_ok(nvn_gpu_cmd ch) { (void)ch; return 0; }
+// 通道中间交段（回放 nvk_split_idle_pass）：结束当前通道、把这一段交出去，下一笔在新段里按同一组目标 LOAD 重开。
+// 安全前提：通道开着、本段没坏、没有活动遮挡查询（Vulkan 查询不能跨 VkRenderPass，安卓后端也没接续段槽）、
+// 没有多重采样附件（存 / 载带宽是单采样的数倍，且与 LRZ / MSAA resolve 的交互没有真机读数）；反馈快照链表里
+// 每一条都必须已经录完拷贝（feedback_make 在绘制前就录完；缺 view / snap 的保守不交）。
+int nvn_gpu_cmd_pass_cut_ok(nvn_gpu_cmd ch) {
+    struct nvn_gpu_cmd_s *c = ch;
+    if (!c || !c->in_pass || !rc_is(c->sticky, NVN_GPU_OK)) return 0;
+    if (c->pass_samples > 1) return 0;   // 任一带多重采样附件（颜色 / 深度 / 模板统一记在 pass_samples）
+    for (struct feedback_copy *f = c->feedback; f != c->feedback_stop; f = f->next)
+        if (!f->view || !f->snap) return 0;
+    return 1;
+}
 int nvn_gpu_present_keep_last;   // 核心在挂窗口时设（rp_present_set_surface）；安卓后端不留底，只为链接
 void nvn_gpu_barrier(nvn_gpu_cmd ch, uint32_t nvn_bits) {
     (void)nvn_bits;

@@ -882,6 +882,55 @@ static nvn_gpu_view make_view(nvn_gpu_tex t) {
     return v;
 }
 
+// 通道中间交段的安全门（nvn_gpu_cmd_pass_cut_ok）：通道没开 / 通道已收不交；单采样颜色、深度、模板可交；
+// 任一带多重采样附件不交。期望按契约手算，不取自被测实现。
+static nvn_gpu_tex make_tex_samples(uint32_t w, uint32_t h, uint32_t fmt, uint32_t usage, uint32_t samples) {
+    nvn_gpu_tex_desc td;
+    memset(&td, 0, sizeof td);
+    td.d.target = NVN_TEXTURE_TARGET_2D; td.d.format = (int)fmt;
+    td.d.width = w; td.d.height = h; td.d.depth = 1; td.d.levels = 1; td.d.samples = samples;
+    td.usage = usage;
+    nvn_gpu_tex t = NULL; nvn_gpu_err e;
+    CHECK(OK(nvn_gpu_tex_create(&td, &t, &e)) && t, "tex_create samples=%u 失败：%s", samples, e.why);
+    return t;
+}
+static nvn_gpu_cmd begin_cmd(void);
+static void pass_cut_gate(void) {
+    nvn_gpu_cmd c = begin_cmd();
+    CHECK(!nvn_gpu_cmd_pass_cut_ok(c), "通道没开：不该允许通道中间交段");
+    nvn_gpu_tex col = make_tex(4, 4, NVN_FORMAT_RGBA8, NVN_GPU_TEX_RENDER);
+    nvn_gpu_view cv = make_view(col);
+    nvn_gpu_pass_desc p; memset(&p, 0, sizeof p);
+    p.ncolor = 1; p.color[0].view = cv; p.w = 4; p.h = 4; p.layers = 1;
+    nvn_gpu_pass_begin(c, &p);
+    CHECK(nvn_gpu_cmd_pass_cut_ok(c), "单采样颜色通道：应允许");
+    nvn_gpu_pass_end(c);
+    CHECK(!nvn_gpu_cmd_pass_cut_ok(c), "通道已收：不该允许");
+    // 多重采样颜色：不交
+    nvn_gpu_tex mcol = make_tex_samples(4, 4, NVN_FORMAT_RGBA8, NVN_GPU_TEX_RENDER, 4);
+    nvn_gpu_view mcv = make_view(mcol);
+    memset(&p, 0, sizeof p); p.ncolor = 1; p.color[0].view = mcv; p.w = 4; p.h = 4; p.layers = 1;
+    nvn_gpu_pass_begin(c, &p);
+    CHECK(!nvn_gpu_cmd_pass_cut_ok(c), "多重采样颜色：不该允许");
+    nvn_gpu_pass_end(c);
+    // 多重采样深度 / 模板：不交
+    nvn_gpu_tex mdep = make_tex_samples(4, 4, NVN_FORMAT_DEPTH32F, NVN_GPU_TEX_RENDER, 4);
+    nvn_gpu_view mdv = make_view(mdep);
+    memset(&p, 0, sizeof p); p.depth.view = mdv; p.w = 4; p.h = 4; p.layers = 1;
+    nvn_gpu_pass_begin(c, &p);
+    CHECK(!nvn_gpu_cmd_pass_cut_ok(c), "多重采样深度：不该允许");
+    nvn_gpu_pass_end(c);
+    nvn_gpu_tex mst = make_tex_samples(4, 4, NVN_FORMAT_DEPTH24_STENCIL8, NVN_GPU_TEX_RENDER, 4);
+    nvn_gpu_view msv = make_view(mst);
+    memset(&p, 0, sizeof p); p.stencil.view = msv; p.w = 4; p.h = 4; p.layers = 1;
+    nvn_gpu_pass_begin(c, &p);
+    CHECK(!nvn_gpu_cmd_pass_cut_ok(c), "多重采样模板：不该允许");
+    nvn_gpu_pass_end(c);
+    nvn_gpu_cmd_abort(c);
+    nvn_gpu_view_release(mdv); nvn_gpu_view_release(msv); nvn_gpu_view_release(mcv); nvn_gpu_view_release(cv);
+    nvn_gpu_tex_release(mcol); nvn_gpu_tex_release(mdep); nvn_gpu_tex_release(mst); nvn_gpu_tex_release(col);
+}
+
 static nvn_gpu_cmd begin_cmd(void) {
     nvn_gpu_cmd c = NULL;
     nvn_gpu_err e;
@@ -11841,6 +11890,16 @@ int main(int argc, char **argv) {
         printf("C36–C40 index failures=%d\n", g_fail);
         return g_fail ? 1 : 0;
     }
+    if (argc > 2 && !strcmp(argv[2], "--pass-cut-gate")) {   // 纯 android：通道中间交段安全门
+        g_desc.host_device = &g_dev; g_desc.app_label = "pass-cut-gate";
+        if (!open_backend()) { s2a_vk_device_destroy(&g_dev, 1); return 1; }
+        pass_cut_gate();
+        nvn_gpu_err e = {0};
+        CHECK(OK(nvn_gpu_close(5000000000ull, &e)), "pass-cut-gate close：%s", e.why);
+        s2a_vk_device_destroy(&g_dev, 1);
+        printf("PASS_CUT_GATE failures=%d\n", g_fail);
+        return g_fail ? 1 : 0;
+    }
     if (argc > 2 && !strcmp(argv[2], "--high-binding")) {   // 只跑绑定号 ≥ 256 的布局用例（默认档里也跑）；给红 / 绿取证用
         memset(&g_desc, 0, sizeof g_desc); g_desc.host_device = &g_dev; g_desc.app_label = "high-binding-test";
         t_high_binding(argv[1]);
@@ -12503,6 +12562,7 @@ int main(int argc, char **argv) {
     c907_midrun_no_amplify(argv[1]);
     c907_expired_deadline_dispatches(argv[1]);
 #endif
+    pass_cut_gate();
 #ifdef S2A_LAND_READBACK_TEST
     test_land_readback(0);
     test_land_readback(1);
