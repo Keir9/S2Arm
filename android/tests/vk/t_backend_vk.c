@@ -471,6 +471,7 @@ static atomic_int g_nchk;   // 判过的检查数：汇总行打出来，绿要�
 
 #ifdef S2A_VK_DQ_TEST
 extern uint8_t *dq_test_ring_place(uint8_t *ring, size_t ring_size, uint64_t w, const uint8_t *src, size_t len, uint64_t *w_after);
+extern void dq_test_hot_addrs(uintptr_t out[6]);
 // DQ 收批的落环：整批一次预留、尾 wrap、16B 对齐、跨 wrap 保序。纯函数，不碰真实环与录制线程。
 static void t_dq_ring_place(void) {
     uint8_t ring[4096]; memset(ring, 0xcc, sizeof ring);
@@ -493,6 +494,14 @@ static void t_dq_ring_place(void) {
     CHECK(p == ring + sizeof ring - 48 && w == sizeof ring - 16, "DQ ring: 跨 wrap 前一条");
     p = dq_test_ring_place(ring, sizeof ring, w, rec + 32, 64, &w);
     CHECK(p == ring && w == (uint64_t)sizeof ring + 64 && !memcmp(ring, rec + 32, 64), "DQ ring: 跨 wrap 后一条保序");
+}
+static void t_dq_hot_addrs(void) {
+    uintptr_t a[6]; dq_test_hot_addrs(a);
+    for (int i = 0; i < 6; i++) CHECK((a[i] & 63u) == 0, "DQ cacheline: 热变量 %d 未按 64B 对齐（%#llx）", i, (unsigned long long)a[i]);
+    for (int i = 0; i < 6; i++) for (int j = i + 1; j < 6; j++) {
+        const uintptr_t d = a[i] > a[j] ? a[i] - a[j] : a[j] - a[i];
+        CHECK(d >= 64, "DQ cacheline: 热变量 %d / %d 只隔 %llu 字节", i, j, (unsigned long long)d);
+    }
 }
 #endif
 
@@ -11874,6 +11883,7 @@ int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);   // 经 tee 的管道默认整块缓冲：超时被杀时最后一行不是卡点；按行刷新才看得出卡在哪
 #ifdef S2A_VK_DQ_TEST
     t_dq_ring_place();   // DQ 收批落环的纯函数单测：不依赖 Vulkan 设备，先跑
+    t_dq_hot_addrs();    // 热变量 64B cacheline 隔离
 #endif
     g_memo_on = getenv("S2A_TEST_DESC_MEMO") ? atoi(getenv("S2A_TEST_DESC_MEMO")) != 0 : 1;   // 备忘这一遍开 / 关：没设 = 生产缺省（开）
     if (getenv("S2A_TEST_COUNT_ONLY")) return c658_main(argc, argv);
