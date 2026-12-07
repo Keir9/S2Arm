@@ -994,6 +994,24 @@ static void t_dirty_bits(void) {
     CHECK(rp_pso_dirty == 1 && rp_dss_dirty == 0 && rp_S.st_ref[0] == 9 && rp_S.st_ref[1] == 9);
 }
 
+static void t_vattr_repeat(void) {   // 顶点属性原样重绑：不拷贝 / 不逐项 canon / 不置脏；改一项仍要置脏
+    rp_state_reset();
+    p_bind_vattr r; memset(&r, 0, sizeof r); r.first = 0; r.n = 2;
+    va_st a0 = {.fmt = 0x2A, .offset = 0, .stream = 1}, a1 = {.fmt = 0x6D, .offset = 4, .stream = 2};   // 0x6D → 0x19
+    memcpy(&r.st[0], &a0, 4); memcpy(&r.st[1], &a1, 4);
+    rp_pso_dirty = 0;
+    CHECK(rp_state_op(OP_BIND_VATTR, &r, sizeof r) == 1 && rp_pso_dirty == 1);
+    CHECK(rp_S.nattr == 2 && rp_S.attr[0].fmt == 0x2A && rp_S.attr[1].fmt == 0x19);
+    rp_pso_dirty = 0;
+    CHECK(rp_state_op(OP_BIND_VATTR, &r, sizeof r) == 1 && rp_pso_dirty == 0);   // 原样（非 canonical raw）再绑：旧路 canon 后相等
+    va_st b1 = {.fmt = 0x19, .offset = 4, .stream = 2}; memcpy(&r.st[1], &b1, 4);
+    rp_pso_dirty = 0;
+    CHECK(rp_state_op(OP_BIND_VATTR, &r, sizeof r) == 1 && rp_pso_dirty == 0);   // raw == 已存 canonical：快路直接返回
+    b1.offset = 8; memcpy(&r.st[1], &b1, 4);
+    rp_pso_dirty = 0;
+    CHECK(rp_state_op(OP_BIND_VATTR, &r, sizeof r) == 1 && rp_pso_dirty == 1 && rp_S.attr[1].offset == 8);   // 改一项必须脏
+}
+
 static void t_deferred_bind(void) {   // 延后绑定：回放到这条时才读游戏内存，且做 GPU 地址换算
     NVNbufferRange range = {0x4000, 64}; stream a = {0};
     p_bind_buf *b = put(&a, OP_BIND_UBO, sizeof *b); b->stage = 1 | BIND_BUF_DEFER; b->index = 3; b->addr = (uint64_t)(uintptr_t)&range;
@@ -12866,6 +12884,7 @@ int main(int argc, char **argv) {
 #ifdef S2A_TEST_SEL_MEMO
     t_same_env_lazy();   // same_list 输入变了不采环境（环境本身仍每段按判定时刻采，不跨段复用）
 #endif
+    t_vattr_repeat();
     t_deferred_bind();
     t_program_stages();
     t_program_bind_stages();

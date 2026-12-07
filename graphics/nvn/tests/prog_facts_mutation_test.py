@@ -76,8 +76,8 @@ mutations = [
      '                if (f->n_sbuf < RP_PROG_FACTS_MAX) f->sbuf[f->n_sbuf] = (uint16_t)(st << 8 | i);', RES_TEST, 'g_fprog.facts.n_sbuf == 3'),
     ('少记 UBOA 项', '                if (f->n_uboa < RP_PROG_FACTS_MAX) f->uboa[f->n_uboa++] = (uint16_t)(st << 8 | i);',
      '                if (f->n_uboa < RP_PROG_FACTS_MAX) f->uboa[f->n_uboa] = (uint16_t)(st << 8 | i);', RES_TEST, 'g_fprog.facts.n_uboa == 2'),
-    ('CBUF 镜像列表用布局项当槽号', '            const nvn_gpu_layout_ent *e = &rp_prog_ent(g_prog, st)[i];   // 同上：UBO 槽号是 e->src_reg，不是布局项号 i\n            const p_bind_buf *ub = &rp_S.ubo[st][e->src_reg];',
-     '            const nvn_gpu_layout_ent *e = &rp_prog_ent(g_prog, st)[i];   // 同上：UBO 槽号是 e->src_reg，不是布局项号 i\n            const p_bind_buf *ub = &rp_S.ubo[st][i];', RES_TEST, 'uniform_gpu_pending_unprepared'),
+    ('CBUF 镜像列表用布局项当槽号', '            const nvn_gpu_layout_ent *e = &pe[st][i];   // 同上：UBO 槽号是 e->src_reg，不是布局项号 i\n            const p_bind_buf *ub = &rp_S.ubo[st][e->src_reg];',
+     '            const nvn_gpu_layout_ent *e = &pe[st][i];   // 同上：UBO 槽号是 e->src_reg，不是布局项号 i\n            const p_bind_buf *ub = &rp_S.ubo[st][i];', RES_TEST, 'uniform_gpu_pending_unprepared'),
 ]
 
 
