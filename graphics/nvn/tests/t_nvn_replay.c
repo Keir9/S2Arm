@@ -5786,6 +5786,44 @@ static void ub_fill_async_run(int steal) {
     g_snap_prog = NULL; g_flag_ub_steal = -1; pass_fresh();
 }
 static void t_ub_fill_async(void) { ub_fill_async_run(0); ub_fill_async_run(1); }
+// g_slc 256 组 × 2 路：同组两个不同 UBO 键交替，2 路应各留一路，第三次/第四次都命中；
+// 随后改 A 的内容（写代号推进）→ A 重新暂存、B 不受影响。1 路直接映射时两个键互踢，四笔全 miss。
+static void t_slc_2way(void) {
+    pass_fresh(); g_gdraws = g_resolve_rc = 0; memset(g_pmem, 0, sizeof g_pmem); nvn_be_pool_add(g_pmem, sizeof g_pmem);
+    const uint64_t base = (uint64_t)(uintptr_t)g_pmem + PG;
+    enum { SETS = 256 };
+    const uint64_t h0 = base * 0x9E3779B97F4A7C15ull ^ 64u;
+    const uint32_t set0 = (uint32_t)(h0 >> 40) & (SETS - 1);
+    int a = 0, b = -1;
+    for (int i = 1; i < 512 && b < 0; i++) {
+        const uint64_t h = (base + (uint64_t)i * 64) * 0x9E3779B97F4A7C15ull ^ 64u;
+        if (((uint32_t)(h >> 40) & (SETS - 1)) == set0) b = i;
+    }
+    CHECK(b > 0);
+    stream s = {0}; q_env(&s);
+    g_fprog.nent[1] = 1; g_fprog.ent[1][0].cls = NVN_GPU_RES_UBO; g_fprog.ent[1][0].src_kind = NVN_RB_CBUF; g_fprog.ent[1][0].src_reg = 0;
+    for (int k = 0; k < 4; k++) {
+        p_bind_buf *ub = put(&s, OP_BIND_UBO, sizeof *ub);
+        ub->stage = 1; ub->index = 0; ub->size = 64; ub->addr = base + (uint64_t)(k & 1 ? b : a) * 64;
+        q_draw(&s);
+    }
+    // 写后失效：改 A 的内容（写代号推进），A 必须重新暂存；B 没被写过，仍命中原来那一路。
+    { uint8_t *r = put(&s, OP_UPDATE_UB, 16 + 8); uint64_t d = base + (uint64_t)a * 64, n = 8;
+      memcpy(r, &d, 8); memcpy(r + 8, &n, 8); memset(r + 16, 0xAA, 8); }
+    for (int k = 4; k < 6; k++) {
+        p_bind_buf *ub = put(&s, OP_BIND_UBO, sizeof *ub);
+        ub->stage = 1; ub->index = 0; ub->size = 64; ub->addr = base + (uint64_t)(k & 1 ? b : a) * 64;
+        q_draw(&s);
+    }
+    end(&s);
+    uint64_t pf[RP_PERF_N]; rp_perf_take(pf);
+    submit1(&s); rp_perf_take(pf); fake_complete(NVN_GPU_DONE_OK);
+    printf("slc 2way: hits=%llu staged=%llu\n", (unsigned long long)pf[RP_PERF_BIND_SLICE_HIT], (unsigned long long)pf[RP_PERF_UBO_STAGED_B]);
+    CHECK(pf[RP_PERF_BIND_SLICE_HIT] == 3);       // A/B 各首次 miss，第二对命中，改 A 后 A 再 miss、B 仍命中
+    CHECK(pf[RP_PERF_UBO_STAGED_B] == 192);       // 三个 64 字节片（A 两份：改前、改后；B 一份）
+    pass_fresh();
+}
+
 // 代拷要管每一笔相交的，不只最新那笔：三笔挂着的填充 F1 = [A, A+512)、F2 = [A+256, A+768)、F3 = [B, B+512)（B = A + 2 KB，不相交），
 // 然后改 [A+300, A+308)——与 F1、F2 都相交。期望（手算）：代拷恰好 2 笔（F1、F2）共 1024 字节、等 0 次；F1 片第 300 字节、F2 片第 44 字节仍是 0x11
 // （改之前的内容），F3 片是 0x22；改 F3 之外的内存不碰 F3。只代拷最新一笔（F2）的话，F1 到提交才拷，拷到的是 0xB2。
@@ -12139,7 +12177,7 @@ int main(int argc, char **argv) {
     t_state_reserved_bits();
     t_pipe_fail_table();
     t_gs_dirty_and_topology();
-    t_gs_bind(); t_tessellation(); t_ub_fill_async(); t_ub_fill_steal_all(); t_ub_fill_hot_predictor(); t_storage_null_binding(); t_storage_sync_before_pass(); t_vtx_store_war(); t_stage_dropped_clears_binds(); t_sbuf_window(); t_sbuf_past_pool_end();
+    t_gs_bind(); t_tessellation(); t_ub_fill_async(); t_slc_2way(); t_ub_fill_steal_all(); t_ub_fill_hot_predictor(); t_storage_null_binding(); t_storage_sync_before_pass(); t_vtx_store_war(); t_stage_dropped_clears_binds(); t_sbuf_window(); t_sbuf_past_pool_end();
     t_graphics_high_slots();
     t_graphics_pool();
     t_tbuf_replay();

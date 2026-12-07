@@ -123,6 +123,7 @@ enum { SB_RENDER_SCALE = 192, SB_S2A_FLAGS = 1392, SB_S2A_POINT = 1408, SB_RENDE
 enum { DRV0_BYTES = 0xA00 };
 static const int k_drv0_base[5] = {0x110, 0x510, 0x410, 0x210, 0x310};   // 各图形阶段的存储缓冲表起点
 
+static int flag_read(const char *name);   // 开关缓存（定义见下）
 int rp_pool_find(uint64_t addr, uint64_t len, const uint8_t **mem, uint64_t *size);   // rp_entry.c
 extern int s2a_nvn_rast_flip;   // hle_nvn.c：当前提交队列的正面光栅翻转位（建队列时按窗口原点定）
 // 管线预热清单（安卓后端件 android/native/nvn/nvn_vk_pipe_warm.c）：真实创建成功后记一条配方，下一局
@@ -1024,33 +1025,57 @@ static int alloc_fill(nvn_gpu_cmd c, uint64_t n, const void *src, nvn_gpu_slice 
 //      改缓冲的三个命令，它们改 rp_cpu_write_gen，表按它失效。
 //   ② 上一笔的绑定表：这个阶段的绑定状态没变（rp_args_dirty 没立）、程序和 base instance 也没变，非贴图项直接沿用上一笔的。
 extern uint64_t rp_cpu_write_gen;   // rp_buf.c
-enum { SLC_N = 64 };
-static struct {
+// 256 组 × 2 路（512 项）：每段几十上百块 UBO / C1，64 格 1 路在真机上会把热工作集互相踢掉。
+// 2 路按组内最近使用轮换；键含段号，跨段不复用（暂存随段回收）。
+enum { SLC_SET_N = 256, SLC_WAYS = 2 };
+struct slc_ent {
     nvn_gpu_cmd c; uint64_t seg, gen, k0, k1; nvn_gpu_slice sl;
     // 写入记号（开关 nvk_slc_gen，缺省开）：这份片拷好之后，来源那一段再没被这三个改缓冲的命令写过 → 内容没变，可以直接用回这一片。
     // 全局写代号一被任何一处写入推进，原先这张表就整体作废；真机上常量缓冲一帧暂存 3700 次、共 9.2 MB，
     // 其中大部分（每帧固定的那几块）内容其实没变，靠逐区间判定把它们认回来。
     uint64_t wmark;
-} g_slc[SLC_N];
+    uint8_t used;
+};
+static struct slc_ent g_slc[SLC_SET_N][SLC_WAYS];
+static uint8_t g_slc_lru[SLC_SET_N];   // 下一次淘汰哪一路（0/1）；命中另一路就切过去
+static inline int slc_key_same(const struct slc_ent *e, nvn_gpu_cmd c, uint64_t sg, uint64_t k0, uint64_t k1) {
+    return e->used && e->c == c && e->seg == sg && e->k0 == k0 && e->k1 == k1;
+}
+static void slc_store(struct slc_ent *e, nvn_gpu_cmd c, uint64_t sg, uint64_t gen, uint64_t k0, uint64_t k1,
+                      const nvn_gpu_slice *sl, uint64_t wmark) {
+    e->c = c; e->seg = sg; e->gen = gen; e->k0 = k0; e->k1 = k1; e->sl = *sl; e->wmark = wmark; e->used = 1;
+}
 // stable=1：内容与游戏内存无关的片（程序自带的常量段 C1）：同一段内一直有效，不看全局写代号。
 // 不看写代号是关键：回放里每改一次游戏缓冲内容全局写代号就加一，原先 C1 片也跟着作废（一帧约 2200 次、
 // 每笔每阶段各一份 256 字节）——内容根本不会变，白分配白拷贝。
 static int slc_get_x(nvn_gpu_cmd c, uint64_t k0, uint64_t k1, const void *src, nvn_gpu_slice *sl, int stable) {
-    uint64_t h = k0 * 0x9E3779B97F4A7C15ull ^ k1; uint32_t i = (uint32_t)(h >> 40) & (SLC_N - 1);
-    uint64_t sg = rp_seg_serial();
-    static int genv = -1; static unsigned gk;
-    if (genv < 0 || !(++gk & 255)) genv = nvn_plat_flag("nvk_slc_gen", 1) != 0;
-    const int same = g_slc[i].c == c && g_slc[i].seg == sg && g_slc[i].k0 == k0 && g_slc[i].k1 == k1;
-    if (same && (stable ? g_slc[i].gen == UINT64_MAX : g_slc[i].gen == rp_cpu_write_gen)) { *sl = g_slc[i].sl; rp_perf_add(RP_PERF_BIND_SLICE_HIT, 1); return 1; }
-    // 写代号被别处推进了不一定真变：按「这一段在拷好之后有没有被改缓冲的命令写过」再判一次
-    if (same && !stable && genv && g_slc[i].wmark && src && !rp_write_touched(g_slc[i].wmark, (uint64_t)(uintptr_t)src, (uint32_t)k1)) {
-        g_slc[i].gen = rp_cpu_write_gen;   // 内容确认没变：把这份片重新挂到当前代号上
-        *sl = g_slc[i].sl; rp_perf_add(RP_PERF_BIND_SLICE_HIT, 1); return 1;
-    }
+    const uint64_t h = k0 * 0x9E3779B97F4A7C15ull ^ k1;
+    const uint32_t set = (uint32_t)(h >> 40) & (SLC_SET_N - 1);
+    const uint64_t sg = rp_seg_serial();
+    const int genv = flag_read("nvk_slc_gen");
+    struct slc_ent *e = NULL;
+    int way = -1;
+    for (int w = 0; w < SLC_WAYS; w++) if (slc_key_same(&g_slc[set][w], c, sg, k0, k1)) { way = w; break; }
+    if (way >= 0) {
+        e = &g_slc[set][way];
+        if (stable ? e->gen == UINT64_MAX : e->gen == rp_cpu_write_gen) {
+            g_slc_lru[set] = (uint8_t)(way ^ 1);
+            *sl = e->sl; rp_perf_add(RP_PERF_BIND_SLICE_HIT, 1); return 1;
+        }
+        // 写代号被别处推进了不一定真变：按「这一段在拷好之后有没有被改缓冲的命令写过」再判一次
+        if (!stable && genv && e->wmark && src && !rp_write_touched(e->wmark, (uint64_t)(uintptr_t)src, (uint32_t)k1)) {
+            e->gen = rp_cpu_write_gen;   // 内容确认没变：把这份片重新挂到当前代号上
+            g_slc_lru[set] = (uint8_t)(way ^ 1);
+            *sl = e->sl; rp_perf_add(RP_PERF_BIND_SLICE_HIT, 1); return 1;
+        }
+    } else if (!g_slc[set][0].used) way = 0;
+    else if (!g_slc[set][1].used) way = 1;
+    else way = g_slc_lru[set];
+    e = &g_slc[set][way];
     if (!(stable ? alloc_copy(c, k1 & 0xffffffffu, src, sl) : alloc_fill(c, k1 & 0xffffffffu, src, sl))) return 0;   // 游戏内存里的常量缓冲交后端异步填；程序自带常量段照旧就地拷
     rp_perf_add(RP_PERF_UBO_STAGED_B, k1 & 0xffffffffu);   // 读数：去重之后真落进暂存区的字节（「常量缓冲暂存 … KB」是去重前的上限）
-    g_slc[i].c = c; g_slc[i].seg = sg; g_slc[i].gen = stable ? UINT64_MAX : rp_cpu_write_gen; g_slc[i].k0 = k0; g_slc[i].k1 = k1; g_slc[i].sl = *sl;
-    g_slc[i].wmark = (!stable && src) ? rp_write_mark() : 0;
+    slc_store(e, c, sg, stable ? UINT64_MAX : rp_cpu_write_gen, k0, k1, sl, (!stable && src) ? rp_write_mark() : 0);
+    g_slc_lru[set] = (uint8_t)(way ^ 1);
     return 1;
 }
 static int slc_get(nvn_gpu_cmd c, uint64_t k0, uint64_t k1, const void *src, nvn_gpu_slice *sl) { return slc_get_x(c, k0, k1, src, sl, 0); }
