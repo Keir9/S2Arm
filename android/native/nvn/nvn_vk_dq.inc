@@ -184,7 +184,7 @@ static void dq_rec_end_now(void *payload) {
 // 生产者线程本地的整笔暂存：一次 draw / dispatch 里所有 vkCmd 记录先在锁外按序填好，收批时一次加锁抄进环、一次发布。
 // 记录格式不变（dq_rec_hdr + payload），录制线程只认环里的记录；暂存只在生产线程内可见。
 enum { DQ_STAGE_MAX = 1 << 20 };
-typedef struct { uint8_t *buf; size_t len, cap; int depth; } dq_stage;
+typedef struct { uint8_t *buf; size_t len, cap, nrecs; int depth; } dq_stage;
 static _Thread_local dq_stage g_dq_stage;
 static void *dq_rec_begin_now(uint32_t op, VkCommandBuffer cb, size_t n) {   // 立即路径：加锁、预留、返回可写记录
     const size_t need = (sizeof(dq_rec_hdr) + n + 15) & ~(size_t)15;
@@ -193,46 +193,72 @@ static void *dq_rec_begin_now(uint32_t op, VkCommandBuffer cb, size_t n) {   // 
     return dq_ring_alloc_locked(op, cb, need);
 }
 static void *dq_stage_alloc(uint32_t op, VkCommandBuffer cb, size_t need) {
+    dq_stage *const s = &g_dq_stage;   // TLS 只取一次
     if (need > DQ_STAGE_MAX) return NULL;
-    if (g_dq_stage.len + need > DQ_STAGE_MAX) dq_batch_flush();
-    if (g_dq_stage.len + need > g_dq_stage.cap) {
-        size_t cap = g_dq_stage.cap ? g_dq_stage.cap : 65536;
-        while (cap < g_dq_stage.len + need) cap *= 2;
-        uint8_t *p = realloc(g_dq_stage.buf, cap);
+    if (s->len + need > DQ_STAGE_MAX) dq_batch_flush();
+    if (s->len + need > s->cap) {
+        size_t cap = s->cap ? s->cap : 65536;
+        while (cap < s->len + need) cap *= 2;
+        uint8_t *p = realloc(s->buf, cap);
         if (!p) return NULL;
-        g_dq_stage.buf = p; g_dq_stage.cap = cap;
+        s->buf = p; s->cap = cap;
     }
-    dq_rec_hdr *h = (dq_rec_hdr *)(void *)(g_dq_stage.buf + g_dq_stage.len);
+    dq_rec_hdr *h = (dq_rec_hdr *)(void *)(s->buf + s->len);
     h->op = op; h->size = (uint32_t)need; h->cb = cb;
-    g_dq_stage.len += need;
+    s->len += need;
+    s->nrecs++;
     return h + 1;
 }
-static void dq_batch_flush(void) {
-    if (!g_dq_stage.len) return;   // 收批时 depth 已减到 0，这里只按暂存内容判
-    pthread_spin_lock(&g_dq_pl);
-    size_t off = 0;
-    while (off < g_dq_stage.len) {
-        dq_rec_hdr *h = (dq_rec_hdr *)(void *)(g_dq_stage.buf + off);
-        const size_t need = h->size;
-        uint8_t *dst = dq_ring_alloc_locked(h->op, h->cb, need);
-        memcpy(dst - sizeof *h, h, need);
-        g_dq_w += need;   // dq_ring_alloc_locked 只预留、不推进写位置；单条路径由 dq_rec_end_now 推进
-        off += need;
+// 把一整段暂存记录放进环：尾上放不下就先写 OP_WRAP 跳过环尾，再从 0 连续放。
+//   只做纯搬运（调用方持 g_dq_pl 且已等到空间）；staging 里每条记录的头与 payload 已按 16B 对齐填好。
+static uint8_t *dq_ring_place(uint8_t *ring, size_t ring_size, uint64_t w, const uint8_t *src, size_t len, uint64_t *w_after) {
+    size_t off = (size_t)(w % ring_size);
+    if (off + len > ring_size) {
+        dq_rec_hdr *h = (dq_rec_hdr *)(void *)(ring + off);
+        h->op = OP_WRAP; h->size = (uint32_t)(ring_size - off); h->cb = VK_NULL_HANDLE;
+        w += ring_size - off;
+        off = 0;
     }
+    memcpy(ring + off, src, len);
+    *w_after = w + len;
+    return ring + off;
+}
+#ifdef S2A_VK_DQ_TEST
+uint8_t *dq_test_ring_place(uint8_t *ring, size_t ring_size, uint64_t w, const uint8_t *src, size_t len, uint64_t *w_after) {
+    return dq_ring_place(ring, ring_size, w, src, len, w_after);
+}
+#endif
+static void dq_batch_flush(void) {
+    dq_stage *const s = &g_dq_stage;   // TLS 只取一次
+    if (!s->len) return;   // 收批时 depth 已减到 0，这里只按暂存内容判
+    const size_t total = s->len;
+    pthread_spin_lock(&g_dq_pl);
+    const size_t off = (size_t)(g_dq_w % dq_RING);
+    const size_t wrap = off + total > dq_RING ? dq_RING - off : 0;
+    for (int sp_ = 0; g_dq_w + wrap + total - atomic_load_explicit(&g_dq_rd, memory_order_acquire) > dq_RING; sp_++) {
+        dq_wake();
+        if (atomic_load_explicit(&g_dq_opt, memory_order_relaxed) && sp_ < 32) dq_cpu_pause();
+        else sched_yield();
+    }
+    dq_ring_place(g_dq_ring, dq_RING, g_dq_w, s->buf, total, &g_dq_w);
+    if (s->nrecs) __atomic_fetch_add(&g_dq_recs, s->nrecs, __ATOMIC_RELAXED);   // 与单条路径同口径：持 g_dq_pl 一次加上
     const uint64_t w = g_dq_w;
     atomic_store(&g_dq_pub, w);   // 一条批记录整体发布：录制线程要么全看不到，要么按序看到
     pthread_spin_unlock(&g_dq_pl);
-    g_dq_stage.len = 0;
+    s->len = 0;
+    s->nrecs = 0;
     dq_publish_tail(w);
 }
 static void dq_batch_begin(void) {
+    dq_stage *const s = &g_dq_stage;   // TLS 只取一次
     if (!DQ_ON() || !g_dq_ring) return;   // 关着 / 还没建：包装直接调驱动，不暂存
-    if (!g_dq_stage.depth) g_dq_stage.len = 0;
-    g_dq_stage.depth++;
+    if (!s->depth) { s->len = 0; s->nrecs = 0; }
+    s->depth++;
 }
 static void dq_batch_end(void) {
-    if (!g_dq_stage.depth) return;
-    if (--g_dq_stage.depth) return;
+    dq_stage *const s = &g_dq_stage;   // TLS 只取一次
+    if (!s->depth) return;
+    if (--s->depth) return;
     dq_batch_flush();
 }
 typedef struct { int on; } dq_batch_guard;
@@ -240,13 +266,15 @@ static void dq_batch_guard_end(dq_batch_guard *g) { (void)g; dq_batch_end(); }
 #define DQ_BATCH_SCOPE() dq_batch_guard dq_batch_guard_ __attribute__((cleanup(dq_batch_guard_end), unused)) = {0}; dq_batch_begin()
 
 static void *dq_rec_begin(uint32_t op, VkCommandBuffer cb, size_t n) {   // room for a record with n bytes after its header
+    dq_stage *const s = &g_dq_stage;   // TLS 只取一次
     size_t need = (sizeof(dq_rec_hdr) + n + 15) & ~(size_t)15;   // 16-byte records: the ring's end always has room for a whole header
     if (need > dq_RING / 4) return NULL;   // (no call copies that much: such a call is made directly)
-    if (g_dq_stage.depth) return dq_stage_alloc(op, cb, need);
+    if (s->depth) return dq_stage_alloc(op, cb, need);
     return dq_rec_begin_now(op, cb, n);
 }
 static void dq_rec_end(void *payload) {
-    if (g_dq_stage.depth) { __atomic_store_n(&g_dq_recs, g_dq_recs + 1, __ATOMIC_RELAXED); return; }   // 暂存：收批时统一发布
+    dq_stage *const s = &g_dq_stage;   // TLS 只取一次
+    if (s->depth) return;   // 暂存：收批时在 g_dq_pl 内一次计数（这里没有锁，不能读改写 g_dq_recs）
     dq_rec_end_now(payload);
 }
 // copying helpers: a record is a fixed struct followed by its arrays
