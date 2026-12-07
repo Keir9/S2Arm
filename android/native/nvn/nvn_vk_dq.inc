@@ -46,19 +46,29 @@ static uint64_t g_dq_cnt[OP_N];
 // ---- the queue: one producer, one consumer; positions count bytes since the start (the ring index is position % dq_RING), records 16-byte aligned ----
 enum { dq_RING = 32 << 20 };
 typedef struct { uint32_t op, size; VkCommandBuffer cb; } dq_rec_hdr;   // size: the whole record, header included
-static uint8_t *g_dq_ring; static uint64_t g_dq_w;   // the producer's write position
-static _Atomic uint64_t g_dq_pub, g_dq_rd;           // published end, the recorder's read position
-static _Atomic int g_dq_sleeping;   // the recorder is (about to be) asleep on g_dq_cv
-static _Atomic int g_dq_draining;   // how many threads wait in vk_dq_drain's slow path (a count, not a flag: threads drain concurrently and the one that leaves first must not erase the others' mark, or the recorder skips the wake-up and they sit out the 1 s timeout)
+static uint8_t *g_dq_ring;
+// 生产者 / 消费者 / drainer 各自写的热变量分到独立 64B 行：原先 sleeping / pub / draining 同一条
+//   64B 行，生产者每批写 pub、drainer 写 draining、录制线程写 sleeping，CPU6/CPU7 之间乒乓。
+_Alignas(64) static uint64_t g_dq_w;                 // the producer's write position
+_Alignas(64) static _Atomic uint64_t g_dq_pub;       // published end：生产者写、录制线程读
+_Alignas(64) static _Atomic uint64_t g_dq_rd;        // 录制线程写、生产者 / drainer 读
+_Alignas(64) static _Atomic int g_dq_sleeping;       // 录制线程写、生产者读
+_Alignas(64) static _Atomic int g_dq_draining;       // drainer 写、录制线程读
 static pthread_spinlock_t g_dq_pl;   // the producers' lock, from dq_rec_begin to dq_rec_end
 static pthread_mutex_t g_dq_mu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_dq_cv, g_dq_dcv = PTHREAD_COND_INITIALIZER;   // g_dq_cv 在 vk_dq_init 里按单调时钟初始化（录制线程定时醒要用）；录制线程起来之前没有人睡在它上面，也没有人叫它
 static _Atomic int g_dq_on;   // 开关：dq_poll 在提交处改，各生产者线程读（relaxed：切换点之后的调用走新路径即可）
 static int g_dq_fatal;   // 录制线程执行 begin/end/reset 失败时的首个 VkResult；__atomic_* 读写（plain int，适配 Clang）
 #define DQ_ON() atomic_load_explicit(&g_dq_on, memory_order_relaxed)
 static uint64_t g_dq_recs, g_dq_drains, g_dq_direct;   // records queued, drains, calls made directly (unknown arguments); 诊断计数，各线程可能同时读写：一律 relaxed 原子访问
-static _Atomic uint32_t g_dq_cur_op;                   // 录制线程正在做 / 刚开始做的那条的 op（清空等超时的自报红里指出卡在哪一类调用）
+_Alignas(64) static _Atomic uint32_t g_dq_cur_op;      // 录制线程正在做 / 刚开始做的那条的 op（清空等超时的自报红里指出卡在哪一类调用；只在有 drainer 时写）
 #include "nvn_vk_stage_watchdog.inc"
 static pthread_t g_dq_rec_th;                          // 录制线程（读它的 CPU 时间用，见 nvn_vk_dbg_dq_thread_cpu_ns）
+#ifdef S2A_VK_DQ_TEST
+void dq_test_hot_addrs(uintptr_t out[6]) {   // 宿主单测：六个热变量必须各占独立 64B 行
+    out[0] = (uintptr_t)&g_dq_w; out[1] = (uintptr_t)&g_dq_pub; out[2] = (uintptr_t)&g_dq_rd;
+    out[3] = (uintptr_t)&g_dq_sleeping; out[4] = (uintptr_t)&g_dq_draining; out[5] = (uintptr_t)&g_dq_cur_op;
+}
+#endif
 
 // 录制线程怎么等活（调试开关，开会话时读、之后每 64 次提交再读；通过同一套开关调节）：
 //   nvk_dq_spin     没活时先 sched_yield 自旋几次再睡。缺省 200；0 = 直接睡。
@@ -500,21 +510,24 @@ static void *dq_recorder_main(void *arg) {
             }
         }
         stage_mark recording = stage_enter(WD_RECORD);
+        const uint64_t r_before = r;
+        const int trace_op = atomic_load_explicit(&g_dq_draining, memory_order_relaxed) != 0;   // 没有 drainer 等时不写诊断 op
         if (atomic_load_explicit(&g_dq_opt, memory_order_relaxed)) {
             unsigned nrec_ = 0;
             while (r != pub) {
                 const dq_rec_hdr *h = (const dq_rec_hdr *)(g_dq_ring + r % dq_RING);
-                atomic_store_explicit(&g_dq_cur_op, h->op, memory_order_relaxed);
+                if (trace_op) atomic_store_explicit(&g_dq_cur_op, h->op, memory_order_relaxed);
                 dq_run(h);
                 r += h->size;
                 if ((++nrec_ & 15u) == 0u) atomic_store_explicit(&g_dq_rd, r, memory_order_release);
             }
             atomic_store_explicit(&g_dq_rd, r, memory_order_seq_cst);
         } else {
-            while (r != pub) { const dq_rec_hdr *h = (const dq_rec_hdr *)(g_dq_ring + r % dq_RING); atomic_store_explicit(&g_dq_cur_op, h->op, memory_order_relaxed); dq_run(h); r += h->size; atomic_store(&g_dq_rd, r); }
+            while (r != pub) { const dq_rec_hdr *h = (const dq_rec_hdr *)(g_dq_ring + r % dq_RING); if (trace_op) atomic_store_explicit(&g_dq_cur_op, h->op, memory_order_relaxed); dq_run(h); r += h->size; atomic_store(&g_dq_rd, r); }
         }   // seq_cst (a plain stlr on arm64): the read position is stored, then g_dq_draining is read, against the drainer's "count it, then read the position"
         stage_leave(recording);
-        if (atomic_load(&g_dq_draining)) { pthread_mutex_lock(&g_dq_mu); pthread_cond_broadcast(&g_dq_dcv); pthread_mutex_unlock(&g_dq_mu); }
+        // drainer 本来就要等 r 追上 pub 才醒：只在这次真的消化了记录后叫一次，空转睡眠循环里不再每圈读 draining。
+        if (r != r_before && atomic_load(&g_dq_draining)) { pthread_mutex_lock(&g_dq_mu); pthread_cond_broadcast(&g_dq_dcv); pthread_mutex_unlock(&g_dq_mu); }
     }
 #ifdef __ANDROID__
     pthread_cleanup_pop(1);
