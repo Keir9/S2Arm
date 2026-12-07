@@ -84,7 +84,7 @@ static int g_hot_mode = -1; static unsigned g_hot_k;
 //   鸿蒙剖析里这一条指令约占回放线程 4.4%（f2c-prof7）。丢几次计数只让重读早晚几次，不影响对错。
 static int hot_mode(void) {
     const unsigned k = __atomic_load_n(&g_hot_k, __ATOMIC_RELAXED); __atomic_store_n(&g_hot_k, k + 1, __ATOMIC_RELAXED);
-    if (g_hot_mode < 0 || !(k & 4095)) g_hot_mode = nvn_plat_flag("nvk_hot_cheap", 0) != 0;
+    if (g_hot_mode < 0 || !(k & 4095)) g_hot_mode = nvn_plat_flag("nvk_hot_cheap", 1) != 0;
     return g_hot_mode;
 }
 void rp_hot_test_reset(void) { g_hot_mode = -1; }   // 用例：换档后立刻重读
@@ -667,7 +667,7 @@ static void mid_done(void *user, const nvn_gpu_done *d) {   // 中途交的段�
 // 固定成本比它高，标题画面每帧交到 10–15 段、回放一度每帧 178 毫秒，进了「快交模式」每帧一百多段。
 // 按笔数、只在换渲染目标处交，是真机上量过有效的形态（3D 那款场景每帧约 2000 笔、交 7 段：12.6 → 20–23 帧）。
 // 调试开关 nvk_split 改每段的笔数，0 = 不交（整次提交只交一段）。
-int rp_split_draws = 300;   // 每段的笔数（用例改小了测）
+int rp_split_draws = 1024;   // 每段的笔数（SD8G3/Adreno 750 单段整帧提交，免中途拆段冲缓存）
 static void sub_split(void) {
     struct rp_rec *const R = rp_rec_cur;
     int thr = nvn_plat_flag("nvk_split", rp_split_draws);

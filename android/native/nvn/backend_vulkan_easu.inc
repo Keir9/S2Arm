@@ -45,17 +45,24 @@ static int easu_opt_on(void) {
     return nvn_plat_flag("nvk_easu_opt", 1) != 0;
 }
 
+// 上屏放大算法开关：1 = 5-tap Catmull-Rom + 邻域抗振铃 + 内联 CAS 锐化（默认）；0 = 回退 12-tap EASU。
+static int easu_mode(void) {
+    return nvn_plat_flag("nvk_easu_mode", 1) != 0;
+}
 
 static struct {
     VkShaderModule vs, fs[PRESENT_PIPE_COUNT];
+    VkShaderModule fs_easu_fast;
     VkDescriptorSetLayout dsl;
     VkPipelineLayout layout;
     VkSampler sampler, linear_sampler;
     VkRenderPass pass;
     VkRenderPass pass_dontcare;
     VkPipeline pipe[PRESENT_PIPE_COUNT];
+    VkPipeline pipe_easu_fast[40];  // (tr_slot*8)|(full_cover<<2)|(encode_srgb<<1)|swap_rb
     VkFormat fmt;
     int failed[PRESENT_PIPE_COUNT];
+    int fast_failed;
     // 交换链图是按 句柄+代 复用的：换代（重建交换链）时整表作废。
     struct { VkImage img; VkImageView view; VkFramebuffer fb; VkExtent2D ext; uint32_t level; } fb[EASU_FB_N];
     unsigned nfb, nextfb;
@@ -113,8 +120,10 @@ static void easu_close(void) {
     if (g_easu_q.pool) vkDestroyQueryPool(g.d, g_easu_q.pool, NULL);
     memset(&g_easu_q, 0, sizeof g_easu_q);
     for (unsigned i = 0; i < PRESENT_PIPE_COUNT; i++) if (g_easu.pipe[i]) vkDestroyPipeline(g.d, g_easu.pipe[i], NULL);
+    for (unsigned i = 0; i < 40; i++) if (g_easu.pipe_easu_fast[i]) vkDestroyPipeline(g.d, g_easu.pipe_easu_fast[i], NULL);
     if (g_easu.pass_dontcare) vkDestroyRenderPass(g.d, g_easu.pass_dontcare, NULL);
     if (g_easu.pass) vkDestroyRenderPass(g.d, g_easu.pass, NULL);
+    if (g_easu.fs_easu_fast) vkDestroyShaderModule(g.d, g_easu.fs_easu_fast, NULL);
     for (unsigned i = 0; i < PRESENT_PIPE_COUNT; i++) if (g_easu.fs[i]) vkDestroyShaderModule(g.d, g_easu.fs[i], NULL);
     if (g_easu.vs) vkDestroyShaderModule(g.d, g_easu.vs, NULL);
     if (g_easu.layout) vkDestroyPipelineLayout(g.d, g_easu.layout, NULL);
@@ -155,9 +164,13 @@ static int easu_pipelines_locked(VkFormat fmt, enum present_pipe mode) {
         for (unsigned i = 0; i < PRESENT_PIPE_COUNT; i++) if (g_easu.pipe[i]) {
             vkDestroyPipeline(g.d, g_easu.pipe[i], NULL); g_easu.pipe[i] = VK_NULL_HANDLE;
         }
+        for (unsigned i = 0; i < 40; i++) if (g_easu.pipe_easu_fast[i]) {
+            vkDestroyPipeline(g.d, g_easu.pipe_easu_fast[i], NULL); g_easu.pipe_easu_fast[i] = VK_NULL_HANDLE;
+        }
         easu_fb_clear_locked();   // 帧缓冲绑在旧通道上
         if (g_easu.pass_dontcare) { vkDestroyRenderPass(g.d, g_easu.pass_dontcare, NULL); g_easu.pass_dontcare = VK_NULL_HANDLE; }
         if (g_easu.pass) { vkDestroyRenderPass(g.d, g_easu.pass, NULL); g_easu.pass = VK_NULL_HANDLE; }
+        g_easu.fast_failed = 0;
     }
     if (!g_easu.vs && !easu_module(k_easu_vs, sizeof k_easu_vs, &g_easu.vs)) { g_easu.failed[mode] = 1; return 0; }
     static const struct { const uint32_t *words; size_t bytes; } shaders[PRESENT_PIPE_COUNT] = {
@@ -239,6 +252,61 @@ static int easu_pipelines_locked(VkFormat fmt, enum present_pipe mode) {
     return 1;
 }
 
+// 调用者持 g_easu_mu。按 (swap_rb, encode_srgb, full_cover) 特化编译 5-tap Catmull-Rom + CAS 管线；失败返回 NULL 回退 12-tap EASU。
+static unsigned easu_transform_slot(uint32_t tr) {
+    if (tr == 1u) return 1u;
+    if (tr == 2u) return 2u;
+    if (tr == 4u) return 3u;
+    if (tr == 8u) return 4u;
+    return 0u;
+}
+static VkPipeline easu_fast_pipeline_locked(VkFormat fmt, uint32_t swap_rb, uint32_t encode_srgb, uint32_t full_cover, uint32_t transform) {
+    if (g_easu.fast_failed || !easu_pipelines_locked(fmt, PRESENT_EASU)) return VK_NULL_HANDLE;
+    const unsigned tslot = easu_transform_slot(transform);
+    const uint32_t spec_tr = tslot ? transform : 0u;
+    const unsigned idx = (tslot << 3) | ((full_cover ? 1u : 0u) << 2) | ((encode_srgb ? 1u : 0u) << 1) | (swap_rb ? 1u : 0u);
+    if (g_easu.pipe_easu_fast[idx]) return g_easu.pipe_easu_fast[idx];
+    if (!g_easu.fs_easu_fast && !easu_module(k_easu_fast_fs, sizeof k_easu_fast_fs, &g_easu.fs_easu_fast)) {
+        g_easu.fast_failed = 1; return VK_NULL_HANDLE;
+    }
+    const uint32_t spec_vals[4] = { swap_rb ? 1u : 0u, encode_srgb ? 1u : 0u, full_cover ? 1u : 0u, spec_tr };
+    const VkSpecializationMapEntry spec_map[4] = {
+        { 0, 0 * sizeof(uint32_t), sizeof(uint32_t) },
+        { 1, 1 * sizeof(uint32_t), sizeof(uint32_t) },
+        { 2, 2 * sizeof(uint32_t), sizeof(uint32_t) },
+        { 3, 3 * sizeof(uint32_t), sizeof(uint32_t) },
+    };
+    const VkSpecializationInfo spec = { 4, spec_map, sizeof spec_vals, spec_vals };
+    VkPipelineShaderStageCreateInfo stages[2]; memset(stages, 0, sizeof stages);
+    for (unsigned i = 0; i < 2; i++) { stages[i].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO; stages[i].pName = "main"; }
+    stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT; stages[0].module = g_easu.vs;
+    stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT; stages[1].module = g_easu.fs_easu_fast; stages[1].pSpecializationInfo = &spec;
+    VkPipelineVertexInputStateCreateInfo vi; memset(&vi, 0, sizeof vi); vi.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+    VkPipelineInputAssemblyStateCreateInfo ia; memset(&ia, 0, sizeof ia); ia.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+    ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    VkPipelineViewportStateCreateInfo vp; memset(&vp, 0, sizeof vp); vp.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+    vp.viewportCount = vp.scissorCount = 1;
+    VkPipelineRasterizationStateCreateInfo rs; memset(&rs, 0, sizeof rs); rs.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+    rs.polygonMode = VK_POLYGON_MODE_FILL; rs.cullMode = VK_CULL_MODE_NONE; rs.lineWidth = 1.0f;
+    VkPipelineMultisampleStateCreateInfo ms; memset(&ms, 0, sizeof ms); ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+    ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    VkPipelineColorBlendAttachmentState ba; memset(&ba, 0, sizeof ba); ba.colorWriteMask = 0xf;
+    VkPipelineColorBlendStateCreateInfo cb; memset(&cb, 0, sizeof cb); cb.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+    cb.attachmentCount = 1; cb.pAttachments = &ba;
+    VkDynamicState dyns[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+    VkPipelineDynamicStateCreateInfo dyn; memset(&dyn, 0, sizeof dyn); dyn.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+    dyn.dynamicStateCount = 2; dyn.pDynamicStates = dyns;
+    VkGraphicsPipelineCreateInfo ci; memset(&ci, 0, sizeof ci); ci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+    ci.stageCount = 2; ci.pStages = stages; ci.pVertexInputState = &vi; ci.pInputAssemblyState = &ia; ci.pViewportState = &vp;
+    ci.pRasterizationState = &rs; ci.pMultisampleState = &ms; ci.pColorBlendState = &cb; ci.pDynamicState = &dyn;
+    ci.layout = g_easu.layout; ci.renderPass = g_easu.pass;
+    if (vkCreateGraphicsPipelines(g.d, g_plc, 1, &ci, NULL, &g_easu.pipe_easu_fast[idx]) != VK_SUCCESS) {
+        g_easu.fast_failed = 1; return VK_NULL_HANDLE;
+    }
+    plc_created();
+    return g_easu.pipe_easu_fast[idx];
+}
+
 // 调用者持 g_easu_mu。交换链图句柄+代相同就复用帧缓冲；换代时整表重建。
 static VkFramebuffer easu_framebuffer_locked(VkImage img, VkExtent2D ext, uint32_t level, uint32_t gen) {
     if (gen != g_easu.fgen) { easu_fb_clear_locked(); g_easu.fgen = gen; }
@@ -315,27 +383,30 @@ static int easu_compose(struct nvn_gpu_cmd_s *c, VkImage dstImg, VkExtent2D dstE
     int32_t dx = rect->dx, dy = rect->dy, dw = rect->dw, dh = rect->dh;
 
     const int opt = easu_opt_on();
+    const int emode = easu_mode();
     const uint32_t swap_rb = (easu_is_bgr(st->format) != easu_is_bgr(dstfmt)) ? 1u : 0u;
     const uint32_t enc = encode_srgb ? 1u : 0u;
     const uint32_t full_cover = (dx == 0 && dy == 0 && (uint32_t)dw == logicalExtent.width && (uint32_t)dh == logicalExtent.height) ? 1u : 0u;
 
     pthread_mutex_lock(&g_easu_mu);
     int ready = easu_pipelines_locked(dstfmt, PRESENT_EASU);   // 通道与管线按目标格式建（源可以是另一种字节序）
-    VkPipeline use_pipe = g_easu.pipe[PRESENT_EASU];
-    VkSampler use_sampler = ready ? present_sampler_locked(VK_FILTER_NEAREST) : VK_NULL_HANDLE;
+    VkPipeline fast_pipe = (ready && emode) ? easu_fast_pipeline_locked(dstfmt, swap_rb, enc, full_cover, (uint32_t)transform) : VK_NULL_HANDLE;
+    VkPipeline use_pipe = fast_pipe ? fast_pipe : g_easu.pipe[PRESENT_EASU];
+    const int using_fast = fast_pipe != VK_NULL_HANDLE;
+    VkSampler use_sampler = ready ? present_sampler_locked(using_fast ? VK_FILTER_LINEAR : VK_FILTER_NEAREST) : VK_NULL_HANDLE;
     VkRenderPass use_pass = (opt && full_cover && g_easu.pass_dontcare) ? g_easu.pass_dontcare : g_easu.pass;
     VkFramebuffer fb = ready ? easu_framebuffer_locked(dstImg, dstExtent, dstLevel, surface_gen) : VK_NULL_HANDLE;
     VkQueryPool qp = g_easu_q.pool;
     pthread_mutex_unlock(&g_easu_mu);
     {
         static int last_mode = -1;
-        const int mode_tag = ((int)transform << 4) | (opt ? 4 : 0) | (use_pass == g_easu.pass_dontcare ? 1 : 0);
+        const int mode_tag = ((int)transform << 4) | (opt ? 4 : 0) | (using_fast ? 2 : 0) | (use_pass == g_easu.pass_dontcare ? 1 : 0);
         if (ready && mode_tag != last_mode) {
             last_mode = mode_tag;
             g_easu_q.sum_ns = 0; g_easu_q.n = 0;
             char b[256];
-            snprintf(b, sizeof b, "EASU 管线模式：12-tap opt=%d dontcare=%d full_cover=%u swap_rb=%u encode_srgb=%u prerot=0x%x",
-                     opt,
+            snprintf(b, sizeof b, "EASU 管线模式：mode=%d(%s) opt=%d dontcare=%d full_cover=%u swap_rb=%u encode_srgb=%u prerot=0x%x",
+                     using_fast ? 1 : 0, using_fast ? "5tap-fp16-cas" : "12tap-fp32", opt,
                      use_pass == g_easu.pass_dontcare, full_cover, swap_rb, enc, (unsigned)transform);
             nvn_plat_log(NVN_PLAT_LOG_INFO, "gpu", b);
         }
@@ -349,8 +420,8 @@ static int easu_compose(struct nvn_gpu_cmd_s *c, VkImage dstImg, VkExtent2D dstE
             g_easu_q.sum_ns += (uint64_t)((double)(r[1] - r[0]) * g_easu_q.period_ns);
             if (++g_easu_q.n >= 300) {
                 char b[260];
-                snprintf(b, sizeof b, "EASU 上屏 pass GPU 时间（近 %llu 帧平均，12-tap opt=%d）：%.3f 毫秒（只含该 pass，不含取图等待与缓存刷新）",
-                         (unsigned long long)g_easu_q.n, opt,
+                snprintf(b, sizeof b, "EASU 上屏 pass GPU 时间（近 %llu 帧平均，mode=%d(%s) opt=%d）：%.3f 毫秒（只含该 pass，不含取图等待与缓存刷新）",
+                         (unsigned long long)g_easu_q.n, using_fast ? 1 : 0, using_fast ? "5tap-fp16-cas" : "12tap-fp32", opt,
                          (double)g_easu_q.sum_ns / (double)g_easu_q.n / 1e6);
                 nvn_plat_log(NVN_PLAT_LOG_INFO, "gpu", b);
                 g_easu_q.sum_ns = 0; g_easu_q.n = 0;
@@ -363,7 +434,7 @@ static int easu_compose(struct nvn_gpu_cmd_s *c, VkImage dstImg, VkExtent2D dstE
     if (!alloc_sets(c, &g_easu.dsl, 1, &set, NULL, 0, 0)) return 0;   // 超分自己的描述符组不属于任何管线，不进回收（#1096）
     VkDescriptorImageInfo img; memset(&img, 0, sizeof img);
     img.sampler = use_sampler; img.imageView = sv->view;
-    img.imageLayout = opt ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
+    img.imageLayout = opt ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : st->rest_layout;
     VkWriteDescriptorSet wr; memset(&wr, 0, sizeof wr);
     wr.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; wr.dstSet = set; wr.dstBinding = 0;
     wr.descriptorCount = 1; wr.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; wr.pImageInfo = &img;

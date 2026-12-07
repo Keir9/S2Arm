@@ -43,7 +43,7 @@ static void alias_pub_reset(void) {   // 持 g_bmu、会话收尾：没有读者
 static uint64_t buf_address(uint64_t addr, uint64_t len) {
     if (!__atomic_load_n(&aliases_live, __ATOMIC_ACQUIRE)) return addr;
     const unsigned k = __atomic_load_n(&g_alias_rcu_k, __ATOMIC_RELAXED); __atomic_store_n(&g_alias_rcu_k, k + 1, __ATOMIC_RELAXED);   // 只作抽样重读
-    if (g_alias_rcu < 0 || !(k & 4095)) g_alias_rcu = nvn_plat_flag("nvk_alias_rcu", 0) != 0;
+    if (g_alias_rcu < 0 || !(k & 4095)) g_alias_rcu = nvn_plat_flag("nvk_alias_rcu", 1) != 0;
     const struct alias_snap *sn = g_alias_rcu ? __atomic_load_n(&g_alias_pub, __ATOMIC_ACQUIRE) : NULL;
     if (sn) {
         size_t lo = 0, hi = sn->n;

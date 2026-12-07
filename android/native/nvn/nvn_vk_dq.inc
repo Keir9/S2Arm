@@ -123,7 +123,7 @@ static void vk_dq_drain(void) {
     const uint64_t t0 = atomic_load_explicit(&g_dq_stat, memory_order_relaxed) ? dq_now_ns() : 0;
     __atomic_fetch_add(&g_dq_drains, 1, __ATOMIC_RELAXED); dq_wake();
     if (atomic_load_explicit(&g_dq_opt, memory_order_relaxed)) {
-        for (int i = 0; i < 64 && atomic_load_explicit(&g_dq_rd, memory_order_acquire) < w; i++) dq_cpu_pause();
+        for (int i = 0; i < 16 && atomic_load_explicit(&g_dq_rd, memory_order_acquire) < w; i++) dq_cpu_pause();
     } else {
         for (int i = 0; i < 2000 && atomic_load_explicit(&g_dq_rd, memory_order_acquire) < w; i++) sched_yield();   // the recorder is usually a few calls behind
     }
@@ -356,7 +356,7 @@ static void *dq_recorder_main(void *arg) {
         if (r == pub) {
             const int spin = atomic_load_explicit(&g_dq_spin, memory_order_relaxed);
             if (atomic_load_explicit(&g_dq_opt, memory_order_relaxed)) {
-                const int uspin = spin > 48 ? 48 : spin;
+                const int uspin = spin > 8 ? 8 : spin;
                 for (int i = 0; i < uspin && (pub = atomic_load_explicit(&g_dq_pub, memory_order_acquire)) == r; i++) dq_cpu_pause();
             } else {
                 for (int i = 0; i < spin && (pub = atomic_load(&g_dq_pub)) == r; i++) sched_yield();   // the producer usually queues the next call within microseconds
@@ -425,7 +425,7 @@ static DQ_U uint64_t vk_dq_fill_wait(uint64_t t) {
     if (!t || d >= t) return d;
     dq_wake();
     if (atomic_load_explicit(&g_dq_opt, memory_order_relaxed)) {
-        for (int i = 0; i < 64 && (d = atomic_load_explicit(&g_fill_done, memory_order_acquire)) < t; i++) dq_cpu_pause();
+        for (int i = 0; i < 16 && (d = atomic_load_explicit(&g_fill_done, memory_order_acquire)) < t; i++) dq_cpu_pause();
     } else {
         for (int i = 0; i < 2000 && (d = atomic_load_explicit(&g_fill_done, memory_order_acquire)) < t; i++) sched_yield();
     }
@@ -691,7 +691,7 @@ static void vk_dq_init(VkDevice dev) {
     if (rc) { free(ring); VKLOG("【红】两级回放：录制线程起不来，回放线程自己录"); return; }
     g_dq_rec_th = t;
     g_dq_ring = ring;
-    atomic_store_explicit(&g_dq_on, nvn_plat_flag("nvk_dq", 1) != 0, memory_order_relaxed);   // 起始值；之后由 dq_poll 在提交处跟着开关变
+    atomic_store_explicit(&g_dq_on, nvn_plat_flag("nvk_dq", 0) != 0, memory_order_relaxed);   // 起始值；直录默认省 32MB 环缓冲与两级线程唤醒，nvk_dq=1 可回切
 }
 
 // 销毁：队列里可能还有引用这个对象的调用没做（录了命令、没提交就放弃的那一段——同步模型下录完再销毁无害，这里得先把队列做完）。
