@@ -2,8 +2,12 @@
 """缓冲池第一段无锁快照（rp_buf.c nvk_gwp_seq：持锁发布 [起点, 长度] 表、读者按序号无锁读）的负对照。
 正对照两档（关 / 开）整套必须绿；每个变异体改坏一处，开那档必须红（t_gwp_seq / t_gpu_pending_pools），关那档必须仍绿。
 用法：python3 gwp_seq_mutation_test.py
+仅跑并发与序号断言：python3 gwp_seq_mutation_test.py --concurrent-only
+用 Clang 跑 TSan 和内存序控制：CC=clang python3 gwp_seq_mutation_test.py --concurrent-only --tsan
 """
+import argparse
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -19,7 +23,7 @@ ALIAS = 'graphics/nvn/replay/rp_buf_alias.inc'
 mutations = [
     ('登记后不发布', RES, 'g_act[g_nact++] = s; s->act = g_nact;\n    actr_pub();', 'g_act[g_nact++] = s; s->act = g_nact;'),
     ('表满时截断而不标一律相交', RES, 'g_nact > ACTR_N ? -1 : g_nact', 'g_nact > ACTR_N ? ACTR_N : g_nact'),
-    ('开关开着也不走快照', RES, 'if (!g_gwp_seq) return -1;', 'return -1;'),
+    ('开关开着也不走快照', RES, 'if (!enabled) return -1;', 'return -1;'),
     ('改映射后不发布别名副本', ALIAS, '    alias_pub();\n    pthread_mutex_unlock(&g_bmu);\n    return 1;', '    pthread_mutex_unlock(&g_bmu);\n    return 1;'),
     ('别名开关开着也不走无锁读', ALIAS, 'const struct alias_snap *sn = g_alias_rcu ?', 'const struct alias_snap *sn = 0 ?'),
 ]
@@ -56,7 +60,82 @@ def run(name, target, code, env=None):
 TIERS = [{'T_GWP': '0', 'T_ALIAS': '0'}, {'T_GWP': '1', 'T_ALIAS': '1'}]
 
 
+def replace_once(source, old, new):
+    if source.count(old) != 1:
+        raise SystemExit('并发变异锚点不唯一：' + old)
+    return source.replace(old, new)
+
+
+def run_concurrent(source, name, tsan=False):
+    exe = OUT / name
+    sanitizer = ['-fsanitize=thread'] if tsan else []
+    strip = ['-Wl,-dead_strip', '-Wl,-exported_symbol,_main'] if sys.platform == 'darwin' else ['-Wl,--gc-sections']
+    subprocess.run([CC, *flags, *sanitizer, '-Werror', '-pthread', '-ffunction-sections', '-fdata-sections',
+                    '-Iruntime/include', f'-DGWP_TEST_SOURCE="{source}"', 'graphics/nvn/tests/t_gwp_seq_concurrent.c',
+                    'graphics/nvn/gfx/nvn/nvn_dirty.c', *strip, *link, '-o', str(exe)], check=True, cwd=ROOT)
+    env = {**os.environ, 'TSAN_OPTIONS': 'halt_on_error=1:exitcode=66'} if tsan else None
+    return subprocess.run([str(exe)], capture_output=True, text=True, cwd=ROOT, env=env, timeout=60)
+
+
+def fence_protocol(source):
+    # 看编译后的 C11 原子操作。普通宿主交错与 TSan 均不能保证触发弱序反例。
+    llvm = subprocess.check_output([CC, *flags, '-Iruntime/include', '-fno-inline', '-S', '-emit-llvm',
+                                    str(source), '-o', '-'], cwd=ROOT, text=True)
+    required = {
+        'actr_pub': (
+            r'store atomic [^\n]*@g_actr_seq monotonic', r'fence release\b',
+            r'store atomic [^\n]*@g_actr_n monotonic', r'store atomic [^\n]*@g_actr_seq release',
+        ),
+        'actr_any': (
+            r'load atomic [^\n]*@g_actr_seq acquire', r'load atomic [^\n]*@g_actr_n monotonic',
+            r'fence acquire\b', r'load atomic [^\n]*@g_actr_seq monotonic',
+        ),
+    }
+    failures = []
+    for symbol, ops in required.items():
+        body = re.search(r'^define [^\n]*@' + symbol + r'\([^\n]*\{\n(.*?)^}', llvm, re.M | re.S)
+        if not body:
+            raise SystemExit('LLVM IR 缺少被测函数：' + symbol)
+        if not re.search(r'.*?'.join(ops), body[1], re.S):
+            failures.append(symbol)
+    return failures
+
+
+def concurrent_checks(tsan):
+    source = ROOT / RES
+    original = source.read_text()
+    concurrent = run_concurrent(source, 'concurrent-tsan' if tsan else 'concurrent', tsan)
+    if concurrent.returncode or 'WARNING: ThreadSanitizer' in concurrent.stderr:
+        raise SystemExit(concurrent.stdout + concurrent.stderr)
+    print(('TSan：' if tsan else '') + concurrent.stdout.strip(), flush=True)
+    if tsan and fence_protocol(source):
+        raise SystemExit('发布端与读取端的 LLVM IR 内存序不符')
+
+    print('【负对照开始】', flush=True)
+    odd = OUT / 'odd.c'
+    odd.write_text(replace_once(original, '    if (q & 1) return -1;\n', ''))
+    result = run_concurrent(odd, 'odd')
+    if result.returncode == 0 or '奇数快照必须回退' not in result.stderr:
+        raise SystemExit('撤掉奇数检查未命中预期断言\n' + result.stdout + result.stderr)
+    print('撤掉奇数检查：命中「奇数快照必须回退」', flush=True)
+    if tsan:
+        for symbol, order in [('actr_pub', 'RELEASE'), ('actr_any', 'ACQUIRE')]:
+            mutant = OUT / f'no-fence-{order.lower()}.c'
+            mutant.write_text(replace_once(original, f'    __atomic_thread_fence(__ATOMIC_{order});\n', ''))
+            if fence_protocol(mutant) != [symbol]:
+                raise SystemExit(f'撤掉 {order} 栅栏未命中 {symbol} 的 LLVM IR 检查')
+            print(f'撤掉 {order} 栅栏：LLVM IR 检查拒绝 {symbol}', flush=True)
+    print('【负对照结束】', flush=True)
+
+
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--concurrent-only', action='store_true')
+    parser.add_argument('--tsan', action='store_true', help='用 Clang TSan 并核对 LLVM IR 内存序')
+    args = parser.parse_args()
+    concurrent_checks(args.tsan)
+    if args.concurrent_only:
+        return
     for x in srcs:
         objs[x] = obj(x)
     src = {t: (ROOT / t).read_text(encoding='utf-8') for t in (RES, ALIAS)}
