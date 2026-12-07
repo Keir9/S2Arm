@@ -11,6 +11,7 @@ static struct { VkImageView view; VkImage image; VkImageSubresourceRange range; 
 static struct { VkFramebuffer fb; VkImageView views[9]; unsigned n; } observed_fbs[256];
 static struct { VkDescriptorSet set; VkImageView views[4][8]; } observed_sets[256];
 static unsigned observed_nv, observed_nf, observed_ns, observed_draws, observed_overlap, observed_copies;
+static unsigned observed_descriptor_writes;
 static unsigned observed_dead_samples;   // 绘制时绑着的组里被采样的、已经销毁的视图条数（整池组回收：补丁没还原时才会出现）
 static unsigned observed_expect_samples=1, observed_early_destroy;
 static VkImage observed_copy_targets[32];
@@ -27,6 +28,7 @@ static unsigned (*observed_sample_sets)(void);
 static PFN_vkVoidFunction (*observed_command)(const char *);
 static void observer_reset(void) {
     observed_nv=observed_nf=observed_ns=observed_draws=observed_overlap=observed_copies=observed_dead_samples=0;
+    observed_descriptor_writes=0;
     observed_ntargets=observed_early_destroy=0;observed_expect_samples=1;observed_aborted=0;atomic_store(&observed_fence_proven,0);
     observed_fb=VK_NULL_HANDLE;memset(observed_bound,0,sizeof observed_bound);
 }
@@ -62,6 +64,7 @@ OBS_TYPE(vkCmdBeginRenderPass);
 OBS_REAL(vkUpdateDescriptorSets);
 VKAPI_ATTR void VKAPI_CALL __wrap_vkUpdateDescriptorSets(VkDevice d,uint32_t n,const VkWriteDescriptorSet *w,uint32_t nc,const VkCopyDescriptorSet *cp) {
     pthread_mutex_lock(&observed_mu);
+    observed_descriptor_writes += n;
     for(uint32_t i=0;i<n;i++)if(w[i].descriptorType==VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE||w[i].descriptorType==VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER){REQUIRE(w[i].dstBinding<4&&w[i].dstArrayElement+w[i].descriptorCount<=8);unsigned si=observed_set(w[i].dstSet);for(uint32_t k=0;k<w[i].descriptorCount;k++)observed_sets[si].views[w[i].dstBinding][w[i].dstArrayElement+k]=w[i].pImageInfo[k].imageView;}
     for(uint32_t i=0;i<nc;i++){REQUIRE(cp[i].srcBinding<4&&cp[i].dstBinding<4&&cp[i].srcArrayElement+cp[i].descriptorCount<=8&&cp[i].dstArrayElement+cp[i].descriptorCount<=8);unsigned src=observed_set(cp[i].srcSet),dst=observed_set(cp[i].dstSet);for(uint32_t k=0;k<cp[i].descriptorCount;k++)observed_sets[dst].views[cp[i].dstBinding][cp[i].dstArrayElement+k]=observed_sets[src].views[cp[i].srcBinding][cp[i].srcArrayElement+k];}
     pthread_mutex_unlock(&observed_mu);__real_vkUpdateDescriptorSets(d,n,w,nc,cp);

@@ -435,6 +435,7 @@ struct feedback_copy {
     uint64_t wseq;     // 拍完（拷贝已录）时的图写序号：之后源图 / 快照图再被写过就不借（fb_img_written_since_locked）
     struct { VkImage img; VkImageViewType type; VkFormat format; VkComponentMapping comp; VkImageAspectFlags aspect; uint32_t bl, nl, by, ny; } id;   // 建条目时抄下的源视图身份：
                        // 更早条目的 source 可能已经放掉（整池表项在段内被替换），借用比对只用这份抄件，不解引用 source
+    uint8_t sets;      // 实际换成这个快照视图的描述符组
     uint8_t borrowed;  // 1 = 这一条借用更早一笔的快照（view / snap 属于那一条，段收尾不销毁）
 };
 
@@ -463,6 +464,8 @@ struct nvn_gpu_cmd_s {
     struct clr_pipe_temp *clear_pipes;   // 清除缓存满后的段自有管线，完成 / 放弃时回收
     struct dtx_pipe_temp *dtx_pipes;     // DrawTexture 管线缓存满后的段自有管线（backend_vulkan_draw_tex.inc），同上回收
     struct feedback_copy *feedback, *feedback_stop; // 本笔 [feedback, stop)，历史项活到 fence
+    const struct feedback_copy *feedback_bound, *feedback_bound_stop; // 已绑定的组所用快照；跳过的绘制不改
+    uint8_t feedback_sets;      // 本笔换入快照的组
     int feedback_on;
     int feedback_read_on;
     uint32_t fb_epoch, fb_epoch_cs;   // 反馈快照代号：游戏的贴图可见性屏障 / 写存储图像的计算派发各加一；本段已拍的快照两个代号都没变才可借用（见 feedback_borrow）
@@ -7971,10 +7974,38 @@ static int alloc_sets(struct nvn_gpu_cmd_s *c, const VkDescriptorSetLayout *dsl,
     return 0;
 }
 
+static const struct feedback_copy *feedback_find(const struct feedback_copy *f,
+                                                 const struct feedback_copy *stop,
+                                                 const struct nvn_gpu_view_s *source) {
+    for (; f != stop; f = f->next)
+        if (f->source == source) return f;
+    return NULL;
+}
+
+// 原图、快照或快照视图句柄变化时才重写对应组。其他绑定的变化由 nvn_gpu_bind 等入口记录。
+static uint32_t feedback_desc_dirty(const struct nvn_gpu_cmd_s *c) {
+    uint32_t dirty = 0;
+    for (const struct feedback_copy *old = c->feedback_bound; old != c->feedback_bound_stop; old = old->next) {
+        const struct feedback_copy *next = feedback_find(c->feedback, c->feedback_stop, old->source);
+        if (!next) dirty |= old->sets;
+        else if (old->view != next->view) dirty |= old->sets | next->sets;
+        else dirty |= old->sets ^ next->sets;
+    }
+    for (const struct feedback_copy *next = c->feedback; next != c->feedback_stop; next = next->next) {
+        if ((next->sets & ~dirty) && !feedback_find(c->feedback_bound, c->feedback_bound_stop, next->source))
+            dirty |= next->sets;
+    }
+    return dirty;
+}
+
+static void feedback_desc_bound(struct nvn_gpu_cmd_s *c) {
+    c->feedback_bound = c->feedback;
+    c->feedback_bound_stop = c->feedback_stop;
+}
+
 static VkImageView feedback_view(struct nvn_gpu_cmd_s *c, struct nvn_gpu_view_s *v) {
-    for (struct feedback_copy *f = c->feedback; f != c->feedback_stop; f = f->next)
-        if (f->source == v) return f->view;
-    return v ? v->view : VK_NULL_HANDLE;
+    const struct feedback_copy *f = feedback_find(c->feedback, c->feedback_stop, v);
+    return f ? f->view : v ? v->view : VK_NULL_HANDLE;
 }
 // 普通采样变体沿用原过滤、寻址和边框设置，关闭比较和 min/max。
 // s 已被命令引用保活；g_mu 同时保护创建、边框配额和销毁。
@@ -8145,6 +8176,8 @@ static int bind_descriptor_groups(struct nvn_gpu_cmd_s *c, const struct nvn_gpu_
         c->desc_layout = p->layout; c->desc_point = point; c->desc_dirty = 0xfu;
         memset(c->desc_sets, 0, sizeof c->desc_sets);
         memset(c->dyn_off, 0, sizeof c->dyn_off); c->dyn_dirty = 0;   // 换了布局全部重写重绑，动态偏移在下面从 binds 里重算
+    } else {
+        c->desc_dirty |= feedback_desc_dirty(c);
     }
     // A descriptor-free pipeline ignores bindings left by the previous pipeline.
     if (!p->nset) return 1;
@@ -8175,16 +8208,16 @@ static int bind_descriptor_groups(struct nvn_gpu_cmd_s *c, const struct nvn_gpu_
     // 反馈拷贝在用时整池里的视图要换成拷贝（pool_write_sets），拷贝随反馈表变、不在键里：这一笔整体走不备忘的老路径。池组不脏时不影响别的组备忘。
     if (g_pmemo_cur < 0 || !(++g_pmemo_k & 255)) { g_pmemo_cur = pool_memo_flag(); g_prs_cur = pool_rec_flag(); }
     const uint32_t pool_dirty = dirty & pool_mask;
-    const int pool_fb = pool_dirty && c->feedback != c->feedback_stop;
+    const uint32_t pool_fb = pool_dirty & c->feedback_sets;
     const int memo = memo_cur && dirty && (!pool_dirty || (g_pmemo_cur && !pool_fb));
     // 整池组回收（nvk_pool_rec，见 backend_vulkan_pool.inc 的 prs_*）：反馈拷贝在用时先算「整池里要换成快照的项」（补丁），太多就这一笔整个走老路径。
     struct prs_plan plan; plan.n = 0;
-    const int rec = g_prs_cur && pool_dirty && (!pool_fb || prs_plan(c, p, compute, pool_dirty, &plan));
+    const int rec = g_prs_cur && pool_dirty && (!pool_fb || prs_plan(c, p, compute, pool_fb, &plan));
     uint32_t rec_mask = 0, valid_mask = 0, delta_mask = 0, uidx[4] = {0, 0, 0, 0};
     if (pool_dirty) {
         const uint64_t np = (uint64_t)__builtin_popcount(pool_dirty);
         __atomic_fetch_add(&g_pool_n[PN_NEED], np, __ATOMIC_RELAXED);
-        if (pool_fb) __atomic_fetch_add(&g_pool_n[PN_FB], np, __ATOMIC_RELAXED);
+        if (pool_fb) __atomic_fetch_add(&g_pool_n[PN_FB], (uint64_t)__builtin_popcount(pool_fb), __ATOMIC_RELAXED);
     }
     uint32_t hit = 0;   // 备忘命中的组：不分配、不写
     // 先不分配：写入项里先放记号（认出每条属于哪一组），写完才知道每一组这一笔的「写法」（write_binds 的 sig），再按写法去回收表取组（见 dset_take）。
@@ -8390,6 +8423,7 @@ void nvn_gpu_draw(nvn_gpu_cmd ch, const nvn_gpu_draw_args *a) {
     if (!feedback_prepare(c, 0)) return;
     if (!pd_draw_check(c, p)) return;
     if (!bind_descriptor_groups(c, p, 0)) return;
+    feedback_desc_bound(c);
     const uint64_t dt1 = dtm ? now_ns() : 0;
     // 以下各项只在和上次真正录进去的不同时才录（#708；影子见 nvn_gpu_cmd_s.es）
     for (int st = 0; st < 5; st++)
@@ -8714,6 +8748,7 @@ void nvn_gpu_dispatch(nvn_gpu_cmd ch, nvn_gpu_pipe ph, uint32_t x, uint32_t y, u
     c->pipe = p;
     if (!feedback_prepare(c, 1)) return;
     if (!bind_descriptor_groups(c, p, 1)) return;
+    feedback_desc_bound(c);
     const struct half_store_variant *half = NULL;
     VkPipeline pipeline = half_store_compute_pipeline(c, p, &half);
     if (!pipeline) return;
