@@ -314,6 +314,7 @@ int nvn_vk_cold_guard_draw(nvn_gpu_cmd c, const nvn_gpu_draw_args *draw) {
     if (!rc_is(c->sticky, NVN_GPU_OK)) return 1;
     // The layouts are compatible. Reuse the encoded descriptors, push data
     // and dynamic state. A second prepare pass could reopen a feedback pass.
+    pass_materialize(c);   // 第二笔直接录 Vulkan 命令，没有再经 nvn_gpu_draw
     nvn_gpu_pipe b = c->cold.variant;
     xfb_pause(c);   // 捕获进行中不能换管线（下一笔游戏绘制前续上）
     vkCmdBindPipeline(c->cb, VK_PIPELINE_BIND_POINT_GRAPHICS, b->pipe);

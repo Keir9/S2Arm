@@ -469,7 +469,8 @@ struct nvn_gpu_cmd_s {
     uint32_t fb_pass_serial;     // 读数：通道开始次数（借用是否跨了通道）
     uint16_t feedback_read_mask; // 颜色 bit0..7、深度模板物理附件 bit8：本物理通道 LOAD / NONE
     int recording;
-    int in_pass;
+    int in_pass;                 // 逻辑通道；pending_pass.renderPass 非空时尚未录物理 Begin
+    VkRenderPassBeginInfo pending_pass; // 只延后全 LOAD，不带清屏值或其他指向栈的指针
     unsigned area_cuts;
     // 上一道全屏障之后录过「缓冲作目标」的传输：传输只在开头带屏障，绘制有渲染通道开头的外部依赖兜着，
     // 计算派发没有，所以派发前按它补一道（开段置 1：前置段 / 上一段的传输写，段末那道屏障只对主机可见）
@@ -570,7 +571,7 @@ struct nvn_gpu_cmd_s {
     // 按块给（qchunk[k] = 第 k 块，一个 OCC_CHUNK 槽的查询池，用到哪块才要哪块）：同一段里这样拆几次不定（固定 64 个续段槽的版本在真机上有一个场景用完了，#1658），所以不定死一个数。
     // 读回时把续段槽的样本数并回它所属的声明槽（q_owner[j] = 第 j 个续段槽属于哪个声明槽）；调用方看到的槽数、槽号和读数都不变。
     // q_active = 活动查询的声明槽号；q_active_pool / q_active_idx = 它此刻所在的池与池内下标（声明槽就是 qpool 的第 q_active 个）。
-    // q_used[槽] 的位：1 = 本段用过；2 = 这个查询续不下去了（保险丝到顶 / 分配或建池失败，拆通道照做，只是它不再续数）；
+    // q_used[槽] 的位：16 = 已声明但尚未在 GPU 上开查询（空查询完成后值为 0）；1 = 实际开过；2 = 这个查询续不下去了（保险丝到顶 / 分配或建池失败，拆通道照做，只是它不再续数）；
     //   4 = 读回时它名下有一段没读到；8 = 读回时它的声明槽那一段没读到。带 2 或 4 的槽按「未完成」处理（读 0，计入 nvn_unimpl），不拿部分和当结果。
     // 一个查询名下的续段槽在 q_owner 里是连续的（一个槽一段里只开一次、同一时刻只有一个活动查询），q_run_start = 当前这一串的起点。
     VkQueryPool qpool; uint32_t qcount, qmax_used; int32_t q_active; uint8_t *q_used; uint8_t pass_occl;
@@ -7348,6 +7349,52 @@ static void pass_read_sync(struct nvn_gpu_cmd_s *c) {
                 VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
 }
 
+// 消掉全 LOAD 前缀后，保留原两条 external 依赖把先前写发布给后续消费者的范围。
+static void pass_prefix_dependency(struct nvn_gpu_cmd_s *c) {
+    VkSubpassDependency dep[2];
+    pass_deps(dep);
+    mem_barrier(c, dep[0].srcStageMask, dep[0].srcAccessMask, dep[1].dstStageMask, dep[1].dstAccessMask);
+}
+
+static void occl_begin(struct nvn_gpu_cmd_s *c, VkQueryPool pool, uint32_t idx);
+enum { OCC_DECLARED_ONLY = 16 };
+
+static void pass_begin_query(struct nvn_gpu_cmd_s *c) {
+    if (c->q_active < 0) return;
+    occl_begin(c, c->q_active_pool, c->q_active_idx);
+    c->q_used[c->q_active] = 1;
+}
+
+static void pass_record_begin(struct nvn_gpu_cmd_s *c, const VkRenderPassBeginInfo *bi,
+                              const nvn_gpu_pass_desc *d, unsigned natt, int has_depth) {
+    if (c->tsq && c->ntsp < TS_PASS_MAX) {
+        c->tsp[c->ntsp].w = (uint16_t)d->w; c->tsp[c->ntsp].h = (uint16_t)d->h;
+        c->tsp[c->ntsp].draws = 0; c->tsp[c->ntsp].ncol = (uint8_t)(natt - has_depth);
+        c->tsp[c->ntsp].ds = (uint8_t)has_depth;
+        vkCmdWriteTimestamp(c->cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, c->tsq, 2 + 2 * c->ntsp);
+    }
+    pd_pass_begin(c, d->occlusion);
+    vkCmdBeginRenderPass(c->cb, bi, VK_SUBPASS_CONTENTS_INLINE);
+}
+
+static void pass_materialize(struct nvn_gpu_cmd_s *c) {
+    if (!c->pending_pass.renderPass) return;
+    const nvn_gpu_pass_desc *d = &c->pass_desc;
+    pass_record_begin(c, &c->pending_pass, d, c->pass_natt, d->depth.view || d->stencil.view);
+    c->pending_pass.renderPass = VK_NULL_HANDLE;
+    pass_begin_query(c);
+}
+
+static int pass_all_load_store(const VkAttachmentDescription *att, struct nvn_gpu_tex_s **tex, unsigned n) {
+    for (unsigned i = 0; i < n; i++) {
+        if ((tex[i]->aspect & (VK_IMAGE_ASPECT_COLOR_BIT | VK_IMAGE_ASPECT_DEPTH_BIT)) &&
+            (att[i].loadOp != VK_ATTACHMENT_LOAD_OP_LOAD || att[i].storeOp != VK_ATTACHMENT_STORE_OP_STORE)) return 0;
+        if ((tex[i]->aspect & VK_IMAGE_ASPECT_STENCIL_BIT) &&
+            (att[i].stencilLoadOp != VK_ATTACHMENT_LOAD_OP_LOAD || att[i].stencilStoreOp != VK_ATTACHMENT_STORE_OP_STORE)) return 0;
+    }
+    return n != 0;
+}
+
 // 绘制范围超出当前 renderArea 时保留附件内容，以整区重开。
 static int pass_reopen(struct nvn_gpu_cmd_s *c) {
     if (!c->in_pass || c->q_active >= 0) return 0;   // 查询不能跨通道；声明了 occlusion 的通道从开头就用整区
@@ -7394,13 +7441,7 @@ static int pass_reopen(struct nvn_gpu_cmd_s *c) {
     VkRenderPassBeginInfo bi;
     VkClearValue clear[9];
     pass_begin_info(&d, pass, fb, natt, has_depth, &bi, clear, (VkExtent2D){0});
-    if (c->tsq && c->ntsp < TS_PASS_MAX) {
-        c->tsp[c->ntsp].w = (uint16_t)d.w; c->tsp[c->ntsp].h = (uint16_t)d.h; c->tsp[c->ntsp].draws = 0;
-        c->tsp[c->ntsp].ncol = (uint8_t)(has_depth ? natt - 1 : natt); c->tsp[c->ntsp].ds = (uint8_t)has_depth;
-        vkCmdWriteTimestamp(c->cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, c->tsq, 2 + 2 * c->ntsp);
-    }
-    pd_pass_begin(c, d.occlusion);   // 通道外：此前还没对顶点阶段可见的写（见 pass_deps、nvn_vk_pass_dep.h）
-    vkCmdBeginRenderPass(c->cb, &bi, VK_SUBPASS_CONTENTS_INLINE);
+    pass_record_begin(c, &bi, &d, natt, has_depth);
     c->in_pass = 1;   // 通道的其它状态（尺寸 / 格式 / 颜色槽 / 层数）与原来一致，不重设
     c->pass_occl = d.occlusion;
     c->pass_desc.area_w = c->pass_desc.area_h = 0;
@@ -7434,6 +7475,11 @@ static int pass_ensure_area(struct nvn_gpu_cmd_s *c, VkRect2D rect) {
     if (bottom > d->h) bottom = d->h;
     if (right > left && bottom > top && left >= d->area_x && top >= d->area_y &&
         right <= (int64_t)d->area_x + d->area_w && bottom <= (int64_t)d->area_y + d->area_h) return 1;
+    if (c->pending_pass.renderPass) {
+        c->pending_pass.renderArea = (VkRect2D){{0, 0}, {d->w, d->h}};
+        c->pass_desc.area_w = c->pass_desc.area_h = 0;
+        return 1;
+    }
     if (pass_reopen(c)) { c->area_cuts++; return 1; }
     if (rc_is(c->sticky, NVN_GPU_OK)) set_sticky(c, NVN_GPU_E_ORDER, "局部通道：需要整区，无法重开");
     return 0;
@@ -7552,12 +7598,13 @@ static void pass_begin_held(struct nvn_gpu_cmd_s *c, const nvn_gpu_pass_desc *d,
     VkRenderPassBeginInfo bi;
     VkClearValue clear[9];
     pass_begin_info(d, pass, fb, natt, has_depth, &bi, clear, granularity);
-    if (c->tsq && c->ntsp < TS_PASS_MAX) {
-        c->tsp[c->ntsp].w = (uint16_t)d->w; c->tsp[c->ntsp].h = (uint16_t)d->h; c->tsp[c->ntsp].draws = 0; c->tsp[c->ntsp].ncol = (uint8_t)(has_depth ? natt - 1 : natt); c->tsp[c->ntsp].ds = (uint8_t)has_depth;
-        vkCmdWriteTimestamp(c->cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, c->tsq, 2 + 2 * c->ntsp);
+    if (!held && pass_all_load_store(att, att_tex, natt)) {
+        c->pending_pass = bi;
+        c->pending_pass.clearValueCount = 0;
+        c->pending_pass.pClearValues = NULL;
+    } else {
+        pass_record_begin(c, &bi, d, natt, has_depth);
     }
-    pd_pass_begin(c, d->occlusion);   // 通道外：此前还没对顶点阶段可见的写（见 pass_deps、nvn_vk_pass_dep.h）
-    vkCmdBeginRenderPass(c->cb, &bi, VK_SUBPASS_CONTENTS_INLINE);
     // 物理通道确实用 CLEAR 载入的面会改变快照源内容；反馈重开用 LOAD。
     for (uint32_t i = 0; i < natt; i++)
         if (att[i].loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR || att[i].stencilLoadOp == VK_ATTACHMENT_LOAD_OP_CLEAR)
@@ -7605,6 +7652,16 @@ void nvn_gpu_pass_end(nvn_gpu_cmd ch) {
     struct nvn_gpu_cmd_s *c = ch;
     if (!c) return;
     if (!c->in_pass) { set_sticky(c, NVN_GPU_E_ORDER, "pass_end 时不在通道里"); return; }
+    if (c->pending_pass.renderPass) {
+        pass_prefix_dependency(c);
+        c->pending_pass.renderPass = VK_NULL_HANDLE;
+        c->in_pass = 0;
+        c->pass_occl = 0;
+        c->pass_natt = 0;
+        c->feedback_read_mask = 0;
+        c->q_active = -1;
+        return;
+    }
     if (c->q_active >= 0) { vkCmdEndQuery(c->cb, c->q_active_pool, c->q_active_idx); c->q_active = -1; }   // 查询不跨通道（后端内部拆通道要接着数的，由 occl_spare_* 在新通道里续上）
     c->pass_occl = 0;
     xfb_pause(c);   // 捕获不跨通道（want 留着：下一个通道的第一笔绘制前续上）
@@ -8343,7 +8400,6 @@ void nvn_gpu_draw(nvn_gpu_cmd ch, const nvn_gpu_draw_args *a) {
     struct nvn_gpu_cmd_s *c = ch;
     if (!c || !rc_is(c->sticky, NVN_GPU_OK)) return;
     if (!c->in_pass || !c->pipe || !a) { set_sticky(c, NVN_GPU_E_ORDER, "draw 缺通道 / 管线 / 参数"); return; }
-    if (c->tsq && c->ntsp < TS_PASS_MAX) c->tsp[c->ntsp].draws++;
     if (a->xfb_cnt) {   // v30 按捕获量画（NVN DrawTransformFeedback）
         if (!(g.caps.caps & NVN_GPU_CAP_XFB_DRAW)) { set_sticky(c, NVN_GPU_E_UNSUPPORTED, "按捕获量画：设备没有 transformFeedbackDraw"); return; }
         if (a->ibuf || a->ind || a->cnt || !a->xfb_stride || a->xfb_stride > g.dev->transform_feedback_max_stride ||
@@ -8388,7 +8444,9 @@ void nvn_gpu_draw(nvn_gpu_cmd ch, const nvn_gpu_draw_args *a) {
     if (!pass_ensure_area(c, sc)) return;
 
     if (!feedback_prepare(c, 0)) return;
+    pass_materialize(c);
     if (!pd_draw_check(c, p)) return;
+    if (c->tsq && c->ntsp < TS_PASS_MAX) c->tsp[c->ntsp].draws++;
     if (!bind_descriptor_groups(c, p, 0)) return;
     const uint64_t dt1 = dtm ? now_ns() : 0;
     // 以下各项只在和上次真正录进去的不同时才录（#708；影子见 nvn_gpu_cmd_s.es）
@@ -10674,6 +10732,7 @@ void nvn_gpu_clear_rect(nvn_gpu_cmd ch, const nvn_gpu_clear *d) {
     if (!cm || !sm) { set_sticky(c, NVN_GPU_E_ARG, "clear_rect 写掩码为 0（颜色 %#x 模板 %#x）", (unsigned)d->color_mask, (unsigned)d->stencil_mask); return; }
     if (c->feedback_read_mask && !feedback_restart(c, 0, 0)) return;
     if (!pass_ensure_area(c, (VkRect2D){{d->x, d->y}, {d->w, d->h}})) return;
+    pass_materialize(c);
     // 一律画一笔整屏三角形（backend_vulkan_clear.inc：不用附件清除命令，理由见那里）。颜色、深度、模板同一笔做
     clr_draw(c, d->color, cm, &d->value, d->depth != 0, d->stencil ? sm : 0, d->stencil_value, d);
     c->desc_layout = VK_NULL_HANDLE; c->desc_dirty = 0xfu;   // 内部清除改绑状态：下一笔全部重建
@@ -10867,10 +10926,15 @@ void nvn_gpu_occlusion(nvn_gpu_cmd ch, int32_t slot) {
     if (!c->in_pass || !c->pass_occl) { set_sticky(c, NVN_GPU_E_ORDER, "遮挡查询只能在声明了 occlusion 的通道里开关"); return; }
     if (!c->qpool) { set_sticky(c, NVN_GPU_E_ARG, "遮挡查询：本段开段时没声明 occlusion_slots"); return; }
     if (slot >= 0 && ((uint32_t)slot >= c->qcount || c->q_used[slot])) { set_sticky(c, NVN_GPU_E_ARG, "遮挡查询槽 %d 越界（本段 %u 槽）或本段已用过", slot, c->qcount); return; }
-    if (c->q_active >= 0) { vkCmdEndQuery(c->cb, c->q_active_pool, c->q_active_idx); c->q_active = -1; }
+    if (c->q_active >= 0 && !c->pending_pass.renderPass)
+        vkCmdEndQuery(c->cb, c->q_active_pool, c->q_active_idx);
+    c->q_active = slot;
     if (slot < 0) return;
-    occl_begin(c, c->qpool, (uint32_t)slot);   // 精确 / 快速计数的选择见 occl_begin
-    c->q_active = slot; c->q_active_pool = c->qpool; c->q_active_idx = (uint32_t)slot; c->q_used[slot] = 1; if ((uint32_t)slot + 1 > c->qmax_used) c->qmax_used = (uint32_t)slot + 1;
+    c->q_active_pool = c->qpool;
+    c->q_active_idx = (uint32_t)slot;
+    c->q_used[slot] = OCC_DECLARED_ONLY;
+    if ((uint32_t)slot + 1 > c->qmax_used) c->qmax_used = (uint32_t)slot + 1;
+    if (!c->pending_pass.renderPass) pass_begin_query(c);
 }
 
 void nvn_gpu_timestamp(nvn_gpu_cmd ch, uint32_t slot, uint32_t type) {
@@ -10900,6 +10964,7 @@ void nvn_gpu_timestamp(nvn_gpu_cmd ch, uint32_t slot, uint32_t type) {
     }
     if (c->wb_active) xfer_batch_flush(c);
     if (c->tb_active) tex_batch_flush(c);
+    pass_materialize(c);
     vkCmdWriteTimestamp(c->cb, type == NVN_COUNTER_TYPE_TIMESTAMP_TOP ?
         VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT : VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, c->report_ts, slot);
     c->report_used |= UINT64_C(1) << slot;
