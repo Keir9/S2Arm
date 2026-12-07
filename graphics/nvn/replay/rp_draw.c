@@ -2090,22 +2090,26 @@ static int bind_stage_at(struct rp_rec *R, nvn_gpu_cmd c, const struct rp_prog *
     // UBO 有没有绑变了时 cbuf_bind_one 按原路具名跳过，失败一律 g_lb.ok=0，下一笔完整重建，不留半更新的脏态。
     if (gfx && keep && patch_ubo && bind_fast_mode() && !bind_part_mode() && fast_items_ok(R, pg, pi, st, tv, ts)) {
         if (g_lb[pi].n > RP_PROG_ENT_MAX) { g_lb[pi].ok = 0; return skip("bind_patch_slot_lost", rec); }
+        int changed = 0;
         for (uint32_t i = 0; i < pg->nent[pi]; i++) {
             const nvn_gpu_layout_ent *e = &rp_prog_ent(pg, pi)[i];
             if (e->src_kind != NVN_RB_CBUF) continue;
             const uint32_t at = g_lb[pi].bof[i];
             if (at >= g_lb[pi].n || at >= RP_PROG_ENT_MAX) { g_lb[pi].ok = 0; return skip("bind_patch_slot_lost", rec); }
             nvn_gpu_binding *const o = &g_lb[pi].b[at];
-            memset(o, 0, sizeof *o); o->ent = (uint16_t)i; o->cls = e->cls;
+            nvn_gpu_binding nb; memset(&nb, 0, sizeof nb); nb.ent = (uint16_t)i; nb.cls = e->cls;
             nvn_gpu_slice sl = {0};
-            if (!cbuf_bind_one(R, c, pg, pi, st, i, o, &sl, rec)) { g_lb[pi].ok = 0; return 0; }
+            if (!cbuf_bind_one(R, c, pg, pi, st, i, &nb, &sl, rec)) { g_lb[pi].ok = 0; return 0; }
+            if (memcmp(o, &nb, sizeof nb)) { *o = nb; changed = 1; }
             if (i < RP_PROG_ENT_MAX) g_lb[pi].cpu[i] = sl.cpu;
         }
         g_bind_patch_n++;
         rp_perf_add(RP_PERF_BIND_FAST, 1);
-        const nvn_gpu_stage gst_p = st == 5 || g_bind_vac ? NVN_GPU_SH_CS : (nvn_gpu_stage)st;
-        { const uint64_t bb = g_btm ? dt_now() : 0; nvn_gpu_bind(c, gst_p, g_lb[pi].b, g_lb[pi].n);
-          if (g_btm) { const uint64_t be = dt_now(); g_bt[1] += be - bb; g_bt[2]++; } }
+        if (changed) {   // 与完整路径末尾的 same 同义：补出来的槽全同就不必再发一次绑定
+            const nvn_gpu_stage gst_p = st == 5 || g_bind_vac ? NVN_GPU_SH_CS : (nvn_gpu_stage)st;
+            { const uint64_t bb = g_btm ? dt_now() : 0; nvn_gpu_bind(c, gst_p, g_lb[pi].b, g_lb[pi].n);
+              if (g_btm) { const uint64_t be = dt_now(); g_bt[1] += be - bb; g_bt[2]++; } }
+        }
         return 1;
     }
     // 空阶段：后端手里本来就是零条时，换程序 / 代号 / 首实例都不用再发一次零条。

@@ -28,6 +28,9 @@ mutations = [
     ('不刷新 CBUF 槽', [('            if (e->src_kind != NVN_RB_CBUF) continue;',
                          '            if (1) continue;')],
      'g_arena[g_fb[1][0].u.b.off] == 0x33'),
+    ('补丁槽没变也重发', [('            if (memcmp(o, &nb, sizeof nb)) { *o = nb; changed = 1; }',
+                           '            if (1) { *o = nb; changed = 1; }')],
+     'g_bind_calls[1] == b3'),
 ]
 
 others = ['graphics/nvn/tests/t_nvn_replay.c', 'graphics/nvn/tests/nvn_clear_view_unused.c',

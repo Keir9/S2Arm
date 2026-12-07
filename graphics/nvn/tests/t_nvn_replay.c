@@ -6116,11 +6116,25 @@ static void t_bind_ubo_patch(void) {
     q_draw(&s);                                    // 贴图也变了：不许走快补
     ub = put(&s, OP_BIND_UBO, sizeof *ub); ub->stage = 1; ub->index = 0; ub->addr = at[2]; ub->size = 512;
     q_draw(&s);                                    // 只换 UBO：走快补
+    const size_t o4 = s.n;
+    q_draw(&s);                                    // 状态没变：快补刷新出来的槽全同，不应再发 bind
     end(&s);
     const unsigned p0 = rp_test_bind_patch_hits();
-    submit1(&s); fake_complete(NVN_GPU_DONE_OK);
+    const op_hdr eh = {OP_END, 8}; uint8_t sv[8];
+    nvn_be_sub_begin();
+    memcpy(sv, s.b + o4, 8); memcpy(s.b + o4, &eh, 8);
+    nvn_be_exec(s.b);                              // 前三笔
     CHECK(g_gdraws == 3 && g_bind_calls[1] == 3);
     CHECK(rp_test_bind_patch_hits() == p0 + 1);    // 只有第三笔命中
+    const int b3 = g_bind_calls[1];
+    const unsigned p3 = rp_test_bind_patch_hits();
+    memcpy(s.b + o4, sv, 8);                       // 第四笔：没有状态命令，只把 UBO 脏位置起来
+    rp_args_ubo[1] = 1;
+    nvn_be_exec(s.b + o4);
+    CHECK(g_gdraws == 4);
+    CHECK(g_bind_calls[1] == b3);                  // 补出来的槽全同：不再发 bind（修前 +1）
+    CHECK(rp_test_bind_patch_hits() == p3 + 1);    // 仍然走快补
+    nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
     CHECK(g_nfb[1] == 2 && g_fb[1][0].u.b.len == 512 && g_arena[g_fb[1][0].u.b.off] == 0x33);
     CHECK(g_fb[1][1].u.ts.view && ((const struct nvn_gpu_view_s *)g_fb[1][1].u.ts.view)->of == rp_tex_backend_by_serial(882));
     g_snap_prog = NULL; pass_fresh();
