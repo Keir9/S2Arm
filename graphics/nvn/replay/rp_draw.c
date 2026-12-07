@@ -1325,6 +1325,9 @@ static struct {
     int ok, res, ne, tex_base; uint8_t ex; const struct rp_prog *pg;
     uint64_t es[8], tex_v[RP_PROG_STAGES], img_v[RP_PROG_STAGES], tex_all, treg_gen, ser_gen;
 } g_sup_c;
+// 首用 seen 标记的上次覆盖：同一通道、同一帧里目标集合不变，标记幂等（nvn_first_use.c 同帧重复 mark 不滚动 prev），
+// 只在通道 / 目标代际或帧号变了之后重新标一次。跳过的笔走不到标记处，等价于「第一笔真画成的绘制」标。
+static uint64_t g_fu_seen_gen, g_fu_seen_frame;
 #ifdef S2A_TEST_SEL_MEMO
 static unsigned g_sup_c_hits;
 unsigned rp_test_sup_hits(void) { return g_sup_c_hits; }
@@ -3653,11 +3656,14 @@ afbc_draw_rebind:;
     }
     // 首用跳过判据的 seen 标记：本笔真画成了，每个颜色/深度目标记「近两帧画过」（跳过的笔不走到这里，故不记）。
     if (rp_fu_enabled()) {
-        uint64_t ff = rp_frame();
-        for (int i = 0; i < rt->n && i < 8; i++) { const tex_t *t = rt->color[i]; if (!t) continue;
-            s2a_fu_rt_mark_seen(t->serial, t->mem ? (uint64_t)(uintptr_t)t->mem : 0, (uint64_t)t->d.format, ff); }
-        if (rt->depth) { const tex_t *t = rt->depth;
-            s2a_fu_rt_mark_seen(t->serial, t->mem ? (uint64_t)(uintptr_t)t->mem : 0, (uint64_t)t->d.format, ff); }
+        const uint64_t ff = rp_frame(), pg = rp_pass_gen();
+        if (g_fu_seen_gen != pg || g_fu_seen_frame != ff) {
+            for (int i = 0; i < rt->n && i < 8; i++) { const tex_t *t = rt->color[i]; if (!t) continue;
+                s2a_fu_rt_mark_seen(t->serial, t->mem ? (uint64_t)(uintptr_t)t->mem : 0, (uint64_t)t->d.format, ff); }
+            if (rt->depth) { const tex_t *t = rt->depth;
+                s2a_fu_rt_mark_seen(t->serial, t->mem ? (uint64_t)(uintptr_t)t->mem : 0, (uint64_t)t->d.format, ff); }
+            g_fu_seen_gen = pg; g_fu_seen_frame = ff;
+        }
     }
     rp_pass_note_draw(depth_access | (rp_S.ds.dt || rp_S.ds.dw || rp_S.ds.st ? RP_NOTE_DS : 0) | (prog_shader_writes(g_prog) ? RP_NOTE_SHADER_WRITE : 0));
     DT(RP_PERF_D_DRAW);
@@ -4556,7 +4562,7 @@ done:
 }
 
 void rp_draw_stats(uint64_t *draws, uint64_t *skips) { if (draws) *draws = g_draws; if (skips) *skips = g_skips; }
-void rp_draw_reset(void) { struct rp_rec *const R = rp_rec_cur; g_prebind.cmd = NULL;
+void rp_draw_reset(void) { struct rp_rec *const R = rp_rec_cur; g_fu_seen_gen = g_fu_seen_frame = 0; g_prebind.cmd = NULL;
     { pthread_mutex_lock(&g_c1_mu);
       while (g_c1_bufs) {
           struct c1_buf_ent *e = g_c1_bufs; g_c1_bufs = e->next;
