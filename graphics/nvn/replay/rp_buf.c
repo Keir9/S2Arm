@@ -88,15 +88,27 @@ static struct shadow **g_act; static int g_nact, g_cact, g_act_all;   // g_act_a
 //   读者不加锁读，读前读后序号相同且为偶数才用，否则回落锁内原判定。表满（> ACTR_N）或 g_act_all 时发布「一律走完整判定」。
 #define ACTR_N 64
 static uint64_t g_actr_lo[ACTR_N], g_actr_sz[ACTR_N]; static int g_actr_n; static unsigned g_actr_seq;   // g_actr_n：-1 = 一律相交
+// 在途写池的 64 位地址窗口 Bloom（零开关）：池范围按 16 MB 一桶散列，桶位在 actr_pub 里随 [lo, size] 快照一起发布。
+// rp_buf_gpu_pending 先用它做一次加载 + 位与：不在任何有未落地写的池的窗口里 → 直接返回 0，不碰 g_bmu、不扫区间。
+// 桶覆盖范围内每一位都置上（池跨几个桶就置几个），所以不会假阴性；只可能因碰撞假阳性，交回原区间判定。
+enum { ACTR_BLOOM_SHIFT = 24, ACTR_BLOOM_SPAN_MAX = 64 };   // 16 MB；一个池跨超过 64 桶（>1 GB）时置满，放弃过滤
+static uint64_t g_actr_bloom;   // __atomic_* 读写（同 g_actr_seq 的写法）
+static inline uint64_t actr_bloom_bit(uint64_t bucket) { return 1ull << (unsigned)((bucket * 0x9E3779B97F4A7C15ull) >> 58); }
 static void actr_pub(void) {   // 持 g_bmu
     const unsigned q = __atomic_load_n(&g_actr_seq, __ATOMIC_RELAXED);
     __atomic_store_n(&g_actr_seq, q + 1, __ATOMIC_RELAXED);
     __atomic_thread_fence(__ATOMIC_RELEASE);
     const int n = g_act_all || g_nact > ACTR_N ? -1 : g_nact;
+    uint64_t bm = n < 0 ? ~0ull : 0;   // 表满说不清：Bloom 置满，一律交回原判定
     for (int i = 0; i < n; i++) {
-        __atomic_store_n(&g_actr_lo[i], (uint64_t)(uintptr_t)g_act[i]->mem, __ATOMIC_RELAXED);
-        __atomic_store_n(&g_actr_sz[i], g_act[i]->size, __ATOMIC_RELAXED);
+        const uint64_t lo = (uint64_t)(uintptr_t)g_act[i]->mem, sz = g_act[i]->size;
+        __atomic_store_n(&g_actr_lo[i], lo, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_actr_sz[i], sz, __ATOMIC_RELAXED);
+        const uint64_t b0 = lo >> ACTR_BLOOM_SHIFT, b1 = sz ? (lo + sz - 1) >> ACTR_BLOOM_SHIFT : b0;
+        if (b1 - b0 >= ACTR_BLOOM_SPAN_MAX) { bm = ~0ull; continue; }
+        for (uint64_t b = b0; b <= b1; b++) bm |= actr_bloom_bit(b);
     }
+    __atomic_store_n(&g_actr_bloom, bm, __ATOMIC_RELAXED);
     __atomic_store_n(&g_actr_n, n, __ATOMIC_RELAXED);
     __atomic_store_n(&g_actr_seq, q + 2, __ATOMIC_RELEASE);
 }
@@ -1288,7 +1300,24 @@ int rp_buf_gpu_unlanded(void) { pthread_mutex_lock(&g_bmu); const int n = g_gw_l
 static _Atomic int g_gwp_seq = -1; static unsigned g_gwp_k;   // 开关 nvk_gwp_seq 的缓存与读取计数（每 4096 次重读，局内可切）
 uint64_t rp_gwp_seq_hits;   // 无锁快照答出的次数（单测用）
 void rp_gwp_seq_test_reset(void) { atomic_store_explicit(&g_gwp_seq, -1, memory_order_relaxed); }
-// 1 可能相交（包含表满），0 无相交，-1 由调用方按原路径持锁初筛。
+uint64_t rp_gwp_bloom_rejects;   // Bloom 直接排除的次数（单测用）
+// 1 = 快照稳定且这段一定不在任何有未落地写的池里；0 = 可能在 / 快照正在改 / 跨度太大，交回原判定。
+static int actr_bloom_reject(uint64_t addr, uint64_t len) {
+    const unsigned q = __atomic_load_n(&g_actr_seq, __ATOMIC_ACQUIRE);
+    if (q & 1) return 0;
+    const uint64_t bm = __atomic_load_n(&g_actr_bloom, __ATOMIC_RELAXED);
+    const uint64_t b0 = addr >> ACTR_BLOOM_SHIFT, b1 = (addr + len - 1) >> ACTR_BLOOM_SHIFT;
+    int may = 1;
+    if (b1 >= b0 && b1 - b0 < ACTR_BLOOM_SPAN_MAX) {
+        may = 0;
+        for (uint64_t b = b0; b <= b1; b++) if (bm & actr_bloom_bit(b)) { may = 1; break; }
+    }
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    if (__atomic_load_n(&g_actr_seq, __ATOMIC_RELAXED) != q) return 0;
+    if (!may) { __atomic_store_n(&rp_gwp_bloom_rejects, __atomic_load_n(&rp_gwp_bloom_rejects, __ATOMIC_RELAXED) + 1, __ATOMIC_RELAXED); return 1; }
+    return 0;
+}
+// 不加锁判这段碰不碰有未落地写的池：1 碰、0 不碰、-1 没答出（开关关、快照正在改或表满）由调用方锁内判
 static int actr_any(uint64_t addr, uint64_t len) {
     const unsigned k = __atomic_load_n(&g_gwp_k, __ATOMIC_RELAXED); __atomic_store_n(&g_gwp_k, k + 1, __ATOMIC_RELAXED);   // 只作抽样重读，丢几次计数无妨，不用原子加
     int enabled = atomic_load_explicit(&g_gwp_seq, memory_order_relaxed);
@@ -1313,6 +1342,7 @@ static int actr_any(uint64_t addr, uint64_t len) {
 int rp_buf_gpu_pending(uint64_t addr, uint64_t len) {
     if (!len || !__atomic_load_n(&g_gw_live, __ATOMIC_ACQUIRE)) return 0;
     addr = buf_address(addr, len);
+    if (actr_bloom_reject(addr, len)) return 0;   // 一定不在有未落地写的池里：一次加载 + 位与，不碰 g_bmu
     int any = actr_any(addr, len);
     if (any < 0) {
         pthread_mutex_lock(&g_bmu);
