@@ -2685,7 +2685,6 @@ static void rp_draw_body(nvn_gpu_cmd c, const p_draw *dr, const p_draw_idx *di, 
     rp_state_probe_tex = rp_S.tex[1][5];
 #endif
     if (!c) return;
-    rp_pool_memo_draw_begin(); rp_buf_memo_draw_begin();   // 新一笔：上一笔的池 / 影子前置备忘整体失效
     if (__atomic_load_n(&g_cap_on, __ATOMIC_ACQUIRE) && cap_nofs_hit()) return;   // 诊断：抓帧窗口里按片元程序键整笔不画（触发文件 nofs=，见 cap_cfg）
     g_cold_drv.buf = NULL;
     memset(g_ind_drv_ok, 0, sizeof g_ind_drv_ok);
@@ -4366,7 +4365,6 @@ void rp_dispatch(nvn_gpu_cmd c, const p_dispatch *dp, const void *rec) {
     struct rp_rec *const R = rp_rec_cur;
     if (!c) return;
     const int tm = rp_tm();   // 逐步计时只在采样帧里做：关着时这一支一次时钟都不取（#1103）
-    rp_pool_memo_draw_begin(); rp_buf_memo_draw_begin();   // 每次派发：上一笔的池 / 影子前置备忘整体失效
     rp_perf_add(RP_PERF_DISP_N, 1);   // 派发次数（其余命令里最贵的一项，看它到底多少次）
     const uint64_t t_disp0 = tm ? dt_now() : 0;
     if (!dp->ind && (dp->x <= 0 || dp->y <= 0 || dp->z <= 0)) return;   // 0 组：空操作
