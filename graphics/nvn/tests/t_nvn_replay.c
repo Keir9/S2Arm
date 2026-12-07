@@ -1418,7 +1418,7 @@ static void t_pool_nested(void) {
 
 // 第二级直接映射备忘（rp_entry.c pool_tls.l2）：16 格 MRU 被 20 个别的池挤出后，刚才用过的池还能从 L2 答出，
 // 不再抢锁二分。填池的散列格刻意避开目标池那一格（同格会被覆盖，测的就不是 L2 命中）。
-static unsigned pool_l2_slot_test(uint64_t a) { return (unsigned)(((a >> 12) * UINT64_C(0x9E3779B97F4A7C15)) >> 56) & 255u; }
+static unsigned pool_l2_slot_test(uint64_t a) { return (unsigned)(((a >> 12) * UINT64_C(0x9E3779B97F4A7C15)) >> 55) & 511u; }
 static void t_pool_l2_memo(void) {
     static uint8_t arena[1 << 20];
     const int n0 = rp_pool_count();
@@ -1431,7 +1431,11 @@ static void t_pool_l2_memo(void) {
     nvn_be_pool_add(arena, 0x400);
     for (int i = 0; i < nf; i++) nvn_be_pool_add((const void *)(uintptr_t)fill[i], 0x400);
     const uint8_t *m = NULL; uint64_t n = 0;
-    CHECK(rp_pool_find(base + 0x10, 0x20, &m, &n) == 1 && (uint64_t)(uintptr_t)m == base && n == 0x400);   // 暖目标池
+    CHECK(rp_pool_find(base + 0x10, 0x20, &m, &n) == 1 && (uint64_t)(uintptr_t)m == base && n == 0x400);   // 暖目标池（同时填前置直接映射）
+    CHECK(rp_pool_find(fill[0] + 8, 0x10, NULL, NULL) == 1);   // 只把全局单格换成别的池，目标仍在 16 格 MRU 里
+    const uint64_t l2_warm = rp_pool_l2_hits();
+    CHECK(rp_pool_find(base + 0x10, 0x20, &m, &n) == 1 && (uint64_t)(uintptr_t)m == base && n == 0x400);
+    CHECK(rp_pool_l2_hits() == l2_warm + 1);   // 前置直接映射先答（仍先扫 MRU 时这里红）
     for (int i = 0; i < nf; i++) CHECK(rp_pool_find(fill[i] + 8, 0x10, NULL, NULL) == 1);                 // 挤掉 16 格 MRU
     const uint64_t l2_0 = rp_pool_l2_hits();
     m = NULL; n = 0;
