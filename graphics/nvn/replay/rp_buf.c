@@ -985,7 +985,7 @@ static inline void sync_run(struct gw_cursor *cursor, struct shadow *s, struct m
 static int resolve_part_locked(uint64_t addr, uint64_t len, const uint8_t *mem, uint64_t size, struct shadow *s, struct mirror *m, int count_resolve);
 // 脏页追加日志这条路的解析（见 log_arm 一节）：不逐页比代号，只灌新事件、在旧页位图里求交。
 static int resolve_log(uint64_t addr, uint64_t len, const uint8_t *mem, uint64_t size, struct shadow *s, struct mirror *m) {
-    struct rp_buf_tls *T = &g_btls;   // 一张 TLS 表：下面一次取址、按字段写
+    rp_buf_tls_st *T = buf_tls_cur();   // 一张 TLS 表：下面一次取址、按字段写（提交线程走普通全局）
     rp_perf_add(RP_PERF_RES_N, 1);
     struct log_fill f = {s, m, 0}; const uint64_t cur0 = m->log_cur;
     const uint64_t rser = nvn_dirty_log_serial ? nvn_dirty_log_serial(NULL) : 0, prev_ser = m->rd_ser, prev_k = m->rd_k; m->rd_ser = rser; m->rd_k = ++g_rdk;

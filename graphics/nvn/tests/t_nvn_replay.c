@@ -1427,6 +1427,7 @@ static void res_fresh(void) { rp_res_reset(); memset(g_tmem, 0, sizeof g_tmem); 
 // 提交线程的 TLS 快路（rp_exec.c tls_claim_all → rp_pool_tls_claim / rp_res_tls_claim）：claim 记的必须是
 // 调用线程自己的那份，提交里累计的池查找 / 上传次数在提交结束后（active=0，按 TLS 读）仍看得到。
 // 负对照：claim 记到别的对象（池备忘用 g_pool_own）→ 提交里的查找不在这份 TLS 上，下面的差值少。
+#ifdef S2A_GPU_LAND_TEST   // nvn_res 不定义它，也不链 rp_*_tls_is_own（用例只在 nvn_replay 跑）
 static void *tls_other_thread(void *arg) {
     static struct rp_rec other_rec;
     rp_rec_init(&other_rec);
@@ -1464,6 +1465,7 @@ static void t_submit_tls_own(void) {
     nvn_be_pool_del(g_pmem);
     pass_fresh();
 }
+#endif
 
 // 线性单级二维 CPU 贴图只重传脏行（upload_linear_dirty）：一行 4096 字节 = 一页。第一次整张传；第 10、11、40 页脏 → 两段（y 10 共 2 行、y 40 共 1 行），
 //   内容取新写的；脏页过半 → 整张；位图不可用（-1）→ 整张。
@@ -12597,7 +12599,9 @@ int main(int argc, char **argv) {
 #endif
     t_pass_zero_mask();
     t_hot_flags();
+#ifdef S2A_GPU_LAND_TEST
     t_submit_tls_own();
+#endif
     t_sel_memo();
     t_pass_superset();
     t_pass_state_keep();
