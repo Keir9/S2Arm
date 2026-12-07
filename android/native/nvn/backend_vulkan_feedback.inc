@@ -84,17 +84,26 @@ static int feedback_add(struct nvn_gpu_cmd_s *c, struct nvn_gpu_view_s *v, uint3
         if (feedback_overlap(v, d->color[i].view, c->pass_layers)) attached |= 1u << i;
     if (feedback_overlap(v, d->depth.view, c->pass_layers) || feedback_overlap(v, d->stencil.view, c->pass_layers)) attached |= 1u << 8;
     if (!attached) return 1;
-    if (from_pool && (attached & writes)) { feedback_pool_skip_note(c, v); *skipped = 1; return 1; }
-    if (c->feedback_read_on && !(attached & writes)) {
+    const int skip_copy = from_pool && (attached & writes);
+    if (skip_copy) {
+        feedback_pool_skip_note(c, v);
+        *skipped = 1;
+    } else if (c->feedback_read_on && !(attached & writes)) {
         *read_mask |= attached;
         return 1;
     }
-    c->desc_dirty |= 1u << set;
-    for (struct feedback_copy *f = c->feedback; f != c->feedback_stop; f = f->next)
-        if (f->source == v) return 1;
+    for (struct feedback_copy *f = c->feedback; f != c->feedback_stop; f = f->next) {
+        if (f->source != v) continue;
+        f->sets |= 1u << set;
+        c->feedback_sets |= 1u << set;
+        return 1;
+    }
+    if (skip_copy) return 1;
     struct feedback_copy *f = calloc(1, sizeof *f);
     if (!f) { set_sticky(c, NVN_GPU_E_OOM, "feedback snapshot list allocation failed"); return 0; }
     f->source = v; f->next = c->feedback; c->feedback = f;
+    f->sets = 1u << set;
+    c->feedback_sets |= f->sets;
     f->id.img = v->tex->image; f->id.type = v->type; f->id.format = v->format; f->id.comp = v->components; f->id.aspect = v->aspect;   // 见 feedback_copy.id
     f->id.bl = v->base_level; f->id.nl = v->levels; f->id.by = v->base_layer; f->id.ny = v->layers;
     return 1;
@@ -389,9 +398,8 @@ static int feedback_image_overlap(struct nvn_gpu_cmd_s *c) {
     return 0;
 }
 static int feedback_prepare(struct nvn_gpu_cmd_s *c, int compute) {
-    // 退出反馈或进入计算时，恢复原视图描述符。原绑定表永不被快照改写。
-    if (c->feedback != c->feedback_stop) c->desc_dirty = 0xfu;
     c->feedback_stop = c->feedback;
+    c->feedback_sets = 0;
     if (compute || !c->feedback_on || !c->in_pass) return 1;
     // 图形阶段的存储图像与附件重叠：具名跳过这一笔并计数（同 graphics_image_unresolved 一类），不设粘性错误——粘性错误会让整段提交失败、
     // 时间线进终态，而这里只是这一笔画不了；同一段里后面的笔照常画。真正支持这种重叠（附件与存储写共用 GENERAL 加同步，
@@ -415,7 +423,10 @@ static int feedback_prepare(struct nvn_gpu_cmd_s *c, int compute) {
                 (b->cls == NVN_GPU_RES_TEX || b->cls == NVN_GPU_RES_IMAGE) ? b->u.view : NULL;
             if (b->cls != NVN_GPU_RES_IMAGE && !feedback_add(c, v, e->set, writes, &read_mask, 0, &pool_skipped)) return 0;
         }
-        if (c->pool_active) for (uint32_t i = 0; i < c->pipe->stage_nent[st] && i < 64; i++) {
+    }
+    // 整池不会因可写附件单独拍快照，但显式绑定已拍的同一个视图也会替换池里的对应项。
+    if (c->pool_active) for (int st = 0; st < 5; st++) {
+        for (uint32_t i = 0; i < c->pipe->stage_nent[st] && i < 64; i++) {
             nvn_gpu_pool_table t = c->pool_binds[st][i];
             if (!t || t->kind != NVN_GPU_POOL_IMAGE) continue;
             const uint32_t set = c->pipe->stage_ents[st][i].set;
@@ -445,7 +456,7 @@ static int feedback_prepare(struct nvn_gpu_cmd_s *c, int compute) {
         if (pool_skipped) return pass_ensure_area(c, (VkRect2D){{0, 0}, {c->pass_w, c->pass_h}});
         return 1;
     }
-    // 到屏障才重拍：本笔要的快照都能借本通道里上一份（见 feedback_borrow）、只读面也没变，就不拷、不拆通道；描述符已由 desc_dirty 换成借来的视图
+    // 到屏障才重拍：本笔要的快照都能借本通道里上一份（见 feedback_borrow）、只读面也没变，就不拷、不拆通道；绑定时按实际替换的视图对比脏组
     if (read_mask == c->feedback_read_mask && c->feedback != c->feedback_stop && feedback_borrow(c)) {
         if (pool_skipped) return pass_ensure_area(c, (VkRect2D){{0, 0}, {c->pass_w, c->pass_h}});
         return 1;

@@ -700,7 +700,7 @@ static int pool_write_sets(struct nvn_gpu_cmd_s *c, const struct nvn_gpu_pipe_s 
             w.dstSet = c->desc_sets[e->set]; w.dstBinding = e->binding; w.descriptorCount = t->count + 1;
             w.descriptorType = t->kind == NVN_GPU_POOL_IMAGE ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLER;
             w.pImageInfo = t->images;
-            if (t->kind == NVN_GPU_POOL_IMAGE && c->feedback != c->feedback_stop && !(canon & (1u << e->set))) {
+            if (t->kind == NVN_GPU_POOL_IMAGE && (c->feedback_sets & (1u << e->set)) && !(canon & (1u << e->set))) {
                 VkDescriptorImageInfo *images = malloc(((size_t)t->count + 1) * sizeof *images);
                 if (!images) {
                     for (uint32_t k = 0; k < n; k++) free(copies[k]);
