@@ -6114,6 +6114,9 @@ static void t_bind_ubo_patch(void) {
     CHECK(rp_test_bind_patch_hits() == p0 + 1);    // 只有第三笔命中
     CHECK(g_nfb[1] == 2 && g_fb[1][0].u.b.len == 512 && g_arena[g_fb[1][0].u.b.off] == 0x33);
     CHECK(g_fb[1][1].u.ts.view && ((const struct nvn_gpu_view_s *)g_fb[1][1].u.ts.view)->of == rp_tex_backend_by_serial(882));
+    g_snap_prog = NULL; pass_fresh();
+}
+#endif
 // 同段判定的环境采样按需做（rp_draw_same.inc same_list）：输入地址表 / 程序不一样时不采环境代号。
 //   同一程序连画 4 笔，常量缓冲 A / B / B / B：前两笔输入变、第三笔建记录、第四笔才命中；
 //   期望环境采样 7 次（第一~三笔各「存储缓冲 same_open + 常量缓冲 same_open」2 次，第四笔常量缓冲 same_list 1 次），
@@ -12752,6 +12755,7 @@ int main(int argc, char **argv) {
 #endif
 #ifdef S2A_TEST_SEL_MEMO
     t_bind_ubo_patch();   // 整组沿用 + 只换 UBO：贴图变化必须走完整重建，只换 UBO 才走快补
+#endif
 #ifdef S2A_TEST_SEL_MEMO
     t_same_env_lazy();   // same_list 输入变了不采环境（环境本身仍每段按判定时刻采，不跨段复用）
 #endif

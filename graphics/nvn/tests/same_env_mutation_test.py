@@ -22,8 +22,8 @@ SRC = 'graphics/nvn/replay/rp_draw_same.inc'
 
 mutations = [
     ('输入没比就采环境（旧行为）',
-     [('    int w;\n    if (!g_sm_mode || pg->vac || g_layer_iter) w = SMW_ENV;',
-       '    const struct sm_env now_pre = sm_env_now(c); (void)now_pre;\n    int w;\n    if (!g_sm_mode || pg->vac || g_layer_iter) w = SMW_ENV;')]),
+     [('    int w;\n    if (pg->vac || g_layer_iter) w = SMW_ENV;',
+       '    const struct sm_env now_pre = sm_env_now(c); (void)now_pre;\n    int w;\n    if (pg->vac || g_layer_iter) w = SMW_ENV;')]),
 ]
 
 others = ['graphics/nvn/tests/t_nvn_replay.c', 'graphics/nvn/tests/nvn_clear_view_unused.c',
