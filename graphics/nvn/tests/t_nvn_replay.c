@@ -4021,6 +4021,51 @@ static void t_alias_rcu(void) {
     nvn_be_pool_del(phys); nvn_be_shutdown_session(); g_buf_cpu_auto = 0;
 }
 
+// rp_buf_gpu_pending 的 64 位在途写池地址窗口 Bloom：不碰任何有未落地写的池时一次加载 + 位与直接判无；
+//   池跨 16 MB 桶时两个桶都置位（写落在桶边界、查询跨边界也不许漏）；池增删后快照跟着换。
+// 期望值手算：A 池跨 16 MB 边界、写落在第二个桶；B..H 七个池分居后面的桶，各自都不该被 Bloom 判成有。
+static void t_gwp_bloom(void) {
+    extern uint64_t rp_buf_gpu_write_note(uint64_t, uint64_t, uint64_t *);
+    extern void rp_buf_gpu_write_land(uint64_t, uint64_t, int);
+    extern int rp_buf_gpu_pending(uint64_t, uint64_t);
+    extern uint64_t rp_gwp_bloom_rejects;
+    enum { MB16 = 16 << 20, NP = 8 };
+    uint8_t *map = mmap(NULL, (size_t)MB16 * (NP + 1), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(map != MAP_FAILED);
+    if (map == MAP_FAILED) return;
+    uint8_t *const b16 = (uint8_t *)(((uintptr_t)map + MB16 - 1) & ~(uintptr_t)(MB16 - 1));   // 下一个 16 MB 边界（mmap 不保证对齐）
+    uint8_t *pools[NP];
+    pools[0] = b16 - 0x8000;                              // 跨桶：前 32 KB 在桶 k、后 32 KB 在桶 k+1
+    for (int i = 1; i < NP; i++) pools[i] = b16 + (size_t)MB16 * i;
+    nvn_be_shutdown_session(); nvn_unimpl_reset(); memset(g_pg_gen, 0, sizeof g_pg_gen); g_pg_tracked = 1; g_dirty_now = 100; g_buf_cpu_auto = 1;
+    for (int i = 0; i < NP; i++) nvn_be_pool_add(pools[i], 0x10000);
+    const uint64_t A = (uint64_t)(uintptr_t)pools[0];
+    nvn_be_sub_begin();
+    nvn_gpu_buf x = NULL; int ok = 1;
+    for (int i = 0; i < NP; i++) ok &= rp_buf_resolve(&g_fake_cmd, (uint64_t)(uintptr_t)pools[i], 64, &x, NULL) == 1;
+    CHECK(ok);
+    uint64_t ka = 0; const uint64_t ia = rp_buf_gpu_write_note(A + 0x8000, 16, &ka);   // 写正好落在第二个桶的开头
+    CHECK(ia != 0 && ka == A);
+    // ① 有写：跨桶查询必须判有（bloom 两个桶都置位，不能只置写所在的那个桶）
+    CHECK(rp_buf_gpu_pending(A + 0x8000 - 8, 16));         // [边界-8, 边界+8)：与写相交
+    CHECK(!rp_buf_gpu_pending(A + 0x8000 - 8, 8));         // [边界-8, 边界)：不与写相交，但同一池仍可能过 Bloom
+    CHECK(rp_buf_gpu_pending(A + 0x8000 + 8, 8));
+    // ② 其余七个池：答案都是无；至少一个由 Bloom 直接排除（桶不撞）
+    const uint64_t r0 = __atomic_load_n(&rp_gwp_bloom_rejects, __ATOMIC_RELAXED);
+    for (int i = 1; i < NP; i++) CHECK(!rp_buf_gpu_pending((uint64_t)(uintptr_t)pools[i] + 128, 16));
+    CHECK(rp_gwp_bloom_rejects > r0);                    // 至少一个池由 Bloom 直接排除
+    // ③ 落地 A 的写、再登记 B：快照必须换到新池，B 判有、A 判无
+    rp_buf_gpu_write_land(ka, ia, 0);
+    uint64_t kb = 0; const uint64_t ib = rp_buf_gpu_write_note((uint64_t)(uintptr_t)pools[1] + 256, 16, &kb);
+    CHECK(ib != 0);
+    CHECK(rp_buf_gpu_pending((uint64_t)(uintptr_t)pools[1] + 256, 16));
+    CHECK(!rp_buf_gpu_pending(A + 0x8000, 16));
+    rp_buf_gpu_write_land(kb, ib, 0);
+    nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+    for (int i = 0; i < NP; i++) nvn_be_pool_del(pools[i]);
+    nvn_be_shutdown_session(); g_buf_cpu_auto = 0;
+    munmap(map, (size_t)MB16 * (NP + 1));
+}
 static void t_gwp_seq(void) {
     extern uint64_t rp_buf_gpu_write_note(uint64_t, uint64_t, uint64_t *);
     extern void rp_buf_gpu_write_land(uint64_t, uint64_t, int);
@@ -12050,7 +12095,7 @@ int main(int argc, char **argv) {
     t_buf_read_exact();
     t_mirror_selected();
     t_buf_mirror_fail_once();
-    t_buf_multi_tail(); t_buf_multi_mirror(); t_samp_memo(); t_gpu_pending_pools(); t_gwp_seq(); t_alias_rcu();
+    t_buf_multi_tail(); t_buf_multi_mirror(); t_samp_memo(); t_gpu_pending_pools(); t_gwp_seq(); t_gwp_bloom(); t_alias_rcu();
     t_buf_ops();
     t_copy_b2t();
     t_pass_shared_extent();
