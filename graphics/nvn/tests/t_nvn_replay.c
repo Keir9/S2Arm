@@ -5991,6 +5991,7 @@ static __attribute__((unused)) void t_bind_dirty_split(int mode) {   // 只在 -
     CHECK(nlog == 3 && got[0] == 0x11 && got[1] == 0x22 && got[2] == 0x33);
     g_snap_prog = NULL; pass_fresh();
 }
+#ifdef S2A_TEST_TREG_SCRUB   // 开关钩子 g_ubo_split_flag 只在这套编法里有；nvn_res 不编这个用例
 // 默认档（nvk_ubo_dirty_split=1）：只换常量缓冲地址 / 长度时程序身份不变（input_sig / fill_facts 只看 size != 0），
 // 不该重取程序；有没有绑变了、或有程序从 UBO 内容学句柄（rp_ubo_facts_live）时必须重取。
 // 复用 t_bind_dirty_split 的三组手算场景（0 = 只换地址、1 = 内容学句柄、2 = 解绑再绑），只把开关拨到 1。
@@ -6003,6 +6004,7 @@ static void t_ubo_split_no_resolve(void) {
     g_ubo_split_flag = f0;
     rp_state_reset();        // 开关缓存重新读（后续用例按缺省档）
 }
+#endif
 // 热覆写 UBO 页预测表（g_ubf_hot，4 KiB 页粒度，开关 nvk_ub_opt）：
 // 同一 4 KiB 页连续被 OP_UPDATE_UB 撞车代拷 2 次后，后续绘制绕过异步 OP_FILL 直接就地拷（不再产生无效 OP_FILL 与代拷/等待），
 // 另一页未撞车的冷 UBO 仍保持异步 OP_FILL；关掉 nvk_ub_opt 后全部退回异步 OP_FILL。
