@@ -1768,6 +1768,13 @@ static int fast_items_ok(const struct rp_rec *R, const struct rp_prog *pg, int p
     return 1;
 }
 
+// 这一阶段的布局里有没有 NVN_RB_DRV0：只有它让 base_instance 进这个阶段的内容
+//（对照 iOS nvn_mtl.m:16567 的 sh->rf.drv_read[0] 判据；不读驱动段的阶段，首实例变不变都与它无关）。
+static int prog_stage_reads_drv0(const struct rp_prog *pg, int pi) {
+    for (uint32_t i = 0; i < pg->nent[pi]; i++)
+        if (rp_prog_ent(pg, pi)[i].src_kind == NVN_RB_DRV0) return 1;
+    return 0;
+}
 // B2：两个程序在某个图形阶段的绑定布局是否等同（后端按各阶段布局的 set / binding / 类别 / 数量合并管线布局）。
 // 等同 = 换管线不用把这个阶段的绑定重立脏；程序本身变了由 g_lb[pi].pg 让 keep 失效，照样完整重建。
 static int prog_layout_same(const struct rp_prog *a, const struct rp_prog *b, int st) {
@@ -1845,7 +1852,7 @@ static int bind_stage_at(struct rp_rec *R, nvn_gpu_cmd c, const struct rp_prog *
             else if (g_lb[pi].gen != rp_cpu_write_gen) why = RP_PERF_KEEP_F_GEN;
             else if (g_lb[pi].reg_gen != rp_tex_reg_gen()) why = RP_PERF_KEEP_F_REG;
             else if (g_lb[pi].pg != pg) why = RP_PERF_KEEP_F_PG;
-            else if (g_lb[pi].base_instance != base_instance) why = RP_PERF_KEEP_F_BI;
+            else if (prog_stage_reads_drv0(pg, pi) && g_lb[pi].base_instance != base_instance) why = RP_PERF_KEEP_F_BI;
             else keep = 1;
         }
         if (keep) rp_perf_add(RP_PERF_KEEP_OK, 1); else if (why >= 0) rp_perf_add(why, 1);
@@ -1861,10 +1868,18 @@ static int bind_stage_at(struct rp_rec *R, nvn_gpu_cmd c, const struct rp_prog *
         if (fast_items_ok(R, pg, pi, st, tv, ts)) { if (g_pipe_set) rp_perf_add(RP_PERF_KEEP_F_PIPESET, 1); rp_perf_add(RP_PERF_BIND_FAST, 1); return 1; }
         rp_perf_add(RP_PERF_KEEP_F_ITEMS, 1);
     }
+    // 空阶段：后端手里本来就是零条时，换程序 / 代号 / 首实例都不用再发一次零条。
+    //   上一组非空（n != 0）或不可信（!ok）时仍走完整构造，必须发零条把旧绑定清掉（见绘制循环的注释）。
+    if (gfx && pg->nent[pi] == 0 && g_lb[pi].ok && g_lb[pi].n == 0 && g_bind_keep[pi] &&
+        g_lb[pi].c == c && g_lb[pi].seg == rp_seg_serial()) {
+        rp_perf_add(RP_PERF_BIND_SKIP, 1);
+        return 1;
+    }
     // 部分沿用：只换了常量缓冲地址的阶段（条件同整组沿用，只差「绑定状态没变」换成「只有常量缓冲地址变了」）
     const int bpm = gfx ? bind_part_mode() : 0;
     const int part = bpm && !keep && g_bind_part_dirty[pi] && !g_ind_drv_ok[st] && !(st == NVN_GPU_SH_FS && g_cold_drv.buf) && g_lb[pi].ok && g_lb[pi].c == c && g_lb[pi].seg == rp_seg_serial() &&
-                     g_lb[pi].gen == rp_cpu_write_gen && g_lb[pi].reg_gen == rp_tex_reg_gen() && g_lb[pi].pg == pg && g_lb[pi].base_instance == base_instance;
+                     g_lb[pi].gen == rp_cpu_write_gen && g_lb[pi].reg_gen == rp_tex_reg_gen() && g_lb[pi].pg == pg &&
+                     (!prog_stage_reads_drv0(pg, pi) || g_lb[pi].base_instance == base_instance);
     static int btm = -1; static unsigned btk; if (btm < 0 || !(++btk & 255)) btm = nvn_plat_flag("nvk_bind_tm", 0) != 0;
     g_btm = btm;
     const uint64_t btm0 = btm ? dt_now() : 0;

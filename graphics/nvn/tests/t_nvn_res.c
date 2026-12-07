@@ -343,7 +343,99 @@ static void t_res_bind_fast(void) {
     pass_fresh();
 }
 
-// ---------- ③ B2 换管线按布局立脏（rp_draw.c）----------
+// ---------- ③ DRV0 结构性解耦：base_instance 只重建布局里有 NVN_RB_DRV0 的阶段 ----------
+// 顶点阶段布局有 DRV0，片元只有 DRV2。同一程序连续两笔只换首实例：
+//   ① 首笔：五个阶段各发一次（后三个阶段空，发零条），顶点驱动段 0x644 = 3；
+//   ② 第二笔首实例 7：顶点阶段必须重建（0x644 换成 7），片元 / 空阶段不读 DRV0，整组沿用
+//      （BIND_FAST +4，g_bind_calls[1..4] 不涨）。
+//   修前：首实例变让所有阶段都不能沿用，g_bind_calls[1..4] 全涨。
+static void t_res_drv0_binst(void) {
+    pass_fresh(); res_fresh();
+    g_resolve_rc = g_cresolve_rc = 0; g_alt_prog = NULL; g_gdraws = 0;
+    memset(g_pmem, 0, sizeof g_pmem); g_arena_used = 0;
+    nvn_be_pool_add(g_pmem, sizeof g_pmem);
+    res_prog_min();
+    g_fprog.nent[0] = 1;
+    g_fprog.ent[0][0].cls = NVN_GPU_RES_UBO; g_fprog.ent[0][0].src_kind = NVN_RB_DRV0;
+    g_fprog.nent[1] = 1;
+    g_fprog.ent[1][0].cls = NVN_GPU_RES_UBO; g_fprog.ent[1][0].src_kind = NVN_RB_DRV2;
+    tex_t rtt = mk_tex(930, 0, NVN_FORMAT_RGBA8, 64, 36, 1, 0);
+    stream s = {0};
+    put_set_rt(&s, &rtt, NULL);
+    p_draw *dn = put(&s, OP_DRAW, sizeof *dn); dn->prim = 4; dn->count = 3; dn->instances = 1; dn->base_instance = 3;
+    size_t o1 = s.n;
+    dn = put(&s, OP_DRAW, sizeof *dn); dn->prim = 4; dn->count = 3; dn->instances = 1; dn->base_instance = 7;
+    size_t o2 = s.n;
+    end(&s);
+    memset(g_bind_calls, 0, sizeof g_bind_calls);
+    nvn_be_sub_begin();
+    const op_hdr eh = {OP_END, 8}; uint8_t sv[8]; uint64_t pf[RP_PERF_N];
+    memcpy(sv, s.b + o1, 8); memcpy(s.b + o1, &eh, 8);
+    nvn_be_exec(s.b);                                                   // ①
+    CHECK(g_gdraws == 1 && g_bind_calls[0] == 1 && g_bind_calls[1] == 1 && g_bind_calls[2] == 1 && g_bind_calls[3] == 1 && g_bind_calls[4] == 1);
+    CHECK(g_nfb[0] == 1 && g_fb[0][0].ent == 0 && g_fb[0][0].cls == NVN_GPU_RES_UBO && g_fb[0][0].u.b.buf == &g_arena_buf &&
+          *(uint32_t *)(g_arena + g_fb[0][0].u.b.off + 0x644) == 3);
+    rp_perf_take(pf);
+    memcpy(s.b + o1, sv, 8); memcpy(sv, s.b + o2, 8); memcpy(s.b + o2, &eh, 8);
+    nvn_be_exec(s.b + o1);                                              // ②
+    CHECK(g_gdraws == 2 && g_bind_calls[0] == 2 && g_bind_calls[1] == 1 && g_bind_calls[2] == 1 && g_bind_calls[3] == 1 && g_bind_calls[4] == 1);
+    CHECK(g_nfb[0] == 1 && g_fb[0][0].u.b.buf == &g_arena_buf && *(uint32_t *)(g_arena + g_fb[0][0].u.b.off + 0x644) == 7);
+    rp_perf_take(pf);
+    CHECK(pf[RP_PERF_BIND_FAST] == RP_PROG_STAGES - 1);                 // 片元 + 三个空阶段：不读 DRV0，整组沿用
+    CHECK(pf[RP_PERF_KEEP_F_BI] == 1);                                  // 只有读 DRV0 的顶点阶段按首实例判不能沿用
+    nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+    nvn_be_tex_release(&rtt); nvn_be_pool_del(g_pmem);
+    pass_fresh();
+}
+
+// ---------- ④ 空阶段：后端手里已是零条时不再重发零条 ----------
+//   ① 程序 A：顶点 DRV0、片元与几何 DRV2，细分两阶段空；五阶段各发一次；
+//   ② 程序 B（另一个对象、同样的顶点 / 片元布局、几何变空）：顶点 / 片元因换程序重建；
+//      几何上一组非空 → 必须发零条清掉；细分两阶段上一组就是零条 → 跳过（BIND_SKIP +2，g_bind_calls[3..4] 不涨）。
+//   负对照：去掉「上一组 n == 0」的限定，几何旧绑定不被清掉；去掉整个空阶段跳过，细分两阶段各多一次零条。
+static void t_res_empty_stage_skip(void) {
+    static struct rp_prog prog2;
+    pass_fresh(); res_fresh();
+    g_resolve_rc = g_cresolve_rc = 0; g_alt_prog = NULL; g_gdraws = 0;
+    res_prog_min();
+    g_fprog.nent[0] = 1;
+    g_fprog.ent[0][0].cls = NVN_GPU_RES_UBO; g_fprog.ent[0][0].src_kind = NVN_RB_DRV0;
+    g_fprog.nent[1] = 1;
+    g_fprog.ent[1][0].cls = NVN_GPU_RES_UBO; g_fprog.ent[1][0].src_kind = NVN_RB_DRV2;
+    g_fprog.nent[2] = 1;
+    g_fprog.ent[2][0].cls = NVN_GPU_RES_UBO; g_fprog.ent[2][0].src_kind = NVN_RB_DRV2;
+    prog2 = g_fprog;
+    prog2.sh[0] = &g_fsh[2];   // 另一个程序对象
+    prog2.nent[2] = 0;         // 几何阶段变空
+    tex_t rtt = mk_tex(931, 0, NVN_FORMAT_RGBA8, 64, 36, 1, 0);
+    stream s = {0};
+    put_set_rt(&s, &rtt, NULL);
+    p_draw *dn = put(&s, OP_DRAW, sizeof *dn); dn->prim = 4; dn->count = 3; dn->instances = 1;
+    size_t o1 = s.n;
+    dn = put(&s, OP_DRAW, sizeof *dn); dn->prim = 4; dn->count = 3; dn->instances = 1;
+    size_t o2 = s.n;
+    end(&s);
+    memset(g_bind_calls, 0, sizeof g_bind_calls); memset(g_nfb, 0, sizeof g_nfb);
+    nvn_be_sub_begin();
+    const op_hdr eh = {OP_END, 8}; uint8_t sv[8]; uint64_t pf[RP_PERF_N];
+    memcpy(sv, s.b + o1, 8); memcpy(s.b + o1, &eh, 8);
+    nvn_be_exec(s.b);                                                   // ① 程序 A
+    CHECK(g_gdraws == 1 && g_bind_calls[0] == 1 && g_bind_calls[1] == 1 && g_bind_calls[2] == 1 && g_bind_calls[3] == 1 && g_bind_calls[4] == 1);
+    CHECK(g_nfb[2] == 1 && g_nfb[3] == 0 && g_nfb[4] == 0);
+    rp_perf_take(pf);
+    memcpy(s.b + o1, sv, 8); memcpy(sv, s.b + o2, 8); memcpy(s.b + o2, &eh, 8);
+    g_alt_prog = &prog2; rp_pso_dirty = 1;
+    nvn_be_exec(s.b + o1);                                              // ② 程序 B
+    CHECK(g_gdraws == 2 && g_bind_calls[0] == 2 && g_bind_calls[1] == 2 && g_bind_calls[2] == 2 && g_bind_calls[3] == 1 && g_bind_calls[4] == 1);
+    CHECK(g_nfb[2] == 0);                                               // 几何上一组非空：零条必须发出去清掉
+    rp_perf_take(pf);
+    CHECK(pf[RP_PERF_BIND_SKIP] == 2);                                  // 细分两阶段：上一组就是零条，跳过
+    nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+    g_alt_prog = NULL; nvn_be_tex_release(&rtt);
+    pass_fresh();
+}
+
+// ---------- ⑤ B2 换管线按布局立脏（rp_draw.c）----------
 // 用的是「换管线之后这一笔被裁剪掉」的路径：绘制没发出，rp_args_dirty 留在原地，正好核对换管线时立了什么脏。
 //   ① 基线（程序 A）；
 //   ② 换成程序对象 B（布局与 A 相同）：布局等同 → 一个阶段的绑定都不立脏；
@@ -983,6 +1075,8 @@ int main(int argc, char **argv) {
     t_res_tex_unarmed();
     t_linear_unarmed_retry();
     t_res_bind_fast();
+    t_res_drv0_binst();
+    t_res_empty_stage_skip();
     t_res_pipe_layout();
     t_res_tex_before_pool();
     t_res_tex_window_gpu();
