@@ -307,13 +307,21 @@ static int32_t session_tid;
 static int session_max_cap;   // 系统报告的图形线程上限，普通会话为 0
 static int session_thread_limit;   // 本轮发生降阶时，仅在本会话内沿用成功的额度
 static int64_t session_target;
-// Adaptive 60 FPS target headroom state (protected by mu, reset on session close).
-enum { ADPF_CALM_WARMUP = 60, ADPF_BURST_HOLD = 180 };
+enum { ADPF_CALM_WARMUP = 30, ADPF_BURST_HOLD = 90 };
 static uint64_t adpf_prev_end_ns;
-static int adpf_calm_streak, adpf_burst_left;
+static int adpf_calm_streak, adpf_burst_left, adpf_heavy_streak;
 // One in-flight frame span: the sequence it belongs to, the CLOCK_MONOTONIC
 // instant its first job began, and the tid that ran that job.
-static uint64_t work_seq, work_begin;
+static uint64_t work_seq, work_begin, work_cpu_begin;
+static uint64_t self_thread_cpu_ns(void) {
+#ifdef S2A_ADPF_TEST
+    return 0;
+#else
+    struct timespec ts;
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts)) return 0;
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+#endif
+}
 static int32_t work_tid;
 // Lock-free fast path mirror of work_seq: repeat jobs of the same frame skip mu.
 static _Atomic uint64_t pending_seq;
@@ -368,7 +376,7 @@ static int enabled_locked(uint64_t now) {
     return enabled;
 }
 static void clear_work_locked(void) {
-    work_seq = work_begin = 0; work_tid = 0;
+    work_seq = work_begin = work_cpu_begin = 0; work_tid = 0;
     atomic_store_explicit(&pending_seq, 0, memory_order_release);
 }
 static void log_stats_locked(void) {
@@ -391,7 +399,7 @@ static void close_locked(void) {
     }
     session = NULL; session_tid = 0; session_target = 0; session_max_cap = session_thread_limit = 0;
     nextra = nmembers = 0;
-    adpf_prev_end_ns = 0; adpf_calm_streak = 0; adpf_burst_left = 0;
+    adpf_prev_end_ns = 0; adpf_calm_streak = 0; adpf_burst_left = 0; adpf_heavy_streak = 0;
     clear_work_locked();
 }
 static void fail_locked(uint64_t now) {
@@ -552,11 +560,23 @@ static int report_graphics_frames_locked(void) {
         pthread_mutex_unlock(&gpu_mu);
         if (!sample.seq) return 0;
 
-        const uint64_t total = sample.complete - sample.begin;
+        const uint64_t raw_total = sample.complete - sample.begin;
         const uint64_t gpu = sample.gpu_missing ? 0 : sample.gpu;
         if (sample.membership != members_gen || sample.target != session_target ||
-            sample.begin > INT64_MAX || total > INT64_MAX || sample.cpu > INT64_MAX ||
-            gpu > total || (!sample.cpu && !gpu)) continue;
+            sample.begin > INT64_MAX || raw_total > INT64_MAX || sample.cpu > INT64_MAX ||
+            gpu > raw_total || (!sample.cpu && !gpu)) continue;
+        uint64_t total = raw_total;
+        // In verified 60 FPS calm mode, sample.begin was stamped before the ~5.5ms VSync sleep,
+        // inflating raw_total past the 16.15ms target and tricking SM8650 PowerHAL into 2.5 GHz boost.
+        // Report true active work (max(cpu, gpu) + 10% pipeline overlap headroom, clamped to [gpu, raw_total]).
+        if (adpf_burst_left == 0 && adpf_calm_streak >= ADPF_CALM_WARMUP) {
+            uint64_t active = sample.cpu > gpu ? sample.cpu : gpu;
+            if (active > 0) {
+                uint64_t est = active + active / 10;
+                if (est < gpu) est = gpu;
+                if (est < total) total = est;
+            }
+        }
         const int result = backend_report2(session, (int64_t)sample.begin, (int64_t)total,
                                            (int64_t)sample.cpu, (int64_t)gpu);
         if (result) { stats.report2_fail++; return result; }
@@ -588,7 +608,7 @@ void s2a_adpf_work_begin(uint64_t seq) {
     pthread_mutex_lock(&mu);
     if (!stopping && foreground && surface && now && tid > 0 && now >= retry_at) {
         if (work_seq != seq) {
-            work_seq = seq; work_begin = now; work_tid = tid;
+            work_seq = seq; work_begin = now; work_cpu_begin = self_thread_cpu_ns(); work_tid = tid;
             if (session_max_cap && tid == session_tid) {
                 const uint64_t cpu = graphics_cpu_now_locked();
                 pthread_mutex_lock(&gpu_mu);
@@ -631,7 +651,9 @@ void s2a_adpf_frame_end(int64_t target_ns, uint64_t seq) {
         clear_work_locked();
         pthread_mutex_unlock(&mu); return;
     }
-    const uint64_t began = work_begin; const int32_t tid = work_tid;
+    const uint64_t began = work_begin; const uint64_t cpu_began = work_cpu_begin; const int32_t tid = work_tid;
+    const uint64_t cpu_now = (cpu_began && current_tid() == tid) ? self_thread_cpu_ns() : 0;
+    const uint64_t cpu_delta = (cpu_now > cpu_began) ? (cpu_now - cpu_began) : 0;
     clear_work_locked();
     if (stopping || !foreground || !surface || !began || now <= began || target_ns <= 0 || now < retry_at) {
         pthread_mutex_unlock(&mu); return;
@@ -641,16 +663,20 @@ void s2a_adpf_frame_end(int64_t target_ns, uint64_t seq) {
     const int cap = backend_caps();
     const int64_t tight_target = s2a_adpf_target_ns(target_ns);
     int64_t adpf_target = tight_target;
-    // Adaptive 60 FPS target headroom (<=20 ms period): keep tight 3/4 (12.5 ms) during warmup
-    // and burst recovery, then smoothly relax to 15/16 (15.625 ms) once 60 consecutive frames
-    // finish cleanly. Avoids forcing PowerHAL to chase 80 FPS clocks during locked 60 FPS play
-    // while snapping instantly back to 3/4 on any heavy or late frame.
+    // Adaptive headroom for 60 FPS (<=20ms period): ignore harmless 1-2ms Choreographer vsync jitter
+    // (require >period+4ms genuinely late interval or 2 consecutive heavy frames >9/10 period) so
+    // Snapdragon 8 Gen 3 PowerHAL stays at calm energy-optimal OPP instead of false-bursting to 2.5 GHz.
     if (target_ns > 0 && target_ns <= 20000000LL) {
-        const uint64_t frame_wall_ns = (adpf_prev_end_ns && now > adpf_prev_end_ns) ? (now - adpf_prev_end_ns) : 0;
+        const uint64_t frame_wall_ns = adpf_prev_end_ns && now > adpf_prev_end_ns ? (now - adpf_prev_end_ns) : 0;
         adpf_prev_end_ns = now;
-        const uint64_t late_wall = (uint64_t)target_ns + 1500000ULL;
+        const uint64_t late_wall = (uint64_t)target_ns + 4000000ULL;
         const uint64_t heavy_work = (uint64_t)(target_ns * 9 / 10);
-        if ((frame_wall_ns > late_wall && frame_wall_ns < 200000000ULL) || elapsed > heavy_work) {
+        const int is_late = (frame_wall_ns > late_wall && frame_wall_ns < 200000000ULL);
+        // Measure REAL active CPU work (not wall-clock elapsed which includes 5.5ms VSync sleep!)
+        const uint64_t work_probe = cpu_delta > 0 ? cpu_delta : elapsed;
+        if (work_probe > heavy_work) adpf_heavy_streak++;
+        else adpf_heavy_streak = 0;
+        if (is_late || adpf_heavy_streak >= 2) {
             adpf_calm_streak = 0;
             adpf_burst_left = ADPF_BURST_HOLD;
         } else if (adpf_burst_left > 0) {
@@ -659,23 +685,38 @@ void s2a_adpf_frame_end(int64_t target_ns, uint64_t seq) {
             adpf_calm_streak++;
         }
         if (adpf_burst_left == 0 && adpf_calm_streak >= ADPF_CALM_WARMUP) {
-            adpf_target = target_ns / 16 * 15 + target_ns % 16 * 15 / 16;
+            adpf_target = target_ns / 32 * 31 + target_ns % 32 * 31 / 32;
         }
     } else {
         adpf_prev_end_ns = now;
         adpf_calm_streak = 0;
         adpf_burst_left = 0;
+        adpf_heavy_streak = 0;
     }
     if (session && session_tid != tid) close_locked();
     if (session && threads_dirty && !(cap & CAP_THREADS)) close_locked();   // API 33 没有 setThreads：换成员只能重建
     if (!session) {
         if (create_failures >= MAX_CREATE_FAILURES) { pthread_mutex_unlock(&mu); return; }
         int32_t list[ADPF_MAX_THREADS];
-        const int max_cap = cap & CAP_PIPELINE ? backend_pipeline_limit() : 0;
+        int max_cap = cap & CAP_PIPELINE ? backend_pipeline_limit() : 0;
         const int requested = build_members_locked(tid, list, max_cap);
         int n = requested;
         int create_rc = 0;
         session = backend_create(cap, max_cap, list, &n, adpf_target, &create_rc);
+#ifndef S2A_ADPF_TEST
+        if (!session && max_cap > 0 && create_rc == EBUSY) {
+            // OEM Android 16 PowerHAL (e.g. SM8650 Legion Y700) refuses graphics_pipeline sessions with EBUSY.
+            // Fall back to a plain ADPF session so real-CPU calm headroom (16.15ms target) still saves CPU power.
+            n = requested;
+            session = backend_create_plain(list, (size_t)n, adpf_target);
+            if (session) {
+                max_cap = 0;
+                create_rc = 0;
+                ADPF_LOG("[s2a-adpf] graphics pipeline EBUSY; fell back to plain ADPF session threads=%d target_ns=%lld",
+                         n, (long long)adpf_target);
+            }
+        }
+#endif
         if (!session) {
             const uint64_t failed_at = monotonic_ns();
             const uint64_t since = failed_at > now ? failed_at : now;
@@ -726,7 +767,9 @@ void s2a_adpf_frame_end(int64_t target_ns, uint64_t seq) {
         if (f->seq == seq) f->target = adpf_target;
         pthread_mutex_unlock(&gpu_mu);
     } else {
-        if (report_plain_frame_locked(cap, began, elapsed)) { fail_locked(now); pthread_mutex_unlock(&mu); return; }
+        const uint64_t report_work = (adpf_burst_left == 0 && adpf_calm_streak >= ADPF_CALM_WARMUP && cpu_delta > 0 && cpu_delta < elapsed)
+                                   ? cpu_delta : elapsed;
+        if (report_plain_frame_locked(cap, began, report_work)) { fail_locked(now); pthread_mutex_unlock(&mu); return; }
         atomic_store_explicit(&session_active, 1, memory_order_relaxed);
     }
     // 过预算的稳态只走真实时长上报。这里没有可提前预告的负载变化。

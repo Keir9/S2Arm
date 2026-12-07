@@ -221,10 +221,8 @@ static void *gpu_turbo_main(void *arg) {
     (void)arg;
 #ifndef S2A_GPU_TURBO_TEST
     prctl(PR_SET_NAME, "s2a-gpu-turbo", 0, 0, 0);
-    {
-        extern void s2a_capacity_pin_little(void) __attribute__((weak));
-        if (s2a_capacity_pin_little) s2a_capacity_pin_little();
-    }
+    extern void s2a_capacity_pin_little(void) __attribute__((weak));
+    if (s2a_capacity_pin_little) s2a_capacity_pin_little();
     {
         extern int s2a_android_set_thread_nice(int nice_value) __attribute__((weak));
         if (s2a_android_set_thread_nice) s2a_android_set_thread_nice(10);
