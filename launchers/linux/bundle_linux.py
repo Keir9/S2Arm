@@ -131,6 +131,12 @@ def main(argv=None) -> int:
         raise SystemExit(f"error: {args.darling} has no bin/darling-run (Darling standalone launcher)")
     if not (darling / "proot").is_file():
         say("[bundle] 🟡 没有 proot：AppImage 每次挂载点不同会让 Darling 前缀失效，建议随包带 proot")
+    # The guest home may hold ~/.cache/clang/ModuleCache from a build-machine test run; never ship it.
+    guest_home = darling / "libexec/darling/home"
+    if guest_home.is_dir():
+        for cache in list(guest_home.glob("*/.cache")) + list(guest_home.glob(".cache")):
+            shutil.rmtree(cache, ignore_errors=True)
+            say(f"[bundle] 清掉构建机的 Darling 缓存：{cache.relative_to(darling)}")
 
     sid = shell_id(args.shell)
     (engine / "engine.json").write_text(json.dumps({"schema": 1, "source": "linux", "shellId": sid}, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

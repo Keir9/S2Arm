@@ -23,6 +23,8 @@ Environment:
   S2A_DARLING_PROOT    optional proot executable
   S2A_DARLING_BIND     host:guest bind for proot (default:
                        <S2A_DARLING_INSTALL>:<S2A_DARLING_GUEST>)
+  S2A_DARLING_HOME     writable host directory for the guest's HOME/TMPDIR
+                       (default: ${XDG_CACHE_HOME:-~/.cache}/S2Arm/darling-home)
   S2A_METAL_SDK_VERSION    reported by --show-sdk-version (default 18.0)
   S2A_METAL_SDK_BUILD      reported by --show-sdk-build-version (default 18A000)
 """
@@ -76,6 +78,27 @@ def _darling_launcher() -> list[str]:
     return [str(launcher), "--root", root]
 
 
+def _darling_env() -> dict[str, str]:
+    """Environment for the guest tool.
+
+    Apple's `metal` writes ~/.cache/clang/ModuleCache.  In an AppImage the Darling root is
+    read-only, so point HOME/TMPDIR at a writable host directory through /Volumes/SystemRoot.
+    """
+    env = dict(os.environ)
+    home = os.environ.get("S2A_DARLING_HOME")
+    if not home:
+        home = str(Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "S2Arm" / "darling-home")
+    if home.startswith(SYSTEM_ROOT):
+        guest_home = home
+    else:
+        Path(home).mkdir(parents=True, exist_ok=True)
+        (Path(home) / "tmp").mkdir(exist_ok=True)
+        guest_home = SYSTEM_ROOT + home
+    env["HOME"] = guest_home
+    env["TMPDIR"] = guest_home + "/tmp"
+    return env
+
+
 def _darling_command(tool: str, args: list[str]) -> list[str]:
     return [*_darling_launcher(), str(_tool_path(tool)), *args]
 
@@ -124,7 +147,7 @@ def _run_tool(tool: str, args: list[str]) -> int:
             raise SystemExit(f"xcrun(darling): host {tool} not found")
         return subprocess.run([exe, *args]).returncode
     mapped = _map_args(args)
-    return subprocess.run(_darling_command(tool, mapped)).returncode
+    return subprocess.run(_darling_command(tool, mapped), env=_darling_env()).returncode
 
 
 def main(argv: list[str]) -> int:

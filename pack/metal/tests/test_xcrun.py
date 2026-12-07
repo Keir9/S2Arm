@@ -25,7 +25,7 @@ class DarlingShim(unittest.TestCase):
             launcher.write_text("#!/usr/bin/env python3\nimport json,sys\nprint(json.dumps(sys.argv[1:]))\n", encoding="utf-8")
             launcher.chmod(0o755)
             (root / "libexec/darling").mkdir(parents=True)
-            env = dict(os.environ, S2A_METAL_TOOLCHAIN=str(root), S2A_DARLING_INSTALL=str(root), S2A_DARLING_ROOT=str(root / "libexec/darling"))
+            env = dict(os.environ, S2A_METAL_TOOLCHAIN=str(root), S2A_DARLING_INSTALL=str(root), S2A_DARLING_ROOT=str(root / "libexec/darling"), S2A_DARLING_HOME=str(root / "guest-home"))
             env.pop("S2A_DARLING_PROOT", None)
             result = subprocess.run([str(XCRUN), "-sdk", "iphoneos", "metal", "-c", str(root / "x.metal"), "-o", str(root / "x.air")],
                                     capture_output=True, text=True, env=env)
