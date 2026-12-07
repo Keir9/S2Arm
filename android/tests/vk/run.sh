@@ -415,7 +415,7 @@ bc_src=("$repo/android/tests/vk/t_bc_decode.c"
      "$repo/android/native/direct/gs_path.c"
      "$repo/graphics/nvn/gfx/tex/nvn_bcdec.c")
 # 与发行 APK 同一组建设备规则（android/CMakeLists.txt 的 nvn_vk 后端定义此宏）。
-cflags=(-D_POSIX_C_SOURCE=200809L -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter -DS2A_ANDROID_VK_BACKEND_NVN_VK=1)
+cflags=(-D_POSIX_C_SOURCE=200809L -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter -DS2A_ANDROID_VK_BACKEND_NVN_VK=1 -DS2A_VK_DQ_TEST=1)
 if [[ "$mode" == --gpu-deswizzle* ]]; then cflags+=(-DS2A_GPU_DESWIZZLE_TEST=1); fi
 cflags+=(-DS2A_LAND_READBACK_TEST=1)
 case "$mode" in
