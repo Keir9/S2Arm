@@ -6171,7 +6171,7 @@ static void t_same_env_lazy(void) {
     const unsigned envn = rp_test_sm_env_calls() - e0;
     rp_draw_same_force = force0;
     CHECK(g_gdraws == 4);
-    CHECK(envn == 8);                                // 旧行为 17；输入变了就不该采，命中那一笔仍要按判定时刻采一次
+    CHECK(envn == 6);                                // 旧行为 17；Q2-2 same 跳过后 6；输入变了就不该采
     g_snap_prog = NULL; pass_fresh();
 }
 #endif
