@@ -24,6 +24,7 @@
 #include "nvn_dirty.h"
 #include "nvn_mtl.h"
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
@@ -81,7 +82,7 @@ static int g_gw_live;   // 所有池的未落地登记数（含正在落地的�
 // 有未落地 GPU 写的池（ngw > 0；正在落地的项也在 ngw 里）。rp_buf_gpu_pending 每个常量缓冲问一次、一帧上万次，
 // 绝大多数所在的池根本没有未落地的写：先比这几个池的范围，都不相交就不必找池、查镜像表。持 g_bmu 读写。
 static struct shadow **g_act; static int g_nact, g_cact, g_act_all;   // g_act_all：表长不了（内存不足），之后一律走完整判定
-// 上表的无锁快照（开关 nvk_gwp_seq，缺省关，局内可切）：rp_buf_gpu_pending 第一段（这段碰不碰有未落地写的池）原本每次锁 g_bmu，
+// 上表的无锁快照（开关 nvk_gwp_seq，安卓缺省开，其余平台缺省关，局内可切）：rp_buf_gpu_pending 第一段原本每次锁 g_bmu，
 //   回放线程上这把锁的加解锁约占 4%。写者都已持 g_bmu：每次改表后按序号锁（seqlock）发布一份 [起点, 长度] 表；
 //   读者不加锁读，读前读后序号相同且为偶数才用，否则回落锁内原判定。表满（> ACTR_N）或 g_act_all 时发布「一律走完整判定」。
 #define ACTR_N 64
@@ -1224,14 +1225,23 @@ int rp_write_touched(uint64_t mark, uint64_t a, uint64_t n) {
 // [addr, addr+len) 与还没落地的 GPU 写相交吗（登记着的、正在锁外拷回的；表满说不清的按相交算）。线程：[提交]
 // 帧录诊断：所有池里还没落地的 GPU 写登记数（这些缓冲内容此刻只在 GPU 上）
 int rp_buf_gpu_unlanded(void) { pthread_mutex_lock(&g_bmu); const int n = g_gw_live; pthread_mutex_unlock(&g_bmu); return n; }
-static int g_gwp_seq = -1; static unsigned g_gwp_k;   // 开关 nvk_gwp_seq 的缓存与读取计数（每 4096 次重读，局内可切）
+#if defined(__ANDROID__)
+#define NVK_GWP_SEQ_DEFAULT 1
+#else
+#define NVK_GWP_SEQ_DEFAULT 0
+#endif
+static _Atomic int g_gwp_seq = -1; static unsigned g_gwp_k;   // 开关 nvk_gwp_seq 的缓存与读取计数（每 4096 次重读，局内可切）
 uint64_t rp_gwp_seq_hits;   // 无锁快照答出的次数（单测用）
-void rp_gwp_seq_test_reset(void) { g_gwp_seq = -1; }
-// 不加锁判这段碰不碰有未落地写的池：1 碰、0 不碰、-1 没答出（开关关、快照正在改或表满）由调用方锁内判
+void rp_gwp_seq_test_reset(void) { atomic_store_explicit(&g_gwp_seq, -1, memory_order_relaxed); }
+// 1 可能相交（包含表满），0 无相交，-1 由调用方按原路径持锁初筛。
 static int actr_any(uint64_t addr, uint64_t len) {
     const unsigned k = __atomic_load_n(&g_gwp_k, __ATOMIC_RELAXED); __atomic_store_n(&g_gwp_k, k + 1, __ATOMIC_RELAXED);   // 只作抽样重读，丢几次计数无妨，不用原子加
-    if (g_gwp_seq < 0 || !(k & 4095)) g_gwp_seq = nvn_plat_flag("nvk_gwp_seq", 0) != 0;
-    if (!g_gwp_seq) return -1;
+    int enabled = atomic_load_explicit(&g_gwp_seq, memory_order_relaxed);
+    if (enabled < 0 || !(k & 4095)) {
+        enabled = nvn_plat_flag("nvk_gwp_seq", NVK_GWP_SEQ_DEFAULT) != 0;
+        atomic_store_explicit(&g_gwp_seq, enabled, memory_order_relaxed);
+    }
+    if (!enabled) return -1;
     const unsigned q = __atomic_load_n(&g_actr_seq, __ATOMIC_ACQUIRE);
     if (q & 1) return -1;
     const int n = __atomic_load_n(&g_actr_n, __ATOMIC_RELAXED);
