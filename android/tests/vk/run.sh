@@ -423,7 +423,7 @@ case "$mode" in
     --asan) cflags+=(-fsanitize=address,undefined -fno-omit-frame-pointer) ;;
     --shown-only) cflags+=(-DS2A_C883_TEST=1) ;;
     --pipe-call-lifetime) cflags+=(-DS2A_BACKEND_PIPE_CALL_TEST=1) ;;
-    ""|--pipe-cache-tail|--pipe-creation-feedback|--high-binding|--index-only|--pipe-creation-feedback-neg-valid|--sampler-minmax-only|--c63-same-view|--stencil8-only|--read-texels-core|--ds-upload-only|--gpu-deswizzle|--gpu-deswizzle-neg-height|--gpu-deswizzle-neg-stride|--gpu-deswizzle-neg-barrier|--msaa-only|--msaa-neg-pick|--msaa-neg-pipe|--msaa-neg-sampled|--msaa-neg-attachment|--present-only|--present-upscale|--separate-core|--separate-neg-sampler|--tbuf-core|--tbuf-compiler-core|--tbuf-neg-resolve|--tbuf-neg-format|--tbuf-neg-elements|--gs-only|--gs-compiler|--gs-core|--gs-no-cap|--gs-neg-stage|--gs-neg-flags|--gs-neg-cap|--clear-capacity|--clear-capacity-neg|--land-readback|--compute-warm-core|--cmdpool-only|--cmdpool-neg) ;;
+    ""|--pipe-cache-tail|--pipe-creation-feedback|--high-binding|--index-only|--pipe-creation-feedback-neg-valid|--sampler-minmax-only|--c63-same-view|--stencil8-only|--read-texels-core|--ds-upload-only|--gpu-deswizzle|--gpu-deswizzle-neg-height|--gpu-deswizzle-neg-stride|--gpu-deswizzle-neg-barrier|--msaa-only|--msaa-neg-pick|--msaa-neg-pipe|--msaa-neg-sampled|--msaa-neg-attachment|--present-only|--present-upscale|--separate-core|--separate-neg-sampler|--tbuf-core|--tbuf-compiler-core|--tbuf-neg-resolve|--tbuf-neg-format|--tbuf-neg-elements|--gs-only|--gs-compiler|--gs-core|--gs-no-cap|--gs-neg-stage|--gs-neg-flags|--gs-neg-cap|--clear-capacity|--clear-capacity-neg|--land-readback|--compute-warm-core|--cmdpool-only|--cmdpool-neg|--pass-cut-gate) ;;
     *) echo "未知参数：${mode}（可用 --tsan / --asan）" >&2; exit 64 ;;
 esac
 # 撤改只写入临时源码副本；逐项必须红在指定行为断言。
@@ -677,6 +677,14 @@ if [ "$mode" = "--index-only" ]; then
     exit 0
 fi
 
+if [ "$mode" = "--pass-cut-gate" ]; then
+    timeout 60 "$out/t_backend_vk" "$out/shaders" --pass-cut-gate 2>&1 | tee "$out/pass-cut-gate.log"
+    if ! grep -q 'PASS_CUT_GATE failures=0' "$out/pass-cut-gate.log" || grep -Eq 'Validation Error|VUID-' "$out/pass-cut-gate.log"; then
+        echo "【红】通道中间交段安全门（pass-cut-gate）" >&2; exit 1
+    fi
+    echo "【绿】通道中间交段安全门：通道外 / 已收不交，单采样颜色 / 深度 / 模板可交，多重采样不交"
+    exit 0
+fi
 if [ "$mode" = "--high-binding" ]; then
     timeout 120 "$out/t_backend_vk" "$out/shaders" --high-binding 2>&1 | tee "$out/high-binding.log"
     if ! grep -q 'HIGH_BINDING failures=0' "$out/high-binding.log" || grep -Eq 'Validation Error|VUID-' "$out/high-binding.log"; then
