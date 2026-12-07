@@ -156,6 +156,20 @@ struct c1_ent { const struct rp_prog *pg; nvn_gpu_buf slab[RP_PROG_STAGES]; uint
 enum { C1_TABLE_N = 4096, C1_SLAB_BYTES = 1 << 20, C1_SLAB_MAX = 8, C1_ALIGN = 256 };
 struct c1_slab { nvn_gpu_buf buf; uint8_t *cpu; uint32_t used; };
 static struct c1_ent g_c1_tab[C1_TABLE_N];
+// 提交线程的 1 格前置命中：同一程序连续绘制时，上一笔刚取过的 c1 槽（全部阶段）直接答，
+// 不再走 c1_find 的散列探测。键 = 程序指针 + 阶段长度；程序在会话内不释放，rp_draw_reset 清空。
+static const struct rp_prog *g_c1_last_pg;
+static nvn_gpu_buf g_c1_last_buf[RP_PROG_STAGES];
+static uint64_t g_c1_last_off[RP_PROG_STAGES];
+static uint32_t g_c1_last_len[RP_PROG_STAGES];
+static uint64_t g_c1_cache_hits;
+#ifdef S2A_GPU_LAND_TEST
+uint64_t rp_test_c1_cache_hits(void) { return g_c1_cache_hits; }   // 用例：前置 1 格命中的累计
+#endif
+static void c1_cache_put(const struct rp_prog *pg, const struct c1_ent *e) {
+    g_c1_last_pg = pg;
+    for (int k = 0; k < RP_PROG_STAGES; k++) { g_c1_last_buf[k] = e->slab[k]; g_c1_last_off[k] = e->off[k]; g_c1_last_len[k] = e->len[k]; }
+}
 static int g_c1_n;                      // 表内条目数（持 g_c1_mu）
 static struct c1_slab g_c1_slabs[C1_SLAB_MAX]; static int g_c1_nslab;
 static pthread_mutex_t g_c1_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -207,9 +221,14 @@ static int c1_buf_get(nvn_gpu_cmd c, const struct rp_prog *pg, int st, nvn_gpu_s
     const int ok = pg && st >= 0 && st < RP_PROG_STAGES && (pg->c1_ok >> st & 1) && pg->c1[st] && pg->c1_len[st];
     const uint32_t n = ok ? ((pg->c1_len[st] + 15u) & ~15u) : 0;
     if (!ok) return 0;
+    if (pg == g_c1_last_pg && g_c1_last_buf[st] && g_c1_last_len[st] == n) {   // 同一程序上一笔刚取过：1 次比较直出
+        *sl = (nvn_gpu_slice){g_c1_last_buf[st], g_c1_last_off[st], NULL, 0};
+        g_c1_cache_hits++;
+        return 1;
+    }
     {
         struct c1_ent *e = c1_find(pg);
-        if (e && e->slab[st] && e->len[st] == n) { *sl = (nvn_gpu_slice){e->slab[st], e->off[st], NULL, 0}; return 1; }
+        if (e && e->slab[st] && e->len[st] == n) { c1_cache_put(pg, e); *sl = (nvn_gpu_slice){e->slab[st], e->off[st], NULL, 0}; return 1; }
         pthread_mutex_lock(&g_c1_mu);
         e = c1_find(pg);
         if (!e) {
@@ -223,6 +242,7 @@ static int c1_buf_get(nvn_gpu_cmd c, const struct rp_prog *pg, int st, nvn_gpu_s
         }
         if (e->slab[st] && e->len[st] == n) {   // 另一线程刚建好
             nvn_gpu_slice got = {e->slab[st], e->off[st], NULL, 0};
+            c1_cache_put(pg, e);
             pthread_mutex_unlock(&g_c1_mu); *sl = got; return 1;
         }
         // 一个程序的所有阶段：第一次访问时把该程序有的 C1 阶段全部拷进 slab（可能跨块，逐阶段记自己的句柄 + 偏移）
@@ -242,6 +262,7 @@ static int c1_buf_get(nvn_gpu_cmd c, const struct rp_prog *pg, int st, nvn_gpu_s
         }
         __atomic_store_n(&e->used, 1, __ATOMIC_RELEASE);
         nvn_gpu_slice got = {e->slab[st], e->off[st], NULL, 0};
+        c1_cache_put(pg, e);
         pthread_mutex_unlock(&g_c1_mu); *sl = got; return 1;
     }
 fallback:
@@ -4768,6 +4789,7 @@ void rp_draw_reset(void) { struct rp_rec *const R = rp_rec_cur; g_fu_seen_gen = 
     { pthread_mutex_lock(&g_c1_mu);
       for (int i = 0; i < g_c1_nslab; i++) if (g_c1_slabs[i].buf) nvn_gpu_buf_release(g_c1_slabs[i].buf, NULL, NULL);
       g_c1_nslab = 0; g_c1_n = 0; memset(g_c1_tab, 0, sizeof g_c1_tab);
+      g_c1_last_pg = NULL; memset(g_c1_last_buf, 0, sizeof g_c1_last_buf); memset(g_c1_last_len, 0, sizeof g_c1_last_len);
       pthread_mutex_unlock(&g_c1_mu); } g_land_bound = -1; rp_access_reset(&g_compute_access); g_compute_access_on = -1; g_ndispatch_access = 0; g_caps_ok = 0; g_ubf_w = 0; g_ubf_done = 0; g_ubf_top_t = 0; memset(g_ubf, 0, sizeof g_ubf); memset(g_ubf_hot, 0, sizeof g_ubf_hot); g_ubf_steal = -1; g_arena_reason_n = 0; g_arena_reason_full = 0; rp_peek_reset(); g_misc_fast = -1; g_ib_c.ok = 0; g_sup_c.ok = 0;   // 会话重开：能力表重新取
     g_hist_on = nvn_plat_flag("nvk_dump", 0) != 0; g_hist_n = 0;   // 调试历史：会话开始按 nvk_dump 定；旧的绘制历史不跨会话
     g_spill_on = -1; g_spill_said = 0;

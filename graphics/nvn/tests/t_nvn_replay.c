@@ -7713,6 +7713,15 @@ static void t_c1_slab_no_leak(void) {
         CHECK(sl.buf && sl.buf->cpu && sl.off + LEN <= sl.buf->bytes);
         if (sl.buf && sl.buf->cpu) CHECK(!memcmp(sl.buf->cpu + sl.off, data + (size_t)i * LEN, LEN));
     }
+    {   // 前置 1 格：同一程序连续两次访问，第二次直接命中、不再 c1_find
+        extern uint64_t rp_test_c1_cache_hits(void);
+        nvn_gpu_slice sl = {0};
+        CHECK(rp_test_c1_buf(NULL, &progs[0], 1, &sl) == 1);
+        const uint64_t h0 = rp_test_c1_cache_hits();
+        CHECK(rp_test_c1_buf(NULL, &progs[0], 1, &sl) == 1);
+        CHECK(rp_test_c1_cache_hits() == h0 + 1);
+        CHECK(sl.buf && sl.buf->cpu && sl.off + LEN <= sl.buf->bytes);
+    }
     CHECK(rp_test_c1_entries() == NP);              // 绝不为同一程序重复插表
     CHECK(g_buf_creates == b0 + 1);                 // 1,024 个程序只用 1 块 slab
     const int r0 = g_buf_releases;

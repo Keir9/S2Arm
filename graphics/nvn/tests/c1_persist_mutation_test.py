@@ -31,6 +31,9 @@ mutations = [
     ('跨 slab 阶段共用第 0 块', [('            e->slab[k] = kb; e->off[k] = ko; e->len[k] = nk;',
                                   '            e->slab[k] = e->slab[0] ? e->slab[0] : kb; e->off[k] = ko; e->len[k] = nk;   // 变异：阶段共用第 0 块')],
      's0.buf && s1.buf && s0.buf != s1.buf'),
+    ('前置 1 格缓存被撤掉', [('    if (pg == g_c1_last_pg && g_c1_last_buf[st] && g_c1_last_len[st] == n) {',
+                              '    if (0 && pg == g_c1_last_pg && g_c1_last_buf[st] && g_c1_last_len[st] == n) {')],
+     'rp_test_c1_cache_hits() == h0 + 1'),
 ]
 
 others = ['graphics/nvn/tests/t_nvn_replay.c', 'graphics/nvn/tests/nvn_clear_view_unused.c',
