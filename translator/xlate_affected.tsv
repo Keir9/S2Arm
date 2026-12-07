@@ -32073,3 +32073,4 @@ key	bcc3f0af74c44568	ff742909f097b900
 step	bcc3f0af74c44568	ad8be108ffc76fe7	0	拉取式顶点库 _bp 深度入口合一（Pull.cs）：只出一个入口 main0_d，深度模式由宿主每笔写进布局块的深度位（dm_vlayout.depth_zero）定，反射 pull 改为 {main0_d, depth runtime}；_b 库不变，所有带拉取库的顶点着色器的 _bp 与 _b.json 都变，记 *（未逐款扫）。深度入口合一之后，随包基础管线对近平面 0 的游戏开始生效（原先只出 main0，近平面 0 的游戏查 main0_z 永远不中）
 key	ad8be108ffc76fe7	*
 step	ad8be108ffc76fe7	f66e7f1c9e5b05db	0	拉取式顶点输入变体 _bp 移出翻译、拆成独立程序集 S2A.Dsh.Pull（出库层 Build.cs PullBuild 从 _b.metal 现生成，主翻译器编译上引用不了它）：翻译只删了出包时写 _bp 文件的那段，_b.metal / _b.json 与设备现编产物不变（读码确认、没扫款），没有受影响键
+release	0.7.3	f66e7f1c9e5b05db
