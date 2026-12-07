@@ -16,6 +16,9 @@ esac
 out="$repo/build/vk-libpack-vsdepth"
 mkdir -p "$out/shaders"
 : "${S2A_LAVAPIPE_ICD:?lavapipe required}" "${S2A_VK_LAYER_DIR:?validation required}"
+if [ -z "$mode" ]; then
+    python3 "$repo/android/tests/vs_depth_remap_test.py"
+fi
 glslc_bin=${GLSLC:-glslc}
 for s in libpack_depth.vert libpack_clip_control.vert libpack_support.frag; do
     "$glslc_bin" --target-env=vulkan1.1 "$repo/android/tests/vk/shaders/$s" -o "$out/shaders/$s.spv"
