@@ -7593,7 +7593,11 @@ static void pass_begin_held(struct nvn_gpu_cmd_s *c, const nvn_gpu_pass_desc *d,
     const int pbp_on = pass_prof_on();
     uint64_t pbp_t = pbp_on ? now_ns() : 0;
 #define PBP_STEP(i) do { if (pbp_on) { const uint64_t n_ = now_ns(); g_pbp_ns[i] += n_ - pbp_t; pbp_t = n_; } } while (0)
-    es_reset(c);   // 冗余状态消除：新通道先保守地全部重发（#708）
+    // 不在这里 es_reset：Vulkan 的图形管线、动态状态、顶点/索引缓冲、push 常量在
+    //   RenderPass 边界是保留的，draw 里的影子比较能判「没变」；内部辅助通道
+    //   （clear_rect / draw_tex / depth_blit / easu / deswizzle / bc1_astc / cold_guard /
+    //   d24_readback）都在自己结束时 es_reset，计算派发后也单独 reset。开新段时
+    //   命令对象全 0，本来就是全量重发。
     if (!d || !d->w || !d->h) { set_sticky(c, NVN_GPU_E_ARG, "pass_begin 参数非法（尺寸为 0）"); return; }   // 一个附件都没有也合法（NVN_GPU_CAP_NO_ATTACH_PASS）：帧缓冲按 w / h
     if (d->depth.view && d->stencil.view && d->depth.view != d->stencil.view) { set_sticky(c, NVN_GPU_E_ARG, "pass_begin 的深度与模板必须是同一个视图"); return; }
     uint32_t attachment_samples = 0;

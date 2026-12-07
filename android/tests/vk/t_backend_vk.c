@@ -8736,7 +8736,7 @@ static void c85_redundant_state(const char *dir) {
     nvn_gpu_pass_end(c);
     p.color[0].load = NVN_GPU_LOAD_LOAD; nvn_gpu_pass_begin(c, &p);
     nvn_gpu_set_pipe(c, pipe); nvn_gpu_set_dyn(c, &dyn); nvn_gpu_draw(c, &da);
-    C85_EXPECT("⑤ 新通道", 3, 3, 4, 3, 5, 3, 4, 4, 0);
+    C85_EXPECT("⑤ 新通道（状态跨 pass 保留，不重发）", 2, 2, 3, 2, 4, 2, 3, 3, 0);
     nvn_gpu_pass_end(c);
     nvn_gpu_rc r = nvn_gpu_cmd_commit(c, 140, on_done, NULL, &e);
     CHECK(OK(r), "C85 commit（计数段）：%d %s", r.code, e.why);
