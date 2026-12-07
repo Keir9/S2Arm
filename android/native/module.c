@@ -33,6 +33,57 @@ int s2a_key_page_writable(module_t *m) {
 #define PAGE16 0x4000ull
 #define UP16(x) (((x) + PAGE16 - 1) & ~(PAGE16 - 1))
 
+#if defined(__ANDROID__)
+#include <android/log.h>
+
+// Diablo III: Eternal Collection (2.7.7.92380, build 2607a74f5df7754cc0357b5df7e49693):
+// Relocate the solo minimap from bottom-right (overlapped by ARPG right-hand touch buttons)
+// to the empty top-right corner while preserving right-aligned anchor_sp.x across all aspect ratios.
+// Strictly gated on exact anchor instruction words + zeroed code cave; no-op for any other binary.
+// Set S2A_D3_MINIMAP_TOP_RIGHT=0 to keep the stock bottom-right position.
+static void d3_apply_minimap_top_right(const char *what, uint8_t *base, uint64_t image_len, uint64_t text_end) {
+    if (!base || image_len <= 0xc72bc4ull || text_end < 0xc72bc4ull) return;
+    const char *mm_env = getenv("S2A_D3_MINIMAP_TOP_RIGHT");
+    if (mm_env && mm_env[0] == '0' && !mm_env[1]) return;
+
+    uint32_t *mm_cmp  = (uint32_t *)(base + 0x3ece38ull);
+    uint32_t *mm_csel = (uint32_t *)(base + 0x3ece3cull);
+    uint32_t *mm_ldp  = (uint32_t *)(base + 0x3ece44ull);
+    if (*mm_cmp != 0x7100081fu || *mm_csel != 0x9a88b120u || *mm_ldp != 0x29512408u) return;
+
+    const uint32_t *cave = (const uint32_t *)(base + 0xc72ba0ull);
+    for (size_t i = 0; i < 9u; i++) {
+        if (cave[i] != 0u) return;
+    }
+
+    float dx = 0.0f;
+    float abs_y = 12.0f; // virtual 720p Y in the button-free top-right corner
+    const char *dx_env = getenv("S2A_D3_MINIMAP_DX");
+    const char *y_env  = getenv("S2A_D3_MINIMAP_Y");
+    if (dx_env && dx_env[0]) dx = strtof(dx_env, NULL);
+    if (y_env && y_env[0])   abs_y = strtof(y_env, NULL);
+
+    // Stub @ 0xc72ba0: ldr s0, [x0, #0x88]; ldr s2, dx; ldr s1, abs_y; fadd s0, s0, s2;
+    //                  fmov w8, s0; fmov w9, s1; ret; .float dx, abs_y
+    static const uint32_t mm_stub[9] = {
+        0xbd408800u, 0x1c0000c2u, 0x1c0000c1u, 0x1e222800u,
+        0x1e260008u, 0x1e260029u, 0xd65f03c0u, 0x00000000u, 0x00000000u
+    };
+    uint32_t *dst = (uint32_t *)(base + 0xc72ba0ull);
+    memcpy(dst, mm_stub, sizeof(mm_stub));
+    memcpy(&dst[7], &dx, sizeof(dx));
+    memcpy(&dst[8], &abs_y, sizeof(abs_y));
+
+    *mm_ldp = 0x94221757u; // bl 0xc72ba0
+
+    fprintf(stderr, "[s2a] D3 minimap (%s): relocated to top-right (abs_y=%.1f, dx=%.1f)\n",
+            what ? what : "main", (double)abs_y, (double)dx);
+    __android_log_print(ANDROID_LOG_INFO, "S2Arm",
+                        "D3 minimap (%s): relocated to top-right (abs_y=%.1f, dx=%.1f)",
+                        what ? what : "main", (double)abs_y, (double)dx);
+}
+#endif
+
 static const char *const key_name[S2A_KEY_N] = {"K18", "KTLS", "KTLR", "KGATE"};
 
 static int fail(char *err, size_t n, int error, const char *fmt, ...) {
@@ -297,6 +348,9 @@ int s2a_module_map_mem(const char *what, const char *fixups, size_t fixups_len, 
     if (far) { memcpy(m->base, raw, l->file_image_len); memcpy(a, raw + l->file_image_len, sz - l->file_image_len); }
     else memcpy(m->base, raw, sz);
     if (l2) memcpy(m->base + l->patch2_off, raw + sz, sz_all - sz);
+#if defined(__ANDROID__)
+    d3_apply_minimap_top_right(what, m->base, far ? l->file_image_len : sz, UP16(l->text_end));
+#endif
     uint64_t *page = (uint64_t *)(m->base + l->key_page_off);
     memset(page, 0, PAGE16);
     for (unsigned k = 0; k < S2A_KEY_N; k++) page[l->key_idx[k]] = slot_off[k];
