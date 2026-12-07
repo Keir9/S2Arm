@@ -192,9 +192,7 @@ uint64_t rp_buf_epoch(void) { return __atomic_load_n(&g_buf_ep, __ATOMIC_ACQUIRE
 struct shadow_memo { const uint8_t *mem; uint64_t size; struct shadow *s; };
 struct rp_buf_shadow_memo {
     uint64_t gen; struct shadow_memo e[16];
-#ifdef S2A_GPU_LAND_TEST
-    unsigned hits;
-#endif
+    unsigned hits;   // 只有宿主门禁读；计增仍在 S2A_GPU_LAND_TEST 下，生产包不加热路径
 };
 static _Thread_local struct rp_buf_tls {
     uint64_t sync, sync_at, logev, rebuild, evin, ev_a, ev_b, cur0, cur1, prev_ser, prev_gap, ev_ser;
@@ -215,9 +213,7 @@ static _Thread_local struct rp_buf_tls {
 #define g_tl_ev_ser (g_btls.ev_ser)
 #define g_tl_sync_how (g_btls.sync_how)   // g_tl_ev_ser：这一轮读到事件的那几次读，读的时候日志序号最大是多少
 #define g_shadow_memo (g_btls.shadow)
-#ifdef S2A_GPU_LAND_TEST
 unsigned rp_test_shadow_memo_hits(void) { return g_shadow_memo.hits; }
-#endif
 static uint64_t g_rdk;   // 读数：镜像日志被读的总次数（持 g_bmu 加）
 uint64_t nvn_dirty_log_serial(int *settled) __attribute__((weak));   // + 本线程从脏页日志读到的事件数 / 日志读失败重建次数   // 本线程真同步的次数 / 最近一次的游戏地址（比对档只认本线程：别的线程的同步不是这一笔的）
 uint64_t rp_buf_thread_syncs(uint64_t *last_addr) { if (last_addr) *last_addr = g_tl_sync_at; return g_tl_sync; }
