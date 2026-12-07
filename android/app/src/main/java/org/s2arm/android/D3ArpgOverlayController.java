@@ -604,6 +604,7 @@ public final class D3ArpgOverlayController {
         atlasSkipCount = 0L;
         lastEvadeFxActive = false;
         hasSyncedInitialHud = false;
+        lastIconSeq = 0L;
         resetBurstState();
         releaseAll();
         if (hudCaptureConfigured && iconSource != null) {

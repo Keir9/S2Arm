@@ -1299,8 +1299,11 @@ public class MainActivity extends Activity
 
     @Override public void onWindowFocusChanged(boolean focused) {
         super.onWindowFocusChanged(focused);
-        if (!focused) clearInput();
-        else applyGameWindow();
+        if (!focused) clearTransientInput();
+        else {
+            applyGameWindow();
+            if (resumed && touchPad != null) touchPad.onActivityResume();
+        }
     }
 
     // Only the foreground game owns immersive presentation and the screen-awake
@@ -1320,7 +1323,7 @@ public class MainActivity extends Activity
         }
     }
     @Override public void onInputDeviceAdded(int id) { updateTouchPad(); publishPhoneFeedback(); }
-    @Override public void onInputDeviceChanged(int id) { clearInput(); updateTouchPad(); publishPhoneFeedback(); }
+    @Override public void onInputDeviceChanged(int id) { clearTransientInput(); updateTouchPad(); publishPhoneFeedback(); }
     @Override public void onInputDeviceRemoved(int id) { clearInput(); updateTouchPad(); publishPhoneFeedback(); }
     private void publishPhoneFeedback() {
         if (phoneFeedback != null && resumed) phoneFeedback.publish();
@@ -1923,6 +1926,12 @@ public class MainActivity extends Activity
             windowInsets[0], windowInsets[1], windowInsets[2], windowInsets[3], refresh);
         status.setText(getString(R.string.capability_status, capabilities, result));
         tryStartGame();
+    }
+    private void clearTransientInput() {
+        gamepad.reset();
+        if (root != null) root.removeCallbacks(startHold);
+        if (touchPad != null) touchPad.release();   // releases touches without detaching D3 HUD polling
+        else publishInput();
     }
     private void clearInput() {
         gamepad.reset();

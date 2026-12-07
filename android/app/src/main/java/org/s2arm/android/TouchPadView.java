@@ -73,7 +73,7 @@ final class TouchPadView extends View {
         d3ArpgEnabled = enabled;
         if (enabled) {
             if (d3Arpg == null) {
-                float density = getResources().getDisplayMetrics().density;
+                float density = effectiveD3Density();
                 d3Arpg = new D3ArpgOverlayController(density, NATIVE_HUD_SOURCE, () -> listener.onTouchPad(true));
                 d3Arpg.configurePersistence(getContext(), "s2a");
                 d3Arpg.setEditorListener(new D3ArpgOverlayController.EditorListener() {
@@ -129,8 +129,26 @@ final class TouchPadView extends View {
         }
     }
 
+    private float effectiveD3Density() {
+        android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
+        float density = dm.density;
+        if (dm.xdpi > 100f && dm.xdpi < 800f && dm.ydpi > 100f && dm.ydpi < 800f) {
+            float physDensity = (0.5f * (dm.xdpi + dm.ydpi)) / 160f;
+            if (physDensity < density) {
+                density = physDensity;
+            }
+        }
+        return Math.max(1.0f, density);
+    }
+
     private boolean isTabletDevice() {
-        return getResources().getConfiguration().smallestScreenWidthDp >= 600;
+        if (getResources().getConfiguration().smallestScreenWidthDp >= 600) return true;
+        android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
+        if (dm.xdpi > 100f && dm.xdpi < 800f && dm.ydpi > 100f && dm.ydpi < 800f) {
+            double diagIn = Math.hypot(dm.widthPixels / (double) dm.xdpi, dm.heightPixels / (double) dm.ydpi);
+            if (diagIn >= 6.8) return true;
+        }
+        return Math.min(dm.widthPixels, dm.heightPixels) / effectiveD3Density() >= 600f;
     }
 
     private void syncD3Size() {
