@@ -508,6 +508,12 @@ static uint64_t present_impl_(const tex_t *t, double period_s, const int crop[4]
                         uint64_t dc = __atomic_load_n(&g_nvn_discard_col, __ATOMIC_RELAXED), dd = __atomic_load_n(&g_nvn_discard_ds, __ATOMIC_RELAXED);
                         char db[160]; snprintf(db, sizeof db, "分时（游戏发的丢弃）：每帧丢颜色 %.1f 次、丢深度模板 %.1f 次", (double)(dc - dc0) / f, (double)(dd - dd0) / f);
                         nvn_plat_log(NVN_PLAT_LOG_INFO, "present", db); dc0 = dc; dd0 = dd; } }
+                if (NVK_ANDROID_SPLIT_LIMITS && (pf[RP_PERF_SPLIT_RESERVED] || pf[RP_PERF_SUB_MID_EXHAUSTED])) {
+                    char msg[192];
+                    snprintf(msg, sizeof msg, "分时（提交中间值）：保留余量而未切段 %llu 次，落回或遮挡复位无可用中间值 %llu 次",
+                             (unsigned long long)pf[RP_PERF_SPLIT_RESERVED], (unsigned long long)pf[RP_PERF_SUB_MID_EXHAUSTED]);
+                    nvn_plat_log(NVN_PLAT_LOG_INFO, "present", msg);
+                }
                 { char sb[260]; snprintf(sb, sizeof sb, "分时（交段）：显卡空着时提早交 %.1f 段/帧（nvk_split_idle）、通道中间交 %.1f 段/帧（nvk_split_pass，因反馈快照没交 %.1f 次）；显卡空等（CPU 侧估计）每帧：等游戏 %.1f、等回放 %.1f、交后端 %.1f 毫秒", (double)pf[RP_PERF_SPLIT_IDLE] / f, (double)pf[RP_PERF_SPLIT_PASS] / f, (double)pf[RP_PERF_SPLIT_PASS_FB] / f, (double)pf[RP_PERF_IDLE_GAME_NS] / 1e6 / f, (double)pf[RP_PERF_IDLE_REPLAY_NS] / 1e6 / f, (double)pf[RP_PERF_IDLE_SUBMIT_NS] / 1e6 / f); nvn_plat_log(NVN_PLAT_LOG_INFO, "present", sb); }
                 {   // 抽样说明（另起一行、不改原有各行的格式）：绘制各步 / 开通道细分 / 贴图解析的等锁与持锁三处按计时过的帧数求每帧值（#1103）
                     char tb[260]; snprintf(tb, sizeof tb, "分时（计时抽样）：每 %u 帧完整计 1 帧，本窗口计了 %llu 帧；绘制各步、开通道细分、贴图解析的等锁与持锁按计时的帧数求每帧毫秒（nvk_tm_full=1 每帧都计）",

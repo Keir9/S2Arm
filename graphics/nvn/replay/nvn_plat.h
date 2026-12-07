@@ -90,6 +90,17 @@ int nvn_plat_flag(const char *name, int dflt);
 #else
 #define NVK_THIN_CLEAR_DEFAULT 0
 #endif
+// 通道外按绘制笔数交段：Android 缺省 64 笔并保留最后 16 个中间值，OHOS / iOS 缺省仍为 300 笔。
+// 宿主回放用例编译 Android 策略以覆盖提交边界。
+#if defined(__ANDROID__) || defined(S2A_TEST_ANDROID_SPLIT)
+#define NVK_ANDROID_SPLIT_LIMITS 1
+#define NVK_SPLIT_DRAWS_DEFAULT 64
+#else
+#define NVK_ANDROID_SPLIT_LIMITS 0
+#define NVK_SPLIT_DRAWS_DEFAULT 300
+#endif
+#define NVK_SPLIT_IDLE_DEFAULT 0
+
 // 显卡空闲时通道中间交段（rp_exec.c sub_split_pass，nvk_split_idle_pass 笔数）：鸿蒙 64（S2Harmony 原值）；安卓缺省关，待安卓真机证据再开
 #if defined(__OHOS__)
 #define NVK_SPLIT_IDLE_PASS_DEFAULT 64

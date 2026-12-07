@@ -85,7 +85,10 @@ void rp_test_scalar_lookup(int sampler) { if (g_count_scalar) g_scalar_lookup[sa
 #endif
 static int g_flag_ds_none = -1;   // --ds-none 档设 1：开关 nvk_ds_none（鸿蒙产品缺省开；其余档取代码缺省 0，ds_none_on 进程内只读一次）
 static int g_flag_ts_true = -1;   // 用例设：开关 nvk_ts_true（-1 = 缺省，同代码缺省：开）
+static int g_test_idle_split, g_test_split_override = -1;
 int nvn_plat_flag(const char *name, int dflt) {
+    if (g_test_split_override >= 0 && !strcmp(name, "nvk_split")) return g_test_split_override;
+    if (g_test_idle_split && !strcmp(name, "nvk_split_idle")) return 1;
     if (!strcmp(name, "nvk_ds_none")) return g_flag_ds_none < 0 ? dflt : g_flag_ds_none;
     if (!strcmp(name, "nvk_bindless_inc_sync")) return g_flag_bindless_inc < 0 ? dflt : g_flag_bindless_inc;
 #ifdef S2A_TEST_TREG_SCRUB
@@ -6713,6 +6716,77 @@ static void t_autoflush(void) {
     CHECK(af_run(11, &b, &f0) == 1 && b == f0 + 64 && g_gdraws == 12);      // 不足一段的笔数：整次提交一段
     rp_split_draws = keep; pass_fresh();
 }
+// 用真实前置提交消耗中间栅栏值；替身只在测试明确推进完成回调时变空闲。
+static void t_split_limits(int idle) {
+    g_test_idle_split = idle;
+    pass_fresh();
+    tex_t a = mk_tex(111, 0, NVN_FORMAT_RGBA8, 16, 16, 1, 0);
+    tex_t b = mk_tex(112, 0x4000, NVN_FORMAT_RGBA8, 16, 16, 1, 0);
+    const tex_t *aa[] = {&a}, *bb[] = {&b};
+    stream warm = {0}, boundary = {0};
+    q_env(&warm); put_set_rt_n(&warm, aa, 1, NULL); q_draw(&warm);
+    put_set_rt_n(&warm, bb, 1, NULL); q_draw(&warm); end(&warm);
+    submit1(&warm); fake_complete(NVN_GPU_DONE_OK);
+    put_set_rt_n(&boundary, aa, 1, NULL); q_draw(&boundary);
+    put_set_rt_n(&boundary, bb, 1, NULL); end(&boundary);
+
+    if (idle) {
+        nvn_be_sub_begin();
+        const int start = g_main_commits;
+        nvn_be_exec(boundary.b);
+        CHECK(g_main_commits == start + 1);   // 空闲，有效绘制满一笔就早交
+        nvn_be_exec(boundary.b);
+        CHECK(g_main_commits == start + 1);   // 这一段尚未完成，同样候选不能早交
+        for (int i = 0; i < 9; ++i) {
+            fake_complete(NVN_GPU_DONE_OK);
+            nvn_be_exec(boundary.b);
+        }
+        CHECK(g_main_commits == start + 8);   // 单次提交连续拥有十次空闲机会，只早交八次
+        nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+    } else {
+        // 显式 0 抑制常规切段，显式 1 让相同的一笔绘制在换目标时交一次。
+        g_test_split_override = 0;
+        nvn_be_sub_begin();
+        int start = g_main_commits;
+        nvn_be_exec(boundary.b);
+        CHECK(g_main_commits == start);
+        nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+        g_test_split_override = 1;
+    }
+
+    // 47 时主段还能早交；若同时有待交前置段则这次会占两个值。
+    for (int pending_pre = 0; pending_pre <= 1; ++pending_pre) {
+        nvn_be_sub_begin();
+        const uint64_t base = nvn_be_last_fence();
+        for (int i = 1; i <= 47; ++i) {
+            CHECK(rp_pre_cmd() != NULL && rp_pre_flush() == base + (uint64_t)i);
+            fake_complete(NVN_GPU_DONE_OK);
+        }
+        if (pending_pre) CHECK(rp_pre_cmd() != NULL);
+        uint64_t pf[RP_PERF_N]; rp_perf_take(pf);
+        const int before_reserve = g_main_commits;
+        nvn_be_exec(boundary.b); fake_complete(NVN_GPU_DONE_OK);
+        CHECK(g_main_commits == before_reserve + !pending_pre);
+        rp_perf_take(pf); CHECK(pf[RP_PERF_SPLIT_RESERVED] == (uint64_t)pending_pre);
+        if (pending_pre) CHECK(rp_pre_flush() == base + 48);
+        fake_complete(NVN_GPU_DONE_OK);
+        CHECK(g_last_signal == base + 48);
+        nvn_be_exec(boundary.b); fake_complete(NVN_GPU_DONE_OK);
+        CHECK(g_main_commits == before_reserve + !pending_pre);
+        rp_perf_take(pf);
+        CHECK(pf[RP_PERF_SPLIT_RESERVED] > 0);
+        CHECK(pf[RP_PERF_SUB_MID_EXHAUSTED] == 0);
+        for (int i = 49; i <= 60; ++i) {
+            CHECK(rp_pre_cmd() != NULL && rp_pre_flush() == base + (uint64_t)i);
+            fake_complete(NVN_GPU_DONE_OK);
+        }
+        CHECK(rp_pre_cmd() != NULL && rp_pre_flush() == 0);
+        rp_perf_take(pf); CHECK(pf[RP_PERF_SUB_MID_EXHAUSTED] == 1);
+        CHECK(nvn_be_sub_commit() == base + 64);
+        fake_complete(NVN_GPU_DONE_OK);
+    }
+}
+
 // 显卡空闲时通道中间交段（本地 nvk_split_idle_pass，原名 nvk_split_pass 让给上游 pass_split）：显卡空着（之前交的段都做完了）、一个通道里录够阈值笔数时收通道交段，下一笔按同一组目标重开、附件 LOAD。
 // 替身的段要等 fake_complete 才算做完，所以一次提交里只在第一次够阈值时交（交出去之后显卡就「忙」了）。
 // 反馈快照沿用中（后端说不能断）不交；整次提交只交一段（rp_split_draws = 0）时也不交。
@@ -7331,17 +7405,40 @@ static void t_occl_report_without_reset(void) {
     pass_fresh();
 }
 
-// #1015：第一次复位要就地交段，但这次提交的中间值已经用完（每段 1 笔、换 61 次渲染目标先交满）：交不了，具名记 first_reset_not_counted，不静默。
+// 首次遮挡复位需要中间值。61 次换目标后，安卓应仍能开槽；#1015 还要求真耗尽时具名报错。
 static void t_occl_first_reset_cap(void) {
-    pass_fresh(); g_gdraws = 0; g_npend = 0; int keep = rp_split_draws; rp_split_draws = 1;
-    tex_t A = mk_tex(131, 0, NVN_FORMAT_RGBA8, 16, 16, 1, 0), B = mk_tex(132, 0x4000, NVN_FORMAT_RGBA8, 16, 16, 1, 0); const tex_t *a_[1] = {&A}, *b_[1] = {&B};
-    static stream t; memset(&t, 0, sizeof t); q_env(&t); end(&t);
-    nvn_be_sub_begin(); nvn_be_exec(t.b);   // 同一次提交里分块回放（一个流装不下 61 次换目标）
-    for (int i = 0; i < 61; i++) { memset(&t, 0, sizeof t); put_set_rt_n(&t, (i & 1) ? b_ : a_, 1, NULL); q_draw(&t); end(&t); nvn_be_exec(t.b); }
-    memset(&t, 0, sizeof t); q_counter(&t, OP_RESET_COUNTER, NVN_COUNTER_TYPE_SAMPLES_PASSED, NULL); q_draw(&t); end(&t); nvn_be_exec(t.b);
-    nvn_be_sub_commit();
-    CHECK(g_gdraws == 62 && g_occ_slots_decl == 0 && nvn_unimpl_count("occl", "first_reset_not_counted") == 1);
-    fake_complete(NVN_GPU_DONE_OK);
+    const int keep = rp_split_draws; rp_split_draws = 1;
+    for (int exhaust = 0; exhaust <= 1; ++exhaust) {
+        pass_fresh(); g_gdraws = 0; g_npend = 0;
+        tex_t a = mk_tex(131, 0, NVN_FORMAT_RGBA8, 16, 16, 1, 0);
+        tex_t b = mk_tex(132, 0x4000, NVN_FORMAT_RGBA8, 16, 16, 1, 0);
+        const tex_t *colors[] = {&a, &b};
+        uint64_t report[2] = {~0ull, ~0ull};
+        stream t = {0}; q_env(&t); end(&t);
+        nvn_be_sub_begin(); nvn_be_exec(t.b);
+        for (int i = 0; i < 61; ++i) {
+            t.n = 0; put_set_rt_n(&t, &colors[i & 1], 1, NULL); q_draw(&t); end(&t); nvn_be_exec(t.b);
+        }
+        if (exhaust) {
+            // 必需的前置落回可以使用预留值，直到 +60，下一次才应拒绝。
+            const uint64_t base = nvn_be_last_fence();
+            while (g_last_signal < base + 60) {
+                uint64_t prev = g_last_signal;
+                CHECK(rp_pre_cmd() != NULL && rp_pre_flush() == prev + 1);
+                if (g_last_signal <= prev) break;
+            }
+            CHECK(g_last_signal == base + 60);
+        }
+        t.n = 0; q_counter(&t, OP_RESET_COUNTER, NVN_COUNTER_TYPE_SAMPLES_PASSED, NULL); q_draw(&t);
+        q_counter(&t, OP_REPORT_COUNTER, NVN_COUNTER_TYPE_SAMPLES_PASSED, report); end(&t);
+        nvn_be_exec(t.b); nvn_be_sub_commit();
+        const int counted = NVK_ANDROID_SPLIT_LIMITS && !exhaust;
+        CHECK(g_gdraws == 62 && (g_occ_slots_decl > 0) == counted);
+        CHECK(nvn_unimpl_count("occl", "first_reset_not_counted") == (uint64_t)!counted);
+        static const uint64_t samples[] = {7};
+        g_fake_occ = samples; g_fake_nocc = 1; fake_complete(NVN_GPU_DONE_OK);
+        CHECK(report[0] == (counted ? 7u : 0u));
+    }
     rp_split_draws = keep; pass_fresh();
 }
 
@@ -11919,6 +12016,12 @@ static void t_frec_img_diff(void) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 2 && (!strcmp(argv[1], "--split-idle") || !strcmp(argv[1], "--split-draws"))) {
+        const int idle = !strcmp(argv[1], "--split-idle");
+        t_split_limits(idle);
+        printf("split %s: %d checks, %d failures\n", idle ? "idle" : "draws", g_checks, g_fail);
+        return g_fail != 0;
+    }
 #ifdef S2A_GPU_LAND_TEST
     if (argc == 2 && !strcmp(argv[1], "--land-missing-write")) {
         for (int i = 0; i < 2; i++) for (int split = 0; split < 2; split++) t_missing_mixed_write(i, split);
