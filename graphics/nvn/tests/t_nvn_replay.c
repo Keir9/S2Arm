@@ -358,7 +358,7 @@ nvn_gpu_rc nvn_gpu_buf_create(uint64_t bytes, int mem, const void *init, nvn_gpu
     }
     *out = calloc(1, sizeof **out);
     (*out)->bytes = bytes;
-    if (g_buf_cpu_auto) (*out)->cpu = calloc(1, bytes);
+    if (g_buf_cpu_auto) { (*out)->cpu = calloc(1, bytes); if (init && (*out)->cpu) memcpy((*out)->cpu, init, (size_t)bytes); }
     return (nvn_gpu_rc){NVN_GPU_OK};
 }
 void nvn_gpu_tex_info_get(nvn_gpu_tex t, nvn_gpu_tex_info *out) { memset(out, 0, sizeof *out); (void)t; }   // 调试读回用；用例不开那个开关
@@ -7186,10 +7186,11 @@ static void t_shader_write_barrier_split(void) {
 }
 
 // 程序自带常量段 c1 整段绑定（八方旅人调色 LUT 的片元读 c1 到第 2304 字节；原先只绑前 0x100，后段读 0 → LUT 全 0 → 场景整幅黑）。
-// 期望值手算：① 2304 字节的 c1 → 绑定长 2304，暂存区内容与 c1 逐字节相同；② 2300 字节 → 按 16 字节补齐成 2304，前 2300 字节相同、末 4 字节 0；
+// 期望值手算：① 2304 字节的 c1 → 绑定长 2304，持久缓冲内容与 c1 逐字节相同；② 2300 字节 → 按 16 字节补齐成 2304，前 2300 字节相同、末 4 字节 0；
 // ③ 设备 maxUniformBufferRange = 2048 < 2304 → 这一笔具名跳过 c1_segment_over_ubo_range 一次、不画。
 static void t_draw_c1_full(void) {
     static _Alignas(16) uint8_t c1[2304]; for (int i = 0; i < 2304; i++) c1[i] = (uint8_t)(i * 7 + 3);
+    const int cpu_auto = g_buf_cpu_auto; g_buf_cpu_auto = 1;   // 持久 C1 缓冲各带 CPU 可见内存，直接核内容
     for (int cs = 0; cs < 3; cs++) {
         pass_fresh(); g_gdraws = g_resolve_rc = 0; g_caps_max_ubo = cs == 2 ? 2048 : 0;
         stream s = {0}; q_env(&s);
@@ -7199,12 +7200,63 @@ static void t_draw_c1_full(void) {
         q_draw(&s); end(&s); submit1(&s); fake_complete(NVN_GPU_DONE_OK);
         if (cs < 2) {
             CHECK(g_gdraws == 1 && g_nfb[1] == 1 && g_fb[1][0].u.b.len == 2304);
-            CHECK(g_fb[1][0].u.b.off + 2304 <= sizeof g_arena && !memcmp(&g_arena[g_fb[1][0].u.b.off], c1, cs == 1 ? 2300 : 2304));
-            if (cs == 1) { static const uint8_t z4[4]; CHECK(!memcmp(&g_arena[g_fb[1][0].u.b.off + 2300], z4, 4)); }
+            CHECK(g_fb[1][0].u.b.buf && g_fb[1][0].u.b.buf->cpu && g_fb[1][0].u.b.off == 0 && g_fb[1][0].u.b.buf->bytes == 2304);
+            CHECK(!memcmp(g_fb[1][0].u.b.buf->cpu, c1, cs == 1 ? 2300 : 2304));
+            if (cs == 1) { static const uint8_t z4[4]; CHECK(!memcmp(g_fb[1][0].u.b.buf->cpu + 2300, z4, 4)); }
             CHECK(nvn_unimpl_kinds() == 0);
         } else CHECK(g_gdraws == 0 && nvn_unimpl_count("draw", "c1_segment_over_ubo_range") == 1);
     }
-    g_caps_max_ubo = 0; g_fprog.c1[1] = NULL; g_fprog.c1_len[1] = 0; g_fprog.c1_ok = 0; pass_fresh();
+    g_caps_max_ubo = 0; g_fprog.c1[1] = NULL; g_fprog.c1_len[1] = 0; g_fprog.c1_ok = 0; g_buf_cpu_auto = cpu_auto; pass_fresh();
+}
+
+// 程序自带常量段（C1）持久缓冲（Wave P1）：同一程序第二次起不再 arena_alloc / 拷，换程序各建各的（不串槽、不串阶段），
+// 会话收尾统一 release。期望值手算：A 片元长 100 → 补齐 112、A 顶点长 112；B 只有片元长 64；A 再回来仍是原来两块。
+static void t_c1_persist(void) {
+    static _Alignas(16) uint8_t ca[128], cb[64], va[112];
+    for (int i = 0; i < 128; i++) ca[i] = i < 100 ? (uint8_t)(i * 5 + 1) : 0;   // 程序对象存储按 16 字节补齐、补齐部分为 0
+    for (int i = 0; i < 64; i++) cb[i] = (uint8_t)(0x80 + i);
+    for (int i = 0; i < 112; i++) va[i] = (uint8_t)(0x40 + i);
+    q_env(&(stream){0});   // 复位 g_fprog 的固定布局（流丢弃）
+    static struct rp_prog pa, pb;
+    pa = g_fprog; pb = g_fprog;
+    pa.nent[0] = 1; pa.ent[0][0].cls = NVN_GPU_RES_UBO; pa.ent[0][0].src_kind = NVN_RB_C1;
+    pa.nent[1] = 1; pa.ent[1][0].cls = NVN_GPU_RES_UBO; pa.ent[1][0].src_kind = NVN_RB_C1;
+    pb.nent[1] = 1; pb.ent[1][0].cls = NVN_GPU_RES_UBO; pb.ent[1][0].src_kind = NVN_RB_C1;
+    pa.c1[0] = va; pa.c1_len[0] = 112;
+    pa.c1[1] = ca; pa.c1_len[1] = 100; pa.c1_ok = 3;
+    pb.c1[1] = cb; pb.c1_len[1] = 64; pb.c1_ok = 2;
+    const int cpu_auto = g_buf_cpu_auto; g_buf_cpu_auto = 1;
+    pass_fresh(); g_gdraws = g_resolve_rc = 0;
+    const int b0 = g_buf_creates;
+    nvn_gpu_buf first_v = NULL, first_f = NULL;
+    const struct { struct rp_prog *pg; const uint8_t *want; uint32_t len, pad; int creates; } run[3] = {
+        { &pa, ca, 100, 12, 2 }, { &pb, cb, 64, 0, 3 }, { &pa, ca, 100, 12, 3 },
+    };
+    for (int i = 0; i < 3; i++) {
+        stream s = {0}; q_env(&s);
+        g_resolve_seq[0] = run[i].pg; g_resolve_seq_n = 1; g_resolve_seq_i = 0;   // q_env 只复位 g_fprog，不动解析序列
+        q_draw(&s); end(&s);
+        uint64_t pf[RP_PERF_N]; rp_perf_take(pf);
+        submit1(&s); rp_perf_take(pf); fake_complete(NVN_GPU_DONE_OK);
+        CHECK(pf[RP_PERF_UBO_STAGED_B] == 0);   // C1 不再落暂存区
+        CHECK(g_gdraws == i + 1 && g_nfb[1] == 1 && g_fb[1][0].u.b.len == run[i].len + run[i].pad);
+        CHECK(g_fb[1][0].u.b.buf && g_fb[1][0].u.b.buf->cpu && g_fb[1][0].u.b.off == 0);
+        CHECK(!memcmp(g_fb[1][0].u.b.buf->cpu, run[i].want, run[i].len));
+        if (run[i].pad) { static const uint8_t z[16]; CHECK(!memcmp(g_fb[1][0].u.b.buf->cpu + run[i].len, z, run[i].pad)); }
+        CHECK(g_buf_creates == b0 + run[i].creates);   // 累计：A 建两块、B 再建一块、A 回来不重建
+        if (run[i].pg == &pa) {   // 顶点阶段另一片：内容各是各的
+            CHECK(g_nfb[0] == 1 && g_fb[0][0].u.b.len == 112 && !memcmp(g_fb[0][0].u.b.buf->cpu, va, 112));
+            CHECK(g_fb[0][0].u.b.buf != g_fb[1][0].u.b.buf);
+            if (i == 0) { first_v = g_fb[0][0].u.b.buf; first_f = g_fb[1][0].u.b.buf; }
+            else CHECK(g_fb[0][0].u.b.buf == first_v && g_fb[1][0].u.b.buf == first_f);
+        } else if (i == 1) CHECK(g_fb[1][0].u.b.buf != first_f);   // 不同程序不串槽
+    }
+    g_resolve_seq_n = 0;
+    const int r0 = g_buf_releases;
+    pass_fresh();   // 会话收尾：A 两阶段 + B 片元共三块各 release 一次
+    CHECK(g_buf_releases == r0 + 3);
+    g_buf_cpu_auto = cpu_auto;
+    g_fprog.c1[1] = NULL; g_fprog.c1_len[1] = 0; g_fprog.c1_ok = 0;
 }
 
 // 遮挡计数：通过的样本数是队列上的累计值——复位清零、之后的绘制往上加、报告写出当时的累计值。
@@ -12172,6 +12224,7 @@ int main(int argc, char **argv) {
     t_shader_write_barrier_split();
     t_adv_blend_force_feedback();
     t_draw_c1_full();
+    t_c1_persist();
     t_bind_reuse();
     t_begin_fail();
     t_fps_target_segments();
