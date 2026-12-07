@@ -147,85 +147,113 @@ static inline uint64_t cbuf_len(const p_bind_buf *ub) {
     return ub->size < CBUF_SHADER_BYTES ? ub->size : CBUF_SHADER_BYTES;
 }
 
-// 程序自带常量段（C1，stable=1）整个程序生命周期只读：第一次绑定时按程序建一份不可变缓存
-// （每个阶段一块持久 nvn_gpu_buf），之后热路径只查 512 格直映备忘（256 组 × 2 路）：
-// 指针加载 + pg / 会话代际比对，命中直接取，无锁、不遍历链表、不碰 struct rp_prog。
-// 备忘里的 cache_ent 发布后不再改（长度变了就整份替换并发布新指针），读侧不会读到半成品。
-// 所有建过的块挂在 g_c1_all 上，会话收尾在 rp_draw_reset 统一 release；重置后 g_c1_gen 加一，旧备忘整表作废。
-struct c1_ent {
-    const struct rp_prog *pg;
-    uint64_t gen;
-    nvn_gpu_buf buf[RP_PROG_STAGES];
-    uint32_t len[RP_PROG_STAGES];
-    struct c1_ent *next;
-};
-enum { C1_MEMO_N = 256, C1_MEMO_WAYS = 2 };
-static struct c1_ent *g_c1_memo[C1_MEMO_N][C1_MEMO_WAYS];
-static unsigned g_c1_lru[C1_MEMO_N];
-static struct c1_ent *g_c1_all;
-static uint64_t g_c1_gen = 1;   // __atomic_* 读写；会话重置加一
+// 程序自带常量段（C1，stable=1）整个程序生命周期只读：全游戏共用 1 MiB 持久共享 slab（最多 8 块、共 8 MiB），
+// 程序内容按 256B 对齐拷进 slab；每个程序的各阶段只记一个 slab 句柄 + 偏移。热路径查 4096 槽开放寻址表
+// （键 = program 指针，永不淘汰、绝不重复建块）：命中只加载 used + pg + 偏移，无锁、不遍历链表、不碰 struct rp_prog。
+// 表满 / slab 帽满 / 建块失败一律静默回退 slc_get_x（stable 片），绝不 skip 这一笔。
+// slab 在会话收尾 rp_draw_reset 统一 release；表清零。
+struct c1_ent { const struct rp_prog *pg; nvn_gpu_buf slab; uint64_t off[RP_PROG_STAGES]; uint32_t len[RP_PROG_STAGES]; uint8_t used; };
+enum { C1_TABLE_N = 4096, C1_SLAB_BYTES = 1 << 20, C1_SLAB_MAX = 8, C1_ALIGN = 256 };
+struct c1_slab { nvn_gpu_buf buf; uint8_t *cpu; uint32_t used; };
+static struct c1_ent g_c1_tab[C1_TABLE_N];
+static int g_c1_n;                      // 表内条目数（持 g_c1_mu）
+static struct c1_slab g_c1_slabs[C1_SLAB_MAX]; static int g_c1_nslab;
 static pthread_mutex_t g_c1_mu = PTHREAD_MUTEX_INITIALIZER;
-static inline unsigned c1_memo_set(const struct rp_prog *pg) {
-    return (unsigned)(((uintptr_t)pg * 0x9E3779B97F4A7C15ull) >> 40) & (C1_MEMO_N - 1);
+#ifdef S2A_GPU_LAND_TEST
+int rp_test_c1_slab_max = C1_SLAB_MAX;   // 用例可以压到 0 / 1，验证硬帽回退
+#endif
+static int c1_slab_cap(void) {
+#ifdef S2A_GPU_LAND_TEST
+    return rp_test_c1_slab_max;
+#else
+    return C1_SLAB_MAX;
+#endif
 }
-static struct c1_ent *c1_memo_find(const struct rp_prog *pg, uint64_t gen, unsigned set, int *way) {
-    for (int w = 0; w < C1_MEMO_WAYS; w++) {
-        struct c1_ent *e = __atomic_load_n(&g_c1_memo[set][w], __ATOMIC_ACQUIRE);
-        if (e && e->pg == pg && e->gen == gen) { if (way) *way = w; return e; }
-    }
-    return NULL;
+static int slc_get_x(nvn_gpu_cmd c, uint64_t k0, uint64_t k1, const void *src, nvn_gpu_slice *sl, int stable);   // 定义在本文件后面
+static inline uint32_t c1_slot(const struct rp_prog *pg) {
+    return (uint32_t)(((uintptr_t)pg * 0x9E3779B97F4A7C15ull) >> 40) & (C1_TABLE_N - 1);
 }
-static int c1_buf_get(const struct rp_prog *pg, int st, nvn_gpu_slice *sl) {
-    if (!pg || st < 0 || st >= RP_PROG_STAGES || !(pg->c1_ok >> st & 1) || !pg->c1[st] || !pg->c1_len[st]) return 0;
-    const uint32_t n = (pg->c1_len[st] + 15u) & ~15u;
-    const unsigned set = c1_memo_set(pg);
-    const uint64_t gen = __atomic_load_n(&g_c1_gen, __ATOMIC_ACQUIRE);
-    struct c1_ent *e = c1_memo_find(pg, gen, set, NULL);
-    if (e && e->buf[st] && e->len[st] == n) { *sl = (nvn_gpu_slice){e->buf[st], 0, NULL, 0}; return 1; }
-    pthread_mutex_lock(&g_c1_mu);
-    const uint64_t gen2 = __atomic_load_n(&g_c1_gen, __ATOMIC_RELAXED);
-    int way = -1;
-    e = c1_memo_find(pg, gen2, set, &way);
-    if (e && e->buf[st] && e->len[st] == n) {
-        nvn_gpu_buf b = e->buf[st];
-        pthread_mutex_unlock(&g_c1_mu);
-        *sl = (nvn_gpu_slice){b, 0, NULL, 0};
-        return 1;
+static struct c1_ent *c1_find(const struct rp_prog *pg) {   // 无锁读；表永远留一个空槽，探测必停
+    uint32_t i = c1_slot(pg);
+    for (;;) {
+        struct c1_ent *e = &g_c1_tab[i];
+        if (!__atomic_load_n(&e->used, __ATOMIC_ACQUIRE)) return NULL;
+        if (e->pg == pg) return e;
+        i = (i + 1) & (C1_TABLE_N - 1);
     }
-    struct c1_ent *ne = calloc(1, sizeof *ne);
-    if (!ne) { pthread_mutex_unlock(&g_c1_mu); return 0; }
-    ne->pg = pg; ne->gen = gen2;
-    for (int s = 0; s < RP_PROG_STAGES; s++) {
-        if (!(pg->c1_ok >> s & 1) || !pg->c1[s] || !pg->c1_len[s]) continue;
-        const uint32_t ns = (pg->c1_len[s] + 15u) & ~15u;
-        nvn_gpu_err err = {0};
-        if (!nvn_gpu_ok(nvn_gpu_buf_create(ns, NVN_GPU_MEM_SHARED, pg->c1[s], &ne->buf[s], &err)) || !ne->buf[s]) {
-            for (int k = 0; k < RP_PROG_STAGES; k++) if (ne->buf[k]) nvn_gpu_buf_release(ne->buf[k], NULL, NULL);
-            free(ne); pthread_mutex_unlock(&g_c1_mu); return 0;
+}
+static int c1_slab_copy(const uint8_t *src, uint32_t bytes, nvn_gpu_buf *buf, uint64_t *off) {   // 持 g_c1_mu
+    const uint32_t need = (bytes + C1_ALIGN - 1) & ~(uint32_t)(C1_ALIGN - 1);
+    if (!need || need > C1_SLAB_BYTES) return 0;
+    for (int i = 0; i < g_c1_nslab; i++) {
+        struct c1_slab *s = &g_c1_slabs[i];
+        if (s->used + need <= C1_SLAB_BYTES) {
+            memcpy(s->cpu + s->used, src, bytes); memset(s->cpu + s->used + bytes, 0, need - bytes);
+            *buf = s->buf; *off = s->used; s->used += need; return 1;
         }
-        ne->len[s] = ns;
     }
-    if (!ne->buf[st]) {   // 该阶段没有内容（上面的形状检查已挡，防御一下）
-        for (int k = 0; k < RP_PROG_STAGES; k++) if (ne->buf[k]) nvn_gpu_buf_release(ne->buf[k], NULL, NULL);
-        free(ne); pthread_mutex_unlock(&g_c1_mu); return 0;
-    }
-    ne->next = g_c1_all; g_c1_all = ne;
-    if (way < 0) {   // 原本没有同一程序：空路优先，其次换掉旧代际，最后按组内轮换
-        way = 0;
-        for (int w = 0; w < C1_MEMO_WAYS; w++) {
-            struct c1_ent *cur = __atomic_load_n(&g_c1_memo[set][w], __ATOMIC_RELAXED);
-            if (!cur) { way = w; break; }
-            if (cur->gen != gen2) way = w;
-        }
-        if (__atomic_load_n(&g_c1_memo[set][way], __ATOMIC_RELAXED)) way = g_c1_lru[set] & (C1_MEMO_WAYS - 1);
-    }
-    __atomic_store_n(&g_c1_memo[set][way], ne, __ATOMIC_RELEASE);
-    g_c1_lru[set] = (unsigned)(way ^ 1);
-    nvn_gpu_buf b = ne->buf[st];
-    pthread_mutex_unlock(&g_c1_mu);
-    *sl = (nvn_gpu_slice){b, 0, NULL, 0};
+    if (g_c1_nslab >= c1_slab_cap()) return 0;
+    nvn_gpu_err err = {0}; nvn_gpu_buf b = NULL;
+    if (!nvn_gpu_ok(nvn_gpu_buf_create(C1_SLAB_BYTES, NVN_GPU_MEM_SHARED, NULL, &b, &err)) || !b) return 0;
+    uint8_t *cpu = nvn_gpu_buf_cpu(b);
+    if (!cpu) { nvn_gpu_buf_release(b, NULL, NULL); return 0; }
+    struct c1_slab *s = &g_c1_slabs[g_c1_nslab++];
+    s->buf = b; s->cpu = cpu; s->used = 0;
+    memcpy(cpu, src, bytes); memset(cpu + bytes, 0, need - bytes);
+    *buf = b; *off = 0; s->used = need;
     return 1;
 }
+static int c1_buf_get(nvn_gpu_cmd c, const struct rp_prog *pg, int st, nvn_gpu_slice *sl) {
+    const int ok = pg && st >= 0 && st < RP_PROG_STAGES && (pg->c1_ok >> st & 1) && pg->c1[st] && pg->c1_len[st];
+    const uint32_t n = ok ? ((pg->c1_len[st] + 15u) & ~15u) : 0;
+    if (!ok) return 0;
+    {
+        struct c1_ent *e = c1_find(pg);
+        if (e && e->slab && e->len[st] == n) { *sl = (nvn_gpu_slice){e->slab, e->off[st], NULL, 0}; return 1; }
+        pthread_mutex_lock(&g_c1_mu);
+        e = c1_find(pg);
+        if (!e) {
+            if (g_c1_n >= C1_TABLE_N - 1) { pthread_mutex_unlock(&g_c1_mu); goto fallback; }   // 表满：不淘汰、不重建，回退
+            uint32_t i = c1_slot(pg);
+            while (__atomic_load_n(&g_c1_tab[i].used, __ATOMIC_RELAXED)) i = (i + 1) & (C1_TABLE_N - 1);
+            e = &g_c1_tab[i];
+            e->pg = pg; e->slab = NULL;
+            for (int k = 0; k < RP_PROG_STAGES; k++) { e->off[k] = 0; e->len[k] = 0; }
+            g_c1_n++;
+        }
+        if (e->slab && e->len[st] == n) {   // 另一线程刚建好
+            nvn_gpu_slice got = {e->slab, e->off[st], NULL, 0};
+            pthread_mutex_unlock(&g_c1_mu); *sl = got; return 1;
+        }
+        // 一个程序的所有阶段合并：第一次访问时把该程序有的 C1 阶段全部拷进同一个 slab（同一块缓冲，不同偏移）
+        nvn_gpu_buf slab = NULL;
+        for (int k = 0; k < RP_PROG_STAGES; k++) {
+            if (!(pg->c1_ok >> k & 1) || !pg->c1[k] || !pg->c1_len[k]) continue;
+            const uint32_t nk = (pg->c1_len[k] + 15u) & ~15u;
+            nvn_gpu_buf kb = NULL; uint64_t ko = 0;
+            if (!c1_slab_copy(pg->c1[k], nk, &kb, &ko)) { slab = NULL; break; }
+            if (!slab) slab = kb;
+            e->off[k] = ko; e->len[k] = nk;
+        }
+        if (!slab || e->len[st] != n) {
+            // 建不出来 / 阶段长度对不上：条目保持未发布状态（used 仍 0），回退；下次再试
+            for (int k = 0; k < RP_PROG_STAGES; k++) { e->off[k] = 0; e->len[k] = 0; }
+            e->slab = NULL; g_c1_n--;
+            pthread_mutex_unlock(&g_c1_mu); goto fallback;
+        }
+        e->slab = slab;
+        __atomic_store_n(&e->used, 1, __ATOMIC_RELEASE);
+        nvn_gpu_slice got = {e->slab, e->off[st], NULL, 0};
+        pthread_mutex_unlock(&g_c1_mu); *sl = got; return 1;
+    }
+fallback:
+    // 零假阴性回退：原来的段内切片表（stable = 1）；失败也只是走回原来的 arena_alloc 失败口径
+    return slc_get_x(c, (uint64_t)(uintptr_t)pg ^ (uint64_t)(st + 1) << 60, n, pg->c1[st], sl, 1);
+}
+#ifdef S2A_GPU_LAND_TEST
+int rp_test_c1_buf(nvn_gpu_cmd c, const struct rp_prog *pg, int st, nvn_gpu_slice *sl) { return c1_buf_get(c, pg, st, sl); }
+int rp_test_c1_entries(void) { return g_c1_n; }
+#endif
 
 static uint32_t ubo_word(int st, unsigned reg, unsigned off) {
     if (st < 0 || st >= 6 || reg >= 16) return 0;
@@ -2231,7 +2259,7 @@ static int bind_stage_at(struct rp_rec *R, nvn_gpu_cmd c, const struct rp_prog *
                 //   长度按 16 字节补齐（std140 vec4 数组）；补齐部分是暂存区里的 0，着色器读到的与「越界读 0」一致。
                 const uint32_t c1n = (pg->c1_len[pi] + 15u) & ~15u;
                 { const nvn_gpu_caps *cp = caps_cached(); if (cp->max_ubo_range && c1n > cp->max_ubo_range) return skip("c1_segment_over_ubo_range", rec); }
-                if (!c1_buf_get(pg, pi, &sl)) return skip("c1_persist_alloc_failed", rec);
+                if (!c1_buf_get(c, pg, pi, &sl)) return skip("arena_alloc_failed", rec);
                 o->u.b.buf = sl.buf; o->u.b.off = sl.off; o->u.b.len = c1n; break; }
             case NVN_RB_PUSH: {   // NVN2 推常量槽 src_reg（常量库 c[24 + k]）：本笔之前最后推进来的 256 字节（rp_state.c OP_PUSH_CONST / _PTR 拷进 rp_S.push）。
                 //   同 iOS nvn_mtl.m push_gpu：从没推过的槽读 0；切片按推送序号 push_ver（全局递增，0 = 没推过）去重，同一段里没再推过的槽每笔绑同一片。
@@ -4612,13 +4640,8 @@ done:
 void rp_draw_stats(uint64_t *draws, uint64_t *skips) { if (draws) *draws = g_draws; if (skips) *skips = g_skips; }
 void rp_draw_reset(void) { struct rp_rec *const R = rp_rec_cur; g_fu_seen_gen = g_fu_seen_frame = 0; g_prebind.cmd = NULL;
     { pthread_mutex_lock(&g_c1_mu);
-      while (g_c1_all) {
-          struct c1_ent *e = g_c1_all; g_c1_all = e->next;
-          for (int st = 0; st < RP_PROG_STAGES; st++) if (e->buf[st]) nvn_gpu_buf_release(e->buf[st], NULL, NULL);
-          free(e);
-      }
-      for (int s = 0; s < C1_MEMO_N; s++) for (int w = 0; w < C1_MEMO_WAYS; w++) __atomic_store_n(&g_c1_memo[s][w], (struct c1_ent *)NULL, __ATOMIC_RELAXED);
-      __atomic_add_fetch(&g_c1_gen, 1, __ATOMIC_RELEASE);
+      for (int i = 0; i < g_c1_nslab; i++) if (g_c1_slabs[i].buf) nvn_gpu_buf_release(g_c1_slabs[i].buf, NULL, NULL);
+      g_c1_nslab = 0; g_c1_n = 0; memset(g_c1_tab, 0, sizeof g_c1_tab);
       pthread_mutex_unlock(&g_c1_mu); } g_land_bound = -1; rp_access_reset(&g_compute_access); g_compute_access_on = -1; g_ndispatch_access = 0; g_caps_ok = 0; g_ubf_w = 0; g_ubf_done = 0; g_ubf_top_t = 0; memset(g_ubf, 0, sizeof g_ubf); memset(g_ubf_hot, 0, sizeof g_ubf_hot); g_ubf_steal = -1; g_arena_reason_n = 0; g_arena_reason_full = 0; rp_peek_reset(); g_misc_fast = -1; g_ib_c.ok = 0; g_sup_c.ok = 0;   // 会话重开：能力表重新取
     g_hist_on = nvn_plat_flag("nvk_dump", 0) != 0; g_hist_n = 0;   // 调试历史：会话开始按 nvk_dump 定；旧的绘制历史不跨会话
     g_spill_on = -1; g_spill_said = 0;

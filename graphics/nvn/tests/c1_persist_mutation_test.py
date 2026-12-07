@@ -2,7 +2,7 @@
 """程序自带常量段（C1）持久缓冲（rp_draw.c c1_buf_get，Wave P1）的点变异：
 每个变异体在 build/ 下的副本里只重编 rp_draw.c 再链接，源码树不动。
   · t_c1_persist：同一程序第二次起复用同一块缓冲（顶点/片元各一块、互不串），换程序不串槽，会话收尾各 release 一次。
-  · 负对照：每次重建 / 调用点不分阶段 / 收尾不 release / 建了不挂清单 四种都必须红。
+  · 负对照：重复插表 / 失败不回退 / 硬帽失效 三种都必须红；1,024 程序 × 5 轮只建一块 slab。
 用法：python3 c1_persist_mutation_test.py
 """
 import os
@@ -16,24 +16,18 @@ ROOT = Path(__file__).resolve().parents[3]
 OUT = ROOT / 'build/c1-persist-mutations'
 OUT.mkdir(parents=True, exist_ok=True)
 CC = os.environ.get('CC', 'cc')
-DRAW = 'graphics/nvn/replay/rp_draw.c'
-CREATES = 'g_buf_creates == b0 + run[i].creates'
-STAGES = 'g_fb[0][0].u.b.buf != g_fb[1][0].u.b.buf'
-CONTENT = '!memcmp(g_fb[1][0].u.b.buf->cpu, run[i].want, run[i].len)'
-RELEASES = 'g_buf_releases == r0 + 3'
+SRC = 'graphics/nvn/replay/rp_draw.c'
 
-HOT = '    if (e && e->buf[st] && e->len[st] == n) { *sl = (nvn_gpu_slice){e->buf[st], 0, NULL, 0}; return 1; }'
-LOCK = '    if (e && e->buf[st] && e->len[st] == n) {\n        nvn_gpu_buf b = e->buf[st];'
-CALL = 'if (!c1_buf_get(pg, pi, &sl))'
-FREE = '          for (int st = 0; st < RP_PROG_STAGES; st++) if (e->buf[st]) nvn_gpu_buf_release(e->buf[st], NULL, NULL);'
-LINK = '    ne->next = g_c1_all; g_c1_all = ne;'
+FIND = '        if (e->pg == pg) return e;'
+FALLBACK = '    return slc_get_x(c, (uint64_t)(uintptr_t)pg ^ (uint64_t)(st + 1) << 60, n, pg->c1[st], sl, 1);'
+CAP = '    if (g_c1_nslab >= c1_slab_cap()) return 0;'
+ENTRIES = 'rp_test_c1_entries() == NP'
+DRAW = 'g_gdraws == 1 && g_fb[1][0].u.b.buf == &g_arena_buf'
 
 mutations = [
-    ('每次重建', [(HOT, '    if (0) { *sl = (nvn_gpu_slice){e->buf[st], 0, NULL, 0}; return 1; }   // 变异：不走 memo'),
-                  (LOCK, '    if (0) {\n        nvn_gpu_buf b = e->buf[st];')], CREATES),
-    ('调用点不分阶段（都取第 0 片）', [(CALL, 'if (!c1_buf_get(pg, 0, &sl))   // 变异：所有阶段共用第 0 片')], (CONTENT, STAGES, 'g_fb[1][0].u.b.buf &&')),
-    ('收尾不 release', [(FREE, '          /* 变异：会话收尾不 release */')], RELEASES),
-    ('建了不挂清单（收尾漏放）', [(LINK, '    /* 变异：不挂清单 */')], RELEASES),
+    ('同一程序每次访问都重复插表', [(FIND, '        if (0) return e;   // 变异：不认已有条目')], ENTRIES),
+    ('建不出来也不回退', [(FALLBACK, '    return 0;   // 变异：不回退 slc_get_x')], DRAW),
+    ('硬帽失效（满了还建）', [(CAP, '    /* 变异：不判硬帽 */')], DRAW),
 ]
 
 others = ['graphics/nvn/tests/t_nvn_replay.c', 'graphics/nvn/tests/nvn_clear_view_unused.c',
@@ -61,7 +55,7 @@ def main():
         o = OUT / ('obj_%s.o' % Path(x).stem)
         subprocess.run([CC, *flags, '-Werror', '-c', str(ROOT / x), '-o', str(o)], check=True, cwd=ROOT)
         objs.append(str(o))
-    src = (ROOT / DRAW).read_text(encoding='utf-8')
+    src = (ROOT / SRC).read_text(encoding='utf-8')
     pos = run('positive', src)
     if pos.returncode:
         red_exit('正对照没过', pos)

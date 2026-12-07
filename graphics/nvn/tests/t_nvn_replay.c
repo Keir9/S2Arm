@@ -7477,17 +7477,19 @@ static void t_draw_c1_full(void) {
         q_draw(&s); end(&s); submit1(&s); fake_complete(NVN_GPU_DONE_OK);
         if (cs < 2) {
             CHECK(g_gdraws == 1 && g_nfb[1] == 1 && g_fb[1][0].u.b.len == 2304);
-            CHECK(g_fb[1][0].u.b.buf && g_fb[1][0].u.b.buf->cpu && g_fb[1][0].u.b.off == 0 && g_fb[1][0].u.b.buf->bytes == 2304);
-            CHECK(!memcmp(g_fb[1][0].u.b.buf->cpu, c1, cs == 1 ? 2300 : 2304));
-            if (cs == 1) { static const uint8_t z4[4]; CHECK(!memcmp(g_fb[1][0].u.b.buf->cpu + 2300, z4, 4)); }
+            const uint64_t o = g_fb[1][0].u.b.off;
+            CHECK(g_fb[1][0].u.b.buf && g_fb[1][0].u.b.buf->cpu && o + 2304 <= g_fb[1][0].u.b.buf->bytes);
+            CHECK(!memcmp(g_fb[1][0].u.b.buf->cpu + o, c1, cs == 1 ? 2300 : 2304));
+            if (cs == 1) { static const uint8_t z4[4]; CHECK(!memcmp(g_fb[1][0].u.b.buf->cpu + o + 2300, z4, 4)); }
             CHECK(nvn_unimpl_kinds() == 0);
         } else CHECK(g_gdraws == 0 && nvn_unimpl_count("draw", "c1_segment_over_ubo_range") == 1);
     }
     g_caps_max_ubo = 0; g_fprog.c1[1] = NULL; g_fprog.c1_len[1] = 0; g_fprog.c1_ok = 0; g_buf_cpu_auto = cpu_auto; pass_fresh();
 }
 
-// 程序自带常量段（C1）持久缓冲（Wave P1）：同一程序第二次起不再 arena_alloc / 拷，换程序各建各的（不串槽、不串阶段），
-// 会话收尾统一 release。期望值手算：A 片元长 100 → 补齐 112、A 顶点长 112；B 只有片元长 64；A 再回来仍是原来两块。
+// 程序自带常量段（C1）持久缓冲（Wave P1）：全游戏共用 1 MiB slab，程序内容按 256B 对齐拷进去；
+// 同一程序第二次起不再 arena_alloc / 拷，换程序不串槽、不串阶段，会话收尾只 release slab。
+// 期望值手算：A 片元长 100 → 补齐 112、A 顶点长 112；B 只有片元长 64；A 再回来仍是原来那两个偏移。
 static void t_c1_persist(void) {
     static _Alignas(16) uint8_t ca[128], cb[64], va[112];
     for (int i = 0; i < 128; i++) ca[i] = i < 100 ? (uint8_t)(i * 5 + 1) : 0;   // 程序对象存储按 16 字节补齐、补齐部分为 0
@@ -7505,9 +7507,9 @@ static void t_c1_persist(void) {
     const int cpu_auto = g_buf_cpu_auto; g_buf_cpu_auto = 1;
     pass_fresh(); g_gdraws = g_resolve_rc = 0;
     const int b0 = g_buf_creates;
-    nvn_gpu_buf first_v = NULL, first_f = NULL;
-    const struct { struct rp_prog *pg; const uint8_t *want; uint32_t len, pad; int creates; } run[3] = {
-        { &pa, ca, 100, 12, 2 }, { &pb, cb, 64, 0, 3 }, { &pa, ca, 100, 12, 3 },
+    nvn_gpu_buf first_slab = NULL; uint64_t first_v = 0, first_f = 0;
+    const struct { struct rp_prog *pg; const uint8_t *want; uint32_t len, pad; } run[3] = {
+        { &pa, ca, 100, 12 }, { &pb, cb, 64, 0 }, { &pa, ca, 100, 12 },
     };
     for (int i = 0; i < 3; i++) {
         stream s = {0}; q_env(&s);
@@ -7517,24 +7519,84 @@ static void t_c1_persist(void) {
         submit1(&s); rp_perf_take(pf); fake_complete(NVN_GPU_DONE_OK);
         CHECK(pf[RP_PERF_UBO_STAGED_B] == 0);   // C1 不再落暂存区
         CHECK(g_gdraws == i + 1 && g_nfb[1] == 1 && g_fb[1][0].u.b.len == run[i].len + run[i].pad);
-        CHECK(g_fb[1][0].u.b.buf && g_fb[1][0].u.b.buf->cpu && g_fb[1][0].u.b.off == 0);
-        CHECK(!memcmp(g_fb[1][0].u.b.buf->cpu, run[i].want, run[i].len));
-        if (run[i].pad) { static const uint8_t z[16]; CHECK(!memcmp(g_fb[1][0].u.b.buf->cpu + run[i].len, z, run[i].pad)); }
-        CHECK(g_buf_creates == b0 + run[i].creates);   // 累计：A 建两块、B 再建一块、A 回来不重建
-        if (run[i].pg == &pa) {   // 顶点阶段另一片：内容各是各的
-            CHECK(g_nfb[0] == 1 && g_fb[0][0].u.b.len == 112 && !memcmp(g_fb[0][0].u.b.buf->cpu, va, 112));
-            CHECK(g_fb[0][0].u.b.buf != g_fb[1][0].u.b.buf);
-            if (i == 0) { first_v = g_fb[0][0].u.b.buf; first_f = g_fb[1][0].u.b.buf; }
-            else CHECK(g_fb[0][0].u.b.buf == first_v && g_fb[1][0].u.b.buf == first_f);
-        } else if (i == 1) CHECK(g_fb[1][0].u.b.buf != first_f);   // 不同程序不串槽
+        const uint64_t o = g_fb[1][0].u.b.off;
+        CHECK(g_fb[1][0].u.b.buf && g_fb[1][0].u.b.buf->cpu && o + run[i].len + run[i].pad <= g_fb[1][0].u.b.buf->bytes);
+        CHECK(!memcmp(g_fb[1][0].u.b.buf->cpu + o, run[i].want, run[i].len));
+        if (run[i].pad) { static const uint8_t z[16]; CHECK(!memcmp(g_fb[1][0].u.b.buf->cpu + o + run[i].len, z, run[i].pad)); }
+        CHECK(g_buf_creates == b0 + 1);   // 1 MiB slab 建一次，之后任何程序 / 阶段都不再建块
+        if (run[i].pg == &pa) {   // 顶点阶段另一片：同一 slab、不同偏移，内容各是各的
+            const uint64_t ov = g_fb[0][0].u.b.off;
+            CHECK(g_nfb[0] == 1 && g_fb[0][0].u.b.len == 112);
+            CHECK(g_fb[0][0].u.b.buf == g_fb[1][0].u.b.buf && ov != o);
+            CHECK(!memcmp(g_fb[0][0].u.b.buf->cpu + ov, va, 112));
+            if (i == 0) { first_slab = g_fb[1][0].u.b.buf; first_v = ov; first_f = o; }
+            else CHECK(g_fb[1][0].u.b.buf == first_slab && ov == first_v && o == first_f);
+        } else if (i == 1) CHECK(g_fb[1][0].u.b.buf == first_slab && g_fb[1][0].u.b.off != first_f);   // 不同程序不串槽
     }
     g_resolve_seq_n = 0;
     const int r0 = g_buf_releases;
-    pass_fresh();   // 会话收尾：A 两阶段 + B 片元共三块各 release 一次
-    CHECK(g_buf_releases == r0 + 3);
+    pass_fresh();   // 会话收尾：只 release 一块 slab
+    CHECK(g_buf_releases == r0 + 1);
     g_buf_cpu_auto = cpu_auto;
     g_fprog.c1[1] = NULL; g_fprog.c1_len[1] = 0; g_fprog.c1_ok = 0;
 }
+
+
+#ifdef S2A_GPU_LAND_TEST
+// C1 slab 零 VMA 泄漏：1,024 个程序 × 5 轮重复访问（5,120 次），只许建 1 块 1 MiB slab、1,024 个表项；
+// 每轮内容必须还是该程序自己的 64 字节（字典项不串）。
+extern int rp_test_c1_slab_max;
+extern int rp_test_c1_buf(nvn_gpu_cmd c, const struct rp_prog *pg, int st, nvn_gpu_slice *sl);
+extern int rp_test_c1_entries(void);
+static void t_c1_slab_no_leak(void) {
+    enum { NP = 1024, LEN = 64, ROUNDS = 5 };
+    struct rp_prog *progs = calloc(NP, sizeof *progs);
+    uint8_t *data = malloc((size_t)NP * LEN);
+    CHECK(progs && data);
+    if (!progs || !data) { free(progs); free(data); return; }
+    for (int i = 0; i < NP; i++) {
+        for (int j = 0; j < LEN; j++) data[(size_t)i * LEN + j] = (uint8_t)(i * 7 + j * 3);
+        progs[i].c1[1] = data + (size_t)i * LEN; progs[i].c1_len[1] = LEN; progs[i].c1_ok = 2;
+    }
+    pass_fresh(); g_buf_cpu_auto = 1; rp_test_c1_slab_max = 8;
+    const int b0 = g_buf_creates;
+    for (int r = 0; r < ROUNDS; r++) for (int i = 0; i < NP; i++) {
+        nvn_gpu_slice sl = {0};
+        CHECK(rp_test_c1_buf(NULL, &progs[i], 1, &sl) == 1);
+        CHECK(sl.buf && sl.buf->cpu && sl.off + LEN <= sl.buf->bytes);
+        if (sl.buf && sl.buf->cpu) CHECK(!memcmp(sl.buf->cpu + sl.off, data + (size_t)i * LEN, LEN));
+    }
+    CHECK(rp_test_c1_entries() == NP);              // 绝不为同一程序重复插表
+    CHECK(g_buf_creates == b0 + 1);                 // 1,024 个程序只用 1 块 slab
+    const int r0 = g_buf_releases;
+    pass_fresh();
+    CHECK(g_buf_releases == r0 + 1);                // 会话收尾只 release 这一块
+    g_buf_cpu_auto = 0;
+    free(progs); free(data);
+}
+// slab 建不出来 / 硬帽压到 0：无缝回退 slc_get_x（stable 片），画面内容一致，不 skip。
+static void t_c1_slab_fallback(void) {
+    static _Alignas(16) uint8_t c1[2304]; for (int i = 0; i < 2304; i++) c1[i] = (uint8_t)(i * 11 + 5);
+    const int auto0 = g_buf_cpu_auto; g_buf_cpu_auto = 1;
+    for (int mode = 0; mode < 2; mode++) {
+        pass_fresh(); g_gdraws = 0;
+        stream s = {0}; q_env(&s);
+        g_fprog.nent[1] = 1; g_fprog.ent[1][0].cls = NVN_GPU_RES_UBO; g_fprog.ent[1][0].src_kind = NVN_RB_C1;
+        g_fprog.c1[1] = c1; g_fprog.c1_len[1] = 2304; g_fprog.c1_ok = 2;
+        if (mode == 0) g_buf_fail_bytes = 1 << 20; else rp_test_c1_slab_max = 0;
+        q_draw(&s); end(&s);
+        uint64_t pf[RP_PERF_N]; rp_perf_take(pf);
+        submit1(&s); rp_perf_take(pf); fake_complete(NVN_GPU_DONE_OK);
+        CHECK(g_gdraws == 1 && g_fb[1][0].u.b.buf == &g_arena_buf);
+        CHECK(pf[RP_PERF_UBO_STAGED_B] == 2304);     // 回退走原 stable 切片
+        CHECK(!memcmp(g_arena + g_fb[1][0].u.b.off, c1, 2304));
+        CHECK(nvn_unimpl_kinds() == 0);
+        g_buf_fail_bytes = 0; rp_test_c1_slab_max = 8;
+    }
+    g_fprog.c1[1] = NULL; g_fprog.c1_len[1] = 0; g_fprog.c1_ok = 0;
+    g_buf_cpu_auto = auto0; pass_fresh();
+}
+#endif
 
 // 遮挡计数：通过的样本数是队列上的累计值——复位清零、之后的绘制往上加、报告写出当时的累计值。
 // 期望值手算：各槽的样本数由替身在完成时给出，报告值 = 复位之后、报告之前开过的各槽之和（跨段接着加）。
@@ -12720,6 +12782,10 @@ int main(int argc, char **argv) {
     t_adv_blend_force_feedback();
     t_draw_c1_full();
     t_c1_persist();
+#ifdef S2A_GPU_LAND_TEST
+    t_c1_slab_no_leak();
+    t_c1_slab_fallback();
+#endif
     t_bind_reuse();
     t_begin_fail();
     t_fps_target_segments();
