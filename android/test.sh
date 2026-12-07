@@ -444,6 +444,8 @@ s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/prog_facts_mutation_test.py"
 s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/drv_key_trim_mutation_test.py"
 s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/bind_part_mutation_test.py"
 s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/hot_cheap_mutation_test.py"
+# 计算写集合存储位图（rp_access.h stor_mask）：写时不置位 / 读时散列不一致 / 清空或重置不清位 / 散列取低 6 位全撞槽，各改一处必红（纯宿主 C）
+s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/access_bloom_mutation_test.py"
 s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/view_reuse_mutation_test.py"
 # 脏页日志事件序号（nvn_dirty_log_serial）：恒返 0 / 总是 settled / pub 在 ser 前加 / 不发布 pub，4 个变异各撤一处必红
 s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/dirty_log_serial_mutation_test.py"
