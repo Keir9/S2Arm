@@ -6114,6 +6114,34 @@ static void t_bind_ubo_patch(void) {
     CHECK(rp_test_bind_patch_hits() == p0 + 1);    // 只有第三笔命中
     CHECK(g_nfb[1] == 2 && g_fb[1][0].u.b.len == 512 && g_arena[g_fb[1][0].u.b.off] == 0x33);
     CHECK(g_fb[1][1].u.ts.view && ((const struct nvn_gpu_view_s *)g_fb[1][1].u.ts.view)->of == rp_tex_backend_by_serial(882));
+// 同段判定的环境采样按需做（rp_draw_same.inc same_list）：输入地址表 / 程序不一样时不采环境代号。
+//   同一程序连画 4 笔，常量缓冲 A / B / B / B：前两笔输入变、第三笔建记录、第四笔才命中；
+//   期望环境采样 7 次（第一~三笔各「存储缓冲 same_open + 常量缓冲 same_open」2 次，第四笔常量缓冲 same_list 1 次），
+//   旧行为每次 same_list 都先采（4 笔 × 3 段 + 5 次 same_open = 17 次）。
+#ifdef S2A_TEST_SEL_MEMO
+extern int rp_draw_same_force; unsigned rp_test_sm_env_calls(void);
+static void t_same_env_lazy(void) {
+    pass_fresh(); g_gdraws = g_resolves = g_resolve_rc = 0; g_arena_used = 0;
+    memset(g_pmem, 0, sizeof g_pmem); nvn_be_pool_add(g_pmem, sizeof g_pmem);
+    const uint64_t base = (uint64_t)(uintptr_t)g_pmem, at[2] = { base + PG, base + PG + 1024 };
+    for (int k = 0; k < 2; k++) memset(g_pmem + PG + 1024 * k, 0x11 * (k + 1), 512);
+    prog_t pg; memset(&pg, 0, sizeof pg); pg.magic = MAGIC('P','R','O','G'); pg.serial = 2401; pg.nstage = 2;
+    g_snap_prog = &pg; g_snap_ok = 3; memset(g_snap_keys, 0, sizeof g_snap_keys); memset(g_snap_stage, 0xff, sizeof g_snap_stage);
+    for (int i = 0; i < 2; i++) { g_snap_stage[i] = (uint8_t)i; g_snap_keys[i][0] = (uint8_t)(0x91 + i); }
+    stream s = {0}; q_env(&s);
+    g_fprog.nent[1] = 1;
+    g_fprog.ent[1][0].cls = NVN_GPU_RES_UBO; g_fprog.ent[1][0].src_kind = NVN_RB_CBUF; g_fprog.ent[1][0].src_reg = 0; g_fprog.ent[1][0].src_reg2 = UINT16_MAX; g_fprog.ent[1][0].count = 1;
+    p_bind_program_id *id = put(&s, OP_BIND_PROGRAM, sizeof *id); id->prog = &pg; id->serial = pg.serial; id->stages = 0x1f;
+    static const int seq[4] = {0, 1, 1, 1};
+    for (int k = 0; k < 4; k++) { p_bind_buf *ub = put(&s, OP_BIND_UBO, sizeof *ub); ub->stage = 1; ub->index = 0; ub->addr = at[seq[k]]; ub->size = 512; q_draw(&s); }
+    end(&s);
+    const int force0 = rp_draw_same_force; rp_draw_same_force = 1;   // 强制 draw_same=1（真短路）
+    const unsigned e0 = rp_test_sm_env_calls();
+    submit1(&s); fake_complete(NVN_GPU_DONE_OK);
+    const unsigned envn = rp_test_sm_env_calls() - e0;
+    rp_draw_same_force = force0;
+    CHECK(g_gdraws == 4);
+    CHECK(envn == 8);                                // 旧行为 17；输入变了就不该采，命中那一笔仍要按判定时刻采一次
     g_snap_prog = NULL; pass_fresh();
 }
 #endif
@@ -12724,6 +12752,8 @@ int main(int argc, char **argv) {
 #endif
 #ifdef S2A_TEST_SEL_MEMO
     t_bind_ubo_patch();   // 整组沿用 + 只换 UBO：贴图变化必须走完整重建，只换 UBO 才走快补
+#ifdef S2A_TEST_SEL_MEMO
+    t_same_env_lazy();   // same_list 输入变了不采环境（环境本身仍每段按判定时刻采，不跨段复用）
 #endif
     t_deferred_bind();
     t_program_stages();
