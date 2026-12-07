@@ -1207,6 +1207,7 @@ static void hist_note(uint64_t target, const uint64_t *tex, int ntex) {
     for (int k = 0; k < ntex && k < HIST_TEX; k++) g_hist[i].tex[k] = tex[k];
 }
 #ifdef S2A_TEST_TREG_SCRUB
+uint64_t s2a_treg_hist_snaps;   // 宿主单测：只在调试历史路径上取的贴图快照次数（与 store plan 的解析分开计）
 uint32_t rp_test_hist_count(void) { return g_hist_n < HIST_N ? g_hist_n : HIST_N; }
 uint64_t rp_test_hist_latest_tex(void) { return g_hist_n ? g_hist[(g_hist_n - 1) % HIST_N].tex[0] : 0; }
 #endif
@@ -3462,6 +3463,14 @@ afbc_draw_rebind:;
                                                           color_write_mask, pass_slot_mask(1), 1, g_layer_cur, 1, rec);
         cold_active = cold_prepare(c, &recipe, &direct);
     }
+    {
+        uint8_t cw = 0;
+        for (int i = 0; i < 8; i++) if (color_write_mask >> (4 * i) & 0xf) cw |= (uint8_t)(1u << i);
+        const int stw = rp_S.ds.st && ((rp_S.st_wmask[0] | rp_S.st_wmask[1]) != 0) &&
+            (rp_S.ds.fail_f != NVN_STENCIL_OP_KEEP || rp_S.ds.zfail_f != NVN_STENCIL_OP_KEEP || rp_S.ds.zpass_f != NVN_STENCIL_OP_KEEP ||
+             rp_S.ds.fail_b != NVN_STENCIL_OP_KEEP || rp_S.ds.zfail_b != NVN_STENCIL_OP_KEEP || rp_S.ds.zpass_b != NVN_STENCIL_OP_KEEP);
+        rp_pass_store_plan_note(rec, cw, rp_S.ds.dt && rp_S.ds.dw, stw);
+    }
     if (!rp_pass_begin(c)) { skip("pass_begin_failed", rec); goto draw_done; }
     pass_store_note(R);
     if (afbc_before != afbc_generation()) goto afbc_draw_retry;
@@ -3629,6 +3638,9 @@ afbc_draw_rebind:;
               continue;
           }
           uint64_t h = graphics_tex_handle(st, e->src_reg); tex_t snap; view_t sv; int hv;
+#ifdef S2A_TEST_TREG_SCRUB
+          if (hist_on) s2a_treg_hist_snaps++;
+#endif
           if (rp_tex_snap_by_id(h ? (int)(h & 0xFFFFF) : rp_S.tex_base, &snap, &sv, &hv)) ts4[nt++] = snap.serial; }
       if (hist_on) {
           int noted = 0;
