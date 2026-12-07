@@ -147,7 +147,10 @@ def _run_tool(tool: str, args: list[str]) -> int:
             raise SystemExit(f"xcrun(darling): host {tool} not found")
         return subprocess.run([exe, *args]).returncode
     mapped = _map_args(args)
-    return subprocess.run(_darling_command(tool, mapped), env=_darling_env()).returncode
+    # Darling forwards guest signals to its process group.  A compiler crash (SIGFPE on a bad
+    # shader) must not take down the Python parents (dsh_batch / direct_lib): give the guest its
+    # own session; the shim survives and reports the failing shader as a normal nonzero exit.
+    return subprocess.run(_darling_command(tool, mapped), env=_darling_env(), start_new_session=True).returncode
 
 
 def main(argv: list[str]) -> int:

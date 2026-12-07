@@ -40,6 +40,11 @@ if [ "$S2A_DARLING_INSTALL" = "$R/darling" ] && [ -x "$R/darling/proot" ]; then
     export S2A_DARLING_BIND="$R/darling:$S2A_DARLING_GUEST"
 fi
 export S2A_METAL_TOOLCHAIN="${S2A_METAL_TOOLCHAIN:-$HOME/.local/share/S2Arm/metal/toolchain}"
+# 预编件里的 spirv-cross 命令行（dmsh_chain 按 PATH 上的 spirv-cross 核版本锁）。
+PREBUILT_TOOLS="${S2A_PREBUILT_TOOLS:-$S2A_ENGINE/Binaries/Prepare}"
+if [ -d "$PREBUILT_TOOLS/spvc/cli/bin" ]; then
+    export PATH="$PREBUILT_TOOLS/spvc/cli/bin:$PATH"
+fi
 export PATH="$S2A_RUNTIME/python/bin:$S2A_RUNTIME/tools:$S2A_RUNTIME/zstd:$S2A_METAL_SHIM:$PATH"
 export PYTHONUTF8=1
 export PYTHONDONTWRITEBYTECODE=1
