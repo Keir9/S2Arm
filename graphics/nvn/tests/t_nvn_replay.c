@@ -6009,6 +6009,7 @@ static void t_ubo_split_no_resolve(void) {
 //   同一程序同一段，先绑 UBO A + 贴图 A 画一笔；第二笔同时换 UBO B 与贴图 B（fast_items_ok 必须失败 → 完整重建）；
 //   第三笔只换 UBO C（贴图仍是 B）→ 走快补：只在 g_lb 里刷新 CBUF 槽，贴图保持 B，UBO 内容换成 0x33。
 //   期望：draws 3、FS 绑定 3 次、快补正好命中 1 次（第二笔不算）、第三笔绑出去的是 B 的视图与 0x33 的 512 字节。
+#ifdef S2A_TEST_SEL_MEMO   // 钩子只在 nvn_replay 编法里有；nvn_res 不编这个用例
 unsigned rp_test_bind_patch_hits(void);
 static void t_bind_ubo_patch(void) {
     pass_fresh(); g_gdraws = g_resolves = g_resolve_rc = 0; g_arena_used = 0;
@@ -6044,6 +6045,7 @@ static void t_bind_ubo_patch(void) {
     CHECK(g_fb[1][1].u.ts.view && ((const struct nvn_gpu_view_s *)g_fb[1][1].u.ts.view)->of == rp_tex_backend_by_serial(882));
     g_snap_prog = NULL; pass_fresh();
 }
+#endif
 // 热覆写 UBO 页预测表（g_ubf_hot，4 KiB 页粒度，开关 nvk_ub_opt）：
 // 同一 4 KiB 页连续被 OP_UPDATE_UB 撞车代拷 2 次后，后续绘制绕过异步 OP_FILL 直接就地拷（不再产生无效 OP_FILL 与代拷/等待），
 // 另一页未撞车的冷 UBO 仍保持异步 OP_FILL；关掉 nvk_ub_opt 后全部退回异步 OP_FILL。
@@ -12539,11 +12541,13 @@ int main(int argc, char **argv) {
         return g_fail != 0;
     }
 #endif
+#ifdef S2A_TEST_SEL_MEMO
     if (argc == 2 && !strcmp(argv[1], "--ubo-patch")) {   // 开发 / 取证：只跑 UBO 快补用例
         t_bind_ubo_patch();
         printf("UBO patch only: %d checks, %d failures\n", g_checks, g_fail);
         return g_fail != 0;
     }
+#endif
     if (argc == 2 && !strcmp(argv[1], "--bindless-inc")) {
         t_pool_table_inc();
         printf("bindless incremental: %d checks, %d failures\n", g_checks, g_fail);
@@ -12623,7 +12627,9 @@ int main(int argc, char **argv) {
 #ifdef S2A_TEST_TREG_SCRUB
     t_ubo_split_no_resolve();   // 默认档：只换 UBO 地址不重取程序；presence / 内容学句柄时必重取
 #endif
+#ifdef S2A_TEST_SEL_MEMO
     t_bind_ubo_patch();   // 整组沿用 + 只换 UBO：贴图变化必须走完整重建，只换 UBO 才走快补
+#endif
     t_deferred_bind();
     t_program_stages();
     t_program_bind_stages();

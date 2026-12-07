@@ -2085,7 +2085,7 @@ static int bind_stage_at(struct rp_rec *R, nvn_gpu_cmd c, const struct rp_prog *
     // （它天然跳过 CBUF），直接在 g_lb[pi].b 上刷新 CBUF 槽再整组交后端，省掉 memset / 全项 switch / 整组 memcpy。
     // 边界：C1 / DRV0 / SUPPORT 受 keep 的代际与段号约束；推送常量变化会清 g_bind_keep，走不到这里；
     // UBO 有没有绑变了时 cbuf_bind_one 按原路具名跳过，失败一律 g_lb.ok=0，下一笔完整重建，不留半更新的脏态。
-    if (gfx && keep && patch_ubo && flag_read("nvk_bind_fast") && !bind_part_mode() && fast_items_ok(R, pg, pi, st, tv, ts)) {
+    if (gfx && keep && patch_ubo && bind_fast_mode() && !bind_part_mode() && fast_items_ok(R, pg, pi, st, tv, ts)) {
         if (g_lb[pi].n > RP_PROG_ENT_MAX) { g_lb[pi].ok = 0; return skip("bind_patch_slot_lost", rec); }
         for (uint32_t i = 0; i < pg->nent[pi]; i++) {
             const nvn_gpu_layout_ent *e = &rp_prog_ent(pg, pi)[i];

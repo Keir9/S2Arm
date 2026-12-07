@@ -22,8 +22,8 @@ CC = os.environ.get('CC', 'cc')
 DRAW = 'graphics/nvn/replay/rp_draw.c'
 
 mutations = [
-    ('关掉 UBO 快补', [('if (gfx && keep && patch_ubo && flag_read("nvk_bind_fast")',
-                        'if (0 && gfx && keep && patch_ubo && flag_read("nvk_bind_fast")')],
+    ('关掉 UBO 快补', [('if (gfx && keep && patch_ubo && bind_fast_mode()',
+                        'if (0 && gfx && keep && patch_ubo && bind_fast_mode()')],
      'rp_test_bind_patch_hits() == p0 + 1'),
     ('不刷新 CBUF 槽', [('            if (e->src_kind != NVN_RB_CBUF) continue;',
                          '            if (1) continue;')],
