@@ -77,6 +77,8 @@ def main(argv=None) -> int:
 
     say("[bundle] 启动器")
     copy_into(args.launcher.resolve(), target, skip=(".dbg", ".pdb"))
+    for shared in target.glob("*.so"):
+        shared.chmod(shared.stat().st_mode | 0o111)
     for name in ("S2Arm",):
         if not (target / name).is_file():
             raise SystemExit(f"error: {target} has no {name} (dotnet publish output)")
@@ -137,6 +139,16 @@ def main(argv=None) -> int:
         for cache in list(guest_home.glob("*/.cache")) + list(guest_home.glob(".cache")):
             shutil.rmtree(cache, ignore_errors=True)
             say(f"[bundle] 清掉构建机的 Darling 缓存：{cache.relative_to(darling)}")
+        for entry in guest_home.iterdir():
+            if entry.is_dir():
+                shutil.rmtree(entry, ignore_errors=True)
+            else:
+                entry.unlink(missing_ok=True)
+        guest_home.chmod(0o755)
+    # Container-mode `darling` is setuid; AppImages mount nosuid and S2Arm only uses darling-run.
+    setuid = darling / "bin/darling"
+    if setuid.exists():
+        setuid.unlink()
 
     sid = shell_id(args.shell)
     (engine / "engine.json").write_text(json.dumps({"schema": 1, "source": "linux", "shellId": sid}, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
