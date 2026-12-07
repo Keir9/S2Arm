@@ -163,7 +163,7 @@ static void test_reset_during_read(void) {
 int main(void) {
  char tmp[]="/tmp/nvk-warm-transaction.XXXXXX";char *p=mkdtemp(tmp);require(p!=NULL,"temporary directory");
  require(snprintf(directory,sizeof directory,"%s",p)>0,"directory name");
- int len=snprintf(file_path,sizeof file_path,"%s/programs-v5.bin",p);   /* 一款一份、固定名 */
+ int len=snprintf(file_path,sizeof file_path,"%s/programs-v6.bin",p);   /* 一款一份、固定名 */
  require(len>0&&(size_t)len<sizeof file_path,"fixture name");
  for(int mode=0;mode<4;mode++) { test_load(mode); }
  test_reset();test_duplicate(3);test_duplicate(8);test_disk_plan();test_reset_during_read();nvk_prog_warm_reset();

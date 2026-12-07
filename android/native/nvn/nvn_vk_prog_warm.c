@@ -46,11 +46,10 @@
 #include "../../../runtime/src/s2a_sha256.h"
 
 // 一款一份、固定名（不再按翻译器闭包分文件：身份载入时按本机 + 本局闭包重算）。旧版本的文件（programs-v1*.bin）落盘成功后删掉。
-#define NVK_PROG_WARM_NAME "programs-v5.bin"
+#define NVK_PROG_WARM_NAME "programs-v6.bin"
 #define NVK_PROG_WARM_OLD_PREFIX "programs-v1"
 #define NVK_PROG_WARM_MAGIC 0x31575053u     // "SPW1" little-endian：S P W 1
-#define NVK_PROG_WARM_VERSION 5u            // 5：每条带规范输入原文（闭包空串、profile 摘要与 directABI 置 0），载入按本机 + 本局翻译器重算身份；头里的设备键只作标注。
-                                            //   4：只记代表身份，五个 NVN 图形槽（含空槽），c1 仍按整段记。更早的版本整份按「旧版清单」拒收，本局照常记、落盘写成版本 5
+#define NVK_PROG_WARM_VERSION 6u            // 6：记录 VS 深度重映射。旧格式不具备这一事实，整份作废重采。
 #define NVK_PROG_WARM_HDR_FIELDS 92u        // magic4 版本4 条目头大小4 条数4 profile32 ABI4 闭包摘要8 设备键32（后四项都是写入方的，宿主只作标注）
 #define NVK_PROG_WARM_SUM 8u                // 末尾 FNV-1a 64
 enum {
@@ -58,6 +57,7 @@ enum {
     REC_C1_OK = REC_KEYS + NVK_PROG_REC_STAGES * 8,
     REC_LP_OK = REC_C1_OK + 1,
     REC_LP_SSBO_WINDOW = REC_LP_OK + 1,
+    REC_LP_ZREMAP = REC_LP_SSBO_WINDOW + 1,
     REC_C1_LEN = REC_C1_OK + 4,
     REC_USES = REC_C1_LEN + NVK_PROG_REC_STAGES * 4,
     REC_LAST_USE = REC_USES + 4,
@@ -188,6 +188,8 @@ static int rec_well_formed(const struct nvk_prog_rec *r) {
     const uint32_t slots = r->stage_mask == 32u ? 1u : r->stage_mask;   // CS 仍用记录槽 0
     if ((r->stage_mask != 32u && !s2a_direct_graphics_stage_span(slots)) || (r->c1_ok & ~slots)) return 0;
     if (r->lp_ssbo_window && (r->lp_ssbo_window != 1 || r->lp_ok != 2)) return 0;
+    if (r->lp_zremap && (r->lp_zremap != 1 || r->lp_ok != 2 || r->lp_ssbo_window ||
+                         (r->stage_mask != 0x1u && r->stage_mask != 0x3u))) return 0;
     for (int st = 0; st < NVK_PROG_REC_STAGES; st++)
         if ((r->c1_ok & (1u << st)) && (!r->c1[st] || r->c1_len[st] < NVK_PROG_REC_C1_MIN || r->c1_len[st] > NVK_PROG_REC_C1_MAX)) return 0;
     return 1;
@@ -602,6 +604,7 @@ int nvk_prog_warm_load(void) {
         s.rec.c1_ok = e[REC_C1_OK];
         s.rec.lp_ok = e[REC_LP_OK];   // 2 = 按含「存储缓冲不对齐」的规则判可用；旧清单里的 1 当不可用
         s.rec.lp_ssbo_window = e[REC_LP_SSBO_WINDOW];
+        s.rec.lp_zremap = e[REC_LP_ZREMAP];
         for (int st = 0; st < NVK_PROG_REC_STAGES; st++) {
             if (!(s.rec.c1_ok & (1u << st))) continue;
             s.rec.c1_len[st] = get_u32(e + REC_C1_LEN + 4 * st); s.rec.c1[st] = buf + eoff; eoff += pad4(s.rec.c1_len[st]);
@@ -615,6 +618,9 @@ int nvk_prog_warm_load(void) {
         uint8_t now_id[32];
         reident_n++;
         if (reident(dec, enc, blank, il, s.rec.stage_mask, pc_abi, closure, profile_sha, now_id)) { input_bad++; continue; }
+        s.rec.depth_neg1 = dec->id.gfx && dec->id.gfx->has_depth_mode && dec->id.gfx->depth_mode;
+        // v6 深度重映射只能来自没有 Xfb 的 near=-w 程序。
+        if (s.rec.lp_zremap && (dec->id.transform_feedback_enabled || !s.rec.depth_neg1)) { input_bad++; continue; }
         if (memcmp(now_id, s.rec.identity, 32)) {   // 换了翻译器（或 profile 里闭包那两项）：身份改算，记下映射给管线清单
             memcpy(map[map_n].old_id, s.rec.identity, 32); memcpy(map[map_n].new_id, now_id, 32); map_n++;
             memcpy(s.rec.identity, now_id, 32);
@@ -691,7 +697,8 @@ int nvk_prog_warm_load(void) {
         // 冻结集仅来自本次接纳的磁盘条目，不把本局新 note 送去额外编译。
         if (cs || merged[at].rec.stage_mask != 32u) {
             plan[plan_n] = merged[at].rec;
-            plan[plan_n++].draw = disk[i].rec.draw;
+            plan[plan_n].draw = disk[i].rec.draw;
+            plan[plan_n++].depth_neg1 = disk[i].rec.depth_neg1;
         }
         loaded++;
     }
@@ -844,10 +851,11 @@ void nvk_prog_warm_note(const struct nvk_prog_rec *rec_in) {
         if (s->rec.uses != 0xFFFFFFFFu) s->rec.uses++;
         s->last_use_rank = rank;
         if (s->rec.stage_mask != rec->stage_mask || s->rec.lp_ok != rec->lp_ok ||
-            s->rec.lp_ssbo_window != rec->lp_ssbo_window || memcmp(s->rec.keys, rec->keys, sizeof s->rec.keys))
+            s->rec.lp_ssbo_window != rec->lp_ssbo_window || s->rec.lp_zremap != rec->lp_zremap || memcmp(s->rec.keys, rec->keys, sizeof s->rec.keys))
             g.payload_dirty = 1;
         s->rec.stage_mask = rec->stage_mask; s->rec.lp_ok = rec->lp_ok;   // 同身份即同状态：旧清单读来的 0 在这里刷新
         s->rec.lp_ssbo_window = rec->lp_ssbo_window;
+        s->rec.lp_zremap = rec->lp_zremap;
         memcpy(s->rec.keys, rec->keys, sizeof s->rec.keys);
         // 缺失的 c1 不覆盖旧值。有效段已在锁外按内容驻留，同地址就是相同字节。
         for (int st = 0; st < NVK_PROG_REC_STAGES; st++)
@@ -1025,7 +1033,7 @@ static int prog_warm_save(int periodic) {
             memcpy(p, s->rec.identity, 32); p += 32;
             put_u32(&p, s->rec.stage_mask);
             memcpy(p, s->rec.keys, sizeof s->rec.keys); p += sizeof s->rec.keys;
-            put_u8(&p, s->rec.c1_ok); put_u8(&p, s->rec.lp_ok); put_u8(&p, s->rec.lp_ssbo_window); put_u8(&p, 0);
+            put_u8(&p, s->rec.c1_ok); put_u8(&p, s->rec.lp_ok); put_u8(&p, s->rec.lp_ssbo_window); put_u8(&p, s->rec.lp_zremap);
             for (int st = 0; st < NVK_PROG_REC_STAGES; st++) put_u32(&p, (s->rec.c1_ok & (1u << st)) ? s->rec.c1_len[st] : 0);
             put_u32(&p, s->rec.uses);
             put_u64(&p, s->last_use_rank);

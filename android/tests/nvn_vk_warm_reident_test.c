@@ -113,7 +113,7 @@ static int phase_a(uint8_t bad_old[32]) {
     for (int i = 0; i < NPROG; i++) { uint8_t id[32]; ident_of(i, g_closure, id); nvn_gpu_pipe_desc d = desc_of(i); nvk_pipe_warm_note(&d, id); }
     { uint8_t stray[32]; memset(stray, 0x77, 32); nvn_gpu_pipe_desc d = desc_of(9); nvk_pipe_warm_note(&d, stray); }   // 清单外的程序
     nvk_pipe_warm_save();
-    char path[700]; snprintf(path, sizeof path, "%s/programs-v5.bin", g_cache);
+    char path[700]; snprintf(path, sizeof path, "%s/programs-v6.bin", g_cache);
     FILE *f = fopen(path, "rb"); if (!f) return -1;
     fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
     uint8_t *b = malloc((size_t)n); if (!b || fread(b, 1, (size_t)n, f) != (size_t)n) { fclose(f); free(b); return -1; }

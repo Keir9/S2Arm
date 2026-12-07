@@ -2,8 +2,8 @@
 """安卓首局预热随包种子：vk_warm_seed.py <输出目录> <程序号 | 产物根> [来源…]
 
 把安卓真机跑局落下的两份预热清单（运行时 <状态目录>/direct-cache/nvn-vk/ 下的
-programs-v5.bin 与 pipes-v2-352.bin，格式见 android/native/nvn/nvn_vk_{prog,pipe}_warm.c）
-整理成包里的种子：<输出目录>/seed/{programs-v5.bin, pipes-v2-352.bin}（每款只出一份，目录名固定为 SEED_DIR）。
+programs-v6.bin 与 pipes-v2-352.bin，格式见 android/native/nvn/nvn_vk_{prog,pipe}_warm.c）
+整理成包里的种子：<输出目录>/seed/{programs-v6.bin, pipes-v2-352.bin}（每款只出一份，目录名固定为 SEED_DIR）。
 宿主首局（本机还没有清单）按固定路径读它（nvk_prog_warm_load / nvk_pipe_warm_load「随包种子」）。
 种子不按设备 / 翻译器分：清单是游戏侧输入，每条带规范输入原文（闭包空串、profile 摘要与 directABI 置 0），宿主载入时
 按本机 profile + 本局闭包重算身份（12-02 定：不因我们自己的校验作废；游戏侧输入不许因版本 / 设备整份拒）。
@@ -29,7 +29,7 @@ import shutil
 import struct
 import sys
 
-PROG_MAGIC, PROG_VERSION, PROG_HDR, PROG_ENTRY = 0x31575053, 5, 92, 112   # 同 android/native/nvn/nvn_vk_prog_warm.c：变长条目（112 字节头 + 有效阶段的 c1 整段 + 规范输入原文，各补齐到 4）
+PROG_MAGIC, PROG_VERSION, PROG_HDR, PROG_ENTRY = 0x31575053, 6, 92, 112   # 同 android/native/nvn/nvn_vk_prog_warm.c：变长条目（112 字节头 + 有效阶段的 c1 整段 + 规范输入原文，各补齐到 4）
 PROG_STAGES, PROG_C1_OK, PROG_C1_LEN, PROG_USES = 5, 76, 80, 100
 PROG_C1_MIN, PROG_C1_MAX = 0x100, 0x10000   # NVK_PROG_REC_C1_MIN / MAX
 PROG_INPUT_MAX = 16384   # S2A_INPUT_IDENTITY_MAX

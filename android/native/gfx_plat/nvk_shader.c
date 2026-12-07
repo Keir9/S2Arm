@@ -1378,7 +1378,7 @@ static struct entry *build(const uint8_t *bytes, size_t len,
 // 出包预编库按一组固定的特化状态翻译（translator/dmsh_xlate：深度不改写 = near 为 0、片元坐标不做 Y 取反、透明测试 Always、
 //   不开 alpha 转覆盖、无双源混合；Metal 那边按入口补深度改写，这里没有）。状态不同时取到的 SPIR-V 与现场编的语义不一致：
 //   11-14 王国之泪深度为 near=-w，用了预编库的图形程序画面整片暗 / 缺。只在状态相符时用（状态都进了程序身份，身份即状态）。
-//   深度例外：设备能把管线裁剪深度设成 [-1, 1]（CAP_DEPTH_CLIP_CTL）时 near=-w 也能用，程序标 z_raw，rp_draw 置 clip_neg1
+//   深度例外：管线能设裁剪深度时，near=-w 取原始库件并置 clip_neg1。否则只给恰好中深度闸的末级 VS 改写 z，程序不标 z_raw。
 static int depth_clip_cap(void) {   // 1 = 有；能力还没取到时按没有（0），取到后定死
     static _Atomic int v = -1; int c = atomic_load(&v);
     if (c < 0) { nvn_gpu_caps cp; nvn_gpu_caps_get(&cp); c = (cp.caps & NVN_GPU_CAP_DEPTH_CLIP_CTL) != 0; if (!cp.caps) return 0; atomic_store(&v, c); }
@@ -1398,16 +1398,19 @@ static unsigned libpack_gate_mask(const struct s2a_compile_graphics_src *g) {
     if (g->advanced_blend) m |= LPG_ADV;
     return m;
 }
-enum libpack_state { LIBPACK_OTHER_STATE, LIBPACK_ALIGNED, LIBPACK_SSBO_WINDOW };
+enum libpack_state { LIBPACK_OTHER_STATE, LIBPACK_ALIGNED, LIBPACK_SSBO_WINDOW, LIBPACK_ZREMAP };
 
-static enum libpack_state libpack_state_for_gate(unsigned gate) {
+static enum libpack_state libpack_state_for_gate(unsigned gate, uint32_t stages, int tf_on) {
+    if (tf_on) return LIBPACK_OTHER_STATE;
     if (!gate) return LIBPACK_ALIGNED;
+    if (gate == LPG_DEPTH && (stages == 0x1u || stages == 0x3u)) return LIBPACK_ZREMAP;
     return gate == LPG_UNALIGNED ? LIBPACK_SSBO_WINDOW : LIBPACK_OTHER_STATE;
 }
 
 static void libpack_note_state(struct nvk_prog_rec *rec, enum libpack_state state, const struct rp_prog *prog) {
     rec->lp_ssbo_window = state == LIBPACK_SSBO_WINDOW && prog->lib_sourced;
-    rec->lp_ok = state == LIBPACK_ALIGNED || rec->lp_ssbo_window ? 2 : 0;
+    rec->lp_zremap = state == LIBPACK_ZREMAP && prog->lib_sourced && !prog->z_raw;
+    rec->lp_ok = state == LIBPACK_ALIGNED || rec->lp_ssbo_window || rec->lp_zremap ? 2 : 0;
 }
 // 状态闸读数（只读，不改任何取程序决定）。取库在 state_ok 假时无声返回，「程序累计」里命中 / 没有 / 坏 / 不可用四个数都看不到这部分程序：
 // 只知道现场编译很多、不知道是库里没有还是根本没问库。下标 = 被挡下的闸位集合（0 = 放行）；
@@ -1874,6 +1877,7 @@ static void lp_prepared_publish(struct lp_prepare *q, struct entry *e) {
     }
     pthread_mutex_unlock(&g_lp_mu);
 }
+static void libpack_mark_bad(const uint8_t identity[32], const uint8_t *ckey);
 
 // 取一份（图形：stages 是只有 vs 0x1、vs+fs 0x3 或 vs+fs+gs 0x7，keys 按 NVN 位序紧排 vs / fs / gs；计算：ckey 非空）。1 = 取到（*bytes 归调用方 free）
 //   绘制快照提供图元与实绑颜色附件数值类，分别用于几何阶段和片元输出变体。后台只读快照。
@@ -1892,6 +1896,8 @@ static int libpack_fetch(const uint8_t identity[32], const uint8_t (*gkeys)[8], 
         libpack_for_locked(NULL);
         pthread_mutex_unlock(&g_lp_mu);
     }
+    if (state_ok == LIBPACK_ZREMAP && (ckey || depth_clip_cap() || (stages != 0x1u && stages != 0x3u)))
+        return 0;
     // 窗口 ABI 必须经过库件校验。关闭时，计算走原对齐拒查与具名诊断。
     if (state_ok == LIBPACK_SSBO_WINDOW && !nvn_plat_flag("nvk_libpack_ssbo_window", 1))
         state_ok = LIBPACK_OTHER_STATE;
@@ -1949,6 +1955,7 @@ static int libpack_fetch(const uint8_t identity[32], const uint8_t (*gkeys)[8], 
             .profile_bytes = pc->profile_bytes,
             .storage_alignment = caps.min_ssbo_align,
             .require_ssbo_window = state_ok == LIBPACK_SSBO_WINDOW,
+            .zremap = state_ok == LIBPACK_ZREMAP,
             .static_c0_reads = atomic_load_explicit(&g_libpack_c0_reads, memory_order_relaxed) != 0,
             .color_outputs = adapt && (color.uint_locations | color.sint_locations) ? &color : NULL,
         };
@@ -1996,6 +2003,7 @@ static int libpack_fetch(const uint8_t identity[32], const uint8_t (*gkeys)[8], 
     if (!lp) return 0;
     if (ckey) cs_note_set(ckey, cs_note_of_lib(lrc, lwhy));
     if (lrc != S2A_LIBPACK_HIT) {   // 没找到 / 容器里这一键坏：前几条把原因打出来（键 = 每阶段 8 字节控制键）
+        if (state_ok == LIBPACK_ZREMAP) libpack_mark_bad(identity, NULL);
         static _Atomic int nm; if (atomic_fetch_add(&nm, 1) < 6) {
             const uint8_t *k = ckey ? ckey : gkeys[0];
             char b[400]; snprintf(b, sizeof b, "出包预编库没取到%s（%s，键 %02x%02x%02x%02x…）：%s", ckey ? "计算程序" : "",
@@ -2004,7 +2012,7 @@ static int libpack_fetch(const uint8_t identity[32], const uint8_t (*gkeys)[8], 
     }
     return 1;
 }
-// 取到但 build 不过：记住，下次直接走现编（不再取一遍、拼一遍）
+// 库件取用失败：记住，下次直接走现编（不再取一遍、拼一遍）。
 static void libpack_mark_bad(const uint8_t identity[32], const uint8_t *ckey) {
     uint64_t n = atomic_fetch_add(&g_n_libpack_bad, 1) + 1;
     pthread_mutex_lock(&g_lp_mu);
@@ -2171,10 +2179,10 @@ static uint64_t lp_ssbo_text(char *b, size_t bn) {
 }
 // 程序累计一行：出包预编 / 离线库 / 跨局缓存 / 现场编 合计第 1 个和每 50 个打一次（每发布一份新程序合计正好加 1）
 static void prog_tally_text(char *b, size_t bn) {
-    int bo = snprintf(b, bn, "程序累计：出包预编（库%s）命中 %llu / 没有 %llu / 坏 %llu / 不可用 %llu（删 64 位能力声明 %llu）、离线库 %llu、跨局缓存 %llu、现场编 %llu、失败 %llu",
+    int bo = snprintf(b, bn, "程序累计：出包预编（库%s）命中 %llu / 没有 %llu / 坏 %llu / 不可用 %llu（删 64 位能力声明 %llu）、离线库 %llu、跨局缓存 %llu、现场编 %llu、失败 %llu，VS 深度重映射 %llu",
         k_lp_state[atomic_load(&g_lp_state)], (unsigned long long)atomic_load(&g_n_libpack), (unsigned long long)s2a_libpack_misses(), (unsigned long long)s2a_libpack_rejects(),
         (unsigned long long)atomic_load(&g_n_libpack_bad), (unsigned long long)s2a_libpack_caps_stripped(), (unsigned long long)atomic_load(&g_n_offline), (unsigned long long)atomic_load(&g_n_cache),
-        (unsigned long long)atomic_load(&g_n_compiled), (unsigned long long)atomic_load(&g_n_failed));
+        (unsigned long long)atomic_load(&g_n_compiled), (unsigned long long)atomic_load(&g_n_failed), (unsigned long long)s2a_libpack_vs_depth_patches());
     if (alias_on() && bo > 0 && (size_t)bo < bn) {   // 结果合并读数（开着才出）
         uint32_t resn = 0;
         pthread_mutex_lock(&g_progs_mu); resn = g_res_tab.n; pthread_mutex_unlock(&g_progs_mu);
@@ -2529,6 +2537,7 @@ static struct entry *work_run(const struct work_snap *s, enum nvn_lf_event lf_re
     //   绑这种管线开始捕获是非法调用（VUID-vkCmdBeginTransformFeedbackEXT-None-04128），Adreno 830 原厂驱动崩在录制线程。
     //   真机 010074F013262000：没声明 Xfb 的笔 4096 笔全是出包预编、现场编 0。现场编译带着 transform_feedback_enabled，编出的程序声明 Xfb；
     //   离线库 / 跨局缓存按身份摘要查，身份本就含捕获状态，不受影响
+    const enum libpack_state lib_state = libpack_state_for_gate(s->lp_gate, s->stages, s->tf_on);
     struct nvk_warm_draw draw;
     if (!bytes && !s->tf_on) draw = libpack_draw(&s->f);
     struct lp_prepare prep = {0};
@@ -2540,16 +2549,16 @@ static struct entry *work_run(const struct work_snap *s, enum nvn_lf_event lf_re
         prep.options.fu_reflection = atomic_load_explicit(&g_fu_reflection, memory_order_relaxed);
     }
     if (!bytes && !s->tf_on && libpack_fetch(s->identity, (const uint8_t (*)[8])s->keys, s->stages, NULL,
-        libpack_state_for_gate(s->lp_gate), &draw, s->f.color_writes, &s->pc, &bytes, &len, prep.snap ? &prep : NULL)) {
+        lib_state, &draw, s->f.color_writes, &s->pc, &bytes, &len, prep.snap ? &prep : NULL)) {
         struct entry *le = prep.entry;
         if (!le) le = build_graphics(bytes, len, s->views, s->stages, s->identity, 1,
                                     prep.revision ? &prep.options : NULL);
-        if (le) { le->prog.z_raw = 1; le->prog.lib_sourced = 1; le->draw = draw; }
+        if (le) { le->prog.z_raw = (lib_state != LIBPACK_ZREMAP); le->prog.lib_sourced = 1; le->draw = draw; }
         free(bytes); bytes = NULL; len = 0;
         if (le && !le->failed && lib_outputs_ok(le, &s->f, 1) && lib_sampled_numeric_ok(le, &s->f)) {
             if (prep.entry) atomic_fetch_add_explicit(&g_n_lp_prepared_hit, 1, memory_order_relaxed);
             else lp_prepared_publish(&prep, le);
-            libpack_note_hit(s->identity, "gfx", libpack_state_for_gate(s->lp_gate));
+            libpack_note_hit(s->identity, "gfx", lib_state);
             return le;
         }
         if (le) entry_free(le);
@@ -2736,17 +2745,20 @@ static struct entry *warm_work_run(const struct nvk_prog_rec *rec, int nst) {
         if (rec->c1_ok & (1u << st)) { views[st].c1 = rec->c1[st]; views[st].c1_bytes = rec->c1_len[st]; }
     }
     const enum libpack_state lib_state = rec->lp_ok != 2 ? LIBPACK_OTHER_STATE :
+        rec->lp_zremap ? LIBPACK_ZREMAP :
         rec->lp_ssbo_window ? LIBPACK_SSBO_WINDOW : LIBPACK_ALIGNED;
+    // 随包种子可跨设备。DCC 设备记下的原始 near=-w 库件在本机无 DCC 时留给首用解析。
+    const int raw_without_dcc = rec->depth_neg1 && !rec->lp_zremap && !depth_clip_cap();
     uint32_t writes = 0;
     const struct nvk_warm_draw *draw = NULL;
     if (!bytes && !compute && nvk_pipe_warm_color_writes &&
         nvk_pipe_warm_color_writes(rec->identity, rec->stage_mask, &rec->draw, &writes))
         draw = &rec->draw;
-    if (!bytes && libpack_fetch(rec->identity, compute ? NULL : (const uint8_t (*)[8])rec->keys,
+    if (!bytes && !raw_without_dcc && libpack_fetch(rec->identity, compute ? NULL : (const uint8_t (*)[8])rec->keys,
                                 compute ? 0 : rec->stage_mask, compute ? rec->keys[0] : NULL, lib_state, draw, writes, &pc, &bytes, &len, NULL)) {
         struct entry *le = compute ? build_compute(bytes, len, &views[0], rec->identity, rec->keys[0], 1) : build(bytes, len, views, rec->stage_mask, rec->identity, 1);
         if (le) {
-            if (!compute) le->prog.z_raw = 1;
+            if (!compute) le->prog.z_raw = (lib_state != LIBPACK_ZREMAP);
             le->prog.lib_sourced = 1;
             if (draw) le->draw = *draw;
         }
@@ -3111,7 +3123,7 @@ static void prog_note_use(const uint8_t sha[32], uint32_t stages, int nst, const
                           const uint8_t *input, size_t input_len, const struct rp_prog *prog) {
     struct nvk_prog_rec rec; memset(&rec, 0, sizeof rec); memcpy(rec.identity, sha, 32); rec.stage_mask = stages;
     rec.input = input; rec.input_len = (uint32_t)input_len;
-    libpack_note_state(&rec, libpack_state_for_gate(libpack_gate_mask(id->gfx)), prog);
+    libpack_note_state(&rec, libpack_state_for_gate(libpack_gate_mask(id->gfx), stages, id->transform_feedback_enabled), prog);
     for (int st = 0; st < nst; st++)
         if (stages & (1u << st)) memcpy(rec.keys[st], id->keys[identity_stage_index(stages, st)], 8);
     for (int st = 0; st < nst; st++)
@@ -3270,7 +3282,7 @@ static int resolve_candidate(const struct rp_shader_req *q, const struct rp_prog
         // 同一处的 c1 记账（原因见 prog_note_use）：预建对象里有 c1 就记进清单。
         { struct nvk_prog_rec rec; memset(&rec, 0, sizeof rec); memcpy(rec.identity, sha, 32); rec.stage_mask = stages;
           rec.input = idbuf; rec.input_len = (uint32_t)idlen;
-          libpack_note_state(&rec, libpack_state_for_gate(libpack_gate_mask(&f->gfx)), &win->prog);
+          libpack_note_state(&rec, libpack_state_for_gate(libpack_gate_mask(&f->gfx), stages, id.transform_feedback_enabled), &win->prog);
           for (int st = 0; st < nst; st++)
               if (stages & (1u << st)) memcpy(rec.keys[st], id.keys[identity_stage_index(stages, st)], 8);
           for (int st = 0; st < nst; st++)
@@ -3359,7 +3371,7 @@ static int resolve_candidate(const struct rp_shader_req *q, const struct rp_prog
     //   预热产品必须与这次真实解析的程序逐位一致（rp_draw 对 c1 不齐直接跳过绘制）。
     for (int st = 0; st < nst; st++)
         if (use->prog.c1_ok & (1u << st)) (void)rec_c1_put(&rec, st, use->prog.c1[st], use->prog.c1_len[st]);
-    libpack_note_state(&rec, libpack_state_for_gate(libpack_gate_mask(&f->gfx)), &use->prog);
+    libpack_note_state(&rec, libpack_state_for_gate(libpack_gate_mask(&f->gfx), stages, id.transform_feedback_enabled), &use->prog);
     prog_warm_note(&rec, &use->prog);   // 真实 resolve 成功：记身份 + uses（含 c1 整段）
     prog_tally_log();
     return 0;

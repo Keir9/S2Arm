@@ -2033,7 +2033,7 @@ static void test_nowindow_seed(const char *root, const char *manifest, const str
     char name[80] = "";
     struct dirent *de;
     while ((de = readdir(dir))) {
-        if (strcmp(de->d_name, "programs-v5.bin") == 0)
+        if (strcmp(de->d_name, "programs-v6.bin") == 0)
             strcpy(name, de->d_name);
     }
     closedir(dir);
@@ -3037,14 +3037,14 @@ static int lp_gate_test(void) {
         CHECK(hits >= 13, "ssbo readout line: cache hits cover every new program (hits=%llu)", hits);
         CHECK(ms * 1000 + us > 0, "ssbo readout line: library read time is recorded (%llu.%03llu ms)", ms, us);
     }
-    // 9 次正常命中（含备忘），3 次原有 miss。另有 6 个仅需窗口的旧件
-    // 实际经过查库并被拒为缺少可用窗口版本；只读探测不增加任何合成计数。
+    // 9 次命中（含备忘）和 9 次 miss 来自真实取库。两个深度请求身份相同，
+    // 合成只拒一次（夹具 profile 缺精度字段），记坏后直接现编。只读探测不改计数。
     {
         extern void nvk_shader_test_tally_line(char *out, size_t n);
         char tl[640]; nvk_shader_test_tally_line(tl, sizeof tl);
         const char *mh = strstr(tl, "库件备忘 命中 ");
         const unsigned long long memo = mh ? strtoull(mh + strlen("库件备忘 命中 "), NULL, 10) : 0;
-        CHECK(mh && s2a_libpack_hits() + memo == 9 && s2a_libpack_misses() == 9 && s2a_libpack_rejects() == 0,
+        CHECK(mh && s2a_libpack_hits() + memo == 9 && s2a_libpack_misses() == 9 && s2a_libpack_rejects() == 1,
               "gate probe leaves the library counters alone (hits=%llu + memo=%llu, misses=%llu rejects=%llu)",
               (unsigned long long)s2a_libpack_hits(), memo, (unsigned long long)s2a_libpack_misses(), (unsigned long long)s2a_libpack_rejects());
     }

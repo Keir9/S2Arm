@@ -126,7 +126,7 @@ static void write_prog_as(const char *path, const int *ids, const uint32_t *mask
     }
     uint8_t *b = calloc(1, len);
     uint8_t ps[32], cs[32], dk[32]; sha(profile, ps); sha(closure, cs); fx_device_key(profile, dk);
-    w32(b, 0x31575053u); w32(b + 4, 5); w32(b + 8, 112); w32(b + 12, (uint32_t)n);
+    w32(b, 0x31575053u); w32(b + 4, 6); w32(b + 8, 112); w32(b + 12, (uint32_t)n);
     memcpy(b + 16, ps, 32); w32(b + 48, (uint32_t)g_abi); memcpy(b + 52, cs, 8); memcpy(b + 60, dk, 32);
     size_t off = 92;
     for (int i = 0; i < n; i++) {
@@ -195,9 +195,9 @@ static void setup(const char *base, const char *name) {
     snprintf(d, sizeof d, "%s/shaders/direct", g_root); mkdir(d, 0700);
     snprintf(d, sizeof d, "%s/shaders/direct/warm-vk", g_root); mkdir(d, 0700);
     snprintf(g_seed, sizeof g_seed, "%s/shaders/direct/warm-vk/seed", g_root); mkdir(g_seed, 0700);   // 每款一份、固定目录名
-    snprintf(g_seed_prog, sizeof g_seed_prog, "%s/programs-v5.bin", g_seed);
+    snprintf(g_seed_prog, sizeof g_seed_prog, "%s/programs-v6.bin", g_seed);
     snprintf(g_seed_pipe, sizeof g_seed_pipe, "%s/pipes-v2-%d.bin", g_seed, NVK_PW_DESC_BYTES);
-    snprintf(g_local_prog, sizeof g_local_prog, "%s/programs-v5.bin", g_cache);
+    snprintf(g_local_prog, sizeof g_local_prog, "%s/programs-v6.bin", g_cache);
     snprintf(g_local_pipe, sizeof g_local_pipe, "%s/pipes-v2-%d.bin", g_cache, NVK_PW_DESC_BYTES);
     setenv("S2A_SHADER_REVISION_ROOT", g_root, 1);
     ident(1, g_progs[0].identity); g_progs[0].sh[0] = (nvn_gpu_shader)(uintptr_t)0x101; g_progs[0].sh[1] = (nvn_gpu_shader)(uintptr_t)0x102;
@@ -347,11 +347,11 @@ static void case_no_seed_candidates(void) {
     snprintf(warm_root, sizeof warm_root, "%s/shaders/direct/warm-vk", g_root);
     snprintf(other, sizeof other, "%s/1111111111111111", warm_root);
     CHECK(mkdir(other, 0700) == 0, "create a differently named directory");
-    char path[900]; snprintf(path, sizeof path, "%s/programs-v5.bin", other);
+    char path[900]; snprintf(path, sizeof path, "%s/programs-v6.bin", other);
     write_prog(path, k_seed_prog, k_masks, 2, g_profile, 0);
     snprintf(alias_target, sizeof alias_target, "%s/aliased-seed", g_cache);
     CHECK(mkdir(alias_target, 0700) == 0, "create an out-of-package directory");
-    snprintf(path, sizeof path, "%s/programs-v5.bin", alias_target);
+    snprintf(path, sizeof path, "%s/programs-v6.bin", alias_target);
     write_prog(path, k_seed_prog, k_masks, 2, g_profile, 0);
     CHECK(symlink(alias_target, g_seed) == 0, "make seed a directory alias with usable seed bytes");
     check_seed_not_loaded();

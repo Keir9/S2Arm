@@ -9,7 +9,7 @@
 // 身份：S2AI1 v3 规范输入的 SHA-256，也就是来源缓存（g_progs）的键，等于 struct rp_prog.identity。
 // session / generation / request_id 是传输身份，换一局就变，不进清单（方案 §5.5.2 第 8 条：拿它们当
 // 盘上键会让预热永远不命中）。
-// 文件：<nvk_session_cache_dir()>/programs-v5.bin（一款一份，固定名；该目录已经是 <state>/direct-cache/nvn-vk，不要再套一层）。
+// 文件：<nvk_session_cache_dir()>/programs-v6.bin（一款一份，固定名；该目录已经是 <state>/direct-cache/nvn-vk，不要再套一层）。
 // magic + 版本 + 条目大小 + 条数 + FNV-1a 校验；损坏 / 超限 / 短读一律整份拒绝，绝不喂给运行时。写：临时文件 + fsync + rename + 目录 fsync。
 // 换翻译器不作废（12-02 定：内容一样的东西不能因为我们自己的校验失效）：每条带「规范输入原文」，其中翻译器闭包编成空串、
 //   profile 摘要置 0；读清单时逐条填回本局闭包与 profile 摘要重新编码、算 SHA-256，得到本局身份（换了翻译器身份就跟着换）。
@@ -46,6 +46,8 @@ struct nvk_prog_rec {
     uint8_t c1_ok;                          // 位 i = 阶段 i 的 c1 完整（口径同 views[st].c1_bytes >= 0x100）
     uint8_t lp_ok;                          // 2 = 记录时可用出包预编库；旧的 0/1 保守走现编
     uint8_t lp_ssbo_window;                 // 非对齐程序已用过带窗口补偿的库，预热也必须核对补偿合同
+    uint8_t lp_zremap;                      // 本次命中经过 VS 深度重映射；预热按同一合同取件
+    uint8_t depth_neg1;                      // 冻结预热计划从规范输入取出，不另写盘
     // c1 整段（位 st 有效时 c1_len[st] 在 [MIN, MAX]）。只截前 0x100 字节会让预热建出后段全 0 的程序、以同一身份发布给真实绘制
     //   （八方旅人调色 LUT 读到第 2304 字节 → 场景整幅黑）。指针：note 的调用方传自己的字节（只在调用期间读）；
     //   清单里的记录（take 拿到的、note 存下的）指向本模块的只读副本——只追加、按内容去重、进程内不释放，记录按值拷贝随便传。
@@ -71,7 +73,7 @@ struct nvk_prog_rec {
 int nvk_prog_warm_load(void);
 
 // 随包种子（首局预热）：本机还没有清单时，load 改读包里带的同名种子
-//   <S2A_SHADER_REVISION_ROOT>/shaders/direct/warm-vk/seed/programs-v5.bin（每款一份、固定目录名 seed：不按设备 / 翻译器分）。
+//   <S2A_SHADER_REVISION_ROOT>/shaders/direct/warm-vk/seed/programs-v6.bin（每款一份、固定目录名 seed：不按设备 / 翻译器分）。
 //   种子就是一台安卓真机跑局落下的本清单（同一格式、同一份整份校验，身份载入时按本机重算），出包时由
 //   graphics/tools/direct/vk_warm_seed.py 收进包；跑局知识里的苹果管线键换不出这里的身份（身份含设备 profile、纹理与绘制事实，
 //   c1 是现场捕获的），所以种子只能来自安卓真机。有本机清单一律不读种子；种子不在 / 坏只打一行，本局按没有清单走。

@@ -90,10 +90,12 @@ struct s2a_libpack_gfx {
     const char *profile_json;
     size_t profile_bytes;
     uint32_t storage_alignment;   // 后端实际的 minStorageBufferOffsetAlignment
+    int zremap;                  // 只改最后一级 VS 的 Position.z，片元库件原样
     int require_ssbo_window;      // 本次绑定需要经验证的窗口合同
     const struct s2a_libpack_color_outputs *color_outputs; // NULL：预热等尚无实绑附件事实的调用方
     int static_c0_reads;          // 从图形库模块提取静态驱动常量读集（会话开关）
 };
+uint64_t s2a_libpack_vs_depth_patches(void);
 int s2a_libpack_profile_geometry_shader(const char *profile_json, size_t profile_bytes);
 /* 能力核（见 .c）：删掉模块用不上的 Float64 / Int64 能力声明（本后端设备从不启用 shaderFloat64 / shaderInt64），
  * 真用到 64 位浮点 / 整型或声明 Int64Atomics 就拒。0 = 可用（*n 可能变小）；-1 = 拒，why 以具名原因开头
