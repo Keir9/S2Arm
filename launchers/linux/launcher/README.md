@@ -62,6 +62,13 @@ bash launchers/linux/build_darling_standalone.sh
 # 可选：--source <源码目录> --prefix <安装目录> --jobs N
 ```
 
+打 AppImage 时安装前缀是编死的，要用固定 `/opt/s2arm-darling` + `DESTDIR` 暂存（否则挂载点变化后 `darling-run` 找不到 `darlingserver`）：
+
+```bash
+bash launchers/linux/build_darling_standalone.sh   --prefix /opt/s2arm-darling --destdir "$PWD/build/linux/darling-stage"
+# bundle_linux.py --darling build/linux/darling-stage/opt/s2arm-darling
+```
+
 脚本会处理 fork 的 submodule 地址：`.gitmodules` 里的相对地址 `../darling-*` 在 mozilla 下大多不存在，要改成 `darlinghq/*`（只有 `libcxx`、`darlingserver` 是真 fork，保留 mozilla）。配置用 `-DTARGET_i386=OFF -DCOMPONENTS=system`，`system` 已经够：`metal` 只链 CoreFoundation + libSystem + libbz2 + libc++。
 
 装好后 `s2arm_env.sh` 会自动认 `~/.local/share/S2Arm/darling`、`/usr` 或随包目录；也可以显式设 `S2A_DARLING_INSTALL` / `S2A_DARLING_ROOT`。

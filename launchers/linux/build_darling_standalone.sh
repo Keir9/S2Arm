@@ -2,7 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # Build and install Darling's standalone mode (mozilla/darling#standalone) for S2Arm.
 #
-#   bash launchers/linux/build_darling_standalone.sh [--source <dir>] [--prefix <dir>] [--jobs N]
+#   bash launchers/linux/build_darling_standalone.sh [--source <dir>] [--prefix <dir>] [--destdir <dir>] [--jobs N]
+#
+# --prefix is the install prefix compiled into darling-run/darlingserver.  For an AppImage build
+# with `--prefix /opt/s2arm-darling --destdir <stage>` the binaries look for /opt/s2arm-darling at
+# run time; bundle_linux.py then binds <stage>/opt/s2arm-darling to /opt/s2arm-darling with proot.
 #
 # The standalone branch adds `darling-run`: no setuid, no namespaces, no mounts, no launchd and
 # no prefix. S2Arm uses it to run Apple's Metal compiler without Wine:
@@ -21,6 +25,7 @@ set -euo pipefail
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 SOURCE=${S2A_DARLING_SRC:-$ROOT/build/linux/darling-src}
 PREFIX=${S2A_DARLING_PREFIX_INSTALL:-$HOME/.local/share/S2Arm/darling}
+DESTDIR=
 JOBS=${JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)}
 BRANCH=standalone
 REPO=https://github.com/mozilla/darling.git
@@ -29,8 +34,9 @@ while [ $# -gt 0 ]; do
     case $1 in
         --source) SOURCE=$2; shift 2 ;;
         --prefix) PREFIX=$2; shift 2 ;;
+        --destdir) DESTDIR=$2; shift 2 ;;
         --jobs) JOBS=$2; shift 2 ;;
-        -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,24p' "$0"; exit 0 ;;
         *) echo "unknown argument: $1" >&2; exit 2 ;;
     esac
 done
@@ -40,8 +46,8 @@ say() { echo "[darling] $*"; }
 if ! command -v git-lfs >/dev/null 2>&1; then
     say "warning: git-lfs is not installed; submodules that use LFS may be checked out as pointers"
 fi
-if [ -x "$PREFIX/bin/darling-run" ] && [ -d "$PREFIX/libexec/darling/usr/libexec/darling" ]; then
-    say "already installed: $PREFIX/bin/darling-run"
+if [ -x "${DESTDIR}${PREFIX}/bin/darling-run" ] && [ -d "${DESTDIR}${PREFIX}/libexec/darling/usr/libexec/darling" ]; then
+    say "already installed: ${DESTDIR}${PREFIX}/bin/darling-run"
     exit 0
 fi
 
@@ -97,9 +103,15 @@ mkdir -p "$SOURCE/build"
 
 say "build -j$JOBS"
 ninja -C "$SOURCE/build" -j"$JOBS"
-say "install -> $PREFIX"
-ninja -C "$SOURCE/build" install
-
-say "verify"
-"$PREFIX/bin/darling-run" --root "$PREFIX/libexec/darling" /bin/bash -c 'echo darling-run-ok'
-say "done: $PREFIX"
+say "install -> ${DESTDIR}${PREFIX}"
+if [ -n "$DESTDIR" ]; then
+    DESTDIR="$DESTDIR" ninja -C "$SOURCE/build" install
+    INSTALLED="$DESTDIR$PREFIX"
+    say "staged at $INSTALLED (the binaries hardcode $PREFIX; use proot or bind it there to run)"
+else
+    ninja -C "$SOURCE/build" install
+    INSTALLED="$PREFIX"
+    say "verify"
+    "$INSTALLED/bin/darling-run" --root "$INSTALLED/libexec/darling" /bin/bash -c 'echo darling-run-ok'
+fi
+say "done: $INSTALLED"
