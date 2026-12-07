@@ -1687,8 +1687,7 @@ static int ubo_patchable(const struct rp_prog *pg, unsigned st) {
     return has_cbuf;
 }
 
-static int fast_items_ok(const struct rp_prog *pg, int pi, int st, const nvn_gpu_view *tv, const nvn_gpu_samp *ts) {
-    struct rp_rec *const R = rp_rec_cur;
+static int fast_items_ok(const struct rp_rec *R, const struct rp_prog *pg, int pi, int st, const nvn_gpu_view *tv, const nvn_gpu_samp *ts) {
     for (uint32_t i = 0; i < pg->nent[pi]; i++) {
         const nvn_gpu_layout_ent *e = &rp_prog_ent(pg, pi)[i];
         switch (e->src_kind) {
@@ -1763,14 +1762,13 @@ static const char *uboa_snapshot(const nvn_gpu_layout_ent *e, int st, uint64_t *
     *target = nvn_ga2ca(*target);
     return *target ? NULL : "compute_storage_indirect_null";
 }
-static int bind_stage_at(nvn_gpu_cmd c, const struct rp_prog *pg, int pi, int st, uint32_t base_instance,
+static int bind_stage_at(struct rp_rec *R, nvn_gpu_cmd c, const struct rp_prog *pg, int pi, int st, uint32_t base_instance,
                          const nvn_gpu_view *tv, const nvn_gpu_samp *ts, const uint64_t *uboa, const void *rec);
 static int g_bind_vac; static nvn_gpu_binding g_vac_b[3];   // 顶点存储拆分的计算版这一组（定义与说明见 vac_dispatch）
 static int vac_dispatch(nvn_gpu_cmd c, const struct rp_prog *gp, const p_draw *dr, const p_draw_idx *di, const void *rec);
 #define g_spill     (R->spill)
 #define g_spill_len (R->spill_len)   // 本次派发的共享内存溢出缓冲（rp_dispatch 分配，绑定时用；0 = 没有）
 static int g_spill_on = -1, g_spill_said;   // 平台开关 nvk_spill（缺省开；关时 spill 程序的派发报名跳过，真机 A/B 用）；会话内前 64 次 spill 派发各记一行
-static int bind_stage(nvn_gpu_cmd c, const struct rp_prog *pg, int st, uint32_t base_instance, const nvn_gpu_view *tv, const nvn_gpu_samp *ts, const void *rec) { return bind_stage_at(c, pg, st, st, base_instance, tv, ts, NULL, rec); }
 // NVN2 推常量槽里的存储缓冲（NVN_RB_SBUFQ）：槽 src_reg 内 src_off 处 {8 字节地址, 4 字节大小}（地址同 iOS nvn_mtl.m SBUFQ；
 //   大小同 NVN 存储描述符 / SBUFP 口径：0 = 地址所在池的剩余长度）。数据在推送时已拷进 rp_S.push，不碰游戏内存、没有 GPU 待写回的问题。
 //   可写的要登记 GPU 写回，大小说不清（0 / 槽内放不下）不猜整池，具名跳过
@@ -1785,9 +1783,8 @@ static const char *sbufq_snapshot(const nvn_gpu_layout_ent *e, int st, uint64_t 
     if ((e->access & NVN_GPU_ACC_W) && !n) return "push_storage_writable_size_unknown";
     return NULL;
 }
-static int bind_stage_at(nvn_gpu_cmd c, const struct rp_prog *pg, int pi, int st, uint32_t base_instance,
+static int bind_stage_at(struct rp_rec *R, nvn_gpu_cmd c, const struct rp_prog *pg, int pi, int st, uint32_t base_instance,
                          const nvn_gpu_view *tv, const nvn_gpu_samp *ts, const uint64_t *uboa, const void *rec) {
-    struct rp_rec *const R = rp_rec_cur;
     nvn_gpu_binding b[RP_PROG_ENT_MAX]; uint32_t n = 0;
     // 图形阶段的这一组：顶点存储拆分的计算版（g_bind_vac）状态也取 st = 0 的槽，但绑在计算管线上，不进图形阶段的沿用 / 预解析缓存（那些按图形程序的布局项编号）
     const int gfx = st < RP_PROG_STAGES && !g_bind_vac;
@@ -1815,7 +1812,7 @@ static int bind_stage_at(nvn_gpu_cmd c, const struct rp_prog *pg, int pi, int st
     // 全被这条挡掉了（读数见「分时（绑定）」行）。
     const int patch_ubo = keep && rp_args_ubo[st];
     if (keep && !patch_ubo && flag_read("nvk_bind_fast")) {
-        if (fast_items_ok(pg, pi, st, tv, ts)) { if (g_pipe_set) rp_perf_add(RP_PERF_KEEP_F_PIPESET, 1); rp_perf_add(RP_PERF_BIND_FAST, 1); return 1; }
+        if (fast_items_ok(R, pg, pi, st, tv, ts)) { if (g_pipe_set) rp_perf_add(RP_PERF_KEEP_F_PIPESET, 1); rp_perf_add(RP_PERF_BIND_FAST, 1); return 1; }
         rp_perf_add(RP_PERF_KEEP_F_ITEMS, 1);
     }
     // 部分沿用：只换了常量缓冲地址的阶段（条件同整组沿用，只差「绑定状态没变」换成「只有常量缓冲地址变了」）
@@ -3468,7 +3465,8 @@ afbc_draw_rebind:;
     DT(RP_PERF_D_DYN);
     // 每个阶段都要发，程序里没有的阶段发零条：后端按阶段留着上一笔的绑定，不清掉的话「上一笔有片元、这一笔只有顶点」
     // 会带着旧的片元绑定去配没有片元布局的管线，后端报布局错、整段作废
-    for (int st = 0; st < RP_PROG_STAGES; st++) if (!bind_stage(c, g_prog, st, base_instance, tv[st], ts[st], rec)) goto draw_done;
+    for (int st = 0; st < RP_PROG_STAGES; st++)
+        if (!bind_stage_at(R, c, g_prog, st, st, base_instance, tv[st], ts[st], NULL, rec)) goto draw_done;
     DT(RP_PERF_D_BIND);   // 首版每笔都整组重发（support / c0 每笔在暂存区里新建）；按脏位省重发是后面的事
     a.prim = prim; a.count = count; a.instances = (uint32_t)(di ? di->instances : dr->instances); if (!a.instances) a.instances = 1; a.base_instance = base_instance;
     if (tfc_addr) { a.xfb_cnt = tfc_buf; a.xfb_cnt_off = tfc_off; a.xfb_stride = rp_S.stream[0].stride; }
@@ -4083,7 +4081,7 @@ static int vac_dispatch(nvn_gpu_cmd c, const struct rp_prog *gp, const p_draw *d
     nvn_gpu_set_pipe(c, cp);
     g_pipe = NULL; g_pipe_cmd = NULL; rp_dirty_all();   // 后端的当前管线换成了计算管线：这笔绘制的管线与绑定全部重发
     g_bind_vac = 1;
-    { const int bound = bind_stage_at(c, pg, 0, 0, base_instance, tv, ts, NULL, rec);
+    { const int bound = bind_stage_at(R, c, pg, 0, 0, base_instance, tv, ts, NULL, rec);
       g_bind_vac = 0;
       if (!bound) goto done; }
     for (uint32_t i = 0; i < pg->nent[0]; i++) if (images[i] && (pg->ent[0][i].access & NVN_GPU_ACC_W)) rp_tex_mark_gpu_written(images[i]);
@@ -4351,7 +4349,7 @@ cs_rebind:
     g_pipe = NULL; g_pipe_cmd = NULL; g_pipe_seg = 0; rp_dirty_all();   // 后端的当前管线换成了计算管线：下一笔绘制全部重发
     g_disp_dim[0] = dp->ind ? 0 : (uint32_t)dp->x; g_disp_dim[1] = dp->ind ? 0 : (uint32_t)dp->y; g_disp_dim[2] = dp->ind ? 0 : (uint32_t)dp->z;
     g_ndispatch_access = 0;
-    if (!bind_stage_at(c, pg, 0, 5, 0, tv, ts, uboa, rec)) goto done;
+    if (!bind_stage_at(R, c, pg, 0, 5, 0, tv, ts, uboa, rec)) goto done;
     for (uint32_t i = 0; i < pg->nent[0]; i++) if (images[i] && (pg->ent[0][i].access & NVN_GPU_ACC_W)) rp_tex_mark_gpu_written(images[i]);
     // 游戏屏障（#978）：派发在通道外，等不到下一个通道开头，这里取走待发位交给后端；间接参数的那道合在同一次里
     uint32_t bar = rp_pass_take_barrier() | (g_disp_ind ? NVN_BARRIER_ORDER_INDIRECT_DATA_BIT | NVN_BARRIER_INVALIDATE_SHADER_BIT : 0);

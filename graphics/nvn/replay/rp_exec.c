@@ -1328,16 +1328,15 @@ int rp_hitch_line(char *b, size_t n, uint64_t gap_ns, uint64_t exec_ns, uint64_t
 // 出错：没有失败路径；坏记录与深度超限按未接登记后照常结束本列表（不返回假成功）。
 // #658：仅保存正式解码后的第一条及标量元数据，不读取 GPU 参数/count 内容。
 struct rp_count_group { p_draw dr; p_draw_idx di; const void *rec; uint32_t n; int indexed; uint64_t stride; };
-static void count_flush(struct rp_count_group *g, int tm) {
-    struct rp_rec *const R = rp_rec_cur;
+// 攒批只在当前 exec_list 同步执行，沿用它已取出的录制上下文。
+static void count_flush(struct rp_rec *R, struct rp_count_group *g, int tm) {
     if (!g->n) return;
     uint64_t t = tm ? now_ns() : 0;
     rp_draw_count_batch(g_cmd, g->indexed ? NULL : &g->dr, g->indexed ? &g->di : NULL, g->rec, g->n, g->stride);
     if (tm) pf_add(RP_PERF_EXEC_DRAW_NS, now_ns() - t);
     g->n = 0;
 }
-static void count_feed(struct rp_count_group *g, const p_draw *dr, const p_draw_idx *di, const void *rec, int tm) {
-    struct rp_rec *const R = rp_rec_cur;
+static void count_feed(struct rp_rec *R, struct rp_count_group *g, const p_draw *dr, const p_draw_idx *di, const void *rec, int tm) {
     (void)tm;
     int ix = di != NULL;
     uint64_t cnt = ix ? di->mdi_cnt : dr->mdi_cnt, ind = ix ? di->ind : dr->ind;
@@ -1350,8 +1349,8 @@ static void count_feed(struct rp_count_group *g, const p_draw *dr, const p_draw_
     if (same && g->n == 1) { if (ind <= first) same = 0; else stride = ind - first; }
     if (same && (stride < (ix ? 20u : 16u) || (stride & 3) || stride > UINT32_MAX)) same = 0;
     if (same && ((uint64_t)g->n > (UINT64_MAX - first) / stride || ind != first + g->n * stride)) same = 0;
-    if (same) { g->n++; g->stride = stride; if (g->n == 1024) count_flush(g, 0); return; }
-    count_flush(g, 0);   // 调用处 t_cmd 已覆盖本次绘制，避免重复计时。
+    if (same) { g->n++; g->stride = stride; if (g->n == 1024) count_flush(R, g, 0); return; }
+    count_flush(R, g, 0);   // 调用处 t_cmd 已覆盖本次绘制，避免重复计时。
     if (!cnt || seq != 0) { rp_draw(g_cmd, dr, di, rec); return; }
     g->indexed = ix; g->rec = rec; g->n = 1; g->stride = ix ? 20 : 16;
     if (ix) g->di = *di; else g->dr = *dr;
@@ -1409,13 +1408,13 @@ static uint64_t exec_list(const uint8_t *p) {
         replay_safepoint();   // 一次提交可连续回放数秒：让平台的停世界事务在命令之间越过本线程（nvn_plat.h）
         op_hdr h; memcpy(&h, p, sizeof h);
         if (rec_bad(h)) {
-            count_flush(&count_group, tm);
+            count_flush(R, &count_group, tm);
             if (rp_tex_clear_active) rp_pass_land_tex_clear(g_cmd, RP_TF_FALL_BOUNDARY);
             nvn_unimpl("rec", "bad_record", p);
             break;   // 按这条列表的 END 处理：走下面唯一的出口
         }
         g_exec_at = p;   // 下面刷出攒批绘制时往后看遮挡计数从这里起（rp_occl_live）
-        if ((h.op != OP_DRAW && h.op != OP_DRAW_IDX && h.op != OP_JUMP) || g_rc_skip) count_flush(&count_group, tm);
+        if ((h.op != OP_DRAW && h.op != OP_DRAW_IDX && h.op != OP_JUMP) || g_rc_skip) count_flush(R, &count_group, tm);
         else if (h.op != OP_JUMP && !count_group.n && !g_rc_skip) sub_split_pass();
         if (rp_tex_clear_active && !tex_clear_can_cross(h.op)) {
             enum rp_tex_fold_result reason = RP_TF_FALL_BOUNDARY;
@@ -1465,14 +1464,14 @@ static uint64_t exec_list(const uint8_t *p) {
                 if (!count_group.n) { const uint64_t ps0 = tm ? now_ns() : 0; pass_split(); if (tm) pf_add(RP_PERF_PSPLIT_NS, now_ns() - ps0); }
                 p_draw t; const p_draw *dr = draw_rec(a, h.size, &t);
                 if (rp_tex_clear_active && (dr->ind || dr->tfc)) rp_pass_land_tex_clear(g_cmd, RP_TF_FALL_READ);
-                rp_draw_stream = p; count_feed(&count_group, dr, NULL, p, tm); rp_draw_stream = NULL;
+                rp_draw_stream = p; count_feed(R, &count_group, dr, NULL, p, tm); rp_draw_stream = NULL;
                 break; }
             case OP_DRAW_IDX: {
                 if (g_rc_skip) break;
                 if (!count_group.n) { const uint64_t ps0 = tm ? now_ns() : 0; pass_split(); if (tm) pf_add(RP_PERF_PSPLIT_NS, now_ns() - ps0); }
                 p_draw_idx t; const p_draw_idx *di = draw_idx_rec(a, h.size, &t);
                 if (rp_tex_clear_active && di->ind) rp_pass_land_tex_clear(g_cmd, RP_TF_FALL_READ);
-                rp_draw_stream = p; count_feed(&count_group, NULL, di, p, tm); rp_draw_stream = NULL;
+                rp_draw_stream = p; count_feed(R, &count_group, NULL, di, p, tm); rp_draw_stream = NULL;
                 break; }
             case OP_MULTI_DRAW: { if (g_rc_skip) break; if (!count_group.n) pass_split(); p_multi_draw m; if (h.size - 8 < sizeof m) { nvn_unimpl("rec", "multi_draw_short", p); break; } memcpy(&m, a, sizeof m); rp_multi_draw(g_cmd, &m, p); break; }
             case OP_SET_RT: { p_set_rt t; rp_pass_set_rt(g_cmd, set_rt_rec(a, h.size, &t)); sub_split(); break; }

@@ -22,13 +22,16 @@ for f in android/native/nvn/backend_vulkan.c android/native/nvn/nvn_pipe_flight.
 done
 cc -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -std=c11 -O1 -Wall -Wextra -Werror -Wno-unused-parameter \
     -ffunction-sections -fdata-sections -DS2A_ANDROID_VK_BACKEND_NVN_VK=1 "${inc[@]}" "${src[@]}" \
-    -Wl,--gc-sections -lvulkan -lpthread -lm -o "$out/test"
+    -Wl,--gc-sections -Wl,--wrap=clock_gettime -lvulkan -lpthread -lm -o "$out/test"
 export VK_DRIVER_FILES="$S2A_LAVAPIPE_ICD" VK_LAYER_PATH="$S2A_VK_LAYER_DIR"
 export VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
 for dq in 0 1; do
     if [ "$dq" = 1 ]; then export S2A_TEST_NVK_DQ=1; else unset S2A_TEST_NVK_DQ; fi
-    log="$out/dq$dq.log"
-    timeout 120 "$out/test" >"$log" 2>&1 || { cat "$log"; exit 1; }
-    if grep -qE 'Validation Error|VUID-|SYNC-HAZARD-' "$log"; then cat "$log"; exit 1; fi
-    grep -Fx 'pass-mip-extent cases=12 failures=0' "$log"
+    for profile in 0 1; do
+        log="$out/dq$dq-prof$profile.log"
+        S2A_TEST_PASS_PROF="$profile" timeout 120 "$out/test" >"$log" 2>&1 || { cat "$log"; exit 1; }
+        if grep -qE 'Validation Error|VUID-|SYNC-HAZARD-' "$log"; then cat "$log"; exit 1; fi
+        grep -Fx "pass profile=$profile cases=12 clocks=$((profile * 27))" "$log"
+        grep -Fx 'pass-mip-extent cases=12 failures=0' "$log"
+    done
 done
