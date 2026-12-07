@@ -4362,6 +4362,27 @@ static void t_buf_read_exact(void) {
     nvn_be_pool_del(g_pmem);
 }
 
+// 读记录的最后区间快路边界：同一段/相邻段再读不应新增；覆盖范围外的页仍按没读过处理。
+static void t_buf_read_last_cover(void) {
+    nvn_be_shutdown_session(); nvn_unimpl_reset(); memset(g_pg_gen, 0, sizeof g_pg_gen); g_pg_tracked = 1; g_dirty_map++; g_nbw = 0; g_dirty_now = 100; g_buf_cpu_auto = 0;
+    for (unsigned i = 0; i < sizeof g_pmem; i++) g_pmem[i] = (uint8_t)(i / PG + 1);
+    const uint64_t base = (uint64_t)(uintptr_t)g_pmem;
+    nvn_be_pool_add(g_pmem, sizeof g_pmem);
+    nvn_be_sub_begin();
+    CHECK(rp_buf_resolve(&g_fake_cmd, base, PG, NULL, NULL) == 1);
+    int n0 = g_nbw;
+    CHECK(rp_buf_resolve(&g_fake_cmd, base, PG, NULL, NULL) == 1 && g_nbw == n0);
+    CHECK(rp_buf_resolve(&g_fake_cmd, base + PG, PG, NULL, NULL) == 1);
+    n0 = g_nbw;
+    CHECK(rp_buf_resolve(&g_fake_cmd, base, 2 * PG, NULL, NULL) == 1 && g_nbw == n0);
+    g_pmem[9] = 0x61; g_pg_gen[0] = ++g_dirty_now; g_dirty_now++;
+    CHECK(rp_buf_resolve(&g_fake_cmd, base, 64, NULL, NULL) == 1 && g_nbw == n0 + 1 && g_bw[n0].off == 0 && g_bw[n0].pre == 0);
+    g_pmem[2 * PG + 9] = 0x62; g_pg_gen[2] = ++g_dirty_now; g_dirty_now++;
+    CHECK(rp_buf_resolve(&g_fake_cmd, base + 2 * PG, 64, NULL, NULL) == 1 && g_nbw == n0 + 2 && g_bw[n0 + 1].off == 2 * PG && g_bw[n0 + 1].pre == 1);
+    nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+    nvn_be_pool_del(g_pmem);
+}
+
 // 不受写跟踪的池（安卓虚拟池的映射段）：同一次提交里同步过的页不再重传；回放自己按序改了页、显卡写回落地才让它作废。
 // 修前：不受跟踪的池每次使用都整段重传，每次再因「同一次提交里的第二次同步」把当前通道切开
 // （真机重场景一帧 1678 次这类解析、池镜像同步 3.09 GB、约 936 次切通道）。
@@ -12954,6 +12975,7 @@ int main(int argc, char **argv) {
     t_buf_dirtylog();
     t_buf_untracked_once();
     t_buf_read_exact();
+    t_buf_read_last_cover();
     t_mirror_selected();
     t_buf_mirror_fail_once();
     t_buf_multi_tail(); t_buf_multi_mirror(); t_samp_memo(); t_gpu_pending_pools(); t_gwp_seq(); t_gwp_bloom(); t_alias_rcu();

@@ -2500,7 +2500,7 @@ static int pin_lf_on(void) { if (g_pin_lf < 0 || !(++g_pin_lfk & 255)) g_pin_lf 
 //   线程没开窗口却收窗口 = 多收了一次（会把别人开着的窗口提前收到 0、放掉人家还要用的视图）；临时视图被别的线程的收尾放掉 = 跨线程收尾。
 //   两种都报红（首 8 次与 2 的幂次），带收尾方调用点（相对 rp_view_pin_end 的偏移，按导出符号换算）与全局深度。
 void rp_view_pin_end(void);
-static void pin_red(const char *what, unsigned long k, const void *ra, const char *more) {
+static void __attribute__((noinline, cold)) pin_red(const char *what, unsigned long k, const void *ra, const char *more) {
     if (k > 8 && (k & (k - 1))) return;
     char b[320]; snprintf(b, sizeof b, "【红】钉住窗口：%s（第 %lu 次；收尾方 rp_view_pin_end%+lld；全局深度 %u%s）", what, k,
                           (long long)((intptr_t)ra - (intptr_t)(void *)&rp_view_pin_end), (unsigned)PIN_DEPTH(), more ? more : "");
