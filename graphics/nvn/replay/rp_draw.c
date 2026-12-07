@@ -1111,6 +1111,11 @@ static void arena_fail_detail(nvn_gpu_rc rc, const nvn_gpu_err *err, uint64_t by
 
 static uint64_t dt_now(void);   // 计时器（定义在文件后部）
 static int g_btm;   // 暂存分段计时开关（跟 nvk_bind_tm 一起，见 rp_bind_tm 那边）
+static void bind_tm_refresh(void) {   // 每笔 / 每次派发刷一次：原先每个阶段各判一次开关计数
+    static int btm = -1; static unsigned btk;
+    if (btm < 0 || !(++btk & 255)) btm = nvn_plat_flag("nvk_bind_tm", 0) != 0;
+    g_btm = btm;
+}
 static uint64_t g_bt[8];   // 分段计时累加（正式定义在后面，这里先给暂存路径用）
 static int alloc_copy(nvn_gpu_cmd c, uint64_t n, const void *src, nvn_gpu_slice *sl) {
     const uint32_t align = caps_cached()->min_ubo_align ? caps_cached()->min_ubo_align : 256;
@@ -2134,7 +2139,7 @@ static int bind_stage_at(struct rp_rec *R, nvn_gpu_cmd c, const struct rp_prog *
             nvn_gpu_slice sl = {0};
             if (!cbuf_bind_one(R, c, pg, pi, st, i, &nb, &sl, rec)) { g_lb[pi].ok = 0; return 0; }
             if (memcmp(o, &nb, sizeof nb)) { *o = nb; changed = 1; }
-            if (i < RP_PROG_ENT_MAX) g_lb[pi].cpu[i] = sl.cpu;
+            if (i < RP_PROG_ENT_MAX && sl.cpu) g_lb[pi].cpu[i] = sl.cpu;   // 只有 CPU 可见的片要比内容；NULL 不写，旧值只会在 sl.cpu==NULL 时不参与比较
         }
         g_bind_patch_n++;
         rp_perf_add(RP_PERF_BIND_FAST, 1);
@@ -2157,12 +2162,12 @@ static int bind_stage_at(struct rp_rec *R, nvn_gpu_cmd c, const struct rp_prog *
     const int part = bpm && !keep && g_bind_part_dirty[pi] && !g_ind_drv_ok[st] && !(st == NVN_GPU_SH_FS && g_cold_drv.buf) && g_lb[pi].ok && g_lb[pi].c == c && g_lb[pi].seg == rp_seg_serial() &&
                      g_lb[pi].gen == rp_cpu_write_gen && g_lb[pi].reg_gen == rp_tex_reg_gen() && g_lb[pi].pg == pg &&
                      (!prog_stage_reads_drv0(pg, pi) || g_lb[pi].base_instance == base_instance);
-    static int btm = -1; static unsigned btk; if (btm < 0 || !(++btk & 255)) btm = nvn_plat_flag("nvk_bind_tm", 0) != 0;
-    g_btm = btm;
+    const int btm = g_btm;   // 本笔入口已刷过（rp_draw_body / rp_dispatch）
     const uint64_t btm0 = btm ? dt_now() : 0;
     if (gfx) g_lb[pi].ok = 0;
+    const nvn_gpu_layout_ent *const pe = pg->nent[pi] ? rp_prog_ent(pg, pi) : NULL;   // 循环外取一次阶段表，里面不再逐项判 st<3
     for (uint32_t i = 0; i < pg->nent[pi]; i++) {
-        const nvn_gpu_layout_ent *e = &rp_prog_ent(pg, pi)[i];
+        const nvn_gpu_layout_ent *e = &pe[i];
         if (gfx) g_lb[pi].bof[i] = (uint16_t)n;   // 上一组的布局项 → b[] 起始下标（B1 快路逐项比对贴图视图用）
         if (e->src_kind == NVN_RB_TEXP || e->src_kind == NVN_RB_SAMPP) {   // 池快照不占 b[]：普通绑定发完再 pool_bind（见函数末尾）
             const int pr = pool_row(st);
@@ -2266,9 +2271,10 @@ static int bind_stage_at(struct rp_rec *R, nvn_gpu_cmd c, const struct rp_prog *
                 // 内部分辨率（rp_rscale.h）：缩放的通道里 render_scale[0] / render_scale_y[0] = 通道比例，片元坐标除以它回到游戏坐标（编译端 Ryujinx
                 //   InstEmitAttribute 对 FragCoord.xy 一律这样除）。取图倍率 render_scale[1..] 照旧 1：这边没有「哪个倍率槽对哪张贴图」的表，
                 //   被取纹素 / 查尺寸的缩放图在开通道前就退回原尺寸了（rs_pre_draw）。计算阶段不在通道里，恒为 1
-                const float rsc = st == 5 || !rp_rs_on() ? 1.0f : rp_pass_rscale();
+                const int rs_on = rp_rs_on();   // 同一 SUPPORT 项只问一次
+                const float rsc = st == 5 || !rs_on ? 1.0f : rp_pass_rscale();
                 uint64_t tsm[2] = {0, 0}; float tsv = 1.0f;   // 取图倍率：倍率表精确的项按所绑贴图的存储比例写（rs_tex_scales）；关着时恒为空
-                if (rp_rs_on()) (void)rs_tex_scales(pg, st, tsm, &tsv);
+                if (rs_on) (void)rs_tex_scales(pg, st, tsm, &tsv);
                 // 这块内容只取决于长度、这两位与比例：同一次提交的同一段里填过一份就接着用（每笔每阶段新建一份 2.6 KB 是回放里的固定开销）
                 static struct { nvn_gpu_cmd c; uint64_t sub; uint32_t bytes, flags; float rs, tsv; uint64_t tsm[2]; nvn_gpu_slice sl; } sup[4]; static int sup_next;
                 { int hit = -1; uint64_t sub = rp_seg_serial();
@@ -2414,7 +2420,7 @@ static int bind_stage_at(struct rp_rec *R, nvn_gpu_cmd c, const struct rp_prog *
             if (!bad) { if (e->src_kind == NVN_RB_CBUF && e->src_reg < 16) rp_ub_fill_fence(rp_S.ubo[st][e->src_reg].addr, chk->u.b.len); bad = memcmp(chk_cpu, sl.cpu, (size_t)chk->u.b.len) != 0; }
             if (bad) __atomic_fetch_add(&g_bp[3], 1, __ATOMIC_RELAXED);
         }
-        if (gfx && i < RP_PROG_ENT_MAX) g_lb[pi].cpu[i] = sl.cpu;
+        if (gfx && i < RP_PROG_ENT_MAX && sl.cpu) g_lb[pi].cpu[i] = sl.cpu;   // 同上：NULL 不写，part 的 bad 判据先看 !sl.cpu
         n++;
     }
     if (st == 5 && compute_access_on()) {
@@ -2910,6 +2916,7 @@ static void rp_draw_body(nvn_gpu_cmd c, const p_draw *dr, const p_draw_idx *di, 
     if (!c) return;
     if (__atomic_load_n(&g_cap_on, __ATOMIC_ACQUIRE) && cap_nofs_hit()) return;   // 诊断：抓帧窗口里按片元程序键整笔不画（触发文件 nofs=，见 cap_cfg）
     g_cold_drv.buf = NULL;
+    bind_tm_refresh();
     memset(g_ind_drv_ok, 0, sizeof g_ind_drv_ok);
     const int tm_ = rp_tm();   // 采样帧才逐步计时：非采样帧不取时钟、不做原子加
     uint64_t dt_ = tm_ ? dt_now() : 0;
@@ -4644,6 +4651,7 @@ static const char *image_tbuf_resolve(nvn_gpu_cmd c, const struct rp_prog *pg, i
     return NULL;
 }
 void rp_dispatch(nvn_gpu_cmd c, const p_dispatch *dp, const void *rec) {
+    bind_tm_refresh();
     struct rp_rec *const R = rp_rec_cur;
     if (!c) return;
     const int tm = rp_tm();   // 逐步计时只在采样帧里做：关着时这一支一次时钟都不取（#1103）
