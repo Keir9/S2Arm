@@ -3181,8 +3181,9 @@ draw_rebind:   // 出库回退落地：g_prog 已换现编版（pso_dirty 已置
     if (g_prog->facts.ready && !g_prog->facts.overflow) {
         for (uint8_t k = 0; k < g_prog->facts.n_cbuf; k++) {
             const int st = g_prog->facts.cbuf[k] >> 8, i = g_prog->facts.cbuf[k] & 0xff;
+            const nvn_gpu_layout_ent *e = &rp_prog_ent(g_prog, st)[i];   // i 是布局项号，UBO 槽号是 e->src_reg
             if (nu == SM_NB) { uover = 1; break; }
-            ua[nu] = rp_S.ubo[st][i].addr; ul[nu] = rp_S.ubo[st][i].size; nu++;
+            ua[nu] = rp_S.ubo[st][e->src_reg].addr; ul[nu] = rp_S.ubo[st][e->src_reg].size; nu++;
         }
     } else {
         for (int st = 0; st < RP_PROG_STAGES; st++) for (uint32_t i = 0; i < g_prog->nent[st] && i < RP_PROG_ENT_MAX; i++) {
@@ -3200,7 +3201,8 @@ draw_rebind:   // 出库回退落地：g_prog 已换现编版（pso_dirty 已置
     if (g_prog->facts.ready && !g_prog->facts.overflow) {
         for (uint8_t k = 0; k < g_prog->facts.n_cbuf; k++) {
             const int st = g_prog->facts.cbuf[k] >> 8, i = g_prog->facts.cbuf[k] & 0xff;
-            const p_bind_buf *ub = &rp_S.ubo[st][i];
+            const nvn_gpu_layout_ent *e = &rp_prog_ent(g_prog, st)[i];   // 同上：UBO 槽号是 e->src_reg，不是布局项号 i
+            const p_bind_buf *ub = &rp_S.ubo[st][e->src_reg];
             if (!ub->addr || !ub->size) continue;
             const uint64_t len = cbuf_len(ub);
             const nvn_gpu_caps *cp = caps_cached();

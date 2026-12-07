@@ -347,6 +347,43 @@ static void t_res_resolve_memos(void) {
     rp_buf_reset();
 }
 
+// CBUF 事实列表的槽位：布局项号 i 与 UBO 槽号 e->src_reg 不是一回事。布局项 20 放
+// 一个 src_reg=1 的常量缓冲，并让槽 1 有未落地的 GPU 写；事实列表若把 i 当槽号，
+// 会预解析到别的槽（甚至 rp_S.ubo[st][20] 的越界下标），绑定时报
+// uniform_gpu_pending_unprepared 并跳过这一笔。修好后 20 个填充 DRV2 + 1 个
+// CBUF 全部绑上，CBUF 拿镜像、长度为 64。
+static void t_res_cbuf_item_slot(void) {
+    extern uint64_t rp_buf_gpu_write_note(uint64_t, uint64_t, uint64_t *);
+    extern void rp_buf_gpu_write_land(uint64_t, uint64_t, int);
+    pass_fresh(); res_fresh(); g_resolve_rc = g_cresolve_rc = 0; g_gdraws = 0;
+    memset(g_pmem, 0, sizeof g_pmem); g_arena_used = 0;
+    nvn_be_pool_add(g_pmem, sizeof g_pmem);
+    const uint64_t A = (uint64_t)(uintptr_t)g_pmem + PG;
+    stream s = {0}; q_env(&s);   // q_env 会复位 g_fprog：先复位再摆布局
+    res_prog_min();
+    g_fprog.nent[0] = 21;
+    for (int i = 0; i < 20; i++) { g_fprog.ent[0][i].cls = NVN_GPU_RES_UBO; g_fprog.ent[0][i].src_kind = NVN_RB_DRV2; }
+    g_fprog.ent[0][20].cls = NVN_GPU_RES_UBO; g_fprog.ent[0][20].src_kind = NVN_RB_CBUF; g_fprog.ent[0][20].src_reg = 1;
+    rp_prog_facts_update(&g_fprog);
+    tex_t rtt = mk_tex(930, 0, NVN_FORMAT_RGBA8, 16, 16, 1, 0);
+    put_set_rt(&s, &rtt, NULL);
+    p_bind_buf *ub = put(&s, OP_BIND_UBO, sizeof *ub); ub->stage = 0; ub->index = 1; ub->addr = A; ub->size = 64;
+    q_draw(&s); end(&s);
+    nvn_be_sub_begin();
+    nvn_gpu_buf tmp = NULL;
+    CHECK(rp_buf_resolve(&g_fake_cmd, A, 64, &tmp, NULL) == 1);
+    uint64_t key = 0; const uint64_t id = rp_buf_gpu_write_note(A, 64, &key); CHECK(id != 0);
+    const uint64_t un0 = nvn_unimpl_count("draw", "uniform_gpu_pending_unprepared");
+    nvn_be_exec(s.b);
+    CHECK(g_gdraws == 1);
+    CHECK(nvn_unimpl_count("draw", "uniform_gpu_pending_unprepared") == un0);   // 事实列表按 i 当槽号时这里 +1、画不出来
+    CHECK(g_nfb[0] == 21);   // 20 个 DRV2 + 1 个 CBUF 都绑上（CBUF 是第 21 项，假后端只存前 16 项）
+    rp_buf_gpu_write_land(key, id, 0);
+    nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+    nvn_be_tex_release(&rtt); nvn_be_pool_del(g_pmem);
+    pass_fresh();
+}
+
 static void t_res_bind_fast(void) {
     pass_fresh(); res_fresh();
     g_resolve_rc = g_cresolve_rc = 0; g_gdraws = 0;
@@ -1272,6 +1309,7 @@ int main(int argc, char **argv) {
     t_res_tex_unarmed();
     t_linear_unarmed_retry();
     t_res_resolve_memos();
+    t_res_cbuf_item_slot();
     t_res_bind_fast();
     t_res_drv0_binst();
     t_res_empty_stage_skip();
