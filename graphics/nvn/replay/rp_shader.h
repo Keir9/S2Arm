@@ -62,8 +62,6 @@ struct rp_prog {
     const uint8_t *c1[RP_PROG_STAGES]; uint32_t c1_len[RP_PROG_STAGES]; uint8_t c1_ok;   // NVN_RB_C1：着色器自带的常量段，整段（位 i = 阶段 i 有；长度至少 0x100，
                                                               //   着色器按 vec4 下标可读到整段末尾——八方旅人调色 LUT 读到 2304 字节；iOS nvn_mtl.m c1_store 同样整段，专用缓冲 64 KB）
                                                               //   存储至少有 c1_len 向上补齐到 16 字节那么长（补齐部分为 0），绑定按补齐后的长度
-    nvn_gpu_buf c1_buf[RP_PROG_STAGES]; uint32_t c1_buf_len[RP_PROG_STAGES];   // 回放层缓存：该程序该阶段的持久只读缓冲 + 已建长度（0 = 还没建）。
-                                                              //   只在提交锁内由 rp_draw.c c1_buf_get 读写；热路径直接取，不查表、不加锁。
     uint32_t spill_bytes;                                     // 计算：共享内存溢出缓冲每个线程组的字节数（NVN_RB_SPILL 项）；0 = 没有
     // 最终模块的存储副作用。两位均未设置表示未证明。
     uint8_t fu_readonly_stages, fu_storage_stages;

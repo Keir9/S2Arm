@@ -22,18 +22,18 @@ STAGES = 'g_fb[0][0].u.b.buf != g_fb[1][0].u.b.buf'
 CONTENT = '!memcmp(g_fb[1][0].u.b.buf->cpu, run[i].want, run[i].len)'
 RELEASES = 'g_buf_releases == r0 + 3'
 
-HAVE = '    const uint32_t have = __atomic_load_n(&p->c1_buf_len[st], __ATOMIC_ACQUIRE);'
-RECREATE = '    if (!b || cur != n) {'
+HOT = '    if (e && e->buf[st] && e->len[st] == n) { *sl = (nvn_gpu_slice){e->buf[st], 0, NULL, 0}; return 1; }'
+LOCK = '    if (e && e->buf[st] && e->len[st] == n) {\n        nvn_gpu_buf b = e->buf[st];'
 CALL = 'if (!c1_buf_get(pg, pi, &sl))'
-FREE = '          nvn_gpu_buf_release(e->buf, NULL, NULL);'
-LINK = '        node->buf = nb; node->next = g_c1_live; g_c1_live = node;'
+FREE = '          for (int st = 0; st < RP_PROG_STAGES; st++) if (e->buf[st]) nvn_gpu_buf_release(e->buf[st], NULL, NULL);'
+LINK = '    ne->next = g_c1_all; g_c1_all = ne;'
 
 mutations = [
-    ('每次重建', [(HAVE, '    const uint32_t have = 0;   // 变异：不走缓存'),
-                  (RECREATE, '    if (1) {   // 变异：锁内也不复用')], CREATES),
+    ('每次重建', [(HOT, '    if (0) { *sl = (nvn_gpu_slice){e->buf[st], 0, NULL, 0}; return 1; }   // 变异：不走 memo'),
+                  (LOCK, '    if (0) {\n        nvn_gpu_buf b = e->buf[st];')], CREATES),
     ('调用点不分阶段（都取第 0 片）', [(CALL, 'if (!c1_buf_get(pg, 0, &sl))   // 变异：所有阶段共用第 0 片')], (CONTENT, STAGES, 'g_fb[1][0].u.b.buf &&')),
     ('收尾不 release', [(FREE, '          /* 变异：会话收尾不 release */')], RELEASES),
-    ('建了不挂清单（收尾漏放）', [(LINK, '        node->buf = nb;   // 变异：不挂清单')], RELEASES),
+    ('建了不挂清单（收尾漏放）', [(LINK, '    /* 变异：不挂清单 */')], RELEASES),
 ]
 
 others = ['graphics/nvn/tests/t_nvn_replay.c', 'graphics/nvn/tests/nvn_clear_view_unused.c',
