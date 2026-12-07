@@ -147,37 +147,41 @@ static inline uint64_t cbuf_len(const p_bind_buf *ub) {
     return ub->size < CBUF_SHADER_BYTES ? ub->size : CBUF_SHADER_BYTES;
 }
 
-// 程序自带常量段（C1，stable=1）整个程序生命周期只读：按程序 + 阶段建一块持久 nvn_gpu_buf，首次绑定时拷入，
-// 之后每次绑定直接交这块缓冲，不再每段走 arena_alloc + memcpy，也不再占 g_slc 的格。
-// 缓冲由后端的 cmd_ref 按段保活；会话收尾在 rp_draw_reset 里统一 release（后端 refs 归零后才真正销毁）。
-struct c1_buf_ent {
-    const struct rp_prog *pg;
-    nvn_gpu_buf buf[RP_PROG_STAGES];
-    uint32_t len[RP_PROG_STAGES];
-    struct c1_buf_ent *next;
-};
-static struct c1_buf_ent *g_c1_bufs;
+// 程序自带常量段（C1，stable=1）整个程序生命周期只读：第一次绑定时按程序 + 阶段建一块持久 nvn_gpu_buf，
+// 之后直接读 rp_prog.c1_buf[st]，热路径只有两次加载（长度 + 句柄），无锁、不查表、不遍历链表。
+// 缓冲由后端的 cmd_ref 按段保活；新建时挂进 g_c1_live 清单，会话收尾在 rp_draw_reset 统一 release。
+// 内容长度变了（只在宿主用例）时新建一块，旧块留在清单里到会话收尾才 release：在途段可能还引用它。
+struct c1_live { nvn_gpu_buf buf; struct c1_live *next; };
+static struct c1_live *g_c1_live;
 static pthread_mutex_t g_c1_mu = PTHREAD_MUTEX_INITIALIZER;
 static int c1_buf_get(const struct rp_prog *pg, int st, nvn_gpu_slice *sl) {
     if (!pg || st < 0 || st >= RP_PROG_STAGES || !(pg->c1_ok >> st & 1) || !pg->c1[st] || !pg->c1_len[st]) return 0;
     const uint32_t n = (pg->c1_len[st] + 15u) & ~15u;
-    pthread_mutex_lock(&g_c1_mu);
-    struct c1_buf_ent *e = g_c1_bufs;
-    while (e && e->pg != pg) e = e->next;
-    if (!e) {
-        e = calloc(1, sizeof *e);
-        if (!e) { pthread_mutex_unlock(&g_c1_mu); return 0; }
-        e->pg = pg; e->next = g_c1_bufs; g_c1_bufs = e;
+    struct rp_prog *p = (struct rp_prog *)(uintptr_t)pg;   // 缓存字段由回放层写；来源侧只读 c1 内容
+    const uint32_t have = __atomic_load_n(&p->c1_buf_len[st], __ATOMIC_ACQUIRE);
+    if (have == n) {
+        nvn_gpu_buf b = __atomic_load_n(&p->c1_buf[st], __ATOMIC_RELAXED);
+        if (b) { *sl = (nvn_gpu_slice){b, 0, NULL, 0}; return 1; }
     }
-    if (!e->buf[st] || e->len[st] != n) {
-        nvn_gpu_buf b = NULL; nvn_gpu_err err = {0};
-        if (!nvn_gpu_ok(nvn_gpu_buf_create(n, NVN_GPU_MEM_SHARED, pg->c1[st], &b, &err)) || !b) {
+    pthread_mutex_lock(&g_c1_mu);
+    nvn_gpu_buf b = __atomic_load_n(&p->c1_buf[st], __ATOMIC_RELAXED);
+    const uint32_t cur = __atomic_load_n(&p->c1_buf_len[st], __ATOMIC_RELAXED);
+    if (!b || cur != n) {
+        nvn_gpu_err err = {0};
+        nvn_gpu_buf nb = NULL;
+        if (!nvn_gpu_ok(nvn_gpu_buf_create(n, NVN_GPU_MEM_SHARED, pg->c1[st], &nb, &err)) || !nb) {
             pthread_mutex_unlock(&g_c1_mu); return 0;
         }
-        if (e->buf[st]) nvn_gpu_buf_release(e->buf[st], NULL, NULL);   // 同一程序的内容变了（宿主用例）：旧片由后端按引用保活到段完成
-        e->buf[st] = b; e->len[st] = n;
+        struct c1_live *node = malloc(sizeof *node);
+        if (!node) {   // 记不进清单就放掉新块（还没交给任何段）；旧缓存原样留着
+            nvn_gpu_buf_release(nb, NULL, NULL); pthread_mutex_unlock(&g_c1_mu); return 0;
+        }
+        node->buf = nb; node->next = g_c1_live; g_c1_live = node;
+        __atomic_store_n(&p->c1_buf[st], nb, __ATOMIC_RELAXED);
+        __atomic_store_n(&p->c1_buf_len[st], n, __ATOMIC_RELEASE);
+        b = nb;
     }
-    *sl = (nvn_gpu_slice){e->buf[st], 0, NULL, 0};
+    *sl = (nvn_gpu_slice){b, 0, NULL, 0};
     pthread_mutex_unlock(&g_c1_mu);
     return 1;
 }
@@ -4565,9 +4569,9 @@ done:
 void rp_draw_stats(uint64_t *draws, uint64_t *skips) { if (draws) *draws = g_draws; if (skips) *skips = g_skips; }
 void rp_draw_reset(void) { struct rp_rec *const R = rp_rec_cur; g_fu_seen_gen = g_fu_seen_frame = 0; g_prebind.cmd = NULL;
     { pthread_mutex_lock(&g_c1_mu);
-      while (g_c1_bufs) {
-          struct c1_buf_ent *e = g_c1_bufs; g_c1_bufs = e->next;
-          for (int st = 0; st < RP_PROG_STAGES; st++) if (e->buf[st]) nvn_gpu_buf_release(e->buf[st], NULL, NULL);
+      while (g_c1_live) {
+          struct c1_live *e = g_c1_live; g_c1_live = e->next;
+          nvn_gpu_buf_release(e->buf, NULL, NULL);
           free(e);
       }
       pthread_mutex_unlock(&g_c1_mu); } g_land_bound = -1; rp_access_reset(&g_compute_access); g_compute_access_on = -1; g_ndispatch_access = 0; g_caps_ok = 0; g_ubf_w = 0; g_ubf_done = 0; g_ubf_top_t = 0; memset(g_ubf, 0, sizeof g_ubf); memset(g_ubf_hot, 0, sizeof g_ubf_hot); g_ubf_steal = -1; g_arena_reason_n = 0; g_arena_reason_full = 0; rp_peek_reset(); g_misc_fast = -1; g_ib_c.ok = 0; g_sup_c.ok = 0;   // 会话重开：能力表重新取

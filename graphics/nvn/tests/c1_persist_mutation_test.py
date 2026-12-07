@@ -2,7 +2,7 @@
 """程序自带常量段（C1）持久缓冲（rp_draw.c c1_buf_get，Wave P1）的点变异：
 每个变异体在 build/ 下的副本里只重编 rp_draw.c 再链接，源码树不动。
   · t_c1_persist：同一程序第二次起复用同一块缓冲（顶点/片元各一块、互不串），换程序不串槽，会话收尾各 release 一次。
-  · 负对照：每次重建 / 不按程序区分 / 不分阶段 / 收尾不 release 四种都必须红。
+  · 负对照：每次重建 / 调用点不分阶段 / 收尾不 release / 建了不挂清单 四种都必须红。
 用法：python3 c1_persist_mutation_test.py
 """
 import os
@@ -22,17 +22,18 @@ STAGES = 'g_fb[0][0].u.b.buf != g_fb[1][0].u.b.buf'
 CONTENT = '!memcmp(g_fb[1][0].u.b.buf->cpu, run[i].want, run[i].len)'
 RELEASES = 'g_buf_releases == r0 + 3'
 
-LOOKUP = '''    struct c1_buf_ent *e = g_c1_bufs;
-    while (e && e->pg != pg) e = e->next;'''
-SLICE = '    *sl = (nvn_gpu_slice){e->buf[st], 0, NULL, 0};'
-FREE = '          for (int st = 0; st < RP_PROG_STAGES; st++) if (e->buf[st]) nvn_gpu_buf_release(e->buf[st], NULL, NULL);'
+HAVE = '    const uint32_t have = __atomic_load_n(&p->c1_buf_len[st], __ATOMIC_ACQUIRE);'
+RECREATE = '    if (!b || cur != n) {'
+CALL = 'if (!c1_buf_get(pg, pi, &sl))'
+FREE = '          nvn_gpu_buf_release(e->buf, NULL, NULL);'
+LINK = '        node->buf = nb; node->next = g_c1_live; g_c1_live = node;'
 
 mutations = [
-    ('每次重建', [(LOOKUP, '    struct c1_buf_ent *e = NULL;   // 变异：不查已有表')], CREATES),
-    ('不按程序区分', [(LOOKUP, '''    struct c1_buf_ent *e = g_c1_bufs;
-    /* 变异：总是用表头 */''')], CREATES),
-    ('不分阶段（都取第 0 片）', [(SLICE, '    *sl = (nvn_gpu_slice){e->buf[0], 0, NULL, 0};   // 变异：所有阶段共用第 0 片')], (CONTENT, 'g_fb[1][0].u.b.buf &&')),
+    ('每次重建', [(HAVE, '    const uint32_t have = 0;   // 变异：不走缓存'),
+                  (RECREATE, '    if (1) {   // 变异：锁内也不复用')], CREATES),
+    ('调用点不分阶段（都取第 0 片）', [(CALL, 'if (!c1_buf_get(pg, 0, &sl))   // 变异：所有阶段共用第 0 片')], (CONTENT, STAGES, 'g_fb[1][0].u.b.buf &&')),
     ('收尾不 release', [(FREE, '          /* 变异：会话收尾不 release */')], RELEASES),
+    ('建了不挂清单（收尾漏放）', [(LINK, '        node->buf = nb;   // 变异：不挂清单')], RELEASES),
 ]
 
 others = ['graphics/nvn/tests/t_nvn_replay.c', 'graphics/nvn/tests/nvn_clear_view_unused.c',
