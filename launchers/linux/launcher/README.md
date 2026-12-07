@@ -1,0 +1,74 @@
+# Linux 启动器（x86_64，Avalonia）
+
+这是 Windows 启动器 `launchers/windows/launcher` 的 Linux 副本（方案 B）：页面、布局、颜色、字体、共享文案全部复用，**不重画 UI**；只替换宿主层。
+
+## 目录
+
+```
+App/       Avalonia 页面（从 windows/launcher/App 复制）
+Protocol/  作业协议与进程启动（从 windows/launcher/Protocol 复制）
+Runtime/s2arm_env.sh  Linux 作业环境（PATH / S2A_ENGINE / Darling / Metal）
+S2Arm.Linux.csproj
+```
+
+## 明确不做的事
+
+- 不改 `launchers/windows` 或 `launchers/macos`。
+- 不在 Linux 上编译 iOS 程序：iOS 壳仍来自发布包 `Shell/`，游戏镜像由 `ios/embed.py` 纯 Python 写。
+- 不把 Apple Metal 工具链打进安装包：首次设置时由用户接受许可后下载。
+
+## 宿主差异
+
+| 能力 | Windows | Linux |
+|---|---|---|
+| 作业启动 | `cmd.exe` + `s2arm_env.cmd` | `/bin/sh` + `s2arm_env.sh` |
+| 私有目录 | `%LOCALAPPDATA%` | `$XDG_DATA_HOME/S2Arm` |
+| 默认库 | `%USERPROFILE%\\S2Arm` | `$HOME/S2Arm` |
+| 打开文件夹 | `explorer.exe` | `xdg-open` |
+| 更新 | NetSparkle | 暂不启用；后续接 AppImage / updater |
+| 装机 | Impactor Windows | Impactor Linux AppImage / `plumesign-linux` |
+| 离线着色器 | Metal Developer Tools | Darling + Apple Metal Toolchain（一键下载） |
+
+## 同步规则
+
+改 `App/` 或 `Protocol/` 里的 UI / 协议时，必须同时改 Windows 同文件；这份副本只允许存在宿主层差异（`EnvironmentProbe`、`LibraryPaths`、`PrivateJobRequest`、`LibraryDrivePicker`、`LauncherReveal`、`UpdateClient`、`ControlCommands`、`*Impactor*`）。稳定后再合并回共享 UI 库。
+
+## 构建
+
+```sh
+dotnet publish launchers/linux/launcher/App/S2Arm.Linux.csproj -c Release -r linux-x64 --self-contained true -p:PublishAot=true -o build/linux/S2Arm
+```
+
+发布目录需要 `Engine/`、`Runtime/`（含 `s2arm_env.sh`）、`Shell/`、`Fonts/`、`darling/`（见 `launchers/linux/bundle_linux.py`）。
+
+## 打包（x86_64 Linux）
+
+```sh
+# 1. 预编工具（要 .NET 10 SDK / clang / cmake / ninja / make；第一次改写器还要 build/rewriter-deps）
+python3 runtime/rewriter/prepare_deps.py build/rewriter-deps
+python3 launchers/linux/bundle_prepare_linux.py build/linux/Prepare
+
+# 2. 可搬 Python 运行时（python-build-standalone 一类解压后的根目录，要 bin/python3）+ 钉版 zstd 1.5.7
+python3 launchers/linux/bundle_runtime_linux.py build/linux/RuntimeRoot --python /path/to/python --zstd /path/to/zstd-1.5.7
+
+# 3. 装目录（AppDir 形态）或直接出 AppImage（要 appimagetool）
+python3 launchers/linux/bundle_linux.py build/linux/S2ArmAppDir \
+  --launcher build/linux/S2Arm \
+  --runtime build/linux/RuntimeRoot/Runtime \
+  --shell build/linux/Shell \
+  --fonts build/linux/Fonts \
+  --prepare build/linux/Prepare/Binaries/Prepare \
+  --darling build/linux/darling \
+  --ipsw build/linux/tools/ipsw --sevenzip build/linux/tools/7zz \
+  --appimage build/linux/S2Arm-x86_64.AppImage
+```
+
+`--darling` 指向 Darling 安装前缀（含 `bin/darling`、`libexec/darling`、`proot`；`mozilla/darling` 的 `standalone` 构建）。打包时把 `libexec/darling` 放到同一位置，AppImage 里用 proot 把整个前缀绑到 `/opt/s2arm-darling`，前缀（`DPREFIX`）放在 `~/.local/share/S2Arm/darling-prefix`，这样挂载点每次不同也不影响 Darling 的 overlay。
+
+`--ipsw` / `--sevenzip` 可选：放进 `Runtime/tools/` 后，设置页的一键下载才能解开 Apple 的 MetalToolchain 资产。Apple 的工具链不随包分发。
+
+## 测试
+
+```sh
+bash tests/linux_launcher_test.sh
+```

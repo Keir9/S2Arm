@@ -58,6 +58,8 @@ def format_ok(fmt, *, system):
     fmt = (fmt or "").lower()
     if not fmt:
         return True
+    if system == "Linux":
+        return True   # 认不出的 Linux 文件系统也不拦：读不到 / 认不出不是物理上做不下去
     return fmt in (WIN_OK_FORMATS if system == "Windows" else MAC_OK_FORMATS)
 
 
@@ -73,6 +75,8 @@ def slack_reason(fmt, cluster, *, system):
     fmt = (fmt or "").lower()
     if (cluster or 0) >= SLACK_CLUSTER:
         return "cluster"
+    if system == "Linux":
+        return "format" if fmt and fmt not in ("btrfs", "xfs") else None   # 只有 btrfs / xfs 常见 reflink；其余照用、只提示多占
     if fmt and fmt not in (WIN_OK_FORMATS if system == "Windows" else ("apfs",)):   # 能放游戏库（format_ok）不等于不多占：HFS+ 能放、但不能克隆
         return "format"
     return None

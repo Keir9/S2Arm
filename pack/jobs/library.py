@@ -532,6 +532,16 @@ def volume_format(path):
                 return m.group(2).strip().lower()
     except (OSError, IndexError, subprocess.TimeoutExpired):
         pass
+    # Linux 发行版不一定有 /sbin/mount（也可能没有 df 的 BSD 输出）；/proc/mounts 是内核的同一份挂载表。
+    if sys.platform.startswith("linux"):
+        try:
+            mount_point = subprocess.run(["/bin/df", "-P", str(p)], capture_output=True, text=True, timeout=20).stdout.splitlines()[-1].split(None, 5)[5]
+            for line in Path("/proc/mounts").read_text(encoding="utf-8", errors="replace").splitlines():
+                fields = line.split()
+                if len(fields) >= 3 and fields[1] == mount_point:
+                    return fields[2].strip().lower()
+        except (OSError, IndexError, subprocess.TimeoutExpired):
+            pass
     return ""
 
 
@@ -603,7 +613,7 @@ def location_slack(path):
     """存放位置的卷格式、分配单元，以及要不要提示出包会多占空间、为什么（libloc.slack_reason：cluster 大簇 / format 不能克隆或硬链接；只提示不拦）"""
     import libloc
     fmt, cluster = volume_format(path), volume_cluster(path)
-    reason = libloc.slack_reason(fmt, cluster, system="Windows" if os.name == "nt" else "Darwin")
+    reason = libloc.slack_reason(fmt, cluster, system="Windows" if os.name == "nt" else ("Linux" if sys.platform.startswith("linux") else "Darwin"))
     return dict(format=fmt, clusterBytes=cluster, slackWarning=reason is not None, slackReason=reason)
 
 def require_apfs(path, accept=False, extra=(None, 0)):
@@ -615,6 +625,10 @@ def require_apfs(path, accept=False, extra=(None, 0)):
         #   认得出的风险，玩家确认（accept）就照用（v0.3.1）；FAT32 单个文件超 4 GB 才是真做不下去，出包开头按 IMG 大小判（require_fat32_fits）
         if not libloc.format_ok(fmt, system="Windows") and not accept:
             raise Failure(libloc.win_format_message(fmt, *extra), code="library_bad_format")
+        return fmt
+    if sys.platform.startswith("linux"):
+        # Linux 出包机：ext4 / btrfs / xfs 等都能放游戏库；reflink 只是省空间，不是能不能出包的前提。
+        # 读不到格式也不拦（同 Mac / Windows 的「认不出不停」口径）。
         return fmt
     # Mac 放开 HFS+ 与 exFAT（v0.3.1「拿不准不停」，libloc.MAC_OK_FORMATS；exFAT 来自外部 PR #395）：克隆自动退回普通拷贝（cp -c、core / clonedir / 各工具的 clonefile 都退）；
     #   HFS+ 有 RENAME_EXCL，exFAT 没有（11-12 映像实测 ENOTSUP）——出包链路上的发布处退回「目标不存在才改名」（tools/clonedir.py、pack/app_bundle.py 组 IPA）；
@@ -628,7 +642,7 @@ def require_local(path):
     """游戏库不能在云盘同步目录里（11-07 启动器，libloc.cloud_folder）：iCloud Drive / OneDrive / Dropbox 等会上传几十 GB 中间产物、
     换成占位文件，出包中途读不到。预检已经提示（toolchain.preflight / winenv），这里是最后一道（直接调接口的也拦）"""
     import libloc
-    system = "Windows" if os.name == "nt" else "Darwin"
+    system = "Windows" if os.name == "nt" else ("Linux" if sys.platform.startswith("linux") else "Darwin")
     cloud = libloc.cloud_folder(str(path), system=system, home=str(Path.home()), env=dict(os.environ), exists=os.path.exists)
     if cloud:
         raise Failure(libloc.CLOUD_MESSAGE.format(cloud=cloud), code="library_in_cloud")

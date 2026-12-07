@@ -33,6 +33,7 @@ from pack.multi_program import programs_of   # noqa: E402
 R = Path(__file__).resolve().parents[2]
 PY = sys.executable
 WIN = os.name == 'nt'
+LINUX = sys.platform.startswith('linux')
 SRC_EXT = ('.nsp', '.xci', '.nsz', '.xcz')
 
 
@@ -230,13 +231,23 @@ def env_items(target, shell):
         add('dotnet', shutil.which('dotnet'), 'nx_unpack / RomFS 索引 / 直连出库（.NET 10 SDK）')
     if pre:
         sys.path.insert(0, str(R / 'graphics/widen/scan')); sys.path.insert(0, str(R / 'graphics/tools')); sys.path.insert(0, str(R / 'graphics/tools/shbake')); import ui_lyt, nxfmt, nxsh_extract
-        miss = [n for n, ok in (('dsx/dsx.dll', prebuilt('dsx/dsx.dll')), ('codecs/' + ui_lyt.yaz0enc_name(), ui_lyt.yaz0enc_prebuilt()),
+        dsx_name = 'dsx/dsx.dll' if WIN else ('dsx/libdsx.so' if LINUX else 'dsx/libdsx.dylib')
+        miss = [n for n, ok in ((dsx_name, prebuilt(dsx_name)), ('codecs/' + ui_lyt.yaz0enc_name(), ui_lyt.yaz0enc_prebuilt()),
                                 ('codecs/libyaz0dec', nxfmt.prebuilt_lib()), ('codecs/libcrilayla', nxsh_extract.cri_prebuilt())) if not ok]
         add('clang', not miss, f'预编直连翻译库 dsx / Yaz0 / CRI 小库（{pre}）' + (f'缺 {"、".join(miss)}' if miss else '齐'))
     else:
         add('clang', os.environ.get('S2A_CLANG') or shutil.which('clang'), '直连翻译库 dsx / Yaz0 小库现编')
-    metal = metal_exe()
-    add('metal', metal.is_file() if WIN else True, f'Metal Developer Tools（{metal.parent}；S2A_METAL_BIN 可指定，否则查 PATH / 官方安装目录）')
+    if LINUX:
+        # Linux 的 Metal 走 Darling + 用户接受 Apple 许可后下载的工具链（不在随包预编件里）。
+        root = Path(os.environ.get('S2A_METAL_TOOLCHAIN') or Path.home() / '.local/share/S2Arm/metal/toolchain')
+        shim = Path(os.environ.get('S2A_METAL_SHIM') or R / 'tools/darling-metal')
+        install = Path(os.environ.get('S2A_DARLING_INSTALL') or Path.home() / '.local/share/S2Arm/darling')
+        ok = ((root / 'bin/metal').is_file() and (shim / 'xcrun').is_file()
+              and (install / 'bin/darling').is_file() and (install / 'libexec/darling').is_dir())
+        add('metal', ok, f'Darling（{install}）+ Apple Metal Toolchain（{root}）；设置里可一键安装工具链', found=(root / 'bin/metal').is_file())
+    else:
+        metal = metal_exe()
+        add('metal', metal.is_file() if WIN else True, f'Metal Developer Tools（{metal.parent}；S2A_METAL_BIN 可指定，否则查 PATH / 官方安装目录）')
     sys.path.insert(0, str(R / 'graphics/tools/shbake')); import zstd_lib
     try: zstd_lib._lib(); zok, zwhy = True, 'libzstd 已装上'
     except zstd_lib.ZstdError as e: zok, zwhy = False, f'{e}（zstd 官方发行包加进 PATH）'
@@ -268,7 +279,7 @@ def env_items(target, shell):
         add('clang++', shutil.which('clang++'), '直连库现编 spirv-cross 命令行（spvc_inproc.py cli）')
     from pack.orch.stages import LAYOUT_ZSTD   # 布局阶段钉的 zstd 命令行版本（11-05 一次成功线 ty4 01009B500007C000：Windows 出包机 1.5.6，轻阶段才报「布局需要钉版zstd 1.5.7」）
     zc = shutil.which('zstd'); zv = subprocess.run([zc, '--version'], capture_output=True, text=True).stdout.strip() if zc else ''
-    add('zstd-cli', re.search(rf'\bv{re.escape(LAYOUT_ZSTD)}\b', zv), f'布局阶段要 zstd 命令行 {LAYOUT_ZSTD}（现有：{zv or "PATH 上没有"}；官方发行包 zstd-v{LAYOUT_ZSTD}-win64 放进机器环境 PATH）', found=bool(zv))
+    add('zstd-cli', re.search(rf'\bv{re.escape(LAYOUT_ZSTD)}\b', zv), f'布局阶段要 zstd 命令行 {LAYOUT_ZSTD}（现有：{zv or "PATH 上没有"}；' + (f'官方发行包 zstd-v{LAYOUT_ZSTD}-win64 放进机器环境 PATH' if WIN else f'装 zstd {LAYOUT_ZSTD}（发行版包管理器或官方源码编）') + '）', found=bool(zv))
     if target == 'ios':
         sys.path.insert(0, str(R / 'pack/shell')); import manifest
         want = manifest.current_id()
@@ -630,9 +641,20 @@ def direct(run, cur, target, jobs, tid=None, name='direct'):
                 f'在「准备这台电脑」装好 Metal 开发工具后重新出包就不卡')
         run.ev('direct_skipped', reason='metal_missing')
         return None
+    if LINUX and target != 'android' and not _linux_metal_ready():
+        run.say('【黄】没有可用的 Darling Metal 工具链：这次不带着色器库，游戏能玩，首次遇到的画面现编、前几分钟会卡；'
+                '在设置里装好离线着色器后重新出包就不卡')
+        run.ev('direct_skipped', reason='metal_missing')
+        return None
     out = run.out / name   # 多程序合集序号 n：direct_p<n>（sub_programs）
-    dsx = (prebuilt('dsx/dsx.dll') or R / 'build/dsx/win/dsx.dll') if WIN else None   # 直连翻译库：启动器随发版预编的在就用（同 Mac pack/stage_direct.sh 内置 dsx/libdsx.dylib）
-    if WIN and not prebuilt('dsx/dsx.dll'): run.step('编 dsx', lambda: run.sh([PY, '-X', 'utf8', str(R / 'graphics/dsx/dsx_win.py'), str(dsx)], 'dsx_build.log'))
+    dsx = None
+    if WIN:
+        dsx = prebuilt('dsx/dsx.dll') or R / 'build/dsx/win/dsx.dll'   # 直连翻译库：启动器随发版预编的在就用（同 Mac pack/stage_direct.sh 内置 dsx/libdsx.dylib）
+        if not prebuilt('dsx/dsx.dll'): run.step('编 dsx', lambda: run.sh([PY, '-X', 'utf8', str(R / 'graphics/dsx/dsx_win.py'), str(dsx)], 'dsx_build.log'))
+    elif LINUX:
+        dsx = prebuilt('dsx/libdsx.so') or R / 'build/dsx/linux/libdsx.so'
+        if not Path(dsx).is_file():
+            run.step('编 dsx', lambda: run.sh(['make', '-C', str(R / 'graphics/dsx'), f'ROOT={R}', str(dsx)], 'dsx_build.log'))
     dp = cur / 'direct_profile.json'   # 配置推导阶段写的档（零配置生成的在产物根 direct-profile/<键>/，手写档在仓库 graphics/nvn/games）
     prof = json.loads(dp.read_text(encoding='utf-8')) if dp.is_file() else {}
     games = cur / prof['DM_GAMES_DIR'] if prof.get('DM_GAMES_DIR') else R / 'graphics/nvn/games'
@@ -643,8 +665,13 @@ def direct(run, cur, target, jobs, tid=None, name='direct'):
                S2A_PY=sys.executable, S2A_PYTHON=sys.executable)
     # Python / C# 编译器包装都读这个目录，metal 与 metallib 必须来自同一安装。
     if WIN and target != 'android': env['S2A_METAL_BIN'] = mixed(metal_bin())
+    if LINUX and target != 'android':
+        # Linux 没有 xcrun：把 tools/darling-metal/xcrun 放到 PATH 最前，Build.cs / dmsh_chain.py 不用改。
+        env['S2A_METAL_BACKEND'] = 'darling'
+        shim = os.environ.get('S2A_METAL_SHIM') or str(R / 'tools/darling-metal')
+        env['PATH'] = shim + os.pathsep + env['PATH']
     if dsx: env['DSX_LIB'] = mixed(dsx)
-    gv = prebuilt('glslang/glslangValidator.exe')   # OpenGL 款离线翻译（gl_shaders.py 认 GLSLANG）：预编的在、调用方没另给就用它
+    gv = (prebuilt('glslang/glslangValidator') or shutil.which('glslangValidator')) if LINUX else prebuilt('glslang/glslangValidator.exe')
     if gv and 'GLSLANG' not in env: env['GLSLANG'] = mixed(gv)
     src = None if os.environ.get('S2A_PSO_SOURCES') else pso_sources(tid)
     if src: env['S2A_PSO_SOURCES'] = src
@@ -668,6 +695,18 @@ def direct(run, cur, target, jobs, tid=None, name='direct'):
     # 淘汰放在放锁之后（11-16 极速出包定因：原先拿着同款锁淘汰，同款下一单白等 98 秒）：本款照旧列在「在用」里、整款不动，接手的同款单用的也是这一款
     dcache_lru(run, root, tid.upper())
     return out
+
+
+def _linux_metal_ready():
+    """Linux 离线着色器：Darling + Apple Metal 工具链是否就绪（s2arm_env.sh / LinuxHost 会设这些变量）。"""
+    if os.environ.get('S2A_METAL_BACKEND') != 'darling':
+        return False
+    root = Path(os.environ.get('S2A_METAL_TOOLCHAIN') or Path.home() / '.local/share/S2Arm/metal/toolchain')
+    shim = Path(os.environ.get('S2A_METAL_SHIM') or R / 'tools/darling-metal')
+    install = Path(os.environ.get('S2A_DARLING_INSTALL') or Path.home() / '.local/share/S2Arm/darling')
+    launcher = install / 'bin/darling'
+    return ((root / 'bin/metal').is_file() and (shim / 'xcrun').is_file()
+            and launcher.is_file() and (install / 'libexec/darling').is_dir())
 
 
 def cpso(run, dlib, jobs, tid):
@@ -792,7 +831,7 @@ def ipa(run, w, game, shell, bundle_id, suffix=''):
     title = subprocess.run([PY, '-X', 'utf8', str(R / 'pack/display_name.py'), str(w), '--title'], capture_output=True, text=True, encoding='utf-8').stdout.strip()
     env = dict(os.environ, PYTHONUTF8='1')
     run.step('ipa 收尾', lambda: run.sh([PY, '-X', 'utf8', str(R / 'pack/ipa_tail.py'), '--work', str(w), '--game', game, '--shell', str(shell),
-                                        '--bundle-id', bundle_id or f'io.github.s2arm.{game}', '--suffix', suffix, '--key', f'win {game}',
+                                        '--bundle-id', bundle_id or f'io.github.s2arm.{game}', '--suffix', suffix, '--key', f'{"win" if WIN else ("linux" if LINUX else "mac")} {game}',
                                         '--title', title, '--sign', 'none', *save_identity_args()], 'ipa_tail.log', env=env))
     return w / 'pkg' / f'{game}.ipa', title
 

@@ -1,5 +1,7 @@
 # Linux 作业文本客户端原型（#705）
 
+> 图形启动器（Avalonia，方案 B）在 [`launcher/`](launcher/README.md)；打包脚本见 `bundle_*.py`。本文件描述的是更早的文本只读原型。
+
 只消费已有 `pack/jobs/main.py` 的 `get/events/cancel`。不创建 worker、调度器或持久库，不接游戏导入、出包、安装、自动恢复或 Android 设备接口；不替代 Mac 启动器。需要 Python 3.12+；源码树运行，不安装额外依赖。
 
 ```sh

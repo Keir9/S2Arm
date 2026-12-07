@@ -1247,6 +1247,8 @@ def standard_private():
     """前端缺省的私有目录（s2armctl root() 同一规则）；用 --data-root 等自定义数据目录时不搬库（测试、多开不会写到玩家主目录）"""
     if os.name == "nt":
         return Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local") / "S2Arm" / "WindowsLauncher"
+    if sys.platform.startswith("linux"):
+        return Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share") / "S2Arm"
     return Path.home() / "Library" / "Application Support" / "S2Arm"
 
 
