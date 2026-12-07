@@ -73,7 +73,7 @@ static void same_synced(int s) {   // 比对档：说「相同」的这一笔，
 }   // 比对档：说「相同」的这一笔，完整路径却真同步了字节 = 判定漏了
 static int same_list(int s, nvn_gpu_cmd c, uint32_t key, int n, const uint64_t *a, const uint64_t *l, const struct rp_prog *pg, struct sm_env *out) {   // 1 = 上一笔的结果还是这一笔的
     struct sm_list *p = &g_sm_l[s];
-    if (!g_sm_mode) { if (out) memset(out, 0, sizeof *out); sm_note(s, SMW_ENV); return 0; }   // 关着：不采环境（9400 安卓缺省）
+    if (!g_sm_mode) { p->ok = 0; if (out) memset(out, 0, sizeof *out); sm_note(s, SMW_ENV); return 0; }   // 关着：不采环境（9400 安卓缺省）；清 ok，档 0→1 切回时首笔必走完整路径
     const struct sm_env now = sm_env_now(c); if (out) *out = now;
     int w = pg->vac || g_layer_iter ? SMW_ENV : !p->ok ? SMW_FIRST : p->pg != pg ? SMW_PROG : p->key != key || p->n != n || memcmp(p->a, a, sizeof *a * (size_t)n) || memcmp(p->l, l, sizeof *l * (size_t)n) ? SMW_INPUT
           : p->e.sub != now.sub ? SMW_SUB : p->e.ep != now.ep ? SMW_EPOCH : p->e.dirty != now.dirty || p->e.lser != now.lser ? SMW_DIRTY : p->e.map != now.map || p->e.pool != now.pool ? SMW_MAP
