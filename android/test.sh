@@ -38,6 +38,11 @@ s2a_gate_step javac -encoding UTF-8 -d "$out/java" \
     "$android_dir/app/src/main/java/org/s2arm/android/AudioFocusPolicy.java" \
     "$android_dir/tests/AudioFocusPolicyTest.java"
 s2a_gate_step java -ea -cp "$out/java" org.s2arm.android.AudioFocusPolicyTest
+# Private files documents provider: path resolution, hidden keys/ and symlink escape (same java.nio code the device provider uses).
+s2a_gate_step javac -encoding UTF-8 -d "$out/java" \
+    "$android_dir/app/src/main/java/org/s2arm/android/PrivateFilesAccess.java" \
+    "$android_dir/tests/PrivateFilesAccessTest.java"
+s2a_gate_step java -ea -cp "$out/java" org.s2arm.android.PrivateFilesAccessTest
 # Diagnostic archive preflight: synthetic names and sizes only; never reads logs.
 s2a_gate_step bash "$android_dir/tests/diagnostics/run.sh"
 # Capacity selection is shared by the production Android host implementation.

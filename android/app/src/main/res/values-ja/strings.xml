@@ -82,6 +82,8 @@
     <string name="save_diagnostics">診断をファイルに保存…</string>
     <string name="save_diagnostics_done">診断を保存しました：%1$s</string>
     <string name="save_diagnostics_failed">そこには診断ファイルを保存できませんでした。別の場所を選んで、もう一度お試しください。</string>
+    <!-- 私有目录（PrivateFilesProvider）：系统文件管理器侧边栏里这个根的标题 -->
+    <string name="private_files_root_title">S2Arm のファイル</string>
     <string name="report_problem">問題を報告…</string>
     <string name="report_title">問題を報告</string>
     <string name="report_message">このデバイスのログとデバイス情報をアップロードして原因を調べ、短いコードをお渡しします。どのゲームで、何をして、何が起きたかを書いてください。</string>

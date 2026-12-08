@@ -82,6 +82,8 @@
     <string name="save_diagnostics">Enregistrer le diagnostic dans un fichier…</string>
     <string name="save_diagnostics_done">Diagnostic enregistré : %1$s</string>
     <string name="save_diagnostics_failed">Impossible d\'enregistrer le fichier de diagnostic à cet endroit. Choisissez un autre emplacement, puis réessayez.</string>
+    <!-- 私有目录（PrivateFilesProvider）：系统文件管理器侧边栏里这个根的标题 -->
+    <string name="private_files_root_title">Fichiers S2Arm</string>
     <string name="report_problem">Signaler un problème…</string>
     <string name="report_title">Signaler un problème</string>
     <string name="report_message">Nous enverrons les journaux et les informations de cet appareil pour trouver la cause, puis vous donnerons un code court. Indiquez quel jeu, ce que vous avez fait et ce que vous avez vu.</string>

@@ -145,6 +145,8 @@
     <string name="save_diagnostics">保存诊断包到文件…</string>
     <string name="save_diagnostics_done">诊断包已保存：%1$s</string>
     <string name="save_diagnostics_failed">诊断包没能存到那里。请换个位置再试一次。</string>
+    <!-- 私有目录（PrivateFilesProvider）：系统文件管理器侧边栏里这个根的标题 -->
+    <string name="private_files_root_title">S2Arm 文件</string>
     <!-- 故障报修（DiagReport / ReportDialog）：措辞同 iOS diag.report.* / diag.upload.*；被拒 / 服务器出错按玩家句不露错误码与 HTTP 状态码（只进日志），与 iOS 不逐字相同 -->
     <string name="report_problem">故障报修…</string>
     <string name="report_title">故障报修</string>

@@ -82,6 +82,8 @@
     <string name="save_diagnostics">儲存診斷包到檔案…</string>
     <string name="save_diagnostics_done">診斷包已儲存：%1$s</string>
     <string name="save_diagnostics_failed">診斷包沒能存到那裡。請換個位置再試一次。</string>
+    <!-- 私有目录（PrivateFilesProvider）：系统文件管理器侧边栏里这个根的标题 -->
+    <string name="private_files_root_title">S2Arm 檔案</string>
     <string name="report_problem">故障報修…</string>
     <string name="report_title">故障報修</string>
     <string name="report_message">會上傳這台裝置的日誌和裝置資訊，幫我們找原因，然後給你一個短碼。請寫清哪款遊戲、做了什麼、看到了什麼。</string>

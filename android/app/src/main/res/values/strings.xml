@@ -95,6 +95,8 @@
     <string name="save_diagnostics">Save diagnostics to file…</string>
     <string name="save_diagnostics_done">Diagnostics saved: %1$s</string>
     <string name="save_diagnostics_failed">Couldn\'t save the diagnostics file there. Choose another place, then try again.</string>
+    <!-- 私有目录（PrivateFilesProvider）：系统文件管理器侧边栏里这个根的标题 -->
+    <string name="private_files_root_title">S2Arm files</string>
     <!-- Report a problem (DiagReport / ReportDialog): wording from iOS diag.report.* / diag.upload.*; rejected / server error are player sentences without the error code or HTTP status (log only), so they differ from iOS -->
     <string name="report_problem">Report a Problem…</string>
     <string name="report_title">Report a Problem</string>
