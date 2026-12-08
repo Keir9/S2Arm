@@ -1875,10 +1875,12 @@ static int compute_read_buf(nvn_gpu_buf b, uint64_t off, uint64_t bytes) {
 }
 static int compute_read_view(nvn_gpu_view v) {
     nvn_gpu_access_span span;
-    if (!g_compute_access.has_img) return 0;   // 写集里没有图像写：不用问后端要视图跨度
+    // 写集里既没有缓冲写也没有图像写：不用问后端要视图跨度。TBUF / IMAGE_TBUF 是缓冲视图（aspects=0），
+    // 不能只看 has_img，否则「COMPUTE 写 buffer → FRAGMENT TBUF 读」的 RAW 屏障会漏。
+    if (!g_compute_access.has_buf && !g_compute_access.has_img) return 0;
     if (!v) return 0;   // 缺资源交给原来的绑定校验具名拒绝
     if (!nvn_gpu_view_access_span(v, &span)) return -1;
-    return rp_access_read_img(&g_compute_access, &span);
+    return rp_access_read(&g_compute_access, &span);
 }
 // 弱链接[replay]：nvn_gpu_pool_access_view
 static int compute_read_pool(nvn_gpu_pool_table table) {
