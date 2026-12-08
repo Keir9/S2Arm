@@ -138,6 +138,18 @@ def bundle(target: Path) -> None:
     shutil.copy2(source, rw / "s2a-rewrite")
     (rw / "s2a-rewrite.source").write_text(rewriter.source_digest() + "\n", encoding="utf-8")
 
+    say("[Prepare] devpush")
+    # 装到 iPhone：签名装机用随包 plumesign（ThirdParty/Impactor），把资源包推进 App 容器用 s2a-devpush（house_arrest + AFC）。
+    #   与 Windows 的 Binaries/Prepare/devpush/s2a-devpush.exe 同一个名字（tools/push_pack.py devpush_path 按平台取）
+    devpush = tools / "devpush/s2a-devpush"
+    devpush.parent.mkdir()
+    run(["cargo", "build", "--release", "--locked", "--manifest-path", str(ROOT / "pack/devpush/Cargo.toml")], logs / "devpush.log")
+    built_devpush = ROOT / "pack/devpush/target/release/s2a-devpush"
+    if not built_devpush.is_file():
+        raise SystemExit("error: devpush: cargo build produced no pack/devpush/target/release/s2a-devpush")
+    shutil.copy2(built_devpush, devpush)
+    devpush.chmod(0o755)
+
     say("[Prepare] codecs")
     sys.path.insert(0, str(ROOT / "graphics/widen/scan"))
     sys.path.insert(0, str(ROOT / "graphics/tools"))

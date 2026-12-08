@@ -178,7 +178,10 @@ ROMFS_EXE = 'romfs/' + ('romfs_index.exe' if WIN else 'romfs_index')   # 预编 
 def prebuilt(rel, ident=None):
     """启动器随发版预编的件（S2A_PREBUILT_TOOLS = Binaries/Prepare，launchers/windows/bundle_prepare_win.py 编；同 dsh_batch.py prebuilt 的口径）：
     文件在、且给了身份时与同目录 .src_digest 相同 → 路径；没设 / 不在 / 身份不符（引擎源码比预编件新）→ None，调用方照旧现编"""
-    d = os.environ.get('S2A_PREBUILT_TOOLS')
+    # 只有 Linux 发版走这条兜底（引擎目录里真随包了 Prepare）。Windows / Mac 保持「没变量就现编」：
+    #   那边变量一定被作业层设上，兜底只会在开发树里命中旧件，而 ident=None 的几处只判文件在不在、不核身份
+    fallback = str(R / 'Binaries/Prepare') if sys.platform.startswith('linux') else None
+    d = os.environ.get('S2A_PREBUILT_TOOLS') or fallback
     if not d: return None
     p = Path(d, rel)
     if ident is not None:

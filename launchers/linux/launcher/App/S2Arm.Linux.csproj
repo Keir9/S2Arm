@@ -23,13 +23,13 @@
       <Output TaskParameter="ConsoleOutput" PropertyName="S2ArmTag" />
     </Exec>
     <!-- 顶栏版本号（11-11 维护者，同 Mac build_app.py）：HEAD 正好是发版 tag 且没改动 = 正式版「0.3.0」；否则开发版「<版本>-dev+<短提交号>」。界面前面加 v -->
-    <Exec Command="git tag --points-at HEAD --list v* --sort=-v:refname" WorkingDirectory="$(MSBuildProjectDirectory)" ConsoleToMSBuild="true" IgnoreExitCode="true" StandardOutputImportance="low" StandardErrorImportance="low">
+    <Exec Condition="'$(S2ArmExactTag)' == ''" Command="git tag --points-at HEAD --list v* --sort=-v:refname" WorkingDirectory="$(MSBuildProjectDirectory)" ConsoleToMSBuild="true" IgnoreExitCode="true" StandardOutputImportance="low" StandardErrorImportance="low">
       <Output TaskParameter="ConsoleOutput" PropertyName="S2ArmExactTag" />
     </Exec>
-    <Exec Command="git rev-parse --short=7 HEAD" WorkingDirectory="$(MSBuildProjectDirectory)" ConsoleToMSBuild="true" IgnoreExitCode="true" StandardOutputImportance="low" StandardErrorImportance="low">
+    <Exec Condition="'$(S2ArmCommit)' == ''" Command="git rev-parse --short=7 HEAD" WorkingDirectory="$(MSBuildProjectDirectory)" ConsoleToMSBuild="true" IgnoreExitCode="true" StandardOutputImportance="low" StandardErrorImportance="low">
       <Output TaskParameter="ConsoleOutput" PropertyName="S2ArmCommit" />
     </Exec>
-    <Exec Command="git status --porcelain --untracked-files=no" WorkingDirectory="$(MSBuildProjectDirectory)" ConsoleToMSBuild="true" IgnoreExitCode="true" StandardOutputImportance="low" StandardErrorImportance="low">
+    <Exec Condition="'$(S2ArmDirty)' == ''" Command="git status --porcelain --untracked-files=no" WorkingDirectory="$(MSBuildProjectDirectory)" ConsoleToMSBuild="true" IgnoreExitCode="true" StandardOutputImportance="low" StandardErrorImportance="low">
       <Output TaskParameter="ConsoleOutput" PropertyName="S2ArmDirty" />
     </Exec>
     <PropertyGroup>
@@ -57,6 +57,8 @@
     <!-- 各语言叠加文案（共享 l10n/<语言>.json，Mac 同一份）：加一门语言只加文件（11-14） -->
     <EmbeddedResource Include="../../../shared/l10n/*.json" LogicalName="S2Arm.l10n.%(Filename).json" />
     <AvaloniaResource Include="Assets/Fonts/*.ttf" />
+    <!-- Noto Sans SC 只在低门槛构建里下载（build_portable.sh）；本地直接 publish 没有这份也能编，只是中文回退到系统字体 -->
+    <AvaloniaResource Include="Assets/Fonts/*.otf" />
     <AvaloniaResource Include="Assets/S2Arm.ico" />
     <AvaloniaResource Include="../../../macos/Branding/AppIcon-1024.png" Link="Assets/AppIcon.png" />
     <AvaloniaResource Include="../../../macos/Branding/wordmark-transparent.png" Link="Assets/Wordmark.png" />

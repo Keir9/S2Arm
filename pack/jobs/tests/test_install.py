@@ -186,9 +186,11 @@ _ONLINE_DEVICES = install.online_devices   # AssembleTests 的夹具把它换成
 
 
 def _jobs_setup_no_phone_games(self):
-    """JobsTests 的夹具 + 手机上没有别的游戏（install.phone_games 替身：这些用例不测「读手机游戏清单」，那条另有用例）"""
+    """JobsTests 的夹具 + 手机上没有别的游戏（install.phone_games 替身：这些用例不测「读手机游戏清单」，那条另有用例）。
+    平台钉成 Mac：iPhone 那条路（devicectl + Xcode）的用例按 Mac 核，跑在 Linux 开发机上也不跟着变成 Linux 分支。"""
     tj.JobsTests.setUp(self)
     p = um.patch.object(install, "phone_games", lambda c, ph: set()); p.start(); self.addCleanup(p.stop)
+    p = um.patch.object(install, "host_platform", lambda: "mac"); p.start(); self.addCleanup(p.stop)
 
 
 class FlowTests(unittest.TestCase):
@@ -1648,10 +1650,10 @@ class AssembleTests(unittest.TestCase):
         import target
         rows = [dict(udid="U1", wired=True, tunnel=False), dict(udid="U1", wired=False, tunnel=False),
                 dict(udid="U2", wired=False, tunnel=True), dict(udid="U3", wired=False, tunnel=False)]
-        with um.patch.object(install.os, "name", "posix"), um.patch.object(target, "devices", return_value=rows) as dv:
+        with um.patch.object(install, "host_platform", return_value="mac"), um.patch.object(target, "devices", return_value=rows) as dv:
             self.assertEqual(_ONLINE_DEVICES(self.c), {"U1", "U2"})
             self.assertEqual(dv.call_args.kwargs.get("timeout"), 10, "游戏库每次都读：超时要短，不能卡 60 秒")
-        with um.patch.object(install.os, "name", "posix"), um.patch.object(target, "devices", side_effect=OSError("no xcode")):
+        with um.patch.object(install, "host_platform", return_value="mac"), um.patch.object(target, "devices", side_effect=OSError("no xcode")):
             self.assertEqual(_ONLINE_DEVICES(self.c), set())
 
     def test_phone_updates_lists_kept_modules_on_current_shell(self):

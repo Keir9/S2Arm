@@ -197,6 +197,20 @@ def reader(c):
         #   归 app_control_blocked，与随包预编件缺（errors.missing_prebuilt）同一归因，玩家拿到「去保护历史还原 / 放行」而不是「重新安装」
         raise Failure("S2Arm 自带的读取工具 nx_unpack.exe 不见了：是杀毒软件把它当成病毒隔离了。到「Windows 安全中心 → 保护历史记录」里把它还原并允许，"
                       "把 S2Arm 安装文件夹加进信任后再点一次。", code="app_control_blocked")
+    if sys.platform.startswith("linux"):
+        # Linux 发版（bundle_prepare_linux.py）：同 Windows 的布局 Binaries/Prepare/nx_unpack，只是没有 .exe（NativeAOT 单文件）
+        sys.path.insert(0, str(c.engine))
+        from pack.orch import oneclick_win
+        d = c.engine / "Binaries/Prepare/nx_unpack"
+        try:
+            same = (d / ".src_digest").read_text(encoding="utf-8").strip() == oneclick_win.nx_unpack_id()
+        except OSError:
+            same = False
+        if (d / "nx_unpack").is_file():
+            if not same:
+                c.diagnostic("S2Arm 读取工具与引擎版本不符，这次照常使用；解包出错时请重新安装完整的 S2Arm。", code="reader_unavailable", severity="warning")
+            return d / "nx_unpack"
+        raise Failure("这个 S2Arm 安装包里缺读取工具 nx_unpack：重新下载并完整解压 S2Arm 后再试。", code="tool_missing")
     from embedded import artifact
     bundled = artifact(c, "Reader")
     if bundled:

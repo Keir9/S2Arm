@@ -1,0 +1,195 @@
+#!/usr/bin/env python3
+"""随包 usbmuxd（Linux 装机用）：系统没有可用的 /var/run/usbmuxd 时，用 ThirdParty/usbmuxd 起一份用户态守护，
+socket 放 <XDG_RUNTIME_DIR>/s2arm/usbmuxd.sock，并把 USBMUXD_SOCKET_ADDRESS 交给 s2a-devpush / plumesign
+（idevice 的 UsbmuxdAddr::from_env_var 读它）。
+
+设备节点默认只有 root 能开：第一次插着手机却看不到设备时，用 pkexec 装一次 udev 规则（uaccess），再重启守护、
+重新扫设备；弹不出 pkexec（没装 polkit / 用户拒绝）就给出可复制的 sudo 命令，不挡别的操作。
+
+出包完全用不到这一层；只有「装到 iPhone / 推资源包 / 读手机存档」会调 ensure()。
+"""
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+SOCKET_NAME = "usbmuxd.sock"
+SYSTEM_SOCKET = "/var/run/usbmuxd"
+RULE_NAME = "99-s2arm-usbmuxd.rules"
+APPLE_PRODUCT = re.compile(r"^(?:12[9a][0-9a-f]|8600)$", re.I)   # iPhone / iPad 的 USB 产品号（同 39-usbmuxd.rules）
+
+_ours: str | None = None   # 本进程起的私有 socket；系统守护接管时只清掉自己设的那条环境变量
+
+
+def _alive(path: str) -> bool:
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(0.4)
+    try:
+        s.connect(path)
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
+def bundled(resources) -> Path | None:
+    """随包目录（<resources>/ThirdParty/usbmuxd）里有没有 bin/usbmuxd；没有 → None。"""
+    if not resources:
+        return None
+    d = Path(resources) / "ThirdParty/usbmuxd"
+    return d if (d / "bin/usbmuxd").is_file() else None
+
+
+def _run_dir(c) -> Path:
+    """socket 目录：优先 XDG_RUNTIME_DIR（短、tmpfs、登出自动清）；没有就退回私有目录。"""
+    base = os.environ.get("XDG_RUNTIME_DIR")
+    d = Path(base) / "s2arm" if base and Path(base).is_dir() else Path(c.private) / "run"
+    d.mkdir(parents=True, exist_ok=True)
+    st = d.stat()
+    if st.st_uid != os.getuid():   # 别人的目录（/tmp 之类）不放 socket
+        d = Path(c.private) / "run"
+        d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _log(c):
+    logs = Path(c.logs)
+    logs.mkdir(parents=True, exist_ok=True)
+    return logs / "usbmuxd.log"
+
+
+def _start(c, d: Path, sock: Path) -> bool:
+    try:
+        sock.unlink()
+    except OSError:
+        pass
+    env = dict(os.environ, USBMUXD_SOCKET_PATH=str(sock), LD_LIBRARY_PATH=str(d / "lib"))
+    with _log(c).open("ab") as out:
+        out.write(f"\n--- {time.strftime('%F %T')} 启动随包 usbmuxd（socket {sock}）---\n".encode())
+        out.flush()
+        try:
+            p = subprocess.Popen([str(d / "bin/usbmuxd"), "-f"], stdout=out, stderr=out, env=env, start_new_session=True)
+        except OSError as error:
+            out.write(f"起不来：{error}\n".encode())
+            return False
+    for _ in range(60):
+        if _alive(str(sock)):
+            return True
+        if p.poll() is not None:
+            return False
+        time.sleep(0.1)
+    return False
+
+
+def stop(c):
+    """停掉本启动器起的随包守护（按 <socket>.pid；只杀 pid 文件里那个）。"""
+    sock = _run_dir(c) / SOCKET_NAME
+    pid_file = Path(str(sock) + ".pid")
+    try:
+        pid = int(pid_file.read_text().strip())
+    except (OSError, ValueError):
+        return
+    try:
+        os.kill(pid, 15)
+    except OSError:
+        pass
+    for _ in range(30):
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            break
+        time.sleep(0.1)
+    for p in (pid_file, sock):
+        try:
+            p.unlink()
+        except OSError:
+            pass
+
+
+def ensure(c, resources=None, restart=False) -> str | None:
+    """确保有一个可连的 usbmuxd。返回本次要用的 socket 路径；None = 用系统缺省（/var/run/usbmuxd 活着或没有随包件）。
+    Windows 等非 Linux 平台是空操作（那一端有自己的设备服务）。"""
+    global _ours
+    if not sys.platform.startswith("linux"):
+        return None
+    env_sock = os.environ.get("USBMUXD_SOCKET_ADDRESS")
+    if env_sock and ":" not in env_sock and _alive(env_sock):
+        return env_sock
+    if _alive(SYSTEM_SOCKET):
+        if _ours and os.environ.get("USBMUXD_SOCKET_ADDRESS") == _ours:
+            os.environ.pop("USBMUXD_SOCKET_ADDRESS", None)   # 私有守护没了但系统守护在：别让客户端继续连死 socket
+        _ours = None
+        return None
+    d = bundled(resources if resources is not None else c.r.get("resources"))
+    if not d:
+        return None
+    sock = _run_dir(c) / SOCKET_NAME
+    if restart:
+        stop(c)
+    if not _alive(str(sock)) and not _start(c, d, sock):
+        return None
+    os.environ["USBMUXD_SOCKET_ADDRESS"] = str(sock)
+    _ours = str(sock)
+    return str(sock)
+
+
+def apple_usb_unreadable() -> bool:
+    """有没有插着 iPhone / iPad、但当前用户打不开它的 USB 节点（即需要一次 uaccess 规则）。
+    没插设备时返回 False——不能因为「现在没有手机」就先弹管理员授权。"""
+    if not sys.platform.startswith("linux"):
+        return False
+    base = Path("/sys/bus/usb/devices")
+    try:
+        entries = list(base.iterdir())
+    except OSError:
+        return False
+    for e in entries:
+        try:
+            if (e / "idVendor").read_text().strip().lower() != "05ac":
+                continue
+            if not APPLE_PRODUCT.match((e / "idProduct").read_text().strip()):
+                continue
+            bus = int((e / "busnum").read_text().strip())
+            dev = int((e / "devnum").read_text().strip())
+        except (OSError, ValueError):
+            continue
+        node = Path(f"/dev/bus/usb/{bus:03d}/{dev:03d}")
+        if node.exists() and not os.access(node, os.R_OK | os.W_OK):
+            return True
+    return False
+
+
+def manual_command(c, resources=None) -> str | None:
+    """弹不出 pkexec 时给玩家一条能自己跑的命令；随包件不在就 None。"""
+    d = bundled(resources if resources is not None else c.r.get("resources"))
+    if not d or not (d / RULE_NAME).is_file():
+        return None
+    return (f"sudo install -m 0644 '{d / RULE_NAME}' /etc/udev/rules.d/{RULE_NAME} && "
+            "sudo udevadm control --reload-rules && sudo udevadm trigger")
+
+
+def rule_install(c, resources=None) -> bool:
+    """首次装机看不到设备（udev 权限）：pkexec 装一次 uaccess 规则并 reload。返回装成没有。
+    没装 pkexec / 玩家取消 / 失败都返回 False，由调用方把 manual_command 告诉玩家。"""
+    d = bundled(resources if resources is not None else c.r.get("resources"))
+    if not d:
+        return False
+    rule = d / RULE_NAME
+    udevadm = shutil.which("udevadm")
+    if not rule.is_file() or shutil.which("pkexec") is None or udevadm is None:
+        return False
+    cmd = ["pkexec", "/bin/sh", "-c",
+           f"install -m 0644 '{rule}' /etc/udev/rules.d/{RULE_NAME} && "
+           f"'{udevadm}' control --reload-rules && '{udevadm}' trigger"]
+    try:
+        done = subprocess.run(cmd, capture_output=True, timeout=300)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return done.returncode == 0

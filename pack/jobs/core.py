@@ -1298,6 +1298,13 @@ class Context:
                 env["DM_GLSLC_HOST"] = str(bundled_host / "Contents/MacOS/s2arm-host")
                 env["DM_OODLE_HOST"] = str(bundled_host / "Contents/MacOS/s2arm-host")  # LZ5 / OodleLZ 解码器（uepak.oodle_host_find，缺省回退 build/s2arm-host 在发版包里不存在）
         else:
+            # 源码树 / 没有 versions.json 的运行环境：只有 Linux 发版走这条且引擎里随包了 Prepare。
+            #   上面统一摘掉了所有 S2A_ 前缀的变量，不补回来的话子进程（改写器 / 解包工具）会把随包件当缺件、改去现场编
+            #   —— 12-07 宝可梦紫：light 阶段 rc=75「自动源码改写器固定依赖/CMake 未就绪」。
+            #   Mac / Windows 源码树保持不设（它们没有 Binaries/Prepare，照旧现编；给了变量却缺件会被判成「App 装坏了」）
+            prebuilt_tools = self.engine / "Binaries/Prepare"
+            if sys.platform.startswith("linux") and prebuilt_tools.is_dir():
+                env["S2A_PREBUILT_TOOLS"] = str(prebuilt_tools)
             paths = [str(Path(os.sys.executable).parent), str(runtime / "bin"), "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin", env.get("PATH", "")]
         env["PATH"] = os.pathsep.join(dict.fromkeys(paths))
         return env

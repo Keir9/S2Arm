@@ -14,6 +14,17 @@ else
     export S2A_ENGINE="$R/Engine"
 fi
 export S2A_RUNTIME="$R/Runtime"
+# 最小系统 / 容器没有 ca-certificates 时，plumesign（rustls-native-certs 读 SSL_CERT_FILE）与 Python 的 HTTPS
+# 都没根证书可用：Apple 登录、更新检查会失败。系统有证书就照旧用系统的；没有才退回随包 Mozilla 包。
+if [ -z "${SSL_CERT_FILE:-}" ] && [ -f "$S2A_RUNTIME/ca/cacert.pem" ]; then
+    have=
+    for c in /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt \
+             /etc/ssl/ca-bundle.pem /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem \
+             /etc/ssl/cert.pem /etc/pki/tls/cacert.pem /opt/etc/ssl/certs/ca-certificates.crt; do
+        [ -f "$c" ] && { have=1; break; }
+    done
+    [ -n "$have" ] || export SSL_CERT_FILE="$S2A_RUNTIME/ca/cacert.pem"
+fi
 # 同 macOS 适配层：不读用户 site-packages，也不用手动 PYTHONHOME（随包 Python 自己知道 prefix；设错反而起不来）。
 unset PYTHONPATH PYTHONHOME 2>/dev/null || true
 export PYTHONNOUSERSITE=1
@@ -42,6 +53,7 @@ fi
 export S2A_METAL_TOOLCHAIN="${S2A_METAL_TOOLCHAIN:-$HOME/.local/share/S2Arm/metal/toolchain}"
 # 预编件里的 spirv-cross 命令行（dmsh_chain 按 PATH 上的 spirv-cross 核版本锁）。
 PREBUILT_TOOLS="${S2A_PREBUILT_TOOLS:-$S2A_ENGINE/Binaries/Prepare}"
+export S2A_PREBUILT_TOOLS="$PREBUILT_TOOLS"   # 子进程（出包各阶段）按它取随包预编件，不再要求玩家装 .NET 现场编
 if [ -d "$PREBUILT_TOOLS/spvc/cli/bin" ]; then
     export PATH="$PREBUILT_TOOLS/spvc/cli/bin:$PATH"
 fi

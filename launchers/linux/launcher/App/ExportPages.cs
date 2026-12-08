@@ -142,7 +142,8 @@ public sealed partial class EnvironmentWindow
         switch (action)
         {
             case "openExport": if (game is null) return false; selectedGame = game.Id; OpenBuild(); break;   // 这款的出包页（同游戏库「出包」）
-            case "openImpactor": if (!TryOpenBundledImpactor()) return false; break;   // 随包 Impactor：Apple ID 在它里面登录
+            case "openImpactor": OpenAppleLoginOrImpactor(); break;   // Windows：随包 Impactor；Linux：启动器自己的登录面板（签名走 plumesign 命令行）
+            case "appleLogin": OpenAppleLoginOrImpactor(); break;     // Linux 清单的登录项（与 Mac 同名）
             case "devCertSettings": Navigate("settings"); break;   // 设置页「装到 iPhone 的方式」：开发者证书在那里导入 / 切换
             default: return false;
         }
@@ -1893,7 +1894,7 @@ public sealed partial class EnvironmentWindow
                 official.Click += async (_, _) => await OpenOfficialAsync(url);
                 Grid.SetColumn(official, 2); row.Children.Add(official);
             }
-            else if (!item.Ok && item.Action is { } act && InstallActionLabel(act) is { } label)
+            else if (!item.Ok && item.Action is { } act && (InstallActionLabel(act) ?? (act == "appleLogin" ? "install.login.open" : null)) is { } label)
             {
                 // 按钮落点只看项上的 action（11-19 契约）：openImpactor 直接打开随包 Impactor（原先写「去设置」跳设置页，和说明「点『打开 Impactor』」对不上），
                 //   openExport 去这款的出包页（原先 package 没好没有按钮），devCertSettings 去设置页；控制口 /install-action 走同一个 RunInstallAction
@@ -1995,8 +1996,8 @@ public sealed partial class EnvironmentWindow
         }
         if (installState is "failed" && installCode is "apple_session_expired" or "apple_not_signed_in" or "apple_team_not_chosen")
         {
-            // Apple ID 登录过期（Apple 1100）/ 还没登录：打开 Impactor 让玩家自己重新登录（密码不经手），登录好再点一次「推到 iPhone」
-            var relogin = Action("install.relogin", OpenBundledImpactor, File.Exists(BundledImpactor) && !installBusy);
+            // Apple ID 登录过期（Apple 1100）/ 还没登录：Windows 打开 Impactor 重新登录，Linux 打开启动器自己的登录面板（密码不经手），登录好再点一次「推到 iPhone」
+            var relogin = Action("install.relogin", () => OpenAppleLoginOrImpactor(expired: true), AppleLoginAvailable && !installBusy);
             AutomationId(relogin, "install.relogin");
             state.Children.Add(relogin);
         }

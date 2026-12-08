@@ -91,13 +91,17 @@ python3 launchers/linux/bundle_linux.py build/linux/S2ArmAppDir \
   --fonts build/linux/Fonts \
   --prepare build/linux/Prepare/Binaries/Prepare \
   --darling build/linux/darling \
-  --ipsw build/linux/tools/ipsw --sevenzip build/linux/tools/7zz \
+  --usbmuxd build/linux/portable/usbmuxd \
+  --ca build/linux/portable/ca/cacert.pem \
+  --tools build/linux/portable/tools \
   --appimage build/linux/S2Arm-x86_64.AppImage
 ```
 
 `--darling` 指向 Darling **standalone** 安装前缀（含 `bin/darling-run`、`bin/darlingserver`、`libexec/darling`，可选 `proot`；来自 [`mozilla/darling` 的 `standalone` 分支](https://github.com/mozilla/darling/tree/standalone)）。AppImage 里用 proot 把整个前缀绑到固定 `/opt/s2arm-darling`，因为 `darling-run` / `darlingserver` 的安装前缀编死在二进制里；系统安装（`/usr`）不需要 proot。
 
-`--ipsw` / `--sevenzip` 可选：放进 `Runtime/tools/` 后，设置页的一键下载才能解开 Apple 的 MetalToolchain 资产。Apple 的工具链不随包分发。
+`--usbmuxd` 是随包的 `usbmuxd` 1.1.1 + libplist / libusb（系统没有 `/var/run/usbmuxd` 时由启动器起在 `$XDG_RUNTIME_DIR/s2arm/usbmuxd.sock`；首次遇到手机插着但没 USB 权限时用 pkexec 装一次 `99-s2arm-usbmuxd.rules`）。`--ca` 是 Mozilla CA 证书包，系统没装 `ca-certificates` 时兜底。`--tools` 是 `ipsw` + 静态 `7z`：设置页「下载并安装离线着色器」用它们解开 Apple 的 MetalToolchain 资产；Apple 的工具链本身不随包分发，由玩家同意许可后现下。
+
+`--appimage-runtime` 可选：指向 [AppImage/type2-runtime](https://github.com/AppImage/type2-runtime) 的静态 `runtime-x86_64`，打出的 AppImage 自带 FUSE，Ubuntu 24.04 / Fedora 44 起不用另装 `libfuse2`。
 
 ## 测试
 

@@ -2,6 +2,7 @@
 // Copyright 2026 S2Arm contributors
 using Avalonia;
 using Avalonia.Controls.ApplicationLifetimes;
+using Avalonia.Media;
 using Avalonia.Themes.Fluent;
 using Avalonia.Styling;
 using Avalonia.Threading;
@@ -20,7 +21,17 @@ internal static class Program
         TaskScheduler.UnobservedTaskException += (_, e) => { LauncherCrash.Log(e.Exception, "unobserved task"); e.SetObserved(); };
         // 退出各步记进 update.log（更新让位给安装程序时，旧进程停在哪一步要看得见）
         AppDomain.CurrentDomain.ProcessExit += (_, _) => EnvironmentWindow.ExitLog("进程退出（ProcessExit）");
-        var rc = AppBuilder.Configure<LauncherApp>().UsePlatformDetect().LogToTrace().StartWithClassicDesktopLifetime(args);
+        var rc = AppBuilder.Configure<LauncherApp>().UsePlatformDetect()
+            // 界面主字体 Manrope 没有中文字形：随包的 Noto Sans SC（build_portable.sh 下载）做缺字回退，
+            //   精简系统没装 CJK 字体时中文不是方块；没有随包字体时 Avalonia 照旧问系统。
+            .With(new FontManagerOptions
+            {
+                FontFallbacks = new[]
+                {
+                    new FontFallback { FontFamily = new FontFamily("avares://S2Arm/Assets/Fonts#Noto Sans SC") },
+                },
+            })
+            .LogToTrace().StartWithClassicDesktopLifetime(args);
         EnvironmentWindow.ExitStep = "界面循环已返回：等进程退出";
         EnvironmentWindow.ExitLog($"界面循环返回（退出码 {rc}）");
     }

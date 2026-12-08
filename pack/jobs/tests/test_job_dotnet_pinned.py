@@ -23,5 +23,22 @@ class DotnetPinned(unittest.TestCase):
         self.assertEqual(env["DOTNET_ROOT"], str(res / "Runtime/dotnet"))
 
 
+    def test_source_tree_keeps_prebuilt_tools(self):
+        """没有 versions.json 的运行环境（Linux 发版走这条）也要把 S2A_PREBUILT_TOOLS 交下去。12-07 宝可梦紫：env() 把继承来的
+        S2A_* 全摘掉又没补回来 → light 阶段找不到随包改写器、去现场编 → 缺 Capstone/LZ4 → 资源准备失败（rc=75）。"""
+        engine = self.root / "engine"; (engine / "Binaries/Prepare").mkdir(parents=True)
+        with um.patch.object(self.c, "engine", engine):
+            env = self.c.env()
+        self.assertEqual(env["S2A_PREBUILT_TOOLS"], str(engine / "Binaries/Prepare"))
+
+    def test_source_tree_without_prebuilt_tools_stays_unset(self):
+        """目录不在就不设这条：给了变量却缺件，dsh_batch / dsh_vklib / stages 会判「App 装坏了」直接报红、不现编——
+        Mac / Windows 源码树本来就没有 Binaries/Prepare，必须保持不设（审查 12-07 的回归点）。"""
+        engine = self.root / "engine"; engine.mkdir()
+        with um.patch.object(self.c, "engine", engine):
+            env = self.c.env()
+        self.assertNotIn("S2A_PREBUILT_TOOLS", env)
+
+
 if __name__ == "__main__":
     unittest.main()
