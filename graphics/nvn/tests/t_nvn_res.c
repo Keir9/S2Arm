@@ -583,6 +583,10 @@ static void t_res_prog_facts(void) {
     CHECK(g_fprog.facts.n_cbuf == 1 && g_fprog.facts.cbuf[0] == ((0 << 8) | 4));
     CHECK(g_fprog.facts.n_sbuf == 3 && g_fprog.facts.sbuf[0] == ((0 << 8) | 0) && g_fprog.facts.sbuf[1] == ((0 << 8) | 5) && g_fprog.facts.sbuf[2] == ((1 << 8) | 0));
     CHECK(g_fprog.facts.n_uboa == 2 && g_fprog.facts.uboa[0] == ((0 << 8) | 3) && g_fprog.facts.uboa[1] == ((1 << 8) | 3));
+    // 读扫描位图：阶段 0 = 项 0（RW）/ 4（CBUF）；阶段 1 = 项 0 / 2（只读）；阶段 2 没有读项。
+    CHECK(g_fprog.read_mask[0][0] == ((UINT64_C(1) << 0) | (UINT64_C(1) << 4)) && g_fprog.read_mask[0][1] == 0);
+    CHECK(g_fprog.read_mask[1][0] == ((UINT64_C(1) << 0) | (UINT64_C(1) << 2)) && g_fprog.read_mask[1][1] == 0);
+    CHECK(g_fprog.read_mask[2][0] == 0 && g_fprog.read_mask[2][1] == 0);
     res_prog_min();
     g_fprog.nent[0] = RP_PROG_FACTS_MAX + 1;
     for (uint32_t i = 0; i < g_fprog.nent[0]; i++) { g_fprog.ent[0][i].src_kind = NVN_RB_SBUFP; g_fprog.ent[0][i].src_reg = 16; }   // 只让 sbufp 列表溢出（sbuf 列表要求 reg < 16）
