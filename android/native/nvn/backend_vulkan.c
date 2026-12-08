@@ -7962,6 +7962,7 @@ void nvn_gpu_pass_end(nvn_gpu_cmd ch) {
         c->pass_natt = 0;
         c->feedback_read_mask = 0;
         c->q_active = -1;
+        dq_batch_end();   // 惰性通道在 pass_end 直接取消（没有 Begin），外层 batch 也要收口
         return;
     }
     if (c->q_active >= 0) { vkCmdEndQuery(c->cb, c->q_active_pool, c->q_active_idx); c->q_active = -1; }   // 查询不跨通道（后端内部拆通道要接着数的，由 occl_spare_* 在新通道里续上）
