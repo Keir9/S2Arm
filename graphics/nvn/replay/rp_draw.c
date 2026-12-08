@@ -414,16 +414,24 @@ static void rp_fu_skip_note(int kind) {
 // 程序布局的不可变事实：每笔绘制原本要按「阶段 × 布局项」重扫几遍的判据，在这里一次算好。
 // 注册 / 编译完成后由来源调用；没调的（测试手工拼的程序）ready=0，热路径回退扫描。
 static int texel_tmp(const nvn_gpu_layout_ent *e);   // 定义在本文件后面：TBUF / IMAGE_TBUF 的临时视图
+static int same_tex_kind(const nvn_gpu_layout_ent *e) {
+    switch (e->src_kind) { case NVN_RB_TBUF: case NVN_RB_FBC: case NVN_RB_TEXU: case NVN_RB_TEXP: case NVN_RB_SAMPP: case NVN_RB_IMG: return 1; case NVN_RB_TEX: return e->count > 1; default: return 0; }
+}
 void rp_prog_facts_update(struct rp_prog *p) {
     struct rp_prog_facts *f = &p->facts;
     memset(f, 0, sizeof *f);
     memset(p->read_mask, 0, sizeof p->read_mask);
+    memset(p->tex_mask, 0, sizeof p->tex_mask);
+    p->tex_complex = 0; p->tex_mask_ready = 1;
     for (int st = 0; st < RP_PROG_STAGES; st++) {
         const int pre = st != NVN_GPU_SH_FS;   // 前光栅：顶点 / 几何 / 细分控制 / 细分求值
         for (uint32_t i = 0; i < p->nent[st]; i++) {
             const nvn_gpu_layout_ent *e = &rp_prog_ent(p, st)[i];
             if (i < RP_PROG_ENT_MAX && ((e->access & NVN_GPU_ACC_R) || e->src_kind == NVN_RB_CBUF))
                 p->read_mask[st][i >> 6] |= UINT64_C(1) << (i & 63);
+            if (same_tex_kind(e)) p->tex_complex = 1;
+            if (i < RP_PROG_ENT_MAX && (e->src_kind == NVN_RB_TEX || e->src_kind == NVN_RB_TEXU || e->src_kind == NVN_RB_IMG))
+                p->tex_mask[st][i >> 6] |= UINT64_C(1) << (i & 63);
             const int w = (e->access & NVN_GPU_ACC_W) != 0;
             if (w && (e->src_kind == NVN_RB_IMG || e->src_kind == NVN_RB_IMGU || e->src_kind == NVN_RB_IMGA ||
                       e->src_kind == NVN_RB_SBUFP || e->src_kind == NVN_RB_GMEM || e->src_kind == NVN_RB_SBUFQ))
@@ -1302,6 +1310,16 @@ static int slc_get_x(nvn_gpu_cmd c, uint64_t k0, uint64_t k1, const void *src, n
 }
 static int slc_get(nvn_gpu_cmd c, uint64_t k0, uint64_t k1, const void *src, nvn_gpu_slice *sl) { return slc_get_x(c, k0, k1, src, sl, 0); }
 #define g_lb (R->lb)
+// 细粒度沿用（开关 nvk_slc_gen，缺省开）：全局写代号变了不一定真变——上一组绑过的常量缓冲区间在记号之后都没被改缓冲的命令写过，
+// 整组照样能沿用。存储缓冲 / 间接寻址 / 镜像常量缓冲 / 区间记满的组（cbuf_r_over）不认。
+static int lb_gen_clean(struct rp_rec *const R, int pi) {
+    static int on = -1; static unsigned k;
+    if (on < 0 || !(++k & 255)) on = nvn_plat_flag("nvk_slc_gen", 1) != 0;
+    if (!on || g_lb[pi].cbuf_r_over || !g_lb[pi].wmark) return 0;
+    for (uint8_t i = 0; i < g_lb[pi].ncbuf_r; i++)
+        if (rp_write_touched(g_lb[pi].wmark, g_lb[pi].cbuf_r[i].addr, g_lb[pi].cbuf_r[i].len)) return 0;
+    return 1;
+}
 
 // B3 / B5：驱动段暂存的按内容缓存。DRV0（2.5 KB）/ DRV2（0.29 KB）的整段内容只由下面这些输入决定，
 // 同一段里内容相同就复用同一片 slice，省掉每笔每阶段的 memset + 拷贝。段号（rp_seg_serial）进键：段内暂存随段回收，跨段不能复用。
@@ -2086,9 +2104,11 @@ unsigned rp_test_bind_patch_hits(void) { return g_bind_patch_n; }
 #endif
 // 只重建一项常量缓冲绑定：完整构造与「整组沿用 + 只有常量缓冲变」的快补共用同一份，
 // 跳过条件 / 暂存口径 / g_lb 记录不会两边走样。o 已清零并填好 ent / cls；成功 1，具名跳过 0（已记未接）。
+struct cbuf_range { uint64_t addr; uint32_t len; uint8_t kind; };   // kind：0 = 镜像 / 未知（整组不认细粒度沿用），1 = 暂存（记区间）
 static int cbuf_bind_one(struct rp_rec *R, nvn_gpu_cmd c, const struct rp_prog *pg, int pi, int st, uint32_t i,
-                         nvn_gpu_binding *o, nvn_gpu_slice *sl_out, const void *rec) {
+                         nvn_gpu_binding *o, nvn_gpu_slice *sl_out, const void *rec, struct cbuf_range *cr) {
     (void)R;
+    if (cr) { cr->addr = 0; cr->len = 0; cr->kind = 0; }
     const int gfx = st < RP_PROG_STAGES && !g_bind_vac;
     const nvn_gpu_layout_ent *e = &rp_prog_ent(pg, pi)[i];
     const uint64_t cbuf_t0 = g_btm ? dt_now() : 0;
@@ -2118,6 +2138,7 @@ static int cbuf_bind_one(struct rp_rec *R, nvn_gpu_cmd c, const struct rp_prog *
     if (gfx && i < RP_PROG_ENT_MAX) { g_lb[pi].ub_a[i] = ub->addr; g_lb[pi].ub_s[i] = ub->size; g_lb[pi].ub_staged[i] = 1; }
     o->u.b.buf = sl.buf; o->u.b.off = sl.off; o->u.b.len = len;
     if (sl_out) *sl_out = sl;
+    if (cr) { cr->addr = ub->addr; cr->len = len <= UINT32_MAX ? (uint32_t)len : 0; cr->kind = cr->len ? 1 : 0; }
     if (g_btm) g_bt[4] += dt_now() - cbuf_t0;
     return 1;
 }
@@ -2154,11 +2175,14 @@ static int bind_stage_at(struct rp_rec *R, nvn_gpu_cmd c, const struct rp_prog *
         if (gfx && !g_ind_drv_ok[st] && !(st == NVN_GPU_SH_FS && g_cold_drv.buf) && g_bind_keep[pi] && g_lb[pi].ok) {   // #941：本笔用 GPU 写出的 DRV0 的阶段不能沿用
             if (g_lb[pi].c != c) why = RP_PERF_KEEP_F_CMD;
             else if (g_lb[pi].seg != rp_seg_serial()) why = RP_PERF_KEEP_F_SEG;
-            else if (g_lb[pi].gen != rp_cpu_write_gen) why = RP_PERF_KEEP_F_GEN;
+            else if (g_lb[pi].gen != rp_cpu_write_gen && !lb_gen_clean(R, pi)) why = RP_PERF_KEEP_F_GEN;
             else if (g_lb[pi].reg_gen != rp_tex_reg_gen()) why = RP_PERF_KEEP_F_REG;
             else if (g_lb[pi].pg != pg) why = RP_PERF_KEEP_F_PG;
             else if (prog_stage_reads_drv0(pg, pi) && g_lb[pi].base_instance != base_instance) why = RP_PERF_KEEP_F_BI;
-            else keep = 1;
+            else {
+                if (g_lb[pi].gen != rp_cpu_write_gen) { g_lb[pi].gen = rp_cpu_write_gen; g_lb[pi].wmark = rp_write_mark(); }   // 内容确认没变：挂到当前代号上
+                keep = 1;
+            }
         }
         if (keep) rp_perf_add(RP_PERF_KEEP_OK, 1); else if (why >= 0) rp_perf_add(why, 1);
     }
@@ -2188,13 +2212,14 @@ static int bind_stage_at(struct rp_rec *R, nvn_gpu_cmd c, const struct rp_prog *
             nvn_gpu_binding *const o = &g_lb[pi].b[at];
             nvn_gpu_binding nb; memset(&nb, 0, sizeof nb); nb.ent = (uint16_t)i; nb.cls = e->cls;
             nvn_gpu_slice sl = {0};
-            if (!cbuf_bind_one(R, c, pg, pi, st, i, &nb, &sl, rec)) { g_lb[pi].ok = 0; return 0; }
+            if (!cbuf_bind_one(R, c, pg, pi, st, i, &nb, &sl, rec, NULL)) { g_lb[pi].ok = 0; return 0; }
             if (memcmp(o, &nb, sizeof nb)) { *o = nb; changed = 1; }
             if (i < RP_PROG_ENT_MAX && sl.cpu) g_lb[pi].cpu[i] = sl.cpu;   // 只有 CPU 可见的片要比内容；NULL 不写，旧值只会在 sl.cpu==NULL 时不参与比较
         }
         g_bind_patch_n++;
         rp_perf_add(RP_PERF_BIND_FAST, 1);
         if (changed) {   // 与完整路径末尾的 same 同义：补出来的槽全同就不必再发一次绑定
+            g_lb[pi].cbuf_r_over = 1; g_lb[pi].wmark = 0;   // 快补改过 CBUF 槽：这一组不再认细粒度沿用，下一次完整重建再重算区间
             const nvn_gpu_stage gst_p = st == 5 || g_bind_vac ? NVN_GPU_SH_CS : (nvn_gpu_stage)st;
             { const uint64_t bb = g_btm ? dt_now() : 0; nvn_gpu_bind(c, gst_p, g_lb[pi].b, g_lb[pi].n);
               if (g_btm) { const uint64_t be = dt_now(); g_bt[1] += be - bb; g_bt[2]++; } }
@@ -2215,6 +2240,8 @@ static int bind_stage_at(struct rp_rec *R, nvn_gpu_cmd c, const struct rp_prog *
                      (!prog_stage_reads_drv0(pg, pi) || g_lb[pi].base_instance == base_instance);
     const int btm = g_btm;   // 本笔入口已刷过（rp_draw_body / rp_dispatch）
     const uint64_t btm0 = btm ? dt_now() : 0;
+    uint8_t ncr = 0, cr_over = 0; struct { uint64_t addr; uint32_t len; } cr[16];   // 这一组绑的暂存常量缓冲区间（lb_gen_clean 用）
+#define CR_NOTE(a_, l_) do { if ((a_) && (l_) && (l_) <= UINT32_MAX && ncr < 16) { cr[ncr].addr = (a_); cr[ncr].len = (uint32_t)(l_); ncr++; } else cr_over = 1; } while (0)
     if (gfx) g_lb[pi].ok = 0;
     const nvn_gpu_layout_ent *const pe = pg->nent[pi] ? rp_prog_ent(pg, pi) : NULL;   // 循环外取一次阶段表，里面不再逐项判 st<3
     for (uint32_t i = 0; i < pg->nent[pi]; i++) {
@@ -2229,7 +2256,10 @@ static int bind_stage_at(struct rp_rec *R, nvn_gpu_cmd c, const struct rp_prog *
         nvn_gpu_slice sl;
         if (keep && !(patch_ubo && e->src_kind == NVN_RB_CBUF) && e->src_kind != NVN_RB_SBUFP && e->src_kind != NVN_RB_UBOA && e->src_kind != NVN_RB_SBUFQ &&
             e->src_kind != NVN_RB_UBOP &&
-            e->src_kind != NVN_RB_TEX && e->src_kind != NVN_RB_TEXU && e->src_kind != NVN_RB_IMG && e->src_kind != NVN_RB_TBUF) { *o = g_lb[pi].b[n]; n++; continue; }
+            e->src_kind != NVN_RB_TEX && e->src_kind != NVN_RB_TEXU && e->src_kind != NVN_RB_IMG && e->src_kind != NVN_RB_TBUF) {
+            if (e->src_kind == NVN_RB_CBUF && e->src_reg < 16) { const p_bind_buf *ub = &rp_S.ubo[st][e->src_reg]; CR_NOTE(ub->addr, cbuf_len(ub)); }
+            *o = g_lb[pi].b[n]; n++; continue;
+        }
         const nvn_gpu_binding *chk = NULL; nvn_gpu_binding chk_v; const uint8_t *chk_cpu = NULL; sl.cpu = NULL;
         if (part) {
             int can = e->src_kind == NVN_RB_SUPPORT || e->src_kind == NVN_RB_DRV0 || e->src_kind == NVN_RB_DRV2 || e->src_kind == NVN_RB_C1;
@@ -2238,12 +2268,15 @@ static int bind_stage_at(struct rp_rec *R, nvn_gpu_cmd c, const struct rp_prog *
                 can = g_lb[pi].ub_staged[i] && g_ub_cache_valid && (g_ub_none_pending || (g_ub_ep[st][i] == g_ub_gen && g_ub_pq[st][i] == 1)) && g_lb[pi].ub_a[i] == cb->addr && g_lb[pi].ub_s[i] == cb->size;
             }
             if (can && n < g_lb[pi].n && g_lb[pi].b[n].ent == (uint16_t)i && g_lb[pi].b[n].cls == e->cls) {
-                if (bpm != 2) { *o = g_lb[pi].b[n]; n++; __atomic_fetch_add(&g_bp[0], 1, __ATOMIC_RELAXED); continue; }
+                if (bpm != 2) {
+                    if (e->src_kind == NVN_RB_CBUF && e->src_reg < 16) { const p_bind_buf *ub = &rp_S.ubo[st][e->src_reg]; CR_NOTE(ub->addr, cbuf_len(ub)); }
+                    *o = g_lb[pi].b[n]; n++; __atomic_fetch_add(&g_bp[0], 1, __ATOMIC_RELAXED); continue;
+                }
                 chk_v = g_lb[pi].b[n]; chk = &chk_v; chk_cpu = g_lb[pi].cpu[i];
             }
         }
         switch (e->src_kind) {
-            case NVN_RB_SBUFP: case NVN_RB_UBOP: {   // 存储缓冲：取地址、绑池镜像里的那一段；可写的登记一次 GPU 写（完成后回写游戏内存）。两种来源只差在哪张表给地址：
+            case NVN_RB_SBUFP: case NVN_RB_UBOP: { cr_over = 1;   // 存储缓冲：取地址、绑池镜像里的那一段；可写的登记一次 GPU 写（完成后回写游戏内存）。两种来源只差在哪张表给地址：
                 // SBUFP 按 NVN 存储缓冲槽（rp_S.ssbo）；UBOP 按计算阶段的用户 UBO 槽（rp_S.ubo；反射映射 NVK_STORAGE_UBO_PTR），段的范围就是这个 UBO 绑定的地址与大小
                 const p_bind_buf *sb = e->src_reg < 16 ? (e->src_kind == NVN_RB_UBOP ? &rp_S.ubo[st][e->src_reg] : &rp_S.ssbo[st][e->src_reg]) : NULL;
                 if (sb && e->src_kind == NVN_RB_SBUFP && sb_unmapped(sb)) {   // 没有可绑真实内存的存储缓冲槽：绑 64 KiB 空缓冲、照画（见 sb_unmapped）
@@ -2288,7 +2321,7 @@ static int bind_stage_at(struct rp_rec *R, nvn_gpu_cmd c, const struct rp_prog *
                         rp_post_gpu_write_source(sb->addr, bytes, st == NVN_GPU_SH_CS ? NVN_GPU_LAND_CS_SSBO : NVN_GPU_LAND_OTHER);
                     else rp_post_gpu_write(sb->addr, bytes); }
                 o->u.b.buf = gb; o->u.b.off = go; o->u.b.len = wl; break; }
-            case NVN_RB_UBOA: case NVN_RB_SBUFQ: {   // 计算存储缓冲来自「用户 UBO 槽 r 内 src_off 处的 8 字节 guest 裸指针」（map 3，NVK_STORAGE_UBO_ADDRESS）；
+            case NVN_RB_UBOA: case NVN_RB_SBUFQ: { cr_over = 1;   // 计算存储缓冲来自「用户 UBO 槽 r 内 src_off 处的 8 字节 guest 裸指针」（map 3，NVK_STORAGE_UBO_ADDRESS）；
                 // SBUFQ 同形，指针与大小在 NVN2 推常量槽里（sbufq_snapshot）。图形阶段：开通道之前已解析（见 rp_draw 准备阶段），这里不解析、不再同步池页；计算派发走 uboa 快照。
                 const int q = e->src_kind == NVN_RB_SBUFQ; uint64_t qa = 0, qn = 0;
                 if (q) { const char *why = sbufq_snapshot(e, st, &qa, &qn); if (why) return skip(why, rec); }
@@ -2428,9 +2461,11 @@ static int bind_stage_at(struct rp_rec *R, nvn_gpu_cmd c, const struct rp_prog *
                 if (!slc_get_x(c, 0x0100000000000000ull | (uint64_t)pc << 55 | rp_S.push_ver[pc][k], NVN2_PUSH_BYTES, rp_S.push[pc][k], &sl, 1))
                     return skip("arena_alloc_failed", rec);
                 o->u.b.buf = sl.buf; o->u.b.off = sl.off; o->u.b.len = NVN2_PUSH_BYTES; break; }
-            case NVN_RB_CBUF:
-                if (!cbuf_bind_one(R, c, pg, pi, st, i, o, &sl, rec)) return 0;
-                break;
+            case NVN_RB_CBUF: {
+                struct cbuf_range crb;
+                if (!cbuf_bind_one(R, c, pg, pi, st, i, o, &sl, rec, &crb)) return 0;
+                if (crb.kind == 1) CR_NOTE(crb.addr, crb.len); else cr_over = 1;
+                break; }
             case NVN_RB_VAC:   // 顶点存储拆分的保留位：vac_dispatch 按这一笔现填（0 vb_info / 1 vertex_output / 2 索引缓冲纹理）
                 if (!g_bind_vac || e->src_reg >= 3 || g_vac_b[e->src_reg].cls != e->cls) return skip("vertex_compute_reserved_unprepared", rec);
                 *o = g_vac_b[e->src_reg]; o->ent = (uint16_t)i; break;
@@ -2489,11 +2524,14 @@ static int bind_stage_at(struct rp_rec *R, nvn_gpu_cmd c, const struct rp_prog *
     if (gfx) {
         // 和上一笔逐项相同、管线也没重设：后端手里的就是这一组，不用再发
         const int same = keep && !has_tbuf && !npool && g_lb[pi].n == n && !memcmp(g_lb[pi].b, b, (size_t)n * sizeof *b);
-        g_lb[pi].c = c; g_lb[pi].seg = rp_seg_serial(); g_lb[pi].gen = rp_cpu_write_gen; g_lb[pi].reg_gen = rp_tex_reg_gen(); g_lb[pi].pg = pg; g_lb[pi].base_instance = base_instance; g_lb[pi].n = n; g_lb[pi].ok = !has_tbuf && !g_ind_drv_ok[st];
+        g_lb[pi].c = c; g_lb[pi].seg = rp_seg_serial(); g_lb[pi].gen = rp_cpu_write_gen; g_lb[pi].reg_gen = rp_tex_reg_gen();
+        g_lb[pi].wmark = cr_over ? 0 : rp_write_mark(); g_lb[pi].ncbuf_r = ncr; g_lb[pi].cbuf_r_over = cr_over; if (ncr) memcpy(g_lb[pi].cbuf_r, cr, (size_t)ncr * sizeof cr[0]);
+        g_lb[pi].pg = pg; g_lb[pi].base_instance = base_instance; g_lb[pi].n = n; g_lb[pi].ok = !has_tbuf && !g_ind_drv_ok[st];
         // #941：用 GPU 写出 DRV0 的这一组不留作下一笔沿用；纹素缓冲视图是本笔临时建的，也不留
         if (same) { rp_perf_add(RP_PERF_BIND_SKIP, 1); return 1; }
         memcpy(g_lb[pi].b, b, (size_t)n * sizeof *b);
     }
+#undef CR_NOTE
     const nvn_gpu_stage gst = st == 5 || g_bind_vac ? NVN_GPU_SH_CS : (nvn_gpu_stage)st;   // 普通绑定与池表绑定同一阶段
     { const uint64_t bb = btm ? dt_now() : 0;
       nvn_gpu_bind(c, gst, b, n);
@@ -3495,10 +3533,11 @@ afbc_draw_rebind:;
     if (stx == 1 && g_sm_mode == 2) { memcpy(tv_was, tv, sizeof tv_was); memcpy(ts_was, ts, sizeof ts_was); }
     if (!sm_take(SM_TEX, stx)) {
     for (int st = 0; st < RP_PROG_STAGES; st++) { const size_t n = ent_n(g_prog, st); if (!n) continue; memset(tv[st], 0, n * sizeof tv[st][0]); memset(ts[st], 0, n * sizeof ts[st][0]); memset(g_gimg[st], 0, n * sizeof g_gimg[st][0]); }   // 空阶段（几何 / 细分没用）不必发 3 次零长度 memset
-    g_sm.tex_ok = 0; const uint64_t up0 = g_sm_mode == 2 ? rp_res_thread_uploads() : 0; rp_view_track_begin(); int tex_simple = 1;
+    g_sm.tex_ok = 0; const uint64_t up0 = g_sm_mode == 2 ? rp_res_thread_uploads() : 0; rp_view_track_begin();
+    int tex_simple = g_prog->tex_mask_ready ? !g_prog->tex_complex : 1;   // 注册时算好的静态事实：手工程序没有就逐项现判
     for (int st = 0; st < RP_PROG_STAGES; st++) for (uint32_t i = 0; i < g_prog->nent[st]; i++) {
         const nvn_gpu_layout_ent *e = &pe[st][i];
-        if (same_tex_kind(e)) tex_simple = 0;   // 缓冲贴图 / 目标快照 / 用户常量里的句柄 / 池数组 / 存储图像 / 贴图数组：每笔都有别的输入
+        if (!g_prog->tex_mask_ready && same_tex_kind(e)) tex_simple = 0;   // 缓冲贴图 / 目标快照 / 用户常量里的句柄 / 池数组 / 存储图像 / 贴图数组：每笔都有别的输入
         if (e->src_kind == NVN_RB_TBUF) {
             if (!tbuf_prepare(c, e, st, rp_prog_dtt(g_prog, st)[i], rp_prog_dcls(g_prog, st)[i], &tv[st][i], rec)) goto draw_done;
             continue;
@@ -3769,42 +3808,57 @@ afbc_draw_rebind:;
               for (int j = 0; j < ne; j++) eb[j] = rp_tex_backend_by_serial(es[j]);
               int cacheable = misc_fast;
               static tex_t sn;
-              for (int st = 0; st < RP_PROG_STAGES && ok; st++)
-                  for (uint32_t i = 0; i < g_prog->nent[st] && ok; i++) {
-                      const nvn_gpu_layout_ent *e = &pe[st][i];   // S2Arm：曲面细分阶段的条目不在 ent[] 里
-                      if (e->src_kind == NVN_RB_IMG) { cacheable = 0; ok = 0; break; }
-                      int ids[2 * RP_TEXARR_MAX]; int nid = 0;
-                      if (e->src_kind == NVN_RB_TEXU) {
-                          cacheable = 0;
-                          int tid = 0, sid = 0;
-                          if (e->src_reg2 >= g_prog->nusrc || usrc_ids(st, &g_prog->usrc[e->src_reg2], &tid, &sid)) { ok = 0; break; }
-                          ids[nid++] = tid;
-                      } else if (e->src_kind == NVN_RB_TEX) {
-                          uint32_t cnt = e->count > 1 ? e->count : 1;
-                          if (cnt > sizeof ids / sizeof ids[0]) { ok = 0; break; }
-                          for (uint32_t k = 0; k < cnt; k++) {
-                              int slot = (int)e->src_reg + (e->count > 1 ? (int)k - RP_HANDLE_TABLE_FIRST_SLOT : 0);
-                              if (slot < 0 || slot >= (e->count > 1 ? 32 : 40)) continue;
-                              uint64_t h = graphics_tex_handle(st, (unsigned)slot);
-                              ids[nid++] = h ? (int)(h & 0xFFFFF) : rp_S.tex_base;
-                          }
-                      } else continue;
-                      for (int k = 0; k < nid && ok; k++) {
-                          // 句柄 → (序号, 后端图) 按登记表代号 + 「序号 → 存储」代号缓存：同一代里句柄对应的登记不变，不必每笔都在锁里拷整份快照；
-                          //   存储被别名接管 / 换底时 reg_gen 不变、ser_gen 变，漏了 ser_gen 会拿旧后端图判自采样（读写同一张图判成不冲突）
-                          enum { SUPC = 4096 };
-                          static struct { uint64_t gen, sgen, serial; nvn_gpu_tex be; int id; uint8_t has; } cache[SUPC];
-                          unsigned ci = (unsigned)ids[k] & (SUPC - 1);
-                          if (cache[ci].gen != gen + 1 || cache[ci].sgen != sgen || cache[ci].id != ids[k]) {
-                              cache[ci].gen = gen + 1; cache[ci].sgen = sgen; cache[ci].id = ids[k];
-                              cache[ci].has = (uint8_t)rp_tex_snap_by_id(ids[k], &sn, NULL, NULL);
-                              cache[ci].serial = cache[ci].has ? sn.serial : 0;
-                              cache[ci].be = cache[ci].has ? rp_tex_backend_by_serial(sn.serial) : NULL;
-                          }
-                          if (!cache[ci].has) continue;   // 没登记的句柄：采不到渲染目标
-                          for (int j = 0; j < ne; j++) if (cache[ci].serial == es[j] || (cache[ci].be && cache[ci].be == eb[j])) { ok = 0; break; }
-                      }
+              uint64_t tmask_local[RP_PROG_STAGES][2] = {{0}};
+              const uint64_t (*tm)[2] = g_prog->tex_mask;
+              if (!g_prog->tex_mask_ready) {   // 手工程序：按同一判据现铺一份
+                  for (int st = 0; st < RP_PROG_STAGES; st++)
+                      for (uint32_t i = 0; i < g_prog->nent[st] && i < RP_PROG_ENT_MAX; i++)
+                          if (pe[st][i].src_kind == NVN_RB_TEX || pe[st][i].src_kind == NVN_RB_TEXU || pe[st][i].src_kind == NVN_RB_IMG)
+                              tmask_local[st][i >> 6] |= UINT64_C(1) << (i & 63);
+                  tm = tmask_local;
+              }
+              for (int st = 0; st < RP_PROG_STAGES && ok; st++) {
+                  const uint64_t *const rm = tm[st];
+                  for (int w = 0; w < 2 && ok; w++) {
+                      uint64_t m = rm[w];
+                      while (m && ok) {
+                          const uint32_t i = (uint32_t)w * 64 + (uint32_t)__builtin_ctzll(m);
+                          m &= m - 1;
+                          const nvn_gpu_layout_ent *e = &pe[st][i];   // S2Arm：曲面细分阶段的条目不在 ent[] 里
+                          if (e->src_kind == NVN_RB_IMG) { cacheable = 0; ok = 0; break; }
+                          int ids[2 * RP_TEXARR_MAX]; int nid = 0;
+                          if (e->src_kind == NVN_RB_TEXU) {
+                              cacheable = 0;
+                              int tid = 0, sid = 0;
+                              if (e->src_reg2 >= g_prog->nusrc || usrc_ids(st, &g_prog->usrc[e->src_reg2], &tid, &sid)) { ok = 0; break; }
+                              ids[nid++] = tid;
+                          } else if (e->src_kind == NVN_RB_TEX) {
+                              uint32_t cnt = e->count > 1 ? e->count : 1;
+                              if (cnt > sizeof ids / sizeof ids[0]) { ok = 0; break; }
+                              for (uint32_t k = 0; k < cnt; k++) {
+                                  int slot = (int)e->src_reg + (e->count > 1 ? (int)k - RP_HANDLE_TABLE_FIRST_SLOT : 0);
+                                  if (slot < 0 || slot >= (e->count > 1 ? 32 : 40)) continue;
+                                  uint64_t h = graphics_tex_handle(st, (unsigned)slot);
+                                  ids[nid++] = h ? (int)(h & 0xFFFFF) : rp_S.tex_base;
+                              }
+                          } else continue;
+                          for (int k = 0; k < nid && ok; k++) {
+                              // 句柄 → (序号, 后端图) 按登记表代号 + 「序号 → 存储」代号缓存：同一代里句柄对应的登记不变，不必每笔都在锁里拷整份快照；
+                              //   存储被别名接管 / 换底时 reg_gen 不变、ser_gen 变，漏了 ser_gen 会拿旧后端图判自采样（读写同一张图判成不冲突）
+                              enum { SUPC = 4096 };
+                              static struct { uint64_t gen, sgen, serial; nvn_gpu_tex be; int id; uint8_t has; } cache[SUPC];
+                              unsigned ci = (unsigned)ids[k] & (SUPC - 1);
+                              if (cache[ci].gen != gen + 1 || cache[ci].sgen != sgen || cache[ci].id != ids[k]) {
+                                  cache[ci].gen = gen + 1; cache[ci].sgen = sgen; cache[ci].id = ids[k];
+                                  cache[ci].has = (uint8_t)rp_tex_snap_by_id(ids[k], &sn, NULL, NULL);
+                                  cache[ci].serial = cache[ci].has ? sn.serial : 0;
+                                  cache[ci].be = cache[ci].has ? rp_tex_backend_by_serial(sn.serial) : NULL;
+                              }
+                              if (!cache[ci].has) continue;   // 没登记的句柄：采不到渲染目标
+                              for (int j = 0; j < ne; j++) if (cache[ci].serial == es[j] || (cache[ci].be && cache[ci].be == eb[j])) { ok = 0; break; }
+                          }                      }
                   }
+              }
               if (cacheable) {
                   g_sup_c.ok = 1; g_sup_c.res = ok; g_sup_c.ne = ne; g_sup_c.ex = ex; g_sup_c.pg = g_prog;
                   g_sup_c.tex_base = rp_S.tex_base; g_sup_c.tex_all = rp_V.all; g_sup_c.treg_gen = gen; g_sup_c.ser_gen = sgen;

@@ -87,6 +87,9 @@ struct rp_prog {
     const struct rp_cold_proof *cold;
     const struct rp_vac *vac;                                 // 顶点存储拆分（编译结果 vertexCompute）：这笔绘制之前派发的计算版；NULL = 没有。来源持有，随程序释放
     uint64_t read_mask[RP_PROG_STAGES][2];                    // 位 i = 布局项 i 参与「计算写之后逐项找读」的扫描：有读访问位或常量缓冲项
+    uint64_t tex_mask[RP_PROG_STAGES][2];                     // 位 i = 布局项 i 是 TEX / TEXU / IMG（same_tex 扫描只走这些项）
+    uint8_t tex_complex;                                      // 1 = 有 same_tex_kind 项（缓冲贴图 / 目标快照 / 用户常量句柄 / 池数组 / 存储图像 / 贴图数组）
+    uint8_t tex_mask_ready;                                   // 1 = tex_mask / tex_complex 已按最终布局算好
     struct rp_prog_facts facts;                               // 注册时算好的布局事实（见上）；热路径只读
 };
 // 按最终布局重算 facts。程序发布后布局不再变；来源在注册 / 编译完成时调一次。
