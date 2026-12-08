@@ -99,7 +99,7 @@ static int feedback_add(struct nvn_gpu_cmd_s *c, struct nvn_gpu_view_s *v, uint3
         return 1;
     }
     if (skip_copy) return 1;
-    struct feedback_copy *f = calloc(1, sizeof *f);
+    struct feedback_copy *f = feedback_alloc();
     if (!f) { set_sticky(c, NVN_GPU_E_OOM, "feedback snapshot list allocation failed"); return 0; }
     f->source = v; f->next = c->feedback; c->feedback = f;
     f->sets = 1u << set;
