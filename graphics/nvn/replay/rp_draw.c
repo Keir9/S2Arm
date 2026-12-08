@@ -68,6 +68,7 @@ static uint64_t afbc_generation(void) { return rp_tex_afbc_generation ? rp_tex_a
 // 生产链接里 rp_exec.c 的 g_sub_tp / rp_pass.c 的 rp_pass_gen、rp_occl_want 是强定义，覆盖这里。
 __attribute__((weak)) _Atomic uintptr_t g_sub_tp;
 __attribute__((weak)) uint64_t rp_pass_gen(void) { return 0; }
+__attribute__((weak)) int rp_buf_gpu_pending_any(void) { return 0; }
 #pragma weak rp_occl_want   // 调用处有空指针检查；夹具不链 rp_pass.c 时地址为 0
 
 // 弱链接登记（tools/weak_link_decl.py，场合 replay = 回放核心宿主单测）：后端 / 首用模块的可选件，缺实现时地址为空、走不到调用
