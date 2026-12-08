@@ -2619,7 +2619,11 @@ def mac_plume(c):
 
 
 def plume_home(c):
-    """Mac 的 plumesign 数据目录（账号存档 + keys/<团队>/key.pem）定在私有目录 plumesign/：作业进程内有效（impactor.data_base / plume_env 都认它）"""
+    """Mac 的 plumesign 数据目录（账号存档 + keys/<团队>/key.pem）定在私有目录 plumesign/：作业进程内有效（impactor.data_base / plume_env 都认它）。
+    Linux 不走这里：与命令行 plumesign 共用 XDG 默认 ~/.config/PlumeImpactor，登录一次后启动器 / 出包 / 装机读同一份账号；
+    Windows 用 Impactor 自己的 %APPDATA%\\PlumeImpactor。"""
+    if host_platform() != "mac":
+        return
     home = Path(c.private) / "plumesign"
     make_dirs(home, mode=0o700)
     os.environ[win_install_mod(c).impactor.PLUME_HOME_ENV] = str(home)
