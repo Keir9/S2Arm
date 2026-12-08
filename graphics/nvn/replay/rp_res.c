@@ -429,7 +429,7 @@ static void gland_wake(const struct gland_st *s) {
     if (g_pool_delta_on != 1) return;
     const uintptr_t a = (uintptr_t)s->t.mem, e = a + s->t.L.size;
     for (uint32_t i = 0; i < g_by_serial.cap; i++) {
-        const struct rp_tex *y = g_by_serial.vals[i];
+        const struct rp_tex *y = nvn_hm_val_at(&g_by_serial, i);
         if (y && y->cpu && y->g && y->mem && (uintptr_t)y->mem < e && (uintptr_t)y->mem + y->size > a) pool_image_wake_locked(y->g);
     }
 }
@@ -1509,7 +1509,7 @@ void rp_res_xfer_aborted(uint64_t sub) {
     g_sample_content++;
     atomic_fetch_add_explicit(&g_pool_backing_gen, 1, memory_order_relaxed);
     for (size_t i = 0; i < g_by_serial.cap; i++) {
-        struct rp_tex *x = g_by_serial.vals[i];
+        struct rp_tex *x = nvn_hm_val_at(&g_by_serial, i);
         if (!x || (x->bc1_upload_sub != sub && x->byte_upload_sub != sub) || x->gpu_written) continue;
         x->bc1_upload_sub = 0;
         x->byte_upload_sub = 0;
@@ -1972,9 +1972,9 @@ enum { ALIAS_IDLE = 16 };
 static int alias_overwritten(const alias_key *a, uint64_t size, uint64_t since) {   // 重叠区间在 since 之后是否有 GPU 写
     const int64_t lo = a->off, hi = a->off + (int64_t)size;
     for (uint32_t i = 0; i < g_alias.cap; i++) {
-        const struct rp_tex *y = g_alias.vals[i];
+        const struct rp_tex *y = nvn_hm_val_at(&g_alias, i);
         if (!y || y->wrote <= since) continue;
-        alias_key k; memcpy(&k, g_alias.keys + (size_t)i * g_alias.klen, sizeof k);
+        alias_key k; memcpy(&k, nvn_hm_key_at_c(&g_alias, i), sizeof k);
         if (k.pool != a->pool || k.off >= hi || k.off + (int64_t)y->size <= lo) continue;
         return 1;
     }
@@ -2003,9 +2003,9 @@ static void alias_take_over(const alias_key *nk, uint64_t nsize) {
     struct alias_victim stack_v[16], *v = stack_v; uint32_t nv = 0, capv = 16, busy = 0; int keep_busy = 0;
     g_alias_scan_slots += g_alias.cap;
     for (uint32_t i = 0; i < g_alias.cap; i++) {
-        struct rp_tex *x = g_alias.vals[i];
+        struct rp_tex *x = nvn_hm_val_at(&g_alias, i);
         if (!x) continue;
-        alias_key k; memcpy(&k, g_alias.keys + (size_t)i * g_alias.klen, sizeof k);
+        alias_key k; memcpy(&k, nvn_hm_key_at_c(&g_alias, i), sizeof k);
         if (k.pool != nk->pool || !memcmp(&k, nk, sizeof k) || k.off >= hi || k.off + (int64_t)x->size <= lo) continue;
         if (x->seen && now - x->seen < ALIAS_IDLE) continue;
         if (x->users > 0) {   // ②
@@ -2035,11 +2035,11 @@ static void alias_take_over(const alias_key *nk, uint64_t nsize) {
         if (bx) {
             g_alias_scan_slots += g_by_serial.cap;
             for (uint32_t q = 0; q < g_by_serial.cap && !keep_busy; q++) {
-                struct rp_tex *y = g_by_serial.vals[q];
+                struct rp_tex *y = nvn_hm_val_at(&g_by_serial, q);
                 if (!y || !y->users) continue;
                 const uintptr_t yk = (uintptr_t)y;
                 if (!bsearch(&yk, bx, nb, sizeof *bx, cmp_uptr)) continue;
-                TAKE_KEY(g_by_serial.keys + (size_t)q * g_by_serial.klen);
+                TAKE_KEY(nvn_hm_key_at(&g_by_serial, q));
             }
         } else if (!lost) {
             for (uint32_t a = 0; a < nv && !keep_busy; a++) {
@@ -2814,13 +2814,13 @@ void nvn_be_alias_drop_pool(const void *pool) {
         else i++;
     }
     for (uint32_t i = 0; i < g_live.cap;) {
-        struct rp_tex *x = g_live.vals[i];
+        struct rp_tex *x = nvn_hm_val_at(&g_live, i);
         if (x && x->live.pool == pk) live_remove(x);
         else i++;
     }
     for (int again = 1; again;) { again = 0;
-        for (uint32_t i = 0; i < g_alias.cap; i++) { if (!g_alias.vals[i]) continue;
-            alias_key k; memcpy(&k, g_alias.keys + (size_t)i * sizeof k, sizeof k); if (k.pool != pk) continue;
+        for (uint32_t i = 0; i < g_alias.cap; i++) { if (!nvn_hm_val_at(&g_alias, i)) continue;
+            alias_key k; memcpy(&k, nvn_hm_key_at_c(&g_alias, i), sizeof k); if (k.pool != pk) continue;
             struct rp_tex *x = nvn_hm_del(&g_alias, &k); x->in_alias = 0;
             if (x->users <= 0) tex_free(x);
             again = 1; break; } }   // 删除会挪表项：从头再扫
@@ -3784,7 +3784,7 @@ void rp_res_reset(void) {
     // 一份存储可能同时挂在序号表（多次）和共用表里：先收集去重再放
     struct rp_tex **all = NULL; int n = 0, cap = 0;
     nvn_hmap *tabs[2] = {&g_by_serial, &g_alias};
-    for (int k = 0; k < 2; k++) for (uint32_t i = 0; i < tabs[k]->cap; i++) { struct rp_tex *x = tabs[k]->vals[i]; if (!x) continue;
+    for (int k = 0; k < 2; k++) for (uint32_t i = 0; i < tabs[k]->cap; i++) { struct rp_tex *x = nvn_hm_val_at(tabs[k], i); if (!x) continue;
         int dup = 0; for (int j = 0; j < n; j++) if (all[j] == x) { dup = 1; break; }
         if (dup) continue;
         if (n == cap) { cap = cap ? cap * 2 : 64; all = realloc(all, (size_t)cap * sizeof *all); }
@@ -3793,7 +3793,7 @@ void rp_res_reset(void) {
     free(all);
     tex_limbo_drain(g_limbo); g_limbo = NULL; memset(g_hold_on, 0, sizeof g_hold_on); g_hold_over = 0;   // 收尾：没配上 end 的窗口一并关，里面延后的后端贴图也放掉
     nvn_hmap *clr[] = {&g_by_serial, &g_alias, &g_cpu_ser, &g_pool_gpu, &g_live};
-    for (size_t k = 0; k < sizeof clr / sizeof clr[0]; k++) { uint32_t kl = clr[k]->klen; free(clr[k]->keys); free(clr[k]->vals); nvn_hm_init(clr[k], kl); }
+    for (size_t k = 0; k < sizeof clr / sizeof clr[0]; k++) { uint32_t kl = clr[k]->klen; free(clr[k]->slots); nvn_hm_init(clr[k], kl); }
     if (g_texdiag_on == 1 && g_texdiag_events) {
         char line[256]; snprintf(line, sizeof line, "events=%llu first=%llu repeat=%llu initial=%llu same=%llu changed=%llu unknown=%llu",
             (unsigned long long)g_texdiag_events, (unsigned long long)g_texdiag_first, (unsigned long long)(g_texdiag_events - g_texdiag_first),
@@ -3872,9 +3872,9 @@ static int rf_w(FILE *f, const void *p, size_t n) { return fwrite(p, 1, n, f) ==
 static int rf_r(FILE *f, void *p, size_t n) { return fread(p, 1, n, f) == n ? 0 : -1; }
 static int rf_hm_save(FILE *f, const nvn_hmap *m) {
     uint32_t n = 0;
-    for (uint32_t i = 0; i < m->cap; i++) if (m->vals[i]) n++;
+    for (uint32_t i = 0; i < m->cap; i++) if (nvn_hm_val_at(m, i)) n++;
     int e = rf_w(f, &n, 4);
-    for (uint32_t i = 0; i < m->cap; i++) if (m->vals[i]) e |= rf_w(f, m->keys + (size_t)i * 8, 8);
+    for (uint32_t i = 0; i < m->cap; i++) if (nvn_hm_val_at(m, i)) e |= rf_w(f, nvn_hm_key_at_c(m, i), 8);
     return e;
 }
 // 帧录：内容以 GPU 为准的贴图存储各给一个贴图对象（锁里收集、锁外回调：回调会读回贴图，读回自己拿 g_rmu）。返回个数
@@ -3882,7 +3882,7 @@ int rp_res_gpu_tex_each(void (*cb)(void *ctx, const tex_t *t), void *ctx) {
     pthread_mutex_lock(&g_rmu);
     tex_t *ts = calloc(g_by_serial.cap ? g_by_serial.cap : 1, sizeof *ts); const struct rp_tex **xs = calloc(g_by_serial.cap ? g_by_serial.cap : 1, sizeof *xs); uint32_t n = 0;
     for (uint32_t i = 0; ts && xs && i < g_by_serial.cap; i++) {
-        const struct rp_tex *x = g_by_serial.vals[i];
+        const struct rp_tex *x = nvn_hm_val_at(&g_by_serial, i);
         if (!x || !x->gpu_written || !x->has_src) continue;
         int dup = 0; for (uint32_t k = 0; k < n && !dup; k++) dup = xs[k] == x;
         if (!dup) { xs[n] = x; ts[n] = x->src; n++; }   // 锁里拷一份：锁外回调时存储可能被释放
@@ -3910,7 +3910,7 @@ int rp_res_frec_written_each(void (*cb)(void *ctx, const tex_t *t, uint32_t wev,
     const uint32_t cap = g_by_serial.cap ? g_by_serial.cap : 1;
     struct wr { tex_t t; const struct rp_tex *x; uint32_t wev; uint64_t fw, lw; } *v = calloc(cap, sizeof *v); uint32_t n = 0;
     for (uint32_t i = 0; v && i < g_by_serial.cap; i++) {
-        const struct rp_tex *x = g_by_serial.vals[i];
+        const struct rp_tex *x = nvn_hm_val_at(&g_by_serial, i);
         if (!x || !x->gpu_written || !x->has_src || !g_wepoch || x->wepoch != g_wepoch) continue;
         int dup = 0; for (uint32_t k = 0; k < n && !dup; k++) dup = v[k].x == x;
         if (!dup) { v[n].t = x->src; v[n].x = x; v[n].wev = x->wev; v[n].fw = x->fw_draw; v[n].lw = x->lw_draw; n++; }
@@ -3927,7 +3927,7 @@ void rp_res_gpu_tex_stats(uint32_t *n, uint64_t *bytes) {
     pthread_mutex_lock(&g_rmu);
     const struct rp_tex **seen = calloc(g_by_serial.cap ? g_by_serial.cap : 1, sizeof *seen); uint32_t ns = 0;
     for (uint32_t i = 0; seen && i < g_by_serial.cap; i++) {
-        const struct rp_tex *x = g_by_serial.vals[i];
+        const struct rp_tex *x = nvn_hm_val_at(&g_by_serial, i);
         if (!x || !x->gpu_written) continue;
         int dup = 0; for (uint32_t k = 0; k < ns && !dup; k++) dup = seen[k] == x;
         if (dup) continue;
