@@ -84,7 +84,7 @@ def portable_links(src, dst):
 
 
 def zstd(rt, given, versions):
-    exe = Path(given) if given else (Path(shutil.which("zstd")) if shutil.which("zstd") else None)
+    exe = Path(given).absolute() if given else (Path(shutil.which("zstd")) if shutil.which("zstd") else None)
     if exe is None or not exe.is_file():
         raise SystemExit(f"【红】没有 zstd 命令行（--zstd 指定，或放进 PATH）：布局阶段要 {LAYOUT_ZSTD}")
     version = subprocess.run([str(exe), "--version"], capture_output=True, text=True).stdout.strip()
