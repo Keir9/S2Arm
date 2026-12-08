@@ -6,9 +6,9 @@ ROOT=$(CDPATH= cd -- "$HERE/../.." && pwd)
 SOURCE=${1:-"$ROOT"}
 BUILD=$(mktemp -d "${TMPDIR:-/tmp}/nvk-wsi-select.XXXXXX")
 trap 'rm -rf "$BUILD"' EXIT HUP INT TERM
-python3 "$HERE/nvk_wsi_easu_select_extract.py" "$SOURCE" "$BUILD"
 CC=${CC:-cc}
-for mode in candidate omit_preflight; do
+for mode in candidate omit_integer_guard; do
+ python3 "$HERE/nvk_wsi_easu_select_extract.py" "$SOURCE" "$BUILD/$mode" "$mode"
  "$CC" -std=c11 -Wall -Wextra -Werror \
   -I"$BUILD/$mode" -I"$SOURCE/graphics/nvn/third_party/vulkan-headers/include" \
   "$ROOT/android/tests/nvn_wsi_easu_select_test.c" -o "$BUILD/$mode/test"
@@ -22,6 +22,6 @@ for mode in candidate omit_preflight; do
   [ "$code" -eq 0 ] || exit 1
  else
   [ "$code" -eq 1 ] || exit 1
-  grep -q 'FAIL same:.*logs==' "$BUILD/$mode/log" || exit 1
+  grep -q '^FAIL integers-2x3:.*easu_calls==' "$BUILD/$mode/log" || exit 1
  fi
 done
