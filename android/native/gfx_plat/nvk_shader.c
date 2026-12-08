@@ -1210,8 +1210,8 @@ static _Atomic uint64_t g_lp_link_refused;   // 出包预编程序因两段接�
 // 回放核心与 S2Harmony 合成一份后 13432 字节（原 12656）：内部分辨率的片元取图证明 rs_norm / rs_si 各 [3][128]（768）、
 //   选层折叠 layer_sel、顶点存储拆分 vac 指针。rs 两表按内联阶段数（3）开，细分阶段不占（读处只看片元阶段）。
 //   程序静态事实 facts（SBUFP / IMG 可写 / TBUF / CBUF / SBUF / UBOA 各 24 项，见 rp_shader.h）再加 304 字节：注册时算一次，热路径不再逐项扫。
-//   S13-replay 的 read_mask[5][2] 再 80 字节（5 阶段 × 最多 128 个布局项）：13736 + 80 = 13816。
-_Static_assert(sizeof(void *) != 8 || sizeof(struct rp_prog) <= 13816, "rp_prog inline layout grew");
+//   S13-replay 的读扫描位图 80 字节 + S14 的贴图扫描位图 80 字节（各 5×2 个 64 位字）：13736 + 160，按对齐取 13904。
+_Static_assert(sizeof(void *) != 8 || sizeof(struct rp_prog) <= 13904, "rp_prog inline layout grew");
 static int lp_fixed_binding(const nvn_gpu_layout_ent *ent, struct fd_stage *stage) {
     if (ent->count != 1) return 0;
     switch (ent->src_kind) {
