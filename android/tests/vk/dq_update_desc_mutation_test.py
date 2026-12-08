@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# 【负对照开始】下面的变异体按设计跑红；反证输出到【负对照结束】为止
+# 【负对照结束】
 # 门禁手动：需要 Vulkan 容器（android/tests/vk/run.sh --land-readback，DQ=1）
 """DQ 描述符更新（nvn_vk_dq.inc w_vkUpdateDescriptorSets）的负对照：
 把更新吞掉后，DQ=1 的 land-readback 必须在 VVL / 像素上红；跑完一定还原源码。

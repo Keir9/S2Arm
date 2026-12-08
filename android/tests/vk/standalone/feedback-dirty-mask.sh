@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 S2Arm contributors
 # Isolated entry: bash android/tests/vk/run.sh --feedback-dirty-mask
+# 门禁手动：需要 Vulkan 容器（bash android/tests/vk/run.sh --feedback-dirty-mask）
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/../../../.." && pwd)
 out="$repo/build/vk-feedback-dirty-mask"

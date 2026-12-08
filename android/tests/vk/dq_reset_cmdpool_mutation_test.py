@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# 【负对照开始】下面的变异体按设计跑红；反证输出到【负对照结束】为止
+# 【负对照结束】
 # 门禁手动：需要 Vulkan 容器（android/tests/vk/run.sh --land-readback，DQ=1）
 """DQ 录制线程执行 begin / reset 的负对照：
 把 OP_DQ_BEGIN_CMD 或 OP_DQ_RESET_POOL 在录制线程里吞掉，DQ=1 的 land-readback 必须红；
