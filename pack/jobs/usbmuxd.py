@@ -19,6 +19,8 @@ import sys
 import time
 from pathlib import Path
 
+from core import make_dirs
+
 SOCKET_NAME = "usbmuxd.sock"
 SYSTEM_SOCKET = "/var/run/usbmuxd"
 RULE_NAME = "99-s2arm-usbmuxd.rules"
@@ -51,17 +53,17 @@ def _run_dir(c) -> Path:
     """socket 目录：优先 XDG_RUNTIME_DIR（短、tmpfs、登出自动清）；没有就退回私有目录。"""
     base = os.environ.get("XDG_RUNTIME_DIR")
     d = Path(base) / "s2arm" if base and Path(base).is_dir() else Path(c.private) / "run"
-    d.mkdir(parents=True, exist_ok=True)
+    make_dirs(d)
     st = d.stat()
     if st.st_uid != os.getuid():   # 别人的目录（/tmp 之类）不放 socket
         d = Path(c.private) / "run"
-        d.mkdir(parents=True, exist_ok=True)
+        make_dirs(d)
     return d
 
 
 def _log(c):
     logs = Path(c.logs)
-    logs.mkdir(parents=True, exist_ok=True)
+    make_dirs(logs)
     return logs / "usbmuxd.log"
 
 
@@ -72,12 +74,12 @@ def _start(c, d: Path, sock: Path) -> bool:
         pass
     env = dict(os.environ, USBMUXD_SOCKET_PATH=str(sock), LD_LIBRARY_PATH=str(d / "lib"))
     with _log(c).open("ab") as out:
-        out.write(f"\n--- {time.strftime('%F %T')} 启动随包 usbmuxd（socket {sock}）---\n".encode())
+        out.write(f"\n--- {time.strftime('%F %T')} 启动随包 usbmuxd（socket {sock}）---\n".encode())  # 非玩家句
         out.flush()
         try:
             p = subprocess.Popen([str(d / "bin/usbmuxd"), "-f"], stdout=out, stderr=out, env=env, start_new_session=True)
         except OSError as error:
-            out.write(f"起不来：{error}\n".encode())
+            out.write(f"起不来：{error}\n".encode())  # 非玩家句
             return False
     for _ in range(60):
         if _alive(str(sock)):

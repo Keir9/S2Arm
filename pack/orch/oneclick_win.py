@@ -644,7 +644,7 @@ def direct(run, cur, target, jobs, tid=None, name='direct'):
                 f'在「准备这台电脑」装好 Metal 开发工具后重新出包就不卡')
         run.ev('direct_skipped', reason='metal_missing')
         return None
-    if LINUX and target != 'android' and not _linux_metal_ready():
+    if LINUX and not WIN and target != 'android' and not _linux_metal_ready():
         run.say('【黄】没有可用的 Darling Metal 工具链：这次不带着色器库，游戏能玩，首次遇到的画面现编、前几分钟会卡；'
                 '在设置里装好离线着色器后重新出包就不卡')
         run.ev('direct_skipped', reason='metal_missing')
@@ -668,13 +668,14 @@ def direct(run, cur, target, jobs, tid=None, name='direct'):
                S2A_PY=sys.executable, S2A_PYTHON=sys.executable)
     # Python / C# 编译器包装都读这个目录，metal 与 metallib 必须来自同一安装。
     if WIN and target != 'android': env['S2A_METAL_BIN'] = mixed(metal_bin())
-    if LINUX and target != 'android':
+    if LINUX and not WIN and target != 'android':
         # Linux 没有 xcrun：把 tools/darling-metal/xcrun 放到 PATH 最前，Build.cs / dmsh_chain.py 不用改。
         env['S2A_METAL_BACKEND'] = 'darling'
         shim = os.environ.get('S2A_METAL_SHIM') or str(R / 'tools/darling-metal')
         env['PATH'] = shim + os.pathsep + env['PATH']
     if dsx: env['DSX_LIB'] = mixed(dsx)
-    gv = (prebuilt('glslang/glslangValidator') or shutil.which('glslangValidator')) if LINUX else prebuilt('glslang/glslangValidator.exe')
+    gv = ((prebuilt('glslang/glslangValidator') or shutil.which('glslangValidator')) if LINUX and not WIN
+          else prebuilt('glslang/glslangValidator.exe'))   # OpenGL 款离线翻译（gl_shaders.py 认 GLSLANG）：预编的在、调用方没另给就用它
     if gv and 'GLSLANG' not in env: env['GLSLANG'] = mixed(gv)
     src = None if os.environ.get('S2A_PSO_SOURCES') else pso_sources(tid)
     if src: env['S2A_PSO_SOURCES'] = src

@@ -28,6 +28,8 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "translator"))
 sys.path.insert(0, str(ROOT / "pack/orch"))
+sys.path.insert(0, str(ROOT / "tools"))
+import pool_workers
 
 
 def say(message: str) -> None:
@@ -117,7 +119,7 @@ def bundle(target: Path) -> None:
     dsx = tools / "dsx/libdsx.so"
     dsx.parent.mkdir()
     built = ROOT / "build/dsx/linux/libdsx.so"
-    run(["make", "-s", "-j", str(os.cpu_count() or 4), "-C", str(ROOT / "graphics/dsx"), f"ROOT={ROOT}", str(built)], logs / "dsx.log")
+    run(["make", "-s", "-j", str(pool_workers.env_jobs("J", "S2A_JOBS")), "-C", str(ROOT / "graphics/dsx"), f"ROOT={ROOT}", str(built)], logs / "dsx.log")
     shutil.copy2(built, dsx)
 
     say("[Prepare] spvc")

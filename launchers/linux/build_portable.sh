@@ -43,8 +43,8 @@ say() { echo "[portable] $*"; }
 VER=$(git -C "$ROOT" tag --list 'v*' --sort=-v:refname 2>/dev/null | head -1 | sed 's/^v//')
 [ -n "$VER" ] || VER=0.1.0
 SHA=$(git -C "$ROOT" rev-parse --short=7 HEAD 2>/dev/null || echo unknown)
-say "构建镜像 $IMAGE（glibc 2.34），版本 $VER+$SHA，产物写 $OUT"
-# 上一次容器以 root 写过 $OUT（Prepare、源码副本里的 build/ 目录）：先交还权限，否则宿主 rsync / cp 会被拒
+say "构建镜像 ${IMAGE}（glibc 2.34），版本 ${VER}+${SHA}，产物写 ${OUT}"
+# 上一次容器以 root 写过 ${OUT}（Prepare、源码副本里的 build/ 目录）：先交还权限，否则宿主 rsync / cp 会被拒
 docker run --rm -v "$OUT:/out" alpine:3 sh -c "chown -R ${UID_}:${GID_} /out" >/dev/null 2>&1 || true
 
 # 源码快照（1.2 GB，只同步一次；改代码后删 <输出>/src 再跑）
@@ -98,7 +98,8 @@ say "dotnet $(dotnet --version) / python $(python3.12 --version | cut -d" " -f2)
 # 1) Rust（钉版 1.99.1）：Prepare 里的 devpush 用 cargo 编，必须排在它前面
 if ! command -v rustc >/dev/null 2>&1; then
     say "装 Rust $RUSTC_WANT"
-    curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain "$RUSTC_WANT" >/dev/null
+    curl -sSf https://sh.rustup.rs -o /tmp/rustup-init.sh
+    sh /tmp/rustup-init.sh -s -- -y --profile minimal --default-toolchain "$RUSTC_WANT" >/dev/null
 fi
 . "$HOME/.cargo/env"
 say "rustc $(rustc --version)"
@@ -184,7 +185,7 @@ echo "e356a5219f234da64b8589947e3a6f1ed9fc0906358c8d354d804bf3c0ff2f12  /tmp/cac
 cp /tmp/cacert.pem "$OUT/ca/cacert.pem"
 
 # 5) zstd 静态（musl）：不占宿主的 glibc；pack/orch/stages.py 只核版本 1.5.7
-say "静态编 zstd $ZSTD_WANT（Alpine/musl）"
+say "静态编 zstd ${ZSTD_WANT}（Alpine/musl）"
 docker run --rm -v "$OUT:/out" -e ZSTD_WANT="$ZSTD_WANT" alpine:3 sh -c '
 set -eu
 apk add -q --no-cache build-base curl
