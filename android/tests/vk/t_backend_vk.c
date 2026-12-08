@@ -1006,8 +1006,8 @@ static void dq_real_commit_fail(void) {
     nvn_gpu_rc r = nvn_gpu_cmd_commit(c, 1, dq_pass_done, NULL, &e);   // 通道还开着：失败段移交完成线程
     CHECK(r.code == NVN_GPU_E_ORDER, "DQ real commit: 开 pass 提交期望 E_ORDER → %d %s", r.code, e.why);
     CHECK(wait_until(&g_dq_pass_done, 1, 5000), "DQ real commit: 失败段 5 秒内没走完成回调");
-    dq_test_drain();
     CHECK(dq_test_depth() == 0 && dq_test_len() == 0, "DQ real commit: 移交后生产者 TLS 期望归零 → depth=%d len=%zu", dq_test_depth(), dq_test_len());
+    dq_test_drain();   // 归零后才 drain：负控（未发布）会先红在断言上，不把旧记录真发给驱动
     nvn_gpu_view_release(v); nvn_gpu_tex_release(t);
     printf("DQ real commit：开 pass 提交失败，完成线程退休后 TLS 归零\n");
 }
