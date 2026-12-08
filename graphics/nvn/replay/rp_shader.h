@@ -93,7 +93,7 @@ struct rp_prog {
     struct rp_prog_facts facts;                               // 注册时算好的布局事实（见上）；热路径只读
 };
 // 按最终布局重算 facts。程序发布后布局不再变；来源在注册 / 编译完成时调一次。
-void rp_prog_facts_update(struct rp_prog *p);
+void rp_prog_facts_update(struct rp_prog *p) __attribute__((weak));   // 宿主链接替身可不链 rp_draw.c
 static inline const nvn_gpu_layout_ent *rp_prog_ent(const struct rp_prog *p, unsigned st) {
     return st < RP_PROG_INLINE_STAGES ? p->ent[st] : p->tess[st - RP_PROG_INLINE_STAGES].ent;
 }
