@@ -650,6 +650,7 @@
       "launchers/windows/launcher/App/Assets/Fonts/*.txt",
       "launchers/linux/launcher/App/Assets/Fonts/*.txt",
       "launchers/linux/third_party/usbmuxd/*.rules",
+      "launchers/linux/*.Dockerfile",
       "launchers/windows/launcher/Protocol.Tests/Fixtures/*.ndjson",
       "shell/Sources/ShellUI/Resources/*.txt",
       "shell/Sources/ShellUI/Resources/*.xcstrings",
