@@ -96,6 +96,9 @@ int nvn_plat_flag(const char *name, int dflt) {
     if (!strcmp(name, "nvk_fbdrop") && g_fbdrop_flag != -2) return g_fbdrop_flag >= 0 ? g_fbdrop_flag : 2;   // -2 = 读成生产缺省（C201 核缺省档的行为）
     if (!strcmp(name, "nvk_stg_std") && g_stg_std_flag >= 0) return g_stg_std_flag;
     if (!strcmp(name, "nvk_pipe_cache") && g_plc_flag_off) return 0;
+#ifdef S2A_PIPE_LAYOUT_TEST
+    if (!strcmp(name, "nvk_pipe_layout_intern") && getenv("S2A_TEST_PIPE_LAYOUT_OFF")) return 0;
+#endif
 #ifdef S2A_PIPE_CREATION_FEEDBACK_TEST
     if (!strcmp(name, "nvk_pipe_creation_feedback") && g_creation_feedback_off) return 0;
 #endif
@@ -396,6 +399,25 @@ static void inspect_creation_feedback(unsigned compute, const void *next, VkPipe
     if (compute && idx < sizeof cs / sizeof cs[0]) *feedback = cs[idx];
 }
 #endif
+#ifdef S2A_PIPE_LAYOUT_TEST
+static int g_layout_test_active, g_layout_test_capture;
+static unsigned g_layout_test_made, g_layout_test_gone;
+static VkPipelineLayout g_layout_test_last;
+uint64_t nvn_gpu_vk_test_desc_binds(void);
+
+VKAPI_ATTR VkResult VKAPI_CALL __real_vkCreatePipelineLayout(VkDevice, const VkPipelineLayoutCreateInfo *, const VkAllocationCallbacks *, VkPipelineLayout *);
+VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkCreatePipelineLayout(VkDevice d, const VkPipelineLayoutCreateInfo *ci, const VkAllocationCallbacks *a, VkPipelineLayout *out) {
+    VkResult result = __real_vkCreatePipelineLayout(d, ci, a, out);
+    if (g_layout_test_active && result == VK_SUCCESS) __atomic_fetch_add(&g_layout_test_made, 1, __ATOMIC_RELAXED);
+    return result;
+}
+VKAPI_ATTR void VKAPI_CALL __real_vkDestroyPipelineLayout(VkDevice, VkPipelineLayout, const VkAllocationCallbacks *);
+VKAPI_ATTR void VKAPI_CALL __wrap_vkDestroyPipelineLayout(VkDevice d, VkPipelineLayout layout, const VkAllocationCallbacks *a) {
+    if (g_layout_test_active && layout) __atomic_fetch_add(&g_layout_test_gone, 1, __ATOMIC_RELAXED);
+    __real_vkDestroyPipelineLayout(d, layout, a);
+}
+#endif
+
 VKAPI_ATTR VkResult VKAPI_CALL __real_vkCreateGraphicsPipelines(VkDevice, VkPipelineCache, uint32_t, const VkGraphicsPipelineCreateInfo *, const VkAllocationCallbacks *, VkPipeline *);
 VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkCreateGraphicsPipelines(VkDevice device, VkPipelineCache cache, uint32_t n, const VkGraphicsPipelineCreateInfo *ci, const VkAllocationCallbacks *a, VkPipeline *out) {
     // 完整管线与 GPL 链接都产生可绘制管线。各库子集单独计数。
@@ -407,6 +429,9 @@ VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkCreateGraphicsPipelines(VkDevice device,
     if (cache != VK_NULL_HANDLE && cache == g_plc_rec.last_cache)
         __atomic_fetch_add(&g_plc_rec.gp_cached, n - libraries, __ATOMIC_RELAXED);
     const VkResult r = __real_vkCreateGraphicsPipelines(device, cache, n, ci, a, out);
+#ifdef S2A_PIPE_LAYOUT_TEST
+    if (g_layout_test_capture && r == VK_SUCCESS && n == 1 && !libraries) g_layout_test_last = ci[0].layout;
+#endif
 #ifdef S2A_PIPE_CREATION_FEEDBACK_TEST
     if (g_inspect_creation_feedback && r == VK_SUCCESS)
         for (uint32_t i = 0; i < n; i++) inspect_creation_feedback(0, ci[i].pNext, cache);
@@ -7238,6 +7263,128 @@ static void c208_dyn_ubo(const char *dir) {
     printf("C208 动态 UBO 偏移（备忘%s）：四个臂（全静态 / 全动态 / 一动一静 / 上限 8）与拆分点 20 位的高位偏移已核对\n", g_memo_on ? "开" : "关，一律静态");
 }
 
+#ifdef S2A_PIPE_LAYOUT_TEST
+static void pipe_layout_test(const char *dir) {
+    const int gpl = g_dev.graphics_pipeline_library_enabled;
+    g_dev.graphics_pipeline_library_enabled = 0;   // 本用例单独量普通管线与驱动收到的布局句柄
+    struct c208_env env = {0};
+    nvn_gpu_shader vs = NULL, fs[4] = {0}, cs = NULL;
+    nvn_gpu_buf storage = NULL;
+    const nvn_gpu_layout_ent a = {.cls = NVN_GPU_RES_UBO, .access = NVN_GPU_ACC_R, .count = 1, .stages = 1u << NVN_GPU_SH_FS};
+    nvn_gpu_layout_ent b = a;
+    b.set = 1;
+    b.binding = 3;
+    nvn_gpu_layout_ent unused = a;
+    unused.binding = 5;
+    const nvn_gpu_layout_ent standard[] = {a, b}, swapped[] = {b, a}, extra[] = {a, b, unused};
+    const nvn_gpu_layout layouts[] = {
+        {.ent = standard, .nent = 2}, {.ent = swapped, .nent = 2},
+        {.ent = extra, .nent = 3}, {.ent = standard, .nent = 2, .push_bytes = 4},
+    };
+    const nvn_gpu_layout empty = {0};
+    nvn_gpu_err error = {0};
+    nvn_gpu_pipe pipes[5] = {0};
+    VkPipelineLayout handles[5] = {0};
+    g_layout_test_made = g_layout_test_gone = 0;
+    g_layout_test_active = 1;
+    if (!open_backend()) { CHECK(0, "pipeline layout open"); goto finished; }
+    vs = load_one_shader(dir, "tri3.vert", NVN_GPU_SH_VS, &empty);
+    for (int i = 0; i < 4; i++) {
+        fs[i] = load_one_shader(dir, "ubo_dyn.frag", NVN_GPU_SH_FS, &layouts[i]);
+        if (!fs[i]) goto close;
+    }
+    if (!vs) goto close;
+    for (int i = 0; i < 5; i++) {
+        nvn_gpu_pipe_desc desc;
+        fill_gpipe_desc(&desc, vs, fs[i ? i - 1 : 0], 0);
+        if (i == 1) desc.chmask.mask = 7;   // 同一接口，不同颜色写掩码
+        g_layout_test_last = VK_NULL_HANDLE;
+        g_layout_test_capture = 1;
+        nvn_gpu_rc result = nvn_gpu_pipe_get(&desc, NVN_GPU_PIPE_SYNC, &pipes[i], &error);
+        g_layout_test_capture = 0;
+        handles[i] = g_layout_test_last;
+        CHECK(OK(result) && handles[i], "pipeline layout 创建 PSO %d：%s", i, error.why);
+        if (!pipes[i]) goto close;
+    }
+    const int intern = getenv("S2A_TEST_PIPE_LAYOUT_OFF") == NULL;
+    CHECK(pipes[0] != pipes[1] && (handles[0] == handles[1]) == intern,
+          "pipeline layout 同接口不同 PSO 应共用句柄");
+    CHECK((handles[0] == handles[2]) == intern, "pipeline layout 槽序变化仍属同一 Vulkan 布局");
+    CHECK(handles[0] != handles[3] && handles[0] != handles[4] && handles[3] != handles[4],
+          "pipeline layout 不同 set 或 push 范围应分开");
+    const nvn_gpu_layout_ent store = {.cls = NVN_GPU_RES_SSBO, .access = NVN_GPU_ACC_W,
+                                      .count = 1, .stages = 1u << NVN_GPU_SH_CS};
+    const nvn_gpu_layout compute_layout = {.ent = &store, .nent = 1};
+    nvn_gpu_pipe compute = mk_cpipe(dir, "comp.comp", &compute_layout, &cs);
+    if (!compute) goto close;
+
+    float table[3 * 64] = {0};
+    table[0] = table[1] = 0.2f;
+    table[64] = table[65] = 0.4f;
+    table[128] = table[129] = 0.6f;
+    env.ba = make_buf(sizeof table, NVN_GPU_MEM_SHARED, table);
+    env.vb = full_vb();
+    env.out = make_tex(10, 1, NVN_FORMAT_RGBA8, NVN_GPU_TEX_RENDER);
+    env.ov = make_view(env.out);
+    env.rb = make_buf(64, NVN_GPU_MEM_SHARED, NULL);
+    storage = make_buf(256, NVN_GPU_MEM_SHARED, NULL);
+    nvn_gpu_cmd cmd;
+    c208_begin(&cmd, &env, pipes[0]);
+    nvn_gpu_binding bs[] = {
+        {.ent = 0, .cls = NVN_GPU_RES_UBO, .u.b = {env.ba, 0, 16}},
+        {.ent = 1, .cls = NVN_GPU_RES_UBO, .u.b = {env.ba, 256, 16}},
+    };
+    const uint64_t bind0 = nvn_gpu_vk_test_desc_binds();
+    for (int i = 0; i < 5; i++) {
+        if (i == 4) {
+            nvn_gpu_pass_end(cmd);
+            nvn_gpu_set_pipe(cmd, compute);
+            const nvn_gpu_binding dst = {.cls = NVN_GPU_RES_SSBO, .u.b = {storage, 0, 256}};
+            nvn_gpu_bind(cmd, NVN_GPU_SH_CS, &dst, 1);
+            nvn_gpu_dispatch(cmd, compute, 4, 1, 1, NULL, 0);
+            nvn_gpu_pass_desc pass = {.ncolor = 1, .w = 10, .h = 1, .layers = 1};
+            pass.color[0] = (nvn_gpu_att){.view = env.ov, .load = NVN_GPU_LOAD_LOAD, .store = NVN_GPU_STORE_STORE};
+            nvn_gpu_pass_begin(cmd, &pass);
+        }
+        const int pipe_at[] = {0, 1, 1, 2, 0};
+        nvn_gpu_set_pipe(cmd, pipes[pipe_at[i]]);
+        c208_pixel_draw(cmd, i);
+        if (i == 2) bs[0].u.b.off = 512;   // 仅改动态偏移仍须重绑
+        nvn_gpu_bind(cmd, NVN_GPU_SH_FS, bs, 2);
+        c208_draw(cmd);
+        const uint64_t want_on[] = {1, 1, 2, 3, 5}, want_off[] = {1, 2, 3, 4, 6};
+        const uint64_t *want_binds = intern ? want_on : want_off;
+        const uint64_t binds = nvn_gpu_vk_test_desc_binds() - bind0;
+        CHECK(binds == want_binds[i], "pipeline layout 第 %d 笔描述符绑定数期望 %llu → %llu",
+              i, (unsigned long long)want_binds[i], (unsigned long long)binds);
+    }
+    const uint8_t pixels[][4] = {
+        {51, 102, 0, 255}, {51, 102, 0, 0}, {153, 102, 0, 0}, {102, 153, 0, 255}, {153, 102, 0, 255},
+    };
+    c208_finish(cmd, &env, 229, 5, pixels, "pipeline-layout");
+    const uint32_t *out = (const void *)buf_cpu(storage);
+    CHECK(out && out[0] == 1 && out[63] == 64, "pipeline layout 计算写入可见");
+
+close:
+    if (storage) nvn_gpu_buf_release(storage, NULL, NULL);
+    if (env.rb) nvn_gpu_buf_release(env.rb, NULL, NULL);
+    if (env.ov) nvn_gpu_view_release(env.ov);
+    if (env.out) nvn_gpu_tex_release(env.out);
+    if (env.vb) nvn_gpu_buf_release(env.vb, NULL, NULL);
+    if (env.ba) nvn_gpu_buf_release(env.ba, NULL, NULL);
+    if (vs) nvn_gpu_shader_release(vs);
+    for (int i = 0; i < 4; i++) if (fs[i]) nvn_gpu_shader_release(fs[i]);
+    if (cs) nvn_gpu_shader_release(cs);
+    CHECK(OK(nvn_gpu_close(5000000000ull, &error)), "pipeline layout close：%s", error.why);
+    CHECK(g_layout_test_made == g_layout_test_gone, "pipeline layout 收尾：建 %u / 销毁 %u",
+          g_layout_test_made, g_layout_test_gone);
+    printf("pipeline layout close made=%u destroyed=%u\n", g_layout_test_made, g_layout_test_gone);
+finished:
+    g_layout_test_active = 0;
+    g_dev.graphics_pipeline_library_enabled = gpl;
+}
+#endif
+
 // C67：origin_ll=1（NVN 窗口原点在左下）时后端不翻视口：这种约定下图是自下而上存的，行号 0 就是「下」，
 // 视口 {0,0,64,32} 落在行 0–31；呈现时由 present_desc.flip_y 整张翻过来。原点在左上的翻转见 C73。
 static void c67_viewport_yflip(const char *dir) {
@@ -11946,6 +12093,16 @@ int main(int argc, char **argv) {
         return g_fail ? 1 : 0;
     }
 #endif
+#ifdef S2A_PIPE_LAYOUT_TEST
+    if (argc > 2 && !strcmp(argv[2], "--pipe-layout-intern")) {
+        g_desc.host_device = &g_dev;
+        g_desc.app_label = "pipe-layout-intern-test";
+        pipe_layout_test(argv[1]);
+        s2a_vk_device_destroy(&g_dev, 1);
+        printf("pipeline layout failures=%d\n", g_fail);
+        return g_fail ? 1 : 0;
+    }
+#endif
     if (argc > 2 && !strcmp(argv[2], "--index-only")) {
         g_desc.host_device = &g_dev;
         g_desc.app_label = "index-test";
@@ -12573,6 +12730,9 @@ int main(int argc, char **argv) {
     c61s_storage_srgb_alias(argv[1]);
     CHECK(OK(nvn_gpu_close(5000000000ull, &e18)), "C61s close：%d %s", e18.rc.code, e18.why);
     c204_dset_recycle(argv[1]);   // 描述符组按布局回收（#1096）：每个臂自己开 / 关会话
+#ifdef S2A_PIPE_LAYOUT_TEST
+    pipe_layout_test(argv[1]);
+#endif
     c208_dyn_ubo(argv[1]);   // 动态 UBO 偏移（#1233）：关 / 开两个臂各开一次会话
     if (!open_backend()) return 1;   // C201 同样自己一个会话
     c201_view_list();

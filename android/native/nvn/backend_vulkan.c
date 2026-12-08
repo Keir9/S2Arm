@@ -336,6 +336,7 @@ struct nvn_gpu_pipe_s {
     struct nvn_gpu_pipe_s *cnext;
     struct nvn_gpu_pipe_s *hnext;   // 图形管线的散列桶链（g_pipe_ht）
     uint32_t hash;                  // 建管线时的 pipe_hash(描述)：查表先比它、相同才逐字段比（不碰 key 那一大块内存）；重排桶也用它
+    const struct pipe_bind_map *bind_map;   // ent 到 Vulkan 绑定的映射，归管线布局表
 };
 
 struct nvn_gpu_samp_s {
@@ -913,6 +914,7 @@ static uint64_t g_pl_ns, g_pl_n, g_pl_steps, g_pl_cmp;   // 取图形管线：�
 // 原先桶数固定 PIPE_HT_N = 1024：世界场景里管线数是它的好几倍，真机读数「取管线查找」每次比 7.3 条（每条一次缓存未命中，0.83 微秒 / 次、每帧 487 次，#1130）。
 static struct nvn_gpu_pipe_s **g_pipe_ht;
 static uint32_t g_pipe_ht_n, g_pipe_cnt;
+static int g_pipe_layout_intern;   // 开会话时固定，供调试包跨进程 A/B
 #define CPIPE_BUCKETS 1024u
 static struct nvn_gpu_pipe_s *g_cpipe_ht[CPIPE_BUCKETS];
 // ---- 驱动管线缓存（#822）：后端建的每条管线都带同一个 VkPipelineCache；会话收尾把驱动给的数据写进 open_desc.cache_dir，
@@ -1049,6 +1051,7 @@ static uint64_t g_sh_shared, g_sh_made;   // 共用到已有对象的次数 / �
 static void destroy_pipe_objects(struct nvn_gpu_pipe_s *p);
 static void gpl_close(void);
 static void dlay_close(void);
+static void pipe_layout_close(void);
 static void destroy_tex_locked(struct nvn_gpu_vk *vk, struct nvn_gpu_tex_s *t);
 static void destroy_view_locked(struct nvn_gpu_vk *vk, struct nvn_gpu_view_s *v);
 static void destroy_shader_objects(VkDevice dev, struct nvn_gpu_shader_s *sh);
@@ -3284,6 +3287,7 @@ nvn_gpu_rc nvn_gpu_open(const nvn_gpu_open_desc *d, nvn_gpu_err *err) {
     plc_open(d->cache_dir);
     pthread_mutex_unlock(&g_plc_mu);   // 缓存是加速不是前提：里面任何一步失败都落到「不带缓存」，不让 open 失败
     atomic_store_explicit(&g_mirror_uploads, 0, memory_order_release);
+    g_pipe_layout_intern = nvn_plat_flag("nvk_pipe_layout_intern", 1) != 0;
     g_open = 1;
     return rc(NVN_GPU_OK);
 }
@@ -3485,6 +3489,7 @@ nvn_gpu_rc nvn_gpu_close(uint64_t timeout_ns, nvn_gpu_err *err) {
         p = pn;
     }
     gpl_close();
+    pipe_layout_close();
     dlay_close();   // 管线都销毁了：描述符组布局（布局表）此时才销毁
     struct nvn_gpu_shader_s *sh = g.shaders;
     g.shaders = NULL;
@@ -5766,7 +5771,8 @@ static void destroy_pipe_objects(struct nvn_gpu_pipe_s *p) {
         if (variant->dirty_pipeline) vkDestroyPipeline(g.d, variant->dirty_pipeline, NULL);
         free(variant);
     }
-    if (p->layout) vkDestroyPipelineLayout(g.d, p->layout, NULL);
+    // 关复用的调试臂保留独占布局；开启时由会话布局表管理。
+    if (!g_pipe_layout_intern && p->layout) vkDestroyPipelineLayout(g.d, p->layout, NULL);
     if (p->dirty_layout) vkDestroyPipelineLayout(g.d, p->dirty_layout, NULL);
     if (p->dirty_dsl) vkDestroyDescriptorSetLayout(g.d, p->dirty_dsl, NULL);
     // 描述符组布局（p->dsl / p->dlay）归布局表所有，会话收尾由 dlay_close 销毁，这里只借用过、不销毁
@@ -5831,9 +5837,160 @@ static void dlay_close(void) {
     pthread_mutex_unlock(&g_dlay_mu);
 }
 
+// Vulkan 兼容性只看布局结构；软件绑定按阶段的 ent 下标取布局项和反射，另有独立身份。
+struct pipe_bind_entry {
+    uint16_t binding, count;
+    uint8_t set, cls, access, sampling;
+    int32_t dynamic_index;
+    VkFormat texel_format;
+};
+struct pipe_bind_map {
+    struct pipe_bind_map *next;
+    uint32_t count[6];
+    struct pipe_bind_entry entries[];
+};
+struct pipe_layout {
+    struct pipe_layout *next;
+    struct pipe_bind_map *maps;
+    VkPipelineLayout handle;
+    VkPipelineLayoutCreateFlags flags;
+    uint32_t nset, npush;
+    int used_by_graphics;
+    VkDescriptorSetLayout sets[4];
+    VkPushConstantRange push[5];
+    uint64_t hash;
+};
+enum { PIPE_LAYOUT_BUCKETS = 256 };
+static struct pipe_layout *g_pipe_layouts[PIPE_LAYOUT_BUCKETS];
+static pthread_mutex_t g_pipe_layout_mu = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t g_graphics_layouts, g_graphics_pso_built;
+static uint64_t g_pipe_layout_rebind_saved;
+
+// 组布局已经正典化。构造方按阶段递增合并 push ranges，同一范围集合的条目顺序一致。
+static VkResult pipe_layout_get(const VkPipelineLayoutCreateInfo *ci, struct pipe_layout **out, VkPipelineLayout *handle) {
+    if (!g_pipe_layout_intern) return vkCreatePipelineLayout(g.d, ci, NULL, handle);
+    const size_t set_bytes = ci->setLayoutCount * sizeof ci->pSetLayouts[0];
+    const size_t push_bytes = ci->pushConstantRangeCount * sizeof ci->pPushConstantRanges[0];
+    uint64_t hash = pipe_mix(0x9e3779b97f4a7c15ull ^ ci->flags, ci->pSetLayouts, set_bytes);
+    hash = pipe_mix(hash, ci->pPushConstantRanges, push_bytes);
+    struct pipe_layout **bucket = &g_pipe_layouts[hash & (PIPE_LAYOUT_BUCKETS - 1)];
+    pthread_mutex_lock(&g_pipe_layout_mu);
+    for (struct pipe_layout *e = *bucket; e; e = e->next) {
+        if (e->hash == hash && e->flags == ci->flags && e->nset == ci->setLayoutCount &&
+            e->npush == ci->pushConstantRangeCount &&
+            (!set_bytes || memcmp(e->sets, ci->pSetLayouts, set_bytes) == 0) &&
+            (!push_bytes || memcmp(e->push, ci->pPushConstantRanges, push_bytes) == 0)) {
+            *out = e;
+            *handle = e->handle;
+            pthread_mutex_unlock(&g_pipe_layout_mu);
+            return VK_SUCCESS;
+        }
+    }
+    struct pipe_layout *entry = calloc(1, sizeof *entry);
+    VkResult result = entry ? vkCreatePipelineLayout(g.d, ci, NULL, &entry->handle) : VK_ERROR_OUT_OF_HOST_MEMORY;
+    if (result == VK_SUCCESS) {
+        entry->hash = hash;
+        entry->flags = ci->flags;
+        entry->nset = ci->setLayoutCount;
+        entry->npush = ci->pushConstantRangeCount;
+        if (set_bytes) memcpy(entry->sets, ci->pSetLayouts, set_bytes);
+        if (push_bytes) memcpy(entry->push, ci->pPushConstantRanges, push_bytes);
+        entry->next = *bucket;
+        *bucket = entry;
+        *out = entry;
+        *handle = entry->handle;
+    } else {
+        free(entry);
+    }
+    pthread_mutex_unlock(&g_pipe_layout_mu);
+    return result;
+}
+
+static struct pipe_bind_entry pipe_bind_entry(const struct nvn_gpu_pipe_s *p, int stage, uint32_t index) {
+    const nvn_gpu_layout_ent *entry = &p->stage_ents[stage][index];
+    const struct reflected_binding *reflection = p->stage_reflection[stage];
+    return (struct pipe_bind_entry){
+        .binding = entry->binding, .count = entry->count, .set = entry->set,
+        .cls = entry->cls, .access = entry->access,
+        .dynamic_index = p->stage_dyn[stage] ? p->stage_dyn[stage][index] : -1,
+        .texel_format = reflection ? reflection[index].texel_format : VK_FORMAT_UNDEFINED,
+        .sampling = reflection ? reflection[index].sampling : SAMPLER_UNKNOWN,
+    };
+}
+
+static int pipe_bind_map_matches(const struct pipe_bind_map *map, const struct nvn_gpu_pipe_s *p) {
+    if (memcmp(map->count, p->stage_nent, sizeof map->count)) return 0;
+    const struct pipe_bind_entry *old = map->entries;
+    for (int stage = 0; stage < 6; stage++)
+        for (uint32_t index = 0; index < p->stage_nent[stage]; index++, old++) {
+            const struct pipe_bind_entry entry = pipe_bind_entry(p, stage, index);
+            if (memcmp(old, &entry, sizeof entry)) return 0;
+        }
+    return 1;
+}
+
+static int pipe_bind_map_get(struct pipe_layout *layout, struct nvn_gpu_pipe_s *p) {
+    if (!layout || !p->nset) return 1;
+    pthread_mutex_lock(&g_pipe_layout_mu);
+    for (const struct pipe_bind_map *map = layout->maps; map; map = map->next) {
+        if (pipe_bind_map_matches(map, p)) {
+            p->bind_map = map;
+            pthread_mutex_unlock(&g_pipe_layout_mu);
+            return 1;
+        }
+    }
+    size_t count = 0;
+    for (int stage = 0; stage < 6; stage++) count += p->stage_nent[stage];
+    struct pipe_bind_map *map = malloc(sizeof *map + count * sizeof map->entries[0]);
+    if (map) {
+        memcpy(map->count, p->stage_nent, sizeof map->count);
+        struct pipe_bind_entry *entry = map->entries;
+        for (int stage = 0; stage < 6; stage++)
+            for (uint32_t index = 0; index < p->stage_nent[stage]; index++)
+                *entry++ = pipe_bind_entry(p, stage, index);
+        map->next = layout->maps;
+        layout->maps = map;
+        p->bind_map = map;
+    }
+    pthread_mutex_unlock(&g_pipe_layout_mu);
+    return map != NULL;
+}
+
+static void pipe_layout_note_graphics(struct pipe_layout *layout) {
+    pthread_mutex_lock(&g_pipe_layout_mu);
+    g_graphics_pso_built++;
+    if (!layout || !layout->used_by_graphics) {
+        g_graphics_layouts++;
+        if (layout) layout->used_by_graphics = 1;
+    }
+    pthread_mutex_unlock(&g_pipe_layout_mu);
+}
+
+// close 已禁止新管线调用，并等全部在途调用、录制和 GPU 工作退出。
+static void pipe_layout_close(void) {
+    pthread_mutex_lock(&g_pipe_layout_mu);
+    for (unsigned i = 0; i < PIPE_LAYOUT_BUCKETS; i++) {
+        struct pipe_layout *entry = g_pipe_layouts[i];
+        while (entry) {
+            struct pipe_layout *next = entry->next;
+            while (entry->maps) {
+                struct pipe_bind_map *map = entry->maps;
+                entry->maps = map->next;
+                free(map);
+            }
+            vkDestroyPipelineLayout(g.d, entry->handle, NULL);
+            free(entry);
+            entry = next;
+        }
+        g_pipe_layouts[i] = NULL;
+    }
+    g_graphics_layouts = g_graphics_pso_built = 0;
+    pthread_mutex_unlock(&g_pipe_layout_mu);
+}
+
 // 建一套图形管线对象（只碰驱动与 VkPipelineCache，不装缓存、不碰 g.pipes 表）。
 // 线程：在 g_mu / g_pi_mu 之外执行，不同配方的多条线程（[提交] / [后台] 预热 / 其它提交线程）会同时进来。
-// 并发只读清单（P1 复查过，全部只读或由各自对象同步；除布局表（在 g_dlay_mu 下）外，这里不写任何共享状态）：
+// 构建期并发清单（只读或由各对象的锁同步）：
 //   · d->st[st].sh 指向的 struct nvn_gpu_shader_s：mod / entry / nent / ents / reflection / push_off / push_bytes /
 //     missing_storage_format_feature 都是 nvn_gpu_shader_load 装载期写死的（ents / reflection 就是「描述符布局缓存」
 //     本身，建管线只读它、往自己的 p->stage_* 里拷）。refs / released 是唯一会被并发写的字段，但只在 g_mu 下
@@ -5843,8 +6000,8 @@ static void dlay_close(void) {
 //     程序借用合同）；安装成功后再由管线持有一份引用。
 //   · g.dev / g.caps / g_plc：会话打开后到 close 前不变（g_plc 由驱动内部同步，见 plc_open）；
 //     close 的前提是前端已静默、预热线程已 join，不再有在建的管线。
-//   · 渲染通道 / 管线布局 / 管线对象都是本函数新建的私有对象，不共享。描述符 set layout 取自布局表（dlay_get，#1096）：
-//     表与表里的布局归会话，全程在 g_dlay_mu 下读写（叶子锁，持着它不取别的锁），这里只借用、不销毁。
+//   · 渲染通道与管线对象由本函数创建。管线布局与描述符组布局分别取自会话的布局表：
+//     分别持 g_pipe_layout_mu / g_dlay_mu，两个锁不嵌套。开启复用时，管线只借用布局。
 // 不读的：g.pipes / g_pipe_ht（装缓存时才在 g_mu 下碰，见 pipe_install_locked）、通道对象缓存 g_pc_*（那是
 //   通道录制路径的缓存，跟建管线无关）。以后往这里加共享可写状态必须先加锁或改成构建期私有，不能裸加。
 // 装缓存由 pipe_install_locked 做（g_mu 下双检 + 着色器引用）。
@@ -6126,11 +6283,12 @@ static nvn_gpu_rc pipe_build_flagged(const nvn_gpu_pipe_desc *d, VkPipelineCreat
     // Never compile libraries during the foreground fail-on-compile probe.
     int use_gpl = g.dev->graphics_pipeline_library_enabled && !extra_flags && !d->rast_discard;
     if (use_gpl) pli.flags = VK_PIPELINE_LAYOUT_CREATE_INDEPENDENT_SETS_BIT_EXT;
-    { VkResult vr = vkCreatePipelineLayout(g.d, &pli, NULL, &p->layout);
+    struct pipe_layout *layout = NULL;
+    { VkResult vr = pipe_layout_get(&pli, &layout, &p->layout);
       if (use_gpl && vr == VK_ERROR_FEATURE_NOT_PRESENT) {
           use_gpl = 0;
           pli.flags = 0;
-          vr = vkCreatePipelineLayout(g.d, &pli, NULL, &p->layout);
+          vr = pipe_layout_get(&pli, &layout, &p->layout);
       }
       if (vr != VK_SUCCESS) {
           free(p);
@@ -6138,8 +6296,7 @@ static nvn_gpu_rc pipe_build_flagged(const nvn_gpu_pipe_desc *d, VkPipelineCreat
       } }
     p->pass = make_pipeline_pass(d);
     if (!p->pass) {
-        vkDestroyPipelineLayout(g.d, p->layout, NULL);
-        free(p);
+        destroy_pipe_objects(p);
         return fail(err, NVN_GPU_E_UNSUPPORTED, "管线 render pass 创建失败（附件格式 / 采样数）");
     }
 
@@ -6415,11 +6572,11 @@ static nvn_gpu_rc pipe_build_flagged(const nvn_gpu_pipe_desc *d, VkPipelineCreat
             if (p->pipe) { vkDestroyPipeline(g.d, p->pipe, NULL); p->pipe = VK_NULL_HANDLE; }
             // gpl_link 已归还所有库引用。普通管线沿用同一配方和在借着的模块，重建标准布局。
             pli.flags = 0;
-            VkPipelineLayout layout = VK_NULL_HANDLE;
-            gvr = vkCreatePipelineLayout(g.d, &pli, NULL, &layout);
+            VkPipelineLayout replacement = VK_NULL_HANDLE;
+            gvr = pipe_layout_get(&pli, &layout, &replacement);
             if (gvr == VK_SUCCESS) {
-                vkDestroyPipelineLayout(g.d, p->layout, NULL);
-                p->layout = gp.layout = layout;
+                if (!g_pipe_layout_intern) vkDestroyPipelineLayout(g.d, p->layout, NULL);
+                p->layout = gp.layout = replacement;
                 feedback = (VkPipelineCreationFeedback){0};
                 use_gpl = 0;
             } else {
@@ -6486,6 +6643,10 @@ static nvn_gpu_rc pipe_build_flagged(const nvn_gpu_pipe_desc *d, VkPipelineCreat
             }
         }
     }
+    if (!pipe_bind_map_get(layout, p)) {
+        destroy_pipe_objects(p);
+        return fail(err, NVN_GPU_E_OOM, "图形管线绑定映射分配失败");
+    }
     p->actual_samples = d->samples > 1 ? d->samples : 1;
     // 通道外部依赖只挡片元后（pass_deps）：顶点前各阶段（非片元）采样 / 读图像——可能是上一个通道刚写的附件——或者有任何写（和此前的读写排先后），
     //   开着的通道里画这条管线前要先确认此前的附件写对顶点阶段可见（nvn_gpu_draw → pd_draw_check）。任一阶段写存储：画完记「图形存储写」。
@@ -6499,6 +6660,7 @@ static nvn_gpu_rc pipe_build_flagged(const nvn_gpu_pipe_desc *d, VkPipelineCreat
         }
     p->key = *requested;   // 以原请求查找：预热、在途表与缓存使用同一身份。
     if (!cache_probe) note_sync_pipeline(t_build0);
+    pipe_layout_note_graphics(layout);
     *out = p;
     return rc(NVN_GPU_OK);
 }
@@ -6834,9 +6996,12 @@ static nvn_gpu_rc cpipe_build(const nvn_gpu_stage_desc *cs, int mode, nvn_gpu_pi
     pli.pSetLayouts = p->nset ? p->dsl : NULL;
     pli.pushConstantRangeCount = ncpr;
     pli.pPushConstantRanges = ncpr ? &cpr : NULL;
-    if (vkCreatePipelineLayout(g.d, &pli, NULL, &p->layout) != VK_SUCCESS) {
+    struct pipe_layout *layout = NULL;
+    VkResult layout_result = pipe_layout_get(&pli, &layout, &p->layout);
+    if (layout_result != VK_SUCCESS) {
         destroy_pipe_objects(p);
-        return fail(err, NVN_GPU_E_UNSUPPORTED, "vkCreatePipelineLayout 失败");
+        return fail(err, pipe_vk_res_code(layout_result, NVN_GPU_E_UNSUPPORTED), "vkCreatePipelineLayout 失败（%s %d）",
+                    pipe_vk_res_name(layout_result), (int)layout_result);
     }
     const uint64_t pc_t0 = now_ns();
     const nvn_gpu_stage_desc cst = {.sh = sh};
@@ -6878,6 +7043,10 @@ static nvn_gpu_rc cpipe_build(const nvn_gpu_stage_desc *cs, int mode, nvn_gpu_pi
             }
             memcpy(p->stage_reflection[NVN_GPU_SH_CS], sh->reflection, (size_t)sh->nent * sizeof *sh->reflection);
         }
+    }
+    if (!pipe_bind_map_get(layout, p)) {
+        destroy_pipe_objects(p);
+        return fail(err, NVN_GPU_E_OOM, "计算管线绑定映射分配失败");
     }
     note_sync_pipeline(t_build0);
     *out = p;
@@ -7844,7 +8013,13 @@ void nvn_gpu_set_pipe(nvn_gpu_cmd ch, nvn_gpu_pipe ph) {
         if (c->push_data[st] && end > UINT32_MAX) { set_sticky(c, NVN_GPU_E_ARG, "push 范围溢出"); return; }
         if (c->push_data[st] && !ensure_push_capacity(c, st, (uint32_t)end)) return;
     }
-    if (c->pipe != ph && c->pool_active) { nvn_vk_pool_binds_drop(c->pool_binds, c->pool_bind_mask); c->pool_active = 0; }
+    if (c->pipe != p) {
+        // 同一 Vulkan layout 仍可能改变 ent 的解释，或使本段已绑定的整池快照失效。
+        // 清掉身份，现有 bind_descriptor_groups 路径会重建组和动态偏移。
+        if (c->desc_layout == p->layout && (c->pool_active || !c->pipe || c->pipe->bind_map != p->bind_map))
+            c->desc_layout = VK_NULL_HANDLE;
+        if (c->pool_active) { nvn_vk_pool_binds_drop(c->pool_binds, c->pool_bind_mask); c->pool_active = 0; }
+    }
     c->pipe = ph;
 }
 
@@ -7987,6 +8162,12 @@ void nvn_gpu_bind(nvn_gpu_cmd ch, nvn_gpu_stage st, const nvn_gpu_binding *b, ui
     c->nbinds[st] = count;
     c->stage_img_mask[st] = bind_stage_img_mask(&c->binds[st][0].b, count);
 }
+
+#ifdef S2A_PIPE_LAYOUT_TEST
+uint64_t nvn_gpu_vk_test_desc_binds(void) {
+    return __atomic_load_n(&g_dq_cnt[OP_vkCmdBindDescriptorSets], __ATOMIC_RELAXED);
+}
+#endif
 
 // 测试读数：各类状态命令实际录了几次（下标同 ES_*：管线、视口、裁剪、混合常量、模板、深度偏移、顶点缓冲、索引缓冲、push）
 void nvn_gpu_vk_test_emit_counts(nvn_gpu_cmd ch, uint32_t out[9]) {
@@ -8503,6 +8684,15 @@ void nvn_vk_dbg_desc_bind(uint64_t *calls, uint32_t *first, uint32_t *count) {
     if (count) *count = g_desc_last_count;
 }
 #endif
+static __attribute__((noinline)) uint64_t bind_graphics_diagnostic(struct nvn_gpu_cmd_s *c, const struct nvn_gpu_pipe_s *p) {
+    const int saved = c->es.gpipe && c->es.gpipe != p->pipe && p->nset &&
+                      c->desc_layout == p->layout && c->desc_point == 1 && !c->dyn_dirty &&
+                      !(c->desc_dirty & ((1u << p->nset) - 1u));
+    if (!bind_descriptor_groups(c, p, 0)) return 0;
+    const uint64_t done = now_ns();
+    if (saved) __atomic_fetch_add(&g_pipe_layout_rebind_saved, 1, __ATOMIC_RELAXED);
+    return done;
+}
 #include "backend_vulkan_feedback.inc"
 
 
@@ -8572,9 +8762,12 @@ void nvn_gpu_draw(nvn_gpu_cmd ch, const nvn_gpu_draw_args *a) {
     pass_materialize(c);
     if (!pd_draw_check(c, p)) return;
     if (c->tsq && c->ntsp < TS_PASS_MAX) c->tsp[c->ntsp].draws++;
-    if (!bind_descriptor_groups(c, p, 0)) return;
+    uint64_t dt1 = 0;
+    if (dtm) {
+        dt1 = bind_graphics_diagnostic(c, p);
+        if (!dt1) return;
+    } else if (!bind_descriptor_groups(c, p, 0)) return;
     feedback_desc_bound(c);
-    const uint64_t dt1 = dtm ? now_ns() : 0;
     // 以下各项只在和上次真正录进去的不同时才录（#708；影子见 nvn_gpu_cmd_s.es）
     for (int st = 0; st < 5; st++)
         if (c->push_have[st] && p->stage_push_bytes[st]) {
@@ -11869,6 +12062,7 @@ void nvn_gpu_vk_test_open_pipe_only(struct s2a_vk_device *dev) {
     memset(&od, 0, sizeof od);
     fill_caps(&g, &od);
     plc_open(NULL);   // 缓存目录为空：只建缓存、不读写盘；nvk_pipe_cache=0 时 g_plc = VK_NULL_HANDLE
+    g_pipe_layout_intern = nvn_plat_flag("nvk_pipe_layout_intern", 1) != 0;
     g_open = 1;
 }
 
@@ -11884,6 +12078,7 @@ void nvn_gpu_vk_test_close_pipe_only(void) {
     g.shaders = NULL;
     pthread_mutex_unlock(&g_mu);
     while (p) { struct nvn_gpu_pipe_s *pn = p->all_next; destroy_pipe_objects(p); p = pn; }
+    pipe_layout_close();
     while (sh) {
         struct nvn_gpu_shader_s *sn = sh->all_next;
         destroy_shader_objects(g.d, sh);

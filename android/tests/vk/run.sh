@@ -423,7 +423,7 @@ case "$mode" in
     --asan|--dq-batch-asan) cflags+=(-fsanitize=address,undefined -fno-omit-frame-pointer) ;;
     --shown-only) cflags+=(-DS2A_C883_TEST=1) ;;
     --pipe-call-lifetime) cflags+=(-DS2A_BACKEND_PIPE_CALL_TEST=1) ;;
-    ""|--pipe-cache-tail|--pipe-creation-feedback|--high-binding|--index-only|--pipe-creation-feedback-neg-valid|--sampler-minmax-only|--c63-same-view|--stencil8-only|--read-texels-core|--ds-upload-only|--gpu-deswizzle|--gpu-deswizzle-neg-height|--gpu-deswizzle-neg-stride|--gpu-deswizzle-neg-barrier|--msaa-only|--msaa-neg-pick|--msaa-neg-pipe|--msaa-neg-sampled|--msaa-neg-attachment|--present-only|--present-upscale|--separate-core|--separate-neg-sampler|--tbuf-core|--tbuf-compiler-core|--tbuf-neg-resolve|--tbuf-neg-format|--tbuf-neg-elements|--gs-only|--gs-compiler|--gs-core|--gs-no-cap|--gs-neg-stage|--gs-neg-flags|--gs-neg-cap|--clear-capacity|--clear-capacity-neg|--land-readback|--compute-warm-core|--cmdpool-only|--cmdpool-neg|--dq-batch-tsan|--dq-batch-asan|--desc-dirty-rebind|--dyn-gen-only) ;;
+    ""|--pipe-layout-intern*|--pipe-cache-tail|--pipe-creation-feedback|--high-binding|--index-only|--pipe-creation-feedback-neg-valid|--sampler-minmax-only|--c63-same-view|--stencil8-only|--read-texels-core|--ds-upload-only|--gpu-deswizzle|--gpu-deswizzle-neg-height|--gpu-deswizzle-neg-stride|--gpu-deswizzle-neg-barrier|--msaa-only|--msaa-neg-pick|--msaa-neg-pipe|--msaa-neg-sampled|--msaa-neg-attachment|--present-only|--present-upscale|--separate-core|--separate-neg-sampler|--tbuf-core|--tbuf-compiler-core|--tbuf-neg-resolve|--tbuf-neg-format|--tbuf-neg-elements|--gs-only|--gs-compiler|--gs-core|--gs-no-cap|--gs-neg-stage|--gs-neg-flags|--gs-neg-cap|--clear-capacity|--clear-capacity-neg|--land-readback|--compute-warm-core|--cmdpool-only|--cmdpool-neg|--dq-batch-tsan|--dq-batch-asan|--desc-dirty-rebind|--dyn-gen-only) ;;
     *) echo "未知参数：${mode}（可用 --tsan / --asan）" >&2; exit 64 ;;
 esac
 # 撤改只写入临时源码副本；逐项必须红在指定行为断言。
@@ -595,6 +595,19 @@ Path(sys.argv[2]).write_text(source.replace(check, "if (!feedback) {"))
 PYNEG
     src[1]="$out/pipe_creation_feedback_mutant.c"
 fi
+if [ "$mode" = "--pipe-layout-intern-neg-map" ]; then
+    python3 - "${src[1]}" "$out/pipe_layout_mutant.c" <<'PYNEG'
+from pathlib import Path
+import sys
+
+source = Path(sys.argv[1]).read_text()
+guard = " || c->pipe->bind_map != p->bind_map"
+if source.count(guard) != 1:
+    raise SystemExit("pipeline layout mutation anchor changed")
+Path(sys.argv[2]).write_text(source.replace(guard, ""))
+PYNEG
+    src[1]="$out/pipe_layout_mutant.c"
+fi
 # 管线缓存夹具与独立回放入口各有自己的链接期替身；保持后者的既有链接参数。
 pc_wrap=(-Wl,--wrap=vkCreatePipelineCache -Wl,--wrap=vkGetPipelineCacheData
          -Wl,--wrap=vkCreateGraphicsPipelines -Wl,--wrap=vkCreateComputePipelines)
@@ -605,6 +618,9 @@ case "$mode" in
 esac
 case "$mode" in
     ""|--pipe-cache-tail) cflags+=(-DS2A_PIPE_CACHE_TAIL_TEST=1); pc_wrap+=(-Wl,--wrap=nvk_driver_cache_write) ;;
+esac
+case "$mode" in
+    ""|--pipe-layout-intern*) cflags+=(-DS2A_PIPE_LAYOUT_TEST=1); pc_wrap+=(-Wl,--wrap=vkCreatePipelineLayout -Wl,--wrap=vkDestroyPipelineLayout) ;;
 esac
 if [ "$mode" = "--shown-only" ]; then pc_wrap+=(-Wl,--wrap=vkGetDeviceProcAddr); fi
 case "$mode" in --gs-core|--separate-core|--separate-neg-sampler|--tbuf-*) ;;
@@ -648,6 +664,39 @@ if [ "$mode" = "--pipe-cache-tail" ]; then
     log="$out/pipe-cache-tail.log"
     S2A_TEST_LOGICOP_ONLY=1 timeout 60 "$out/t_backend_vk" "$out/shaders" "$mode" 2>&1 | tee "$log"
     if grep -qE 'Validation Error|VUID-|SYNC-HAZARD-' "$log"; then exit 1; fi
+    exit 0
+fi
+
+if [ "$mode" = "--pipe-layout-intern" ]; then
+    for dq in 0 1; do
+        if [ "$dq" = 1 ]; then export S2A_TEST_NVK_DQ=1; else unset S2A_TEST_NVK_DQ; fi
+        log="$out/pipe-layout-intern-dq$dq.log"
+        timeout 60 "$out/t_backend_vk" "$out/shaders" "$mode" 2>&1 | tee "$log"
+        if ! grep -qx 'pipeline layout failures=0' "$log" || grep -qE 'Validation Error|VUID-|SYNC-HAZARD-' "$log"; then
+            exit 1
+        fi
+    done
+    log="$out/pipe-layout-intern-off.log"
+    S2A_TEST_PIPE_LAYOUT_OFF=1 timeout 60 "$out/t_backend_vk" "$out/shaders" "$mode" 2>&1 | tee "$log"
+    if ! grep -qx 'pipeline layout failures=0' "$log" || grep -qE 'Validation Error|VUID-|SYNC-HAZARD-' "$log"; then exit 1; fi
+    echo '【绿】管线布局复用：DQ 关、开各 1 臂，关复用对照 1 臂，VVL 均为 0'
+    exit 0
+fi
+
+if [ "$mode" = "--pipe-layout-intern-neg-map" ]; then
+    log="$out/pipe-layout-intern-neg-map.log"
+    set +e
+    timeout 60 "$out/t_backend_vk" "$out/shaders" --pipe-layout-intern > "$log" 2>&1
+    rc=$?
+    set -e
+    echo '【负对照开始】'
+    if [ "$rc" -ne 1 ] || ! grep -qF 'C208 pipeline-layout 像素 3：期望 102,153,0,255 → 153,102,0,255' "$log"; then
+        tail -20 "$log"
+        exit 1
+    fi
+    grep -F 'C208 pipeline-layout 像素 3：' "$log"
+    echo '【负对照结束】'
+    echo '【绿】管线布局复用：撤掉软件绑定映射比较，槽序交换像素断言判红'
     exit 0
 fi
 
