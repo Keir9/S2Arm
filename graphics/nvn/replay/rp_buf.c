@@ -281,11 +281,12 @@ static void log_event(void *user, uintptr_t a, uintptr_t b) {   // 事件 [a, b)
     stale_set(f->m, (a - lo) / ps, (b - 1 - lo) / ps);
 }
 // 重建：先起游标（之后的写都会进日志），再按逐页代号标旧（这一刻之前的写），两者合起来不漏。整池 O(页数)，只在日志不可用时付一次。
+static uint64_t g_log_gens[4096];   // log_rebuild 的页代号缓冲：调用方持 g_bmu，同一时刻只有一条线程用；不随每次解析压 32 KB 栈
 static int log_rebuild(struct shadow *s, struct mirror *m) {
     if (!nvn_dirty_log_open(s->span, &m->log_id, &m->log_cur)) return 0;
     const size_t ps = nvn_dirty_page_size();
     enum { CH = 4096 };
-    uint64_t gens[CH];
+    uint64_t *gens = g_log_gens;
     for (uint64_t p = 0; p < s->npages; p += CH) {
         const uint64_t n = s->npages - p < CH ? s->npages - p : CH;
         uintptr_t a = s->page0 + (uintptr_t)(p * ps), e = s->page0 + (uintptr_t)((p + n) * ps);
