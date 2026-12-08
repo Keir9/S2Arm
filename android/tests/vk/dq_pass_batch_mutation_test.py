@@ -40,7 +40,7 @@ MUTATIONS = [
      '''static void dq_pass_batch_handoff(struct nvn_gpu_cmd_s *c) {
     dq_pass_batch_drop(c);
 }''',
-     'DQ real commit: 移交后生产者 TLS 期望归零'),
+     'DQ real commit nested: 移交前必须发布本 cmd 记录'),
     ('abort 不收外批', 'backend',
      '''    if (owned) {   // 同线程 abort（契约：一个 cmd 只在一个线程上编码）：先收外批并发布，再销毁
         dq_pass_batch_handoff(c);
