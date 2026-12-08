@@ -115,6 +115,34 @@ def stop(c):
             pass
 
 
+def _use(sock: Path | str) -> str:
+    global _ours
+    os.environ["USBMUXD_SOCKET_ADDRESS"] = str(sock)
+    _ours = str(sock)
+    return str(sock)
+
+
+def _device_ids(sock: Path | str) -> list[str]:
+    """这个 socket 里现在列出的设备号；问不了 → []。
+    两份 usbmuxd 同时活着时（随包那份先启动、插线后 udev 又拉起系统那份）用它们各自列出的设备挑：
+    系统那份在插线时才启动，常报 LIBUSB_ERROR_BUSY（接口已被随包那份拿走），看起来「连着」却列不出设备。"""
+    try:
+        import install_win   # pack/orch；调用方（install / target / host_update）都已把它放进 sys.path
+    except ImportError:
+        return []
+    old = os.environ.get("USBMUXD_SOCKET_ADDRESS")
+    os.environ["USBMUXD_SOCKET_ADDRESS"] = str(sock)
+    try:
+        return [u for u, _, _ in install_win.mux_devices() if u]
+    except Exception:   # 连不上 / 回包不是 plist / 超时：当这份没有设备
+        return []
+    finally:
+        if old is None:
+            os.environ.pop("USBMUXD_SOCKET_ADDRESS", None)
+        else:
+            os.environ["USBMUXD_SOCKET_ADDRESS"] = old
+
+
 def ensure(c, resources=None, restart=False) -> str | None:
     """确保有一个可连的 usbmuxd。返回本次要用的 socket 路径；None = 用系统缺省（/var/run/usbmuxd 活着或没有随包件）。
     Windows 等非 Linux 平台是空操作（那一端有自己的设备服务）。"""
@@ -124,22 +152,34 @@ def ensure(c, resources=None, restart=False) -> str | None:
     env_sock = os.environ.get("USBMUXD_SOCKET_ADDRESS")
     if env_sock and ":" not in env_sock and _alive(env_sock):
         return env_sock
-    if _alive(SYSTEM_SOCKET):
-        if _ours and os.environ.get("USBMUXD_SOCKET_ADDRESS") == _ours:
-            os.environ.pop("USBMUXD_SOCKET_ADDRESS", None)   # 私有守护没了但系统守护在：别让客户端继续连死 socket
-        _ours = None
-        return None
-    d = bundled(resources if resources is not None else c.r.get("resources"))
-    if not d:
-        return None
     sock = _run_dir(c) / SOCKET_NAME
     if restart:
         stop(c)
+    d = bundled(resources if resources is not None else c.r.get("resources"))
+    ours = not restart and _alive(str(sock))
+    system = _alive(SYSTEM_SOCKET)
+    if ours and system and d:
+        # 两份都在：先看谁真正列得出设备（随包那份通常先启动、已经拿到接口；系统那份插线时才起，常 BUSY）
+        if _device_ids(sock):
+            return _use(sock)
+        if _device_ids(SYSTEM_SOCKET):
+            if _ours and os.environ.get("USBMUXD_SOCKET_ADDRESS") == _ours:
+                os.environ.pop("USBMUXD_SOCKET_ADDRESS", None)
+            _ours = None
+            return None
+        return _use(sock)
+    if ours and not restart:
+        return _use(sock)
+    if system and not restart:
+        if _ours and os.environ.get("USBMUXD_SOCKET_ADDRESS") == _ours:
+            os.environ.pop("USBMUXD_SOCKET_ADDRESS", None)
+        _ours = None
+        return None
+    if not d:
+        return None
     if not _alive(str(sock)) and not _start(c, d, sock):
         return None
-    os.environ["USBMUXD_SOCKET_ADDRESS"] = str(sock)
-    _ours = str(sock)
-    return str(sock)
+    return _use(sock)
 
 
 def apple_usb_unreadable() -> bool:
