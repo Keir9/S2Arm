@@ -408,6 +408,7 @@ src=("$repo/android/tests/vk/t_backend_vk.c"
      "$repo/android/native/nvn/nvn_vk_driver_cache.c"
      "$repo/runtime/src/s2a_sha256.c"
      "$repo/graphics/nvn/replay/nvn_unimpl.c")
+if [ -n "${S2A_VK_BACKEND_SRC:-}" ]; then src[1]="$S2A_VK_BACKEND_SRC"; fi   # 负控：后端源码用临时副本
 inc+=(-I "$repo/graphics/nvn/gfx/tex")
 bc_src=("$repo/android/tests/vk/t_bc_decode.c"
      "$repo/android/native/nvn/nvn_vk_bcdec.c"
@@ -778,6 +779,19 @@ if [ "$mode" = "--c206-only" ]; then
         exit 1
     fi
     echo '【绿】C206 段内引用备忘与批取首错'
+    exit 0
+fi
+if [ "$mode" = "--dq-pass-batch" ]; then
+    log="$out/dq-pass-batch.log"
+    set +e
+    timeout 120 "$out/t_backend_vk" "$out/shaders" --dq-pass-batch 2>&1 | tee "$log"
+    rc=${PIPESTATUS[0]}
+    set -e
+    if [ "$rc" -ne 0 ] || ! grep -qx 'DQ_PASS_BATCH failures=0' "$log" || grep -qE 'Validation Error|VUID-|SYNC-HAZARD-' "$log"; then
+        echo "【红】DQ pass 外层有界批（嵌套 / 水位 / 真实 abort / 失败 commit / 重开失败 / 异线程 close）" >&2
+        exit 1
+    fi
+    echo '【绿】DQ pass 外层有界批（含真实生命周期回归）'
     exit 0
 fi
 if [ "$mode" = "--cmdpool-only" ] || [ "$mode" = "--cmdpool-neg" ]; then

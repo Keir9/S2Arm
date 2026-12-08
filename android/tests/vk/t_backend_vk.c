@@ -482,6 +482,12 @@ extern void dq_test_begin(void);
 extern void dq_test_end(void);
 extern int dq_test_alloc(size_t n);
 extern void dq_test_drain(void);
+extern int nvn_gpu_vk_test_pass_reopen(nvn_gpu_cmd ch);
+extern void nvn_gpu_vk_test_reopen_fail(int on);
+static void dq_real_abort(void);
+static void dq_real_commit_fail(void);
+static void dq_real_reopen_fail(void);
+static void dq_real_close_from_thread(void);
 static void t_dq_pass_batch(void) {
     dq_test_drop(1);   // 只测暂存深度/水位，不把假记录交给录制线程
     CHECK(dq_test_depth() == 0, "DQ pass batch: 起始深度 0（%d）", dq_test_depth());
@@ -499,6 +505,10 @@ static void t_dq_pass_batch(void) {
     CHECK(dq_test_depth() == 1, "DQ pass batch: drain 后外层仍开（depth=%d）", dq_test_depth());
     dq_test_end(); CHECK(dq_test_depth() == 0 && dq_test_len() == 0, "DQ pass batch: drain 后收口");
     dq_test_drop(0);
+    dq_real_abort();          // 真实 pass 开着直接 abort
+    dq_real_commit_fail();    // 开 pass 提交失败，等完成线程退休后 drain
+    dq_real_reopen_fail();    // 缩区重开失败早退
+    dq_real_close_from_thread();   // 异线程 close 终止静止生产者的 TLS（放在最后：会关会话）
 }
 // DQ 收批的落环：整批一次预留、尾 wrap、16B 对齐、跨 wrap 保序。纯函数，不碰真实环与录制线程。
 static void t_dq_ring_place(void) {
@@ -954,6 +964,94 @@ static nvn_gpu_cmd begin_cmd(void) {
     CHECK(OK(r), "cmd_begin 失败：%d %s", r.code, e.why);
     return c;
 }
+
+#ifdef S2A_VK_DQ_TEST
+static atomic_int g_dq_pass_done;
+static void dq_pass_done(void *u, const nvn_gpu_done *d) {
+    (void)u; (void)d;
+    atomic_store(&g_dq_pass_done, 1);
+}
+static nvn_gpu_pass_desc dq_test_pass(nvn_gpu_view v, uint32_t w, uint32_t h) {
+    nvn_gpu_pass_desc p;
+    memset(&p, 0, sizeof p);
+    p.ncolor = 1; p.color[0].view = v;
+    p.color[0].load = NVN_GPU_LOAD_CLEAR; p.color[0].store = NVN_GPU_STORE_STORE;
+    p.w = w; p.h = h; p.layers = 1;
+    return p;
+}
+static void dq_real_abort(void) {
+    nvn_gpu_tex t = make_tex(16, 16, NVN_FORMAT_RGBA8, NVN_GPU_TEX_RENDER);
+    nvn_gpu_view v = make_view(t);
+    nvn_gpu_cmd c = begin_cmd();
+    if (!t || !v || !c) { if (v) nvn_gpu_view_release(v); if (t) nvn_gpu_tex_release(t); return; }
+    nvn_gpu_pass_desc p = dq_test_pass(v, 16, 16);
+    nvn_gpu_pass_begin(c, &p);
+    CHECK(dq_test_depth() == 1, "DQ real abort: pass 外层 depth 期望 1 → %d", dq_test_depth());
+    CHECK(dq_test_len() > 0, "DQ real abort: pass_begin 应暂存记录，len=%zu", dq_test_len());
+    nvn_gpu_cmd_abort(c);
+    CHECK(dq_test_depth() == 0 && dq_test_len() == 0, "DQ real abort: abort 后 TLS 期望归零 → depth=%d len=%zu", dq_test_depth(), dq_test_len());
+    nvn_gpu_view_release(v); nvn_gpu_tex_release(t);
+    printf("DQ real abort：开 pass 直接 abort，TLS depth/len 归零\n");
+}
+static void dq_real_commit_fail(void) {
+    nvn_gpu_tex t = make_tex(16, 16, NVN_FORMAT_RGBA8, NVN_GPU_TEX_RENDER);
+    nvn_gpu_view v = make_view(t);
+    nvn_gpu_cmd c = begin_cmd();
+    if (!t || !v || !c) { if (v) nvn_gpu_view_release(v); if (t) nvn_gpu_tex_release(t); return; }
+    nvn_gpu_pass_desc p = dq_test_pass(v, 16, 16);
+    nvn_gpu_pass_begin(c, &p);
+    CHECK(dq_test_depth() == 1 && dq_test_len() > 0, "DQ real commit: 提交前 pass 外批开着（depth=%d len=%zu）", dq_test_depth(), dq_test_len());
+    atomic_store(&g_dq_pass_done, 0);
+    nvn_gpu_err e = {0};
+    nvn_gpu_rc r = nvn_gpu_cmd_commit(c, 1, dq_pass_done, NULL, &e);   // 通道还开着：失败段移交完成线程
+    CHECK(r.code == NVN_GPU_E_ORDER, "DQ real commit: 开 pass 提交期望 E_ORDER → %d %s", r.code, e.why);
+    CHECK(wait_until(&g_dq_pass_done, 1, 5000), "DQ real commit: 失败段 5 秒内没走完成回调");
+    dq_test_drain();
+    CHECK(dq_test_depth() == 0 && dq_test_len() == 0, "DQ real commit: 移交后生产者 TLS 期望归零 → depth=%d len=%zu", dq_test_depth(), dq_test_len());
+    nvn_gpu_view_release(v); nvn_gpu_tex_release(t);
+    printf("DQ real commit：开 pass 提交失败，完成线程退休后 TLS 归零\n");
+}
+static void dq_real_reopen_fail(void) {
+    nvn_gpu_tex t = make_tex(16, 16, NVN_FORMAT_RGBA8, NVN_GPU_TEX_RENDER);
+    nvn_gpu_view v = make_view(t);
+    nvn_gpu_cmd c = begin_cmd();
+    if (!t || !v || !c) { if (v) nvn_gpu_view_release(v); if (t) nvn_gpu_tex_release(t); return; }
+    nvn_gpu_pass_desc p = dq_test_pass(v, 16, 16);
+    nvn_gpu_pass_begin(c, &p);
+    nvn_gpu_vk_test_reopen_fail(1);
+    const int ok = nvn_gpu_vk_test_pass_reopen(c);   // 强制走重开失败早退（in_pass 已清）
+    nvn_gpu_vk_test_reopen_fail(0);
+    CHECK(ok == 0, "DQ real reopen: 强制失败应返回 0 → %d", ok);
+    CHECK(dq_test_depth() == 0, "DQ real reopen: 失败早退后 depth 期望 0 → %d", dq_test_depth());
+    nvn_gpu_cmd_abort(c);
+    CHECK(dq_test_depth() == 0 && dq_test_len() == 0, "DQ real reopen: abort 后 TLS 归零 → depth=%d len=%zu", dq_test_depth(), dq_test_len());
+    nvn_gpu_view_release(v); nvn_gpu_tex_release(t);
+    printf("DQ real reopen：缩区重开失败早退，外批已收\n");
+}
+struct dq_close_arg { nvn_gpu_rc rc; nvn_gpu_err e; };
+static void *dq_close_thread(void *p) {
+    struct dq_close_arg *a = p;
+    a->rc = nvn_gpu_close(5000000000ull, &a->e);
+    return NULL;
+}
+static void dq_real_close_from_thread(void) {
+    nvn_gpu_tex t = make_tex(16, 16, NVN_FORMAT_RGBA8, NVN_GPU_TEX_RENDER);
+    nvn_gpu_view v = make_view(t);
+    nvn_gpu_cmd c = begin_cmd();
+    if (!t || !v || !c) { if (v) nvn_gpu_view_release(v); if (t) nvn_gpu_tex_release(t); return; }
+    nvn_gpu_pass_desc p = dq_test_pass(v, 16, 16);
+    nvn_gpu_pass_begin(c, &p);
+    CHECK(dq_test_depth() == 1 && dq_test_len() > 0, "DQ real close: 关会话前生产者 TLS 有未发布记录（depth=%d len=%zu）", dq_test_depth(), dq_test_len());
+    struct dq_close_arg a = {0};
+    pthread_t th;
+    const int made = pthread_create(&th, NULL, dq_close_thread, &a) == 0;
+    CHECK(made, "DQ real close: 建 close 线程失败");
+    if (made) pthread_join(th, NULL);
+    CHECK(OK(a.rc), "DQ real close: 异线程 close 失败 %d %s", a.rc.code, a.e.why);
+    CHECK(dq_test_depth() == 0 && dq_test_len() == 0, "DQ real close: close 后生产者 TLS 期望归零 → depth=%d len=%zu", dq_test_depth(), dq_test_len());
+    printf("DQ real close：异线程 close 终止静止生产者 TLS\n");
+}
+#endif
 
 #ifdef S2A_CMDPOOL_TEST
 static void c1581_report_probe_timeout(void) {
@@ -11985,10 +12083,14 @@ int main(int argc, char **argv) {
         s2a_vk_device_destroy(&g_dev, 1);
         return g_fail ? 1 : 0;
     }
-    if (argc > 2 && !strcmp(argv[2], "--dq-pass-batch")) {   // 只跑 DQ pass 外层批 / 嵌套 / 水位 / drain 刷
+    if (argc > 2 && !strcmp(argv[2], "--dq-pass-batch")) {   // 只跑 DQ pass 外层批 / 嵌套 / 水位 / 真实 abort / 失败 commit / 重开失败 / 异线程 close
+        g_desc.host_device = &g_dev;
+        g_desc.app_label = "dq-pass-batch-test";
         if (!open_backend()) return 1;
         t_dq_pass_batch();
         printf("DQ_PASS_BATCH failures=%d\n", g_fail);
+        nvn_gpu_err ce = {0};
+        CHECK(OK(nvn_gpu_close(5000000000ull, &ce)), "DQ_PASS_BATCH close: %d %s", ce.rc.code, ce.why);
         s2a_vk_device_destroy(&g_dev, 1);
         return g_fail ? 1 : 0;
     }
