@@ -9313,7 +9313,7 @@ static void c206_arm(int on, const char *tag) {   // on = 1：产品行为（缺
 // C206b：一批绑定里首项是「已 release、但被旧段保活」的缓冲，后项 ent 越界。
 // 逐项 cmd_ref_at 会先报首项 E_ARG；批取后必须在记后项 E_LAYOUT 之前先把前缀按原顺序处理。
 static void c206_bind_first_error(const char *dir) {
-    if (!dir) return;
+    if (!dir || !open_backend()) return;   // 建管线要会话已打开
     nvn_gpu_layout_ent ce;
     memset(&ce, 0, sizeof ce);
     ce.set = 0; ce.cls = NVN_GPU_RES_SSBO; ce.access = NVN_GPU_ACC_W; ce.binding = 0; ce.count = 1;
@@ -9324,8 +9324,12 @@ static void c206_bind_first_error(const char *dir) {
     nvn_gpu_shader sh = NULL;
     nvn_gpu_pipe cp = mk_cpipe(dir, "pushc.comp", &cl, &sh);
     CHECK(cp != NULL, "C206b 计算管线为空");
-    if (!cp) return;
-    if (!open_backend()) { nvn_gpu_shader_release(sh); return; }
+    if (!cp) {
+        if (sh) nvn_gpu_shader_release(sh);
+        nvn_gpu_err ce2;
+        CHECK(OK(nvn_gpu_close(5000000000ull, &ce2)), "C206b close：%d %s", ce2.rc.code, ce2.why);
+        return;
+    }
     nvn_gpu_err e;
     nvn_gpu_buf a = make_buf(64, NVN_GPU_MEM_SHARED, NULL);
     nvn_gpu_cmd c0 = begin_cmd();
