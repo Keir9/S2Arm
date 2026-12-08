@@ -1704,7 +1704,7 @@ static void lp_memo_clear_locked(void) {
 static void lp_prepared_reset(void) {
     pthread_mutex_lock(&g_lp_mu);
     for (uint32_t i = 0; i < g_lp_memo.cap; i++)
-        if (g_lp_memo.vals[i]) lp_memo_drop_prepared(g_lp_memo.vals[i]);
+        if (nvn_hm_val_at(&g_lp_memo, i)) lp_memo_drop_prepared(nvn_hm_val_at(&g_lp_memo, i));
     pthread_mutex_unlock(&g_lp_mu);
 }
 
@@ -3709,11 +3709,11 @@ void rp_shader_reset(void) {
     bs.unmatched = g_borrow_unmatched; bs.retained = g_retained_progs;
     g_progs_epoch++;   // 换代：之后任何在途构建都不得再发布（预热带会释放自己那份 entry）
     {   // 结果合并：同一个 entry 可能挂在多个身份键下（别名）。拥有者只留第一次见到的那一格，其余格置空——下面按格释放 / 计数时每个 entry 只算一次
-        for (uint32_t i = 0; i < g_progs.cap; i++) { struct entry *e = (struct entry *)g_progs.vals[i]; if (e) e->seen = 1; }
+        for (uint32_t i = 0; i < g_progs.cap; i++) { struct entry *e = (struct entry *)nvn_hm_val_at(&g_progs, i); if (e) e->seen = 1; }
         for (uint32_t i = 0; i < g_progs.cap; i++) {
-            struct entry *e = (struct entry *)g_progs.vals[i];
+            struct entry *e = (struct entry *)nvn_hm_val_at(&g_progs, i);
             if (!e) continue;
-            if (e->seen) e->seen = 0; else g_progs.vals[i] = NULL;
+            if (e->seen) e->seen = 0; else nvn_hm_val_set(&g_progs, i, NULL);
         }
     }
     if (bs.borrowed) {
@@ -3722,20 +3722,20 @@ void rp_shader_reset(void) {
         // 旧 entry 整份泄漏到进程结束（只有「借用超时未归」这条异常路径会泄漏，每次收尾至多一批）；
         // 宁可泄漏，也不 UAF——归还之后这里也不再回收，因为迟到归还与回收之间没有可证明的顺序。
         uint64_t held = 0;
-        for (uint32_t i = 0; i < g_progs.cap; i++) if (g_progs.vals[i]) held++;
+        for (uint32_t i = 0; i < g_progs.cap; i++) if (nvn_hm_val_at(&g_progs, i)) held++;
         g_retained_progs += held;
         bs.retained = g_retained_progs;
     } else {
-        for (uint32_t i = 0; i < g_progs.cap; i++) entry_free((struct entry *)g_progs.vals[i]);
+        for (uint32_t i = 0; i < g_progs.cap; i++) entry_free((struct entry *)nvn_hm_val_at(&g_progs, i));
         for (unsigned i = 0; i < g_n_orphan; i++) entry_free(g_orphan[i]);   // lib_bad 顶替下来的孤儿项：借用已归零，这里统一回收
         g_n_orphan = 0;
         g_borrow_peak = 0; g_borrow_rejected = 0; g_borrow_unmatched = 0;
         g_borrow_full_said = g_borrow_unmatched_said = 0;
     }
-    free(g_progs.keys); free(g_progs.vals); nvn_hm_init(&g_progs, 32);
-    for (uint32_t i = 0; i < g_warm_rep.cap; i++) free(g_warm_rep.vals[i]);
-    free(g_warm_rep.keys); free(g_warm_rep.vals); nvn_hm_init(&g_warm_rep, WARM_REP_KEY_BYTES);
-    free(g_res_tab.keys); free(g_res_tab.vals); nvn_hm_init(&g_res_tab, 32);   // 结果表只借用 entry，随上面的释放一起清
+    free(g_progs.slots); nvn_hm_init(&g_progs, 32);
+    for (uint32_t i = 0; i < g_warm_rep.cap; i++) free(nvn_hm_val_at(&g_warm_rep, i));
+    free(g_warm_rep.slots); nvn_hm_init(&g_warm_rep, WARM_REP_KEY_BYTES);
+    free(g_res_tab.slots); nvn_hm_init(&g_res_tab, 32);   // 结果表只借用 entry，随上面的释放一起清
     memset(g_inflight, 0, sizeof g_inflight);
     g_inflight_n = g_inflight_bg = 0;
     g_warm_quiesced = 0;   // 下一局重新允许（open 也会清）

@@ -25,9 +25,20 @@ static void run(uint32_t klen) {
         uint32_t n = 0;
         for (int k = 0; k < NK; k++) { CHECK(nvn_hm_get(&m, keys[k]) == model[k], "klen %u 第 %d 轮 get 不符（键 %d）", klen, round, k); n += model[k] != NULL; }
         CHECK(m.n == n, "klen %u 第 %d 轮项数 %u ≠ 模型 %u", klen, round, m.n, n);
+        // 槽位布局：每个占用槽的 key / value 都能和模型对上，且每个模型项恰好出现一次（值偏移、扩容搬值、删除清值走错都会红）
+        static uint8_t seen[NK]; memset(seen, 0, sizeof seen); uint32_t occ = 0;
+        for (uint32_t i = 0; i < m.cap; i++) {
+            void *v = nvn_hm_val_at(&m, i); if (!v) continue;
+            occ++; int k = 0;
+            for (; k < NK; k++) if (!memcmp(nvn_hm_key_at_c(&m, i), keys[k], klen)) break;
+            CHECK(k < NK, "klen %u 第 %d 轮槽 %u 的键不在候选集里", klen, round, i);
+            if (k < NK) { CHECK(!seen[k], "klen %u 第 %d 轮键 %d 占了多个槽", klen, round, k); seen[k] = 1; CHECK(v == model[k], "klen %u 第 %d 轮槽 %u 的值不符（键 %d）", klen, round, i, k); }
+        }
+        CHECK(occ == n, "klen %u 第 %d 轮占用槽 %u ≠ 模型 %u", klen, round, occ, n);
+        for (int k = 0; k < NK; k++) CHECK(seen[k] == (model[k] != NULL), "klen %u 第 %d 轮键 %d 漏槽", klen, round, k);
         if (round == 20) { nvn_hm_clear(&m, NULL); for (int k = 0; k < NK; k++) model[k] = NULL; }
     }
-    free(m.keys); free(m.vals);
+    free(m.slots);
     printf("  klen %u：%llu 步随机 put / del + 每轮全键对拍\n", klen, (unsigned long long)steps);
 }
 
@@ -39,7 +50,7 @@ int main(void) {
     for (uint64_t v = 1000; v < 1000 + 6442; v++) hit += nvn_hm_get(&s, &v) != NULL;
     for (uint64_t i = 0; i < 1000000; i++) { uint64_t v = 1000 + 6442 + i; miss_bad += nvn_hm_get(&s, &v) != NULL; }
     CHECK(hit == 6442 && miss_bad == 0, "连续序号：命中 %llu（应 6442）、不在表里却命中 %llu（应 0）", (unsigned long long)hit, (unsigned long long)miss_bad);
-    free(s.keys); free(s.vals);
+    free(s.slots);
     if (fails) { printf("✗ t_hmap：%d 处不符\n", fails); return 1; }
     printf("✓ t_hmap：8 / 20 字节键随机对拍全符；连续序号 6442 进表、100 万次未命中全对\n");
     return 0;
