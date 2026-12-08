@@ -423,10 +423,29 @@ case "$mode" in
     --asan|--dq-batch-asan) cflags+=(-fsanitize=address,undefined -fno-omit-frame-pointer) ;;
     --shown-only) cflags+=(-DS2A_C883_TEST=1) ;;
     --pipe-call-lifetime) cflags+=(-DS2A_BACKEND_PIPE_CALL_TEST=1) ;;
-    ""|--pipe-layout-intern*|--pipe-cache-tail|--pipe-creation-feedback|--high-binding|--index-only|--pipe-creation-feedback-neg-valid|--sampler-minmax-only|--c63-same-view|--stencil8-only|--read-texels-core|--ds-upload-only|--gpu-deswizzle|--gpu-deswizzle-neg-height|--gpu-deswizzle-neg-stride|--gpu-deswizzle-neg-barrier|--msaa-only|--msaa-neg-pick|--msaa-neg-pipe|--msaa-neg-sampled|--msaa-neg-attachment|--present-only|--present-upscale|--separate-core|--separate-neg-sampler|--tbuf-core|--tbuf-compiler-core|--tbuf-neg-resolve|--tbuf-neg-format|--tbuf-neg-elements|--gs-only|--gs-compiler|--gs-core|--gs-no-cap|--gs-neg-stage|--gs-neg-flags|--gs-neg-cap|--clear-capacity|--clear-capacity-neg|--land-readback|--compute-warm-core|--cmdpool-only|--cmdpool-neg|--c206-only|--dq-batch-tsan|--dq-batch-asan|--desc-dirty-rebind|--dyn-gen-only) ;;
+    ""|--pipe-layout-intern*|--pipe-cache-tail|--pipe-creation-feedback|--high-binding|--index-only|--pipe-creation-feedback-neg-valid|--sampler-minmax-only|--c63-same-view|--stencil8-only|--read-texels-core|--ds-upload-only|--gpu-deswizzle|--gpu-deswizzle-neg-height|--gpu-deswizzle-neg-stride|--gpu-deswizzle-neg-barrier|--msaa-only|--msaa-neg-pick|--msaa-neg-pipe|--msaa-neg-sampled|--msaa-neg-attachment|--present-only|--present-upscale|--separate-core|--separate-neg-sampler|--tbuf-core|--tbuf-compiler-core|--tbuf-neg-resolve|--tbuf-neg-format|--tbuf-neg-elements|--gs-only|--gs-compiler|--gs-core|--gs-no-cap|--gs-neg-stage|--gs-neg-flags|--gs-neg-cap|--clear-capacity|--clear-capacity-neg|--land-readback|--compute-warm-core|--cmdpool-only|--cmdpool-neg|--c206-only|--c206-neg-first-error|--dq-batch-tsan|--dq-batch-asan|--desc-dirty-rebind|--dyn-gen-only) ;;
     *) echo "未知参数：${mode}（可用 --tsan / --asan）" >&2; exit 64 ;;
 esac
 # 撤改只写入临时源码副本；逐项必须红在指定行为断言。
+if [ "$mode" = "--c206-neg-first-error" ]; then
+    python3 - "${src[1]}" "$out/c206_refmut.c" <<'PYREF'
+import pathlib, sys
+s = pathlib.Path(sys.argv[1]).read_text()
+a = """static int cmd_ref_flush_prefix(struct nvn_gpu_cmd_s *c, struct cmd_ref_req *refs, uint32_t *nrefs, const char *fn, int line) {
+    if (!*nrefs) return 1;
+    if (!cmd_ref_many(c, refs, *nrefs, fn, line)) return 0;
+    *nrefs = 0;
+    return 1;
+}"""
+b = """static int cmd_ref_flush_prefix(struct nvn_gpu_cmd_s *c, struct cmd_ref_req *refs, uint32_t *nrefs, const char *fn, int line) {
+    (void)c; (void)refs; (void)nrefs; (void)fn; (void)line;
+    return 1;   // 负控：错误早退前不处理已收集前缀
+}"""
+if s.count(a) != 1: raise SystemExit('C206b negative control anchor changed')
+pathlib.Path(sys.argv[2]).write_text(s.replace(a, b))
+PYREF
+    src[1]="$out/c206_refmut.c"
+fi
 if [[ "$mode" == --gpu-deswizzle-neg-* ]]; then
     python3 - "$mode" "$repo" "$out" <<'PYGPU'
 import pathlib, sys
@@ -778,6 +797,23 @@ if [ "$mode" = "--land-readback" ]; then
             exit 1
         fi
     done
+    exit 0
+fi
+if [ "$mode" = "--c206-neg-first-error" ]; then
+    log="$out/c206-neg-first-error.log"
+    set +e
+    S2A_TEST_C206_ONLY=1 timeout 180 "$out/t_backend_vk" "$out/shaders" > "$log" 2>&1
+    rc=$?
+    set -e
+    echo '【负对照开始】'
+    if [ "$rc" -ne 1 ] || ! grep -q 'C206b 首错期望 E_ARG' "$log"; then
+        tail -20 "$log"
+        echo '【红】C206b 负控没有在首错断言处失败' >&2
+        exit 1
+    fi
+    grep 'C206b 首错期望 E_ARG' "$log" | head -1
+    echo '【负对照结束】'
+    echo '【绿】C206b 负控：撤掉错误前缀处理，首错 E_ARG 断言判红'
     exit 0
 fi
 if [ "$mode" = "--c206-only" ]; then
