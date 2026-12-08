@@ -847,7 +847,7 @@ class EnvironmentTests(unittest.TestCase):
         with patch("shutil.disk_usage", return_value=types.SimpleNamespace(free=40_000_000_000)):
             result = self.library_budget(context, self.budget_game)
         # Mac：解包一份 × 1.1 + 15 GB（单文件镜像不再存进库，#329）；Windows 克隆不了，解包 + 拷贝两份（同 test_budget_direct_catalog_matches_handwritten_bytes 手算）
-        self.assertEqual(result["volumes"][0]["needBytes"], 38_540_000_000 if os.name == "nt" else 26_770_000_000)
+        self.assertEqual(result["volumes"][0]["needBytes"], 38_540_000_000 if (os.name == "nt" or sys.platform.startswith("linux")) else 26_770_000_000)
         self.assertEqual(result["gameBytes"], 10_700_000_000)
         self.assertIn("直连着色器上限", result["volumes"][0]["note"])
 
