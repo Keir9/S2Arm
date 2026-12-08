@@ -86,6 +86,7 @@ struct rp_prog {
     uint8_t warm_identity[32];
     const struct rp_cold_proof *cold;
     const struct rp_vac *vac;                                 // 顶点存储拆分（编译结果 vertexCompute）：这笔绘制之前派发的计算版；NULL = 没有。来源持有，随程序释放
+    uint64_t read_mask[RP_PROG_STAGES][2];                    // 位 i = 布局项 i 参与「计算写之后逐项找读」的扫描：有读访问位或常量缓冲项
     struct rp_prog_facts facts;                               // 注册时算好的布局事实（见上）；热路径只读
 };
 // 按最终布局重算 facts。程序发布后布局不再变；来源在注册 / 编译完成时调一次。
