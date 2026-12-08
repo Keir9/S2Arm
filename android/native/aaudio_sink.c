@@ -113,12 +113,13 @@ static int32_t aaudio_target_buffer_frames(int32_t burst, int32_t cap, int power
 static int open_stream_impl(void *arg) {
     struct s2a_aaudio *a = arg;
     const int requested_format = a->format == S2A_PCM_I16 ? AAUDIO_FORMAT_PCM_I16 : AAUDIO_FORMAT_PCM_FLOAT;
-    // 固定先按省电模式打开（走 deep_buffer 管线）；设备拒绝时回退低延迟路径。
-    int power_save = 1;
+    // 先按低延迟打开（独占、FastMixer 路线）；设备拒绝时再退省电模式。省电模式走 deep_buffer，系统侧轨道延迟
+    // 约 250 ms，声音明显落后画面，不能当首选。
+    int power_save = 0;
     aaudio_result_t r = open_candidate(a, requested_format, power_save, &a->stream);
     if (r != AAUDIO_OK) {
-        power_save = 0;
-        r = open_candidate(a, requested_format, 0, &a->stream);
+        power_save = 1;
+        r = open_candidate(a, requested_format, 1, &a->stream);
     }
     if (r != AAUDIO_OK) { a->stream = NULL; return r; }
     // Two bursts of device buffering; in power-save mode floor at >= 960 frames (~20 ms at 48 kHz) clamped to capacity.
@@ -130,7 +131,7 @@ static int open_stream_impl(void *arg) {
     __android_log_print(ANDROID_LOG_INFO, "S2Arm",
         "AAudio open fallback=%d req_perf=%d act_perf=%d req_sharing=%d act_sharing=%d burst=%d buf=%d cap=%d "
         "requested_format=%d actual_format=%d requested_rate=%d actual_rate=%d requested_channels=%d actual_channels=%d",
-        !power_save,
+        power_save,
         power_save ? AAUDIO_PERFORMANCE_MODE_POWER_SAVING : AAUDIO_PERFORMANCE_MODE_LOW_LATENCY,
         (int)AAudioStream_getPerformanceMode(a->stream),
         power_save ? AAUDIO_SHARING_MODE_SHARED : AAUDIO_SHARING_MODE_EXCLUSIVE,

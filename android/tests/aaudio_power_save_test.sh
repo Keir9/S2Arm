@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 S2Arm contributors
-# 宿主单测：AAudio 固定省电（POWER_SAVING + SHARED，用途恒为 GAME/SONIFICATION）、缓冲钳位、失败回退低延迟、打开日志。
+# 宿主单测：AAudio 先低延迟（LOW_LATENCY + EXCLUSIVE，用途恒为 GAME/SONIFICATION）、拒绝时回退省电、缓冲钳位、打开日志。
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/../.." && pwd)
 . "$repo/android/tools/ndk_toolchain.sh"
