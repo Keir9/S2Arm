@@ -76,16 +76,20 @@ if [ -n "${S2A_DNF_MIRROR:-}" ]; then
 fi
 
 # 不装 curl：almalinux:9 自带 curl-minimal，装了完整 curl 会与之冲突（aliyun 源上版本更高时 dnf 直接拒绝）
-for pkg in python3.12 git tar xz bzip2 patch which findutils diffutils ca-certificates \
-           clang clang-libs gcc gcc-c++ make cmake zlib-devel libicu-devel krb5-devel openssl-devel; do
-    dnf -q install -y --setopt=install_weak_deps=False "$pkg" >/dev/null || { echo "[portable] 【红】装不上 $pkg"; exit 1; }
-done
-# ninja 可选（cmake 没有它会退回 Unix Makefiles）；Alma 9 的包名是 ninja-build，没有就装 ninja
-dnf -q install -y ninja-build >/dev/null 2>&1 || dnf -q install -y ninja >/dev/null 2>&1 || true
-# usbmuxd 编依赖：libplist 在 EPEL；libusb 在 Alma 是 libusbx-devel（不是 libusb1-devel）
-dnf -q install -y epel-release >/dev/null 2>&1 || true
-dnf -q install -y --setopt=install_weak_deps=False libplist-devel libusbx-devel >/dev/null || { echo "[portable] 【红】装不上 libplist-devel / libusbx-devel"; exit 1; }
-
+if [ -f /opt/s2arm-linux-build-base ]; then
+    say "基础镜像已带 dnf 依赖，跳过 dnf 安装"
+else
+    for pkg in python3.12 git tar xz bzip2 patch which findutils diffutils ca-certificates \
+               clang clang-libs gcc gcc-c++ make cmake zlib-devel libicu-devel krb5-devel openssl-devel; do
+        dnf -q install -y --setopt=install_weak_deps=False "$pkg" >/dev/null || { echo "[portable] 【红】装不上 $pkg"; exit 1; }
+    done
+    # ninja 可选（cmake 没有它会退回 Unix Makefiles）；Alma 9 的包名是 ninja-build，没有就装 ninja
+    dnf -q install -y ninja-build >/dev/null 2>&1 || dnf -q install -y ninja >/dev/null 2>&1 || true
+    # usbmuxd 编依赖：libplist 在 EPEL；libusb 在 Alma 是 libusbx-devel（不是 libusb1-devel）
+    dnf -q install -y epel-release >/dev/null 2>&1 || true
+    dnf -q install -y --setopt=install_weak_deps=False libplist-devel libusbx-devel >/dev/null || { echo "[portable] 【红】装不上 libplist-devel / libusbx-devel"; exit 1; }
+fi
+[ -x /opt/dotnet/dotnet ] && ln -sf /opt/dotnet/dotnet /usr/local/bin/dotnet
 if ! command -v dotnet >/dev/null 2>&1; then
     say "装 .NET 10 SDK"
     curl -sSL https://dot.net/v1/dotnet-install.sh -o /tmp/dotnet-install.sh
@@ -96,12 +100,14 @@ export DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1 DOTNET_SKIP_FIRST_TIME_EXPE
 say "dotnet $(dotnet --version) / python $(python3.12 --version | cut -d" " -f2) / $(clang --version | head -1)"
 
 # 1) Rust（钉版 1.99.1）：Prepare 里的 devpush 用 cargo 编，必须排在它前面
+export PATH="$HOME/.cargo/bin:$PATH"
+. "$HOME/.cargo/env" 2>/dev/null || true
 if ! command -v rustc >/dev/null 2>&1; then
     say "装 Rust $RUSTC_WANT"
     curl -sSf https://sh.rustup.rs -o /tmp/rustup-init.sh
     sh /tmp/rustup-init.sh -y --profile minimal --default-toolchain "$RUSTC_WANT" >/dev/null
 fi
-. "$HOME/.cargo/env"
+. "$HOME/.cargo/env" 2>/dev/null || true
 say "rustc $(rustc --version)"
 
 # 2) 预编工具（Prepare）：nx_unpack、gamedec、romfs_index、dsh_batch、dsx、spvc、rewriter、codecs、astc、devpush

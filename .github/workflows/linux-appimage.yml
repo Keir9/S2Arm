@@ -314,21 +314,45 @@ jobs:
             ${{ runner.temp }}/s2a-cache/cargo-git
           key: deps-${{ hashFiles('pack/devpush/Cargo.lock', 'tools/plumesign_build.py', 'launchers/windows/third_party/impactor/patches/*.patch', '**/*.csproj', 'nuget.config', 'compat/tree/global.json') }}
 
-      - name: 编可移植宿主二进制（build_portable.sh，almalinux:9 容器）
-        # 官方 almalinux:9 镜像；脚本自己先装 Rust 1.99.1（Prepare 里的 devpush 要用）。
-        # 容器是 --rm 的，靠 docker shim 把 NuGet / cargo 缓存目录挂进去，跨次缓存才真的生效。
-        # 这里不改 build_portable.sh：只在 PATH 前面放一个 docker 包装，给 `docker run` 补三个 -v。
+      - name: 恢复 .NET / Rust 工具链与 plumesign target（仅用 almalinux:9 时挂载）
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/s2a-cache/dotnet
+            ${{ runner.temp }}/s2a-cache/rustup
+            ${{ runner.temp }}/s2a-cache/cargo-bin
+            ${{ runner.temp }}/s2a-cache/plumesign-target
+          key: toolchain-dotnet10.0.404-rust1.99.1-v1
+
+      - name: 恢复 Prepare 预编工具（源码没变就跳过重编）
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: build/linux/portable/Prepare
+          key: prepare-v2-${{ vars.S2A_LINUX_BUILD_IMAGE || 'almalinux-9' }}-${{ hashFiles('launchers/linux/bundle_prepare_ios.py', 'launchers/linux/bundle_engine.py', 'launchers/linux/build_portable.sh', 'pack/**', 'services/romfs_index/**', 'graphics/**', 'translator/**', 'tools/**', 'runtime/rewriter/**', 'Directory.Build.props', 'nuget.config', 'compat/tree/global.json', 'pack/devpush/Cargo.lock') }}
+
+      - name: 编可移植宿主二进制（build_portable.sh，AlmaLinux 9 / glibc 2.34）
+        # 有 Docker Hub 基础镜像（S2A_LINUX_BUILD_IMAGE）就直接用，已带 dnf 依赖 / .NET / Rust；
+        # 没设时回落到官方 almalinux:9，并把 NuGet / cargo / 工具链缓存挂进去。
+        # 有基础镜像时不再挂工具链缓存，否则空缓存目录会盖住镜像里的 /opt/dotnet 和 /root/.cargo。
         env:
-          S2A_BUILD_IMAGE: almalinux:9
+          S2A_BUILD_IMAGE: ${{ vars.S2A_LINUX_BUILD_IMAGE || 'almalinux:9' }}
           S2A_CACHE_DIR: ${{ runner.temp }}/s2a-cache
         run: |
           set -euxo pipefail
-          mkdir -p "$S2A_CACHE_DIR"/{nuget,cargo-registry,cargo-git} "$RUNNER_TEMP/bin"
+          mkdir -p "$S2A_CACHE_DIR"/{nuget,cargo-registry,cargo-git,dotnet,rustup,cargo-bin,plumesign-target} "$RUNNER_TEMP/bin"
           cat > "$RUNNER_TEMP/bin/docker" <<'SH'
           #!/bin/bash
           if [ "$1" = "run" ]; then
             shift
+            extra=()
+            if [ "${S2A_BUILD_IMAGE:-almalinux:9}" = "almalinux:9" ]; then
+              extra+=(-v "${S2A_CACHE_DIR}/dotnet:/opt/dotnet")
+              extra+=(-v "${S2A_CACHE_DIR}/rustup:/root/.rustup")
+              extra+=(-v "${S2A_CACHE_DIR}/cargo-bin:/root/.cargo/bin")
+              extra+=(-v "${S2A_CACHE_DIR}/plumesign-target:/tmp/s2a-plumesign-target")
+            fi
             exec /usr/bin/docker run \
+              "${extra[@]}" \
               -v "${S2A_CACHE_DIR}/nuget:/root/.nuget/packages" \
               -v "${S2A_CACHE_DIR}/cargo-registry:/root/.cargo/registry" \
               -v "${S2A_CACHE_DIR}/cargo-git:/root/.cargo/git" \
