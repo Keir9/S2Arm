@@ -8854,6 +8854,7 @@ void nvn_gpu_draw(nvn_gpu_cmd ch, const nvn_gpu_draw_args *a) {
         if (!dt1) return;
     } else if (!bind_descriptor_groups(c, p, 0)) return;
     feedback_desc_bound(c);
+    if (dtm) dt1 = now_ns();   // 诊断计时：feedback_desc_bound 仍算在 dt1 之前（与 7031 一致），helper 的返回只用来判失败
     // 以下各项只在和上次真正录进去的不同时才录（#708；影子见 nvn_gpu_cmd_s.es）
     for (int st = 0; st < 5; st++)
         if (c->push_have[st] && p->stage_push_bytes[st]) {
