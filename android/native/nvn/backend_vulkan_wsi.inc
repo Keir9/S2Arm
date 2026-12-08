@@ -798,6 +798,14 @@ nvn_gpu_rc nvn_gpu_present(nvn_gpu_surface s, const nvn_gpu_drawable *dr, const 
           snprintf(b, sizeof b, "整池数组读数（每帧，近 300 帧，录制计数）：整池数组与写着的附件重叠而免拷 %.2f 笔", pskip / 300.0);
           nvn_plat_log(NVN_PLAT_LOG_INFO, "gpu", b);
         }
+        { static uint64_t last_saved;
+          const uint64_t saved = diag_delta(&g_pipe_layout_rebind_saved, &last_saved);
+          pthread_mutex_lock(&g_pipe_layout_mu);
+          const uint64_t pipes = g_graphics_pso_built, layouts = g_graphics_layouts;
+          pthread_mutex_unlock(&g_pipe_layout_mu);
+          snprintf(b, sizeof b, "管线布局（近 300 帧）：已建图形 PSO %llu 条，使用布局 %llu 份，换图形 PSO 免重绑描述符 %.1f 次/帧；nvk_pipe_layout_intern=%d",
+                   (unsigned long long)pipes, (unsigned long long)layouts, saved / 300.0, g_pipe_layout_intern);
+          nvn_plat_log(NVN_PLAT_LOG_INFO, "gpu", b); }
         // 留存读数（#1118）：视图表按存储认视图后，存储在共用表里留着时名下的视图与帧缓冲也留着；看它们在一局里是否有界（取这一刻的现存数，不是窗口平均）
         snprintf(b, sizeof b, "留存读数（取这一刻）：现存后端视图 %llu 个、帧缓冲缓存 %llu / %u 项", (unsigned long long)nvn_vk_dbg_view_stat(0), (unsigned long long)nvn_vk_dbg_view_stat(2), (unsigned)PC_FB_N);
         nvn_plat_log(NVN_PLAT_LOG_INFO, "gpu", b);
