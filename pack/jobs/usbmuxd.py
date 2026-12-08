@@ -10,6 +10,7 @@ socket 放 <XDG_RUNTIME_DIR>/s2arm/usbmuxd.sock，并把 USBMUXD_SOCKET_ADDRESS 
 """
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import shutil
@@ -65,6 +66,39 @@ def _log(c):
     logs = Path(c.logs)
     make_dirs(logs)
     return logs / "usbmuxd.log"
+
+
+def _stable(c, d: Path) -> Path:
+    """随包 usbmuxd 复制到用户数据目录再起：AppImage 的 /tmp/.mount_* 每次启动都换名、退出就没了，
+    守护进程不能从那里长跑（映射还在时能跑，缺页 / 之后换包就找不到文件）。按 bin + lib + 规则的
+    SHA-256 记版本，只有随包件换了才停旧守护、重拷。"""
+    dst = Path(c.private) / "usbmuxd"
+    stamp = dst / "stamp"
+    digest = hashlib.sha256()
+    for rel in ("bin/usbmuxd", *(f"lib/{p.name}" for p in sorted((d / "lib").glob("*")) if p.is_file()), RULE_NAME):
+        p = d / rel
+        digest.update(rel.encode() + b"\0" + p.read_bytes() + b"\0")
+    want = digest.hexdigest()
+    try:
+        have = stamp.read_text().strip()
+    except OSError:
+        have = ""
+    if have == want and (dst / "bin/usbmuxd").is_file():
+        return dst
+    stop(c)   # 旧守护可能正从旧副本跑：先停，避免换文件后两份抢接口
+    if dst.exists():
+        shutil.rmtree(dst)
+    for sub in ("bin", "lib"):
+        make_dirs(dst / sub)
+    shutil.copy2(d / "bin/usbmuxd", dst / "bin/usbmuxd")
+    (dst / "bin/usbmuxd").chmod(0o755)
+    for p in (d / "lib").glob("*"):
+        if p.is_file():
+            shutil.copy2(p, dst / "lib" / p.name)
+    if (d / RULE_NAME).is_file():
+        shutil.copy2(d / RULE_NAME, dst / RULE_NAME)
+    stamp.write_text(want + "\n", encoding="utf-8")
+    return dst
 
 
 def _start(c, d: Path, sock: Path) -> bool:
@@ -143,6 +177,24 @@ def _device_ids(sock: Path | str) -> list[str]:
             os.environ["USBMUXD_SOCKET_ADDRESS"] = old
 
 
+def _from_stable(c, stable: Path) -> bool:
+    """现在跑着的随包守护是不是从稳定副本起的（旧版 / 旧 AppImage 起的在 /tmp/.mount_* 下，退出就没了）。"""
+    try:
+        pid = int(Path(str(_run_dir(c) / SOCKET_NAME) + ".pid").read_text().strip())
+        exe = os.path.realpath(f"/proc/{pid}/exe")
+    except (OSError, ValueError):
+        return False
+    return exe.startswith(str(stable / "bin"))
+
+
+def _system() -> None:
+    global _ours
+    if _ours and os.environ.get("USBMUXD_SOCKET_ADDRESS") == _ours:
+        os.environ.pop("USBMUXD_SOCKET_ADDRESS", None)
+    _ours = None
+    return None
+
+
 def ensure(c, resources=None, restart=False) -> str | None:
     """确保有一个可连的 usbmuxd。返回本次要用的 socket 路径；None = 用系统缺省（/var/run/usbmuxd 活着或没有随包件）。
     Windows 等非 Linux 平台是空操作（那一端有自己的设备服务）。"""
@@ -152,32 +204,35 @@ def ensure(c, resources=None, restart=False) -> str | None:
     env_sock = os.environ.get("USBMUXD_SOCKET_ADDRESS")
     if env_sock and ":" not in env_sock and _alive(env_sock):
         return env_sock
+    d = bundled(resources if resources is not None else c.r.get("resources"))
+    stable = _stable(c, d) if d else None   # 随包件先落到用户目录；换了版本会停掉旧守护
     sock = _run_dir(c) / SOCKET_NAME
     if restart:
         stop(c)
-    d = bundled(resources if resources is not None else c.r.get("resources"))
     ours = not restart and _alive(str(sock))
+    if ours and stable and not _from_stable(c, stable):
+        stop(c)   # 旧 AppImage 的 /tmp/.mount_* 守护：迁到稳定副本
+        ours = False
     system = _alive(SYSTEM_SOCKET)
-    if ours and system and d:
+    if ours and system and stable:
         # 两份都在：先看谁真正列得出设备（随包那份通常先启动、已经拿到接口；系统那份插线时才起，常 BUSY）
         if _device_ids(sock):
             return _use(sock)
         if _device_ids(SYSTEM_SOCKET):
-            if _ours and os.environ.get("USBMUXD_SOCKET_ADDRESS") == _ours:
-                os.environ.pop("USBMUXD_SOCKET_ADDRESS", None)
-            _ours = None
-            return None
+            return _system()
         return _use(sock)
-    if ours and not restart:
+    if ours:
         return _use(sock)
-    if system and not restart:
-        if _ours and os.environ.get("USBMUXD_SOCKET_ADDRESS") == _ours:
-            os.environ.pop("USBMUXD_SOCKET_ADDRESS", None)
-        _ours = None
+    if system:
+        if not stable or _device_ids(SYSTEM_SOCKET):
+            return _system()
+        # 系统那份活着但列不出设备（常见于它插线时才起、接口已被旧随包守护拿走）：让稳定副本接手
+        if not _start(c, stable, sock):
+            return _system()
+        return _use(sock)
+    if not stable:
         return None
-    if not d:
-        return None
-    if not _alive(str(sock)) and not _start(c, d, sock):
+    if not _alive(str(sock)) and not _start(c, stable, sock):
         return None
     return _use(sock)
 
