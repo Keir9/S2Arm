@@ -475,6 +475,31 @@ static atomic_int g_nchk;   // 判过的检查数：汇总行打出来，绿要�
 #ifdef S2A_VK_DQ_TEST
 extern uint8_t *dq_test_ring_place(uint8_t *ring, size_t ring_size, uint64_t w, const uint8_t *src, size_t len, uint64_t *w_after);
 extern void dq_test_hot_addrs(uintptr_t out[6]);
+extern void dq_test_drop(int on);
+extern int dq_test_depth(void);
+extern size_t dq_test_len(void);
+extern void dq_test_begin(void);
+extern void dq_test_end(void);
+extern int dq_test_alloc(size_t n);
+extern void dq_test_drain(void);
+static void t_dq_pass_batch(void) {
+    dq_test_drop(1);   // 只测暂存深度/水位，不把假记录交给录制线程
+    CHECK(dq_test_depth() == 0, "DQ pass batch: 起始深度 0（%d）", dq_test_depth());
+    dq_test_begin(); CHECK(dq_test_depth() == 1, "DQ pass batch: 外层深度 1（%d）", dq_test_depth());
+    dq_test_begin(); CHECK(dq_test_depth() == 2, "DQ pass batch: 内层嵌套深度 2（%d）", dq_test_depth());
+    CHECK(dq_test_alloc(4096), "DQ pass batch: 暂存 4 KB");
+    CHECK(dq_test_len() > 0, "DQ pass batch: 嵌套记录先留在暂存");
+    dq_test_end(); CHECK(dq_test_depth() == 1 && dq_test_len() > 0, "DQ pass batch: 内层结束不刷（depth=%d len=%zu）", dq_test_depth(), dq_test_len());
+    const size_t before = dq_test_len();
+    CHECK(dq_test_alloc(20 * 1024), "DQ pass batch: 再暂存 20 KB");
+    CHECK(dq_test_len() < before + 20 * 1024, "DQ pass batch: 超 16 KB 水位先刷旧记录（len=%zu before=%zu）", dq_test_len(), before);
+    dq_test_end(); CHECK(dq_test_depth() == 0 && dq_test_len() == 0, "DQ pass batch: 外层结束刷空（depth=%d len=%zu）", dq_test_depth(), dq_test_len());
+    dq_test_begin(); CHECK(dq_test_alloc(4096), "DQ pass batch: drain 前暂存 4 KB");
+    dq_test_drain(); CHECK(dq_test_len() == 0, "DQ pass batch: drain 前强制刷（len=%zu）", dq_test_len());
+    CHECK(dq_test_depth() == 1, "DQ pass batch: drain 后外层仍开（depth=%d）", dq_test_depth());
+    dq_test_end(); CHECK(dq_test_depth() == 0 && dq_test_len() == 0, "DQ pass batch: drain 后收口");
+    dq_test_drop(0);
+}
 // DQ 收批的落环：整批一次预留、尾 wrap、16B 对齐、跨 wrap 保序。纯函数，不碰真实环与录制线程。
 static void t_dq_ring_place(void) {
     uint8_t ring[4096]; memset(ring, 0xcc, sizeof ring);
@@ -11913,6 +11938,13 @@ int main(int argc, char **argv) {
     if (argc > 2 && !strcmp(argv[2], "--dyn-gen-only")) {   // 只跑 C85：动态状态代际 / 顶点流位图的冗余状态计数
         c85_redundant_state(argv[1]);
         printf("DYN_GEN failures=%d\n", g_fail);
+        s2a_vk_device_destroy(&g_dev, 1);
+        return g_fail ? 1 : 0;
+    }
+    if (argc > 2 && !strcmp(argv[2], "--dq-pass-batch")) {   // 只跑 DQ pass 外层批 / 嵌套 / 水位 / drain 刷
+        if (!open_backend()) return 1;
+        t_dq_pass_batch();
+        printf("DQ_PASS_BATCH failures=%d\n", g_fail);
         s2a_vk_device_destroy(&g_dev, 1);
         return g_fail ? 1 : 0;
     }

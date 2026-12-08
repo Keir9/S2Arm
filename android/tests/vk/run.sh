@@ -423,7 +423,7 @@ case "$mode" in
     --asan|--dq-batch-asan) cflags+=(-fsanitize=address,undefined -fno-omit-frame-pointer) ;;
     --shown-only) cflags+=(-DS2A_C883_TEST=1) ;;
     --pipe-call-lifetime) cflags+=(-DS2A_BACKEND_PIPE_CALL_TEST=1) ;;
-    ""|--pipe-cache-tail|--pipe-creation-feedback|--high-binding|--index-only|--pipe-creation-feedback-neg-valid|--sampler-minmax-only|--c63-same-view|--stencil8-only|--read-texels-core|--ds-upload-only|--gpu-deswizzle|--gpu-deswizzle-neg-height|--gpu-deswizzle-neg-stride|--gpu-deswizzle-neg-barrier|--msaa-only|--msaa-neg-pick|--msaa-neg-pipe|--msaa-neg-sampled|--msaa-neg-attachment|--present-only|--present-upscale|--separate-core|--separate-neg-sampler|--tbuf-core|--tbuf-compiler-core|--tbuf-neg-resolve|--tbuf-neg-format|--tbuf-neg-elements|--gs-only|--gs-compiler|--gs-core|--gs-no-cap|--gs-neg-stage|--gs-neg-flags|--gs-neg-cap|--clear-capacity|--clear-capacity-neg|--land-readback|--compute-warm-core|--cmdpool-only|--cmdpool-neg|--dq-batch-tsan|--dq-batch-asan|--desc-dirty-rebind|--dyn-gen-only) ;;
+    ""|--pipe-cache-tail|--pipe-creation-feedback|--high-binding|--index-only|--pipe-creation-feedback-neg-valid|--sampler-minmax-only|--c63-same-view|--stencil8-only|--read-texels-core|--ds-upload-only|--gpu-deswizzle|--gpu-deswizzle-neg-height|--gpu-deswizzle-neg-stride|--gpu-deswizzle-neg-barrier|--msaa-only|--msaa-neg-pick|--msaa-neg-pipe|--msaa-neg-sampled|--msaa-neg-attachment|--present-only|--present-upscale|--separate-core|--separate-neg-sampler|--tbuf-core|--tbuf-compiler-core|--tbuf-neg-resolve|--tbuf-neg-format|--tbuf-neg-elements|--gs-only|--gs-compiler|--gs-core|--gs-no-cap|--gs-neg-stage|--gs-neg-flags|--gs-neg-cap|--clear-capacity|--clear-capacity-neg|--land-readback|--compute-warm-core|--cmdpool-only|--cmdpool-neg|--dq-batch-tsan|--dq-batch-asan|--desc-dirty-rebind|--dyn-gen-only|--dq-pass-batch) ;;
     *) echo "未知参数：${mode}（可用 --tsan / --asan）" >&2; exit 64 ;;
 esac
 # 撤改只写入临时源码副本；逐项必须红在指定行为断言。
@@ -617,7 +617,7 @@ cc "${cflags[@]}" "${inc[@]}" "${src[@]}" -Wl,--wrap=vkAllocateDescriptorSets -W
 export VK_DRIVER_FILES=$icd
 export ASAN_OPTIONS=${ASAN_OPTIONS:-detect_leaks=0}
 # 两级回放（vkCmd 记录队列）在 sanitizer 档也开：本支改的是生产者的收批路径，TSan/ASan 必须跑到它。
-if [ "$mode" = "--tsan" ] || [ "$mode" = "--asan" ] || [ "$mode" = "--dq-batch-tsan" ] || [ "$mode" = "--dq-batch-asan" ]; then export S2A_TEST_NVK_DQ=1; fi
+if [ "$mode" = "--tsan" ] || [ "$mode" = "--asan" ] || [ "$mode" = "--dq-batch-tsan" ] || [ "$mode" = "--dq-batch-asan" ] || [ "$mode" = "--dq-pass-batch" ]; then export S2A_TEST_NVK_DQ=1; fi
 export TSAN_OPTIONS="halt_on_error=0 suppressions=$repo/android/tests/vk/tsan.supp ${TSAN_OPTIONS:-}"
 # TSan 档不开 validation 层：层内部用 rwlock + 延迟释放，在 TSan 下会报层自身的竞争，
 # 淹没被测代码的报告。validation 由默认档（不带 TSan）单独跑。

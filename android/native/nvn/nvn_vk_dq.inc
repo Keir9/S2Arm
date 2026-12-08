@@ -193,7 +193,7 @@ static void dq_rec_end_now(void *payload) {
 
 // 生产者线程本地的整笔暂存：一次 draw / dispatch 里所有 vkCmd 记录先在锁外按序填好，收批时一次加锁抄进环、一次发布。
 // 记录格式不变（dq_rec_hdr + payload），录制线程只认环里的记录；暂存只在生产线程内可见。
-enum { DQ_STAGE_MAX = 1 << 20 };
+enum { DQ_STAGE_MAX = 1 << 20, DQ_STAGE_FLUSH = 16 << 10 };   // 外层 pass batch 的水位：到 16 KB 主动发布，录制线程不必等整个大 pass
 typedef struct { uint8_t *buf; size_t len, cap, nrecs; int depth; } dq_stage;
 static _Thread_local dq_stage g_dq_stage;
 static void *dq_rec_begin_now(uint32_t op, VkCommandBuffer cb, size_t n) {   // 立即路径：加锁、预留、返回可写记录
@@ -205,6 +205,7 @@ static void *dq_rec_begin_now(uint32_t op, VkCommandBuffer cb, size_t n) {   // 
 static void *dq_stage_alloc(uint32_t op, VkCommandBuffer cb, size_t need) {
     dq_stage *const s = &g_dq_stage;   // TLS 只取一次
     if (need > DQ_STAGE_MAX) return NULL;
+    if (s->len && s->len + need > DQ_STAGE_FLUSH) dq_batch_flush();   // 有界合批：大 pass 中途也让录制线程开工
     if (s->len + need > DQ_STAGE_MAX) dq_batch_flush();
     if (s->len + need > s->cap) {
         size_t cap = s->cap ? s->cap : 65536;
@@ -234,6 +235,7 @@ static uint8_t *dq_ring_place(uint8_t *ring, size_t ring_size, uint64_t w, const
     return ring + off;
 }
 #ifdef S2A_VK_DQ_TEST
+static int g_dq_test_drop;
 uint8_t *dq_test_ring_place(uint8_t *ring, size_t ring_size, uint64_t w, const uint8_t *src, size_t len, uint64_t *w_after) {
     return dq_ring_place(ring, ring_size, w, src, len, w_after);
 }
@@ -241,6 +243,9 @@ uint8_t *dq_test_ring_place(uint8_t *ring, size_t ring_size, uint64_t w, const u
 static void dq_batch_flush(void) {
     dq_stage *const s = &g_dq_stage;   // TLS 只取一次
     if (!s->len) return;   // 收批时 depth 已减到 0，这里只按暂存内容判
+#ifdef S2A_VK_DQ_TEST
+    if (g_dq_test_drop) { s->len = 0; s->nrecs = 0; return; }   // 用例只测暂存深度/水位，不把假记录交给录制线程
+#endif
     const size_t total = s->len;
     pthread_spin_lock(&g_dq_pl);
     const size_t off = (size_t)(g_dq_w % dq_RING);
@@ -274,6 +279,15 @@ static void dq_batch_end(void) {
 typedef struct { int on; } dq_batch_guard;
 static void dq_batch_guard_end(dq_batch_guard *g) { (void)g; dq_batch_end(); }
 #define DQ_BATCH_SCOPE() dq_batch_guard dq_batch_guard_ __attribute__((cleanup(dq_batch_guard_end), unused)) = {0}; dq_batch_begin()
+#ifdef S2A_VK_DQ_TEST
+void dq_test_drop(int on) { g_dq_test_drop = on; }
+int dq_test_depth(void) { return g_dq_stage.depth; }
+size_t dq_test_len(void) { return g_dq_stage.len; }
+void dq_test_begin(void) { dq_batch_begin(); }
+void dq_test_end(void) { dq_batch_end(); }
+int dq_test_alloc(size_t n) { return dq_stage_alloc(OP_FILL, VK_NULL_HANDLE, n) != NULL; }
+void dq_test_drain(void) { vk_dq_drain(); }
+#endif
 
 static void *dq_rec_begin(uint32_t op, VkCommandBuffer cb, size_t n) {   // room for a record with n bytes after its header
     dq_stage *const s = &g_dq_stage;   // TLS 只取一次
