@@ -198,7 +198,7 @@ need_glslc=1
 if [ "$mode" = "--pipe-call-lifetime" ]; then need_glslc=0; fi
 # 宿主缺原生 Vulkan 工具（lavapipe / validation / glslc 缺任一）：同 macOS，链已在上面出好，进共享的离线容器跑。
 # 容器没准备好（tests/vulkan/run.sh 退 75）就保持下面原来的红，只多提示一句；容器里跑出的结果（含红）原样退出。
-if [ -z "$in_container" ] && { [ -z "$icd" ] || [ -z "$layer" ] || { [ "$need_glslc" = 1 ] && [ -z "${GLSLC:-$(command -v glslc || true)}" ]; }; }; then
+if [ -z "${in_container:-}" ] && { [ -z "$icd" ] || [ -z "$layer" ] || { [ "$need_glslc" = 1 ] && [ -z "${GLSLC:-$(command -v glslc || true)}" ]; }; }; then
     if [ "$need_glslc" = 1 ]; then
         echo "本机缺原生 Vulkan 工具（lavapipe / validation / glslc），改走共享离线容器（同 macOS）" >&2
     else
