@@ -1939,6 +1939,18 @@ static int cmd_ref_reserve(struct nvn_gpu_cmd_s *c, int inject) {
     }
     return 1;
 }
+static int cmd_ref_reserve_n(struct nvn_gpu_cmd_s *c, uint32_t extra) {   // 一次给整批引用留够空间；失败时不 bump 任何引用
+    if (extra <= c->refcap - c->nrefs) return 1;
+    uint32_t cap = c->refcap ? c->refcap : 16;
+    while (cap < c->nrefs + extra) {
+        if (cap > UINT32_MAX / 2) return 0;
+        cap *= 2;
+    }
+    struct vk_ref *p = realloc(c->refs, (size_t)cap * sizeof *p);
+    if (!p) return 0;
+    c->refs = p; c->refcap = cap;
+    return 1;
+}
 // 已持一份引用后登记到本段；分配失败时就地归还这份引用并记 OOM。线程：[提交]。
 // 池表用自己的一步式取引用（见 backend_vulkan_pool.inc 的 pool_cmd_ref），也走这里登记。
 static int cmd_ref_append(struct nvn_gpu_cmd_s *c, void *obj, int type) {
@@ -1991,6 +2003,62 @@ static void cmd_ref_at(struct nvn_gpu_cmd_s *c, void *obj, int type, const char 
             c->refseen_epoch = ep;
         }
         if (c->refseen) c->refseen[slot] = tag;
+    }
+}
+
+// 一批绑定项一次取引用：g_ref_seen/epoch 只读一次、g_mu 只拿一次，减少高频
+//   nvn_gpu_bind 里逐项 cmd_ref_at 的函数调用与重复 epoch/锁读写。去重表仍是
+//   逐项哈希/查表（语义不变）；表未命中项先整批预留引用表空间，再持锁检查
+//   released / bump，最后一次性追加，OOM 时一条引用都不 bump。
+struct cmd_ref_req { void *obj; int type; };
+static void cmd_ref_many(struct nvn_gpu_cmd_s *c, const struct cmd_ref_req *req, uint32_t n, const char *fn, int line) {
+    enum { CMD_REF_BATCH_MAX = 128 };
+    struct cmd_ref_req miss[CMD_REF_BATCH_MAX];
+    unsigned slot[CMD_REF_BATCH_MAX];
+    uint64_t tag[CMD_REF_BATCH_MAX];
+    uint32_t nm = 0;
+    uint64_t ep = 0;
+    if (g_ref_seen) ep = __atomic_load_n(&g_rel_epoch, __ATOMIC_ACQUIRE);
+    for (uint32_t i = 0; i < n && i < CMD_REF_BATCH_MAX; i++) {
+        if (!req[i].obj) continue;
+        unsigned sl = 0; uint64_t tg = 0;
+        if (g_ref_seen) {
+            tg = (uint64_t)(uintptr_t)req[i].obj | (uint64_t)req[i].type;
+            sl = (unsigned)(((uint32_t)((uintptr_t)req[i].obj >> 4) * 2654435761u) >> (32 - REF_SEEN_BITS));
+            if (c->refseen) {
+                if (c->refseen_epoch != ep) { memset(c->refseen, 0, REF_SEEN_N * sizeof *c->refseen); c->refseen_epoch = ep; }
+                else if (c->refseen[sl] == tg) {
+                    c->refseen_hits++;
+                    if (g_draw_tm) { __atomic_fetch_add(&g_ref_n, 1, __ATOMIC_RELAXED); __atomic_fetch_add(&g_ref_hit, 1, __ATOMIC_RELAXED); }
+                    continue;
+                }
+            }
+        }
+        miss[nm] = req[i]; slot[nm] = sl; tag[nm] = tg; nm++;
+    }
+    if (!nm) return;
+    if (g_draw_tm) __atomic_fetch_add(&g_ref_n, nm, __ATOMIC_RELAXED);
+    if (!cmd_ref_reserve_n(c, nm)) { set_sticky(c, NVN_GPU_E_OOM, "引用表分配失败"); return; }
+    gmu_lock_rt();
+    for (uint32_t i = 0; i < nm; i++) {
+        if (ref_released(miss[i].obj, miss[i].type)) {
+            pthread_mutex_unlock(&g_mu);
+            static const char *const names[] = {"?", "buf", "tex", "view", "samp"};
+            set_sticky(c, NVN_GPU_E_ARG, "release 之后仍在使用句柄（%s %p，录制于 %s:%d）",
+                       miss[i].type >= REF_BUF && miss[i].type <= REF_SAMP ? names[miss[i].type - REF_BUF + 1] : names[0], miss[i].obj, fn, line);
+            return;
+        }
+    }
+    for (uint32_t i = 0; i < nm; i++) ref_bump(miss[i].obj, miss[i].type);
+    pthread_mutex_unlock(&g_mu);
+    for (uint32_t i = 0; i < nm; i++) {
+        c->refs[c->nrefs].obj = miss[i].obj;
+        c->refs[c->nrefs].type = miss[i].type;
+        c->nrefs++;
+        if (g_ref_seen) {
+            if (!c->refseen) { c->refseen = calloc(REF_SEEN_N, sizeof *c->refseen); c->refseen_epoch = ep; }
+            if (c->refseen) c->refseen[slot[i]] = tag[i];
+        }
     }
 }
 
@@ -8136,7 +8204,8 @@ void nvn_gpu_bind(nvn_gpu_cmd ch, nvn_gpu_stage st, const nvn_gpu_binding *b, ui
             if (next && next->ent < c->pipe->stage_nent[st]) c->desc_dirty |= 1u << c->pipe->stage_ents[st][next->ent].set;
         }
     }
-    uint32_t count = 0;
+    uint32_t count = 0, nrefs = 0;
+    struct cmd_ref_req refs[128];
     for (uint32_t i = 0; i < n && i < 64; i++) {
         if (b[i].ent < 64 && c->pool_binds[st][b[i].ent]) {
             set_sticky(c, NVN_GPU_E_LAYOUT, "普通绑定与池表使用相同布局项"); return;
@@ -8157,23 +8226,24 @@ void nvn_gpu_bind(nvn_gpu_cmd ch, nvn_gpu_stage st, const nvn_gpu_binding *b, ui
                 set_sticky(c, NVN_GPU_E_LAYOUT, "TEX_SAMP 绑定缺 view 或 samp");
                 return;
             }
-            cmd_ref(c, b[i].u.ts.view, REF_VIEW);
-            cmd_ref(c, b[i].u.ts.samp, REF_SAMP);
-        } else if (b[i].cls == NVN_GPU_RES_TEX && b[i].u.view) cmd_ref(c, b[i].u.view, REF_VIEW);
-        else if (b[i].cls == NVN_GPU_RES_SAMP && b[i].u.samp) cmd_ref(c, b[i].u.samp, REF_SAMP);
+            if (nrefs < 128) { refs[nrefs++] = (struct cmd_ref_req){b[i].u.ts.view, REF_VIEW}; }
+            if (nrefs < 128) { refs[nrefs++] = (struct cmd_ref_req){b[i].u.ts.samp, REF_SAMP}; }
+        } else if (b[i].cls == NVN_GPU_RES_TEX && b[i].u.view) { if (nrefs < 128) refs[nrefs++] = (struct cmd_ref_req){b[i].u.view, REF_VIEW}; }
+        else if (b[i].cls == NVN_GPU_RES_SAMP && b[i].u.samp) { if (nrefs < 128) refs[nrefs++] = (struct cmd_ref_req){b[i].u.samp, REF_SAMP}; }
         else if (b[i].cls == NVN_GPU_RES_IMAGE) {
             if (!b[i].u.view || !(b[i].u.view->usage & VK_IMAGE_USAGE_STORAGE_BIT)) {
                 set_sticky(c, NVN_GPU_E_LAYOUT, "IMAGE 绑定需要具有存储用途的视图");
                 return;
             }
-            cmd_ref(c, b[i].u.view, REF_VIEW);
+            if (nrefs < 128) refs[nrefs++] = (struct cmd_ref_req){b[i].u.view, REF_VIEW};
         }
         else if (b[i].cls == NVN_GPU_RES_TBUF || b[i].cls == NVN_GPU_RES_IMAGE_TBUF) {
             if (!cmd_ref_texel_view(c, b[i].u.view, b[i].cls)) return;
         }
-        else if ((b[i].cls == NVN_GPU_RES_UBO || b[i].cls == NVN_GPU_RES_SSBO) && b[i].u.b.buf) cmd_ref(c, b[i].u.b.buf, REF_BUF);
+        else if ((b[i].cls == NVN_GPU_RES_UBO || b[i].cls == NVN_GPU_RES_SSBO) && b[i].u.b.buf) { if (nrefs < 128) refs[nrefs++] = (struct cmd_ref_req){b[i].u.b.buf, REF_BUF}; }
         count++;
     }
+    cmd_ref_many(c, refs, nrefs, __func__, __LINE__);
     c->nbinds[st] = count;
 }
 
