@@ -1321,7 +1321,7 @@ static int tex_clear_slot(const parked_tex_clear *p, const nvn_gpu_pass_desc *d,
 // 弱链接[replay]：nvn_gpu_clear_att_image_ok
 // 弱链接[replay]：nvn_gpu_clear_att_begin
 // 弱链接[replay]：nvn_gpu_clear_att_end
-void nvn_gpu_clear_att_image(nvn_gpu_cmd c, nvn_gpu_view v, uint32_t aspects, const void *color16, float depth, uint32_t stencil) __attribute__((weak));
+int nvn_gpu_clear_att_image(nvn_gpu_cmd c, nvn_gpu_view v, uint32_t aspects, const void *color16, float depth, uint32_t stencil) __attribute__((weak));
 int nvn_gpu_clear_att_image_ok(nvn_gpu_view v, uint32_t aspects) __attribute__((weak));
 void nvn_gpu_clear_att_begin(nvn_gpu_cmd c) __attribute__((weak));   // 同组多个外清只包一次 full_barrier（安卓后端；没有就逐笔）
 void nvn_gpu_clear_att_end(nvn_gpu_cmd c) __attribute__((weak));

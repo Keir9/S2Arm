@@ -469,7 +469,7 @@ static atomic_int g_nchk;   // 判过的检查数：汇总行打出来，绿要�
 #define OK(r) ((r).code == NVN_GPU_OK)
 
 extern int nvn_gpu_clear_att_image_ok(nvn_gpu_view v, uint32_t aspects);
-extern void nvn_gpu_clear_att_image(nvn_gpu_cmd c, nvn_gpu_view v, uint32_t aspects, const void *color16, float depth, uint32_t stencil);
+extern int nvn_gpu_clear_att_image(nvn_gpu_cmd c, nvn_gpu_view v, uint32_t aspects, const void *color16, float depth, uint32_t stencil);
 extern void nvn_gpu_clear_att_begin(nvn_gpu_cmd c);
 extern void nvn_gpu_clear_att_end(nvn_gpu_cmd c);
 static nvn_gpu_pipe color_pipe(const char *dir, int inst);

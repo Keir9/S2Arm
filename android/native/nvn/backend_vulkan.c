@@ -10593,9 +10593,9 @@ void nvn_gpu_clear_att_end(nvn_gpu_cmd ch) {
     g_clear_att_batch = 0;
     if (c && rc_is(c->sticky, NVN_GPU_OK)) full_barrier(c);
 }
-void nvn_gpu_clear_att_image(nvn_gpu_cmd ch, nvn_gpu_view vh, uint32_t aspects, const void *color16, float depth, uint32_t stencil) {
+int nvn_gpu_clear_att_image(nvn_gpu_cmd ch, nvn_gpu_view vh, uint32_t aspects, const void *color16, float depth, uint32_t stencil) {
     struct nvn_gpu_view_s *v = vh;
-    if (!nvn_gpu_clear_att_image_ok(v, aspects)) return;
+    if (!nvn_gpu_clear_att_image_ok(v, aspects)) return 0;
     if (!aspects) {
         nvn_fmt_info fi;
         const int is_int = nvn_fmt_info_of(v->nvn_format, &fi) && (fi.kind == NVN_FMT_UINT || fi.kind == NVN_FMT_SINT);
@@ -10603,6 +10603,7 @@ void nvn_gpu_clear_att_image(nvn_gpu_cmd ch, nvn_gpu_view vh, uint32_t aspects, 
     } else {
         clear_view_ds(ch, v, aspects, depth, stencil, g_clear_att_batch);
     }
+    return 1;
 }
 
 // 现解贴图（bc_decoded）的压缩原数据影子：显存里存的是解码后的格式，游戏按压缩字节回读（贴图 → 缓冲拷贝）时要的是原字节。
