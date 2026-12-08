@@ -647,6 +647,7 @@ struct nvn_gpu_vk {
     struct s2a_vk_device *dev;
     PFN_vkGetImageMemoryRequirements2 image_requirements2;
     int dedicated_rt_alloc;
+    int rp_dep_narrow;
     struct nvn_vk_bcdec *bc;
     int bc_time_on;
     uint32_t bc_time_bits;
@@ -3403,6 +3404,8 @@ nvn_gpu_rc nvn_gpu_open(const nvn_gpu_open_desc *d, nvn_gpu_err *err) {
     if (s2a_vk_effective_api(dev->properties.apiVersion) >= VK_API_VERSION_1_1)
         g.image_requirements2 = (PFN_vkGetImageMemoryRequirements2)vkGetDeviceProcAddr(dev->device, "vkGetImageMemoryRequirements2");
     g.dedicated_rt_alloc = g.image_requirements2 && nvn_plat_flag("nvk_dedicated_rt_alloc", 1) == 1;
+    // 管线模板和实际通道的依赖必须兼容。属性变更从下一次打开后端起生效。
+    g.rp_dep_narrow = nvn_plat_flag("nvk_rp_dep_narrow", 1) != 0;
     pipe_creation_open(dev);
     float_nan_src_stats_reset();
     g.float_blend_nan_guard = nvn_plat_flag("nvk_float_blend_nan_guard", 1) != 0;
@@ -4256,18 +4259,7 @@ static void pd_pass_begin(struct nvn_gpu_cmd_s *c, int occlusion) {
 //   开通道前 pd_pass_begin 按「还没对顶点阶段可见的写」补屏障；只剩附件写时留到通道里，遇到顶点前阶段采样图像 / 写的笔再补（重开通道）。
 // 窄依赖（开关 nvk_rp_dep_narrow，缺省开）：入通道的源阶段只列真会写的阶段（不用 ALL_COMMANDS 逼整条管线排空），
 //   出通道不再带 HOST 位（附件在设备本地内存，CPU 回读都经传输 + 栅栏）。关掉回到原先的宽依赖。
-static int rp_dep_narrow_on(void) {
-    static _Atomic int cur = -1;
-    static _Atomic uint32_t k = 0;
-    uint32_t n = atomic_fetch_add_explicit(&k, 1u, memory_order_relaxed);
-    int v = atomic_load_explicit(&cur, memory_order_relaxed);
-    if (v < 0 || !(n & 127u)) {
-        v = nvk_opt_flag("nvk_rp_dep_narrow", "S2A_NVK_RP_DEP_NARROW", 1);
-        atomic_store_explicit(&cur, v, memory_order_relaxed);
-    }
-    return v;
-}
-static void pass_deps_ex(VkSubpassDependency dep[2], int narrow) {
+static void pass_deps(VkSubpassDependency dep[2]) {
     const VkPipelineStageFlags frag = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
                                       VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
     memset(dep, 0, 2 * sizeof dep[0]);
@@ -4277,7 +4269,7 @@ static void pass_deps_ex(VkSubpassDependency dep[2], int narrow) {
     dep[1].srcSubpass = 0;
     dep[1].dstSubpass = VK_SUBPASS_EXTERNAL;
     dep[1].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-    if (narrow) {
+    if (g.rp_dep_narrow) {
         VkPipelineStageFlags src_st = frag | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
                                       VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
         VkAccessFlags src_acc = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
@@ -4313,7 +4305,6 @@ static void pass_deps_ex(VkSubpassDependency dep[2], int narrow) {
         dep[1].dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
     }
 }
-static void pass_deps(VkSubpassDependency dep[2]) { pass_deps_ex(dep, rp_dep_narrow_on()); }
 
 
 static int buf_range(const struct nvn_gpu_buf_s *b, uint64_t off, uint64_t bytes) {
@@ -7329,7 +7320,6 @@ static int pc_on(void) { static int on = -1; static uint32_t n; if (on < 0 || !(
 struct pc_rp {
     uint32_t natt, ncol;
     int has_depth;
-    uint8_t dep_narrow;   // 依赖是窄版还是宽版（开关局内可切，进键免得混用）
     VkAttachmentDescription att[9];
     VkAttachmentReference col[8], dref;
     VkRenderPass rp;
@@ -7344,7 +7334,7 @@ struct pc_fb { VkRenderPass rp; uint32_t natt, w, h, layers; VkImageView v[9]; V
 static struct pc_fb g_pc_fb[PC_FB_N];
 static VkRenderPass pc_pass(const VkRenderPassCreateInfo *ci, const VkAttachmentDescription *att, uint32_t natt,
                             const VkAttachmentReference *col, uint32_t ncol, const VkAttachmentReference *dref,
-                            uint8_t dep_narrow, VkExtent2D *granularity) {
+                            VkExtent2D *granularity) {
     VkRenderPass pass = VK_NULL_HANDLE;
     if (!g_pc_use || natt > 9 || ncol > 8) {
         OC(OC_RP);
@@ -7352,7 +7342,7 @@ static VkRenderPass pc_pass(const VkRenderPassCreateInfo *ci, const VkAttachment
         if (granularity) vkGetRenderAreaGranularity(g.d, pass, granularity);
         return pass;
     }
-    struct pc_rp k; memset(&k, 0, sizeof k); k.natt = natt; k.ncol = ncol; k.has_depth = dref != NULL; k.dep_narrow = dep_narrow;
+    struct pc_rp k; memset(&k, 0, sizeof k); k.natt = natt; k.ncol = ncol; k.has_depth = dref != NULL;
     memcpy(k.att, att, natt * sizeof *att); memcpy(k.col, col, ncol * sizeof *col); if (dref) k.dref = *dref;
     pthread_mutex_lock(&g_pc_mu);
     for (uint32_t i = 0; i < g_pc_nrp; i++) {
@@ -7485,7 +7475,6 @@ static VkRenderPass make_pass(const nvn_gpu_pass_desc *d, VkImageView fb_views[9
                               struct nvn_gpu_tex_s *att_tex[9], int feedback, uint16_t read_mask,
                               VkExtent2D *granularity) {
     uint32_t a = 0, ncol = 0;
-    const int dep_narrow = rp_dep_narrow_on();
     VkAttachmentReference stencil_ref;
     for (uint32_t i = 0; i < d->ncolor && i < 8; i++) {
         struct nvn_gpu_view_s *v = d->color[i].view;
@@ -7554,7 +7543,7 @@ static VkRenderPass make_pass(const nvn_gpu_pass_desc *d, VkImageView fb_views[9
     sp.pColorAttachments = ncol ? col : NULL;
     sp.pDepthStencilAttachment = *has_depth ? dref : NULL;
     VkSubpassDependency dep[2];
-    pass_deps_ex(dep, dep_narrow);   // 建管线用的通道模板与实际通道同一份依赖
+    pass_deps(dep);   // 建管线用的通道模板与实际通道同一份依赖
     VkRenderPassCreateInfo rp;
     memset(&rp, 0, sizeof rp);
     rp.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
@@ -7577,7 +7566,7 @@ static VkRenderPass make_pass(const nvn_gpu_pass_desc *d, VkImageView fb_views[9
                 if (att_tex[i]->image == att_tex[j]->image) granularity = NULL;
         }
     }
-    return pc_pass(&rp, att, a, col, ncol, *has_depth ? dref : NULL, (uint8_t)dep_narrow, granularity);
+    return pc_pass(&rp, att, a, col, ncol, *has_depth ? dref : NULL, granularity);
 }
 
 static VkRect2D pass_area_aligned(const nvn_gpu_pass_desc *d, VkExtent2D granularity) {
@@ -12047,6 +12036,7 @@ void nvn_gpu_vk_test_device_lost(int on) {
 void nvn_gpu_vk_test_open_pipe_only(struct s2a_vk_device *dev) {
     if (g_open || !dev || !dev->device) return;
     memset(&g, 0, sizeof g);
+    g.rp_dep_narrow = nvn_plat_flag("nvk_rp_dep_narrow", 1) != 0;
     g.dev = dev;
     g.d = dev->device;
     g.phys = dev->physical;
