@@ -154,7 +154,6 @@ public sealed partial class EnvironmentWindow
         if (appleLoginPhase == "failed" && appleLoginSuggestion.Length > 0 && appleLoginSuggestion != appleLoginMessage)
             appleLoginStatus.Text += "\n" + appleLoginSuggestion;
         if (appleLoginCodeError.Length > 0) appleLoginStatus.Text += "\n" + appleLoginCodeError;
-        if (code && appleLoginCodeBox is not null) appleLoginCodeBox.Text = "";
         UpdateAppleLoginButtons();
     }
 
@@ -214,10 +213,12 @@ public sealed partial class EnvironmentWindow
         }
         else if (key == "appleLogin.needCode")
         {
+            var entering = appleLoginPhase != "needCode";   // 只在刚进「等验证码」时清一次输入框；作业等码期间会持续发 appleLogin.wait，不能每来一条就清空
             appleLoginWait = null;
             appleLoginPhase = "needCode";
             appleLoginCanSms = e.TryGetProperty("canSms", out var c) && c.ValueKind == JsonValueKind.True;
             appleLoginSms = e.TryGetProperty("sms", out var s) && s.ValueKind == JsonValueKind.True;
+            if (entering && appleLoginCodeBox is not null) appleLoginCodeBox.Text = "";
             RefreshAppleLogin();
         }
     }
