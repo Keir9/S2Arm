@@ -116,7 +116,7 @@ static DQ_U void dq_lat_line(char *b, size_t n) {
 }
 
 static void dq_wake(void) { if (atomic_load(&g_dq_sleeping)) { DQ_ST(DQS_WAKE, 1); pthread_mutex_lock(&g_dq_mu); pthread_cond_signal(&g_dq_cv); pthread_mutex_unlock(&g_dq_mu); } }
-static void dq_batch_flush(void);   // 收批：把本线程暂存的记录一次抄进环并发布（定义在 dq_rec_begin 之后）
+static void dq_batch_flush(void);
 static void vk_dq_drain(void) {
     if (!g_dq_ring) return;
     dq_batch_flush();   // 本线程还有暂存记录：先发布，清空才能覆盖到它（直调 / 命令缓冲收尾都走这里）
@@ -181,8 +181,36 @@ static void dq_rec_end_now(void *payload) {
 // 生产者线程本地的整笔暂存：一次 draw / dispatch 里所有 vkCmd 记录先在锁外按序填好，收批时一次加锁抄进环、一次发布。
 // 记录格式不变（dq_rec_hdr + payload），录制线程只认环里的记录；暂存只在生产线程内可见。
 enum { DQ_STAGE_MAX = 1 << 20, DQ_STAGE_FLUSH = 16 << 10 };   // 外层 pass batch 的水位：到 16 KB 主动发布，录制线程不必等整个大 pass
-typedef struct { uint8_t *buf; size_t len, cap, nrecs; int depth; } dq_stage;
+typedef struct dq_stage {
+    uint8_t *buf; size_t len, cap, nrecs; int depth;
+    struct dq_stage *next; int tracked;   // 全局活动表：close 时把静止生产者 TLS 里未发布的记录也终止掉
+} dq_stage;
 static _Thread_local dq_stage g_dq_stage;
+static pthread_mutex_t g_dq_stage_mu = PTHREAD_MUTEX_INITIALIZER;
+static dq_stage *g_dq_stages;
+static pthread_key_t g_dq_stage_key;
+static pthread_once_t g_dq_stage_once = PTHREAD_ONCE_INIT;
+static void dq_stage_unregister(void *p) {   // 线程退出：从活动表摘掉并释放暂存（记录不发布：命令只允许在编码线程提交）
+    dq_stage *s = p;
+    if (!s) return;
+    pthread_mutex_lock(&g_dq_stage_mu);
+    dq_stage **pp = &g_dq_stages;
+    while (*pp && *pp != s) pp = &(*pp)->next;
+    if (*pp) *pp = s->next;
+    pthread_mutex_unlock(&g_dq_stage_mu);
+    free(s->buf);
+    s->buf = NULL; s->len = s->cap = s->nrecs = 0; s->depth = 0; s->next = NULL; s->tracked = 0;
+}
+static void dq_stage_key_init(void) { pthread_key_create(&g_dq_stage_key, dq_stage_unregister); }
+static void dq_stage_flush(dq_stage *s);   // 收批：把一段暂存的记录一次抄进环并发布（定义在 dq_rec_begin 之后）
+static void dq_stage_track(dq_stage *s) {
+    if (s->tracked) return;
+    pthread_once(&g_dq_stage_once, dq_stage_key_init);
+    pthread_setspecific(g_dq_stage_key, s);
+    pthread_mutex_lock(&g_dq_stage_mu);
+    s->next = g_dq_stages; g_dq_stages = s; s->tracked = 1;
+    pthread_mutex_unlock(&g_dq_stage_mu);
+}
 static void *dq_rec_begin_now(uint32_t op, VkCommandBuffer cb, size_t n) {   // 立即路径：加锁、预留、返回可写记录
     const size_t need = (sizeof(dq_rec_hdr) + n + 15) & ~(size_t)15;
     if (need > dq_RING / 4) return NULL;
@@ -192,6 +220,7 @@ static void *dq_rec_begin_now(uint32_t op, VkCommandBuffer cb, size_t n) {   // 
 static void *dq_stage_alloc(uint32_t op, VkCommandBuffer cb, size_t need) {
     dq_stage *const s = &g_dq_stage;   // TLS 只取一次
     if (need > DQ_STAGE_MAX) return NULL;
+    dq_stage_track(s);
     if (s->len && s->len + need > DQ_STAGE_FLUSH) dq_batch_flush();   // 有界合批：大 pass 中途也让录制线程开工
     if (s->len + need > DQ_STAGE_MAX) dq_batch_flush();
     if (s->len + need > s->cap) {
@@ -227,8 +256,7 @@ uint8_t *dq_test_ring_place(uint8_t *ring, size_t ring_size, uint64_t w, const u
     return dq_ring_place(ring, ring_size, w, src, len, w_after);
 }
 #endif
-static void dq_batch_flush(void) {
-    dq_stage *const s = &g_dq_stage;   // TLS 只取一次
+static void dq_stage_flush(dq_stage *s) {
     if (!s->len) return;   // 收批时 depth 已减到 0，这里只按暂存内容判
 #ifdef S2A_VK_DQ_TEST
     if (g_dq_test_drop) { s->len = 0; s->nrecs = 0; return; }   // 用例只测暂存深度/水位，不把假记录交给录制线程
@@ -251,11 +279,15 @@ static void dq_batch_flush(void) {
     s->nrecs = 0;
     dq_publish_tail(w);
 }
-static void dq_batch_begin(void) {
+static void dq_batch_flush(void) { dq_stage_flush(&g_dq_stage); }
+static void dq_batch_flush_force(void) { dq_stage_flush(&g_dq_stage); }   // 移交 / close 前：不改变 depth，只把本线程暂存全部发布
+static int dq_batch_begin(void) {
     dq_stage *const s = &g_dq_stage;   // TLS 只取一次
-    if (!DQ_ON() || !g_dq_ring) return;   // 关着 / 还没建：包装直接调驱动，不暂存
+    if (!DQ_ON() || !g_dq_ring) return 0;   // 关着 / 还没建：包装直接调驱动，不暂存
+    dq_stage_track(s);
     if (!s->depth) { s->len = 0; s->nrecs = 0; }
     s->depth++;
+    return 1;
 }
 static void dq_batch_end(void) {
     dq_stage *const s = &g_dq_stage;   // TLS 只取一次
@@ -264,8 +296,22 @@ static void dq_batch_end(void) {
     dq_batch_flush();
 }
 typedef struct { int on; } dq_batch_guard;
-static void dq_batch_guard_end(dq_batch_guard *g) { (void)g; dq_batch_end(); }
-#define DQ_BATCH_SCOPE() dq_batch_guard dq_batch_guard_ __attribute__((cleanup(dq_batch_guard_end), unused)) = {0}; dq_batch_begin()
+static void dq_batch_guard_end(dq_batch_guard *g) { if (g->on) dq_batch_end(); }
+#define DQ_BATCH_SCOPE() dq_batch_guard dq_batch_guard_ __attribute__((cleanup(dq_batch_guard_end), unused)) = {0}; dq_batch_guard_.on = dq_batch_begin()
+
+// close 线程调用（契约：close 与其它 API 不并发）：其它生产者线程是静止的，把它们 TLS 里
+// 未发布的记录发布掉并清深度，避免 finish_cmd 销毁命令池后旧记录再被发布。
+static void dq_stage_close_all(void) {
+    if (!g_dq_ring) return;
+    pthread_mutex_lock(&g_dq_stage_mu);
+    for (dq_stage *s = g_dq_stages; s; s = s->next) {
+        dq_stage_flush(s);
+        s->depth = 0;
+        s->len = 0;
+        s->nrecs = 0;
+    }
+    pthread_mutex_unlock(&g_dq_stage_mu);
+}
 #ifdef S2A_VK_DQ_TEST
 void dq_test_drop(int on) { g_dq_test_drop = on; }
 int dq_test_depth(void) { return g_dq_stage.depth; }

@@ -470,6 +470,7 @@ struct nvn_gpu_cmd_s {
     uint16_t feedback_read_mask; // 颜色 bit0..7、深度模板物理附件 bit8：本物理通道 LOAD / NONE
     int recording;
     int in_pass;
+    int dq_pass_batch_held;      // 这个 cmd 真的取到了 pass 外层 DQ batch（只能按它收，不能看 in_pass）
     unsigned area_cuts;
     // 上一道全屏障之后录过「缓冲作目标」的传输：传输只在开头带屏障，绘制有渲染通道开头的外部依赖兜着，
     // 计算派发没有，所以派发前按它补一道（开段置 1：前置段 / 上一段的传输写，段末那道屏障只对主机可见）
@@ -2249,6 +2250,20 @@ static void dtx_cmd_free(struct nvn_gpu_cmd_s *c);   // backend_vulkan_draw_tex.
 #include "backend_vulkan_bc_time.inc"
 #include "backend_vulkan_dirty_resources.inc"
 
+// pass 外层 DQ batch 只按「真的取到过」收：重开失败会先清 in_pass，pass_rec_add OOM 也可能
+// 留下 in_pass=1 却从未 dq_batch_begin；盲减会把别的层 / 别的 cmd 持有的 depth 减掉。
+static void dq_pass_batch_drop(struct nvn_gpu_cmd_s *c) {
+    if (!c->dq_pass_batch_held) return;
+    c->dq_pass_batch_held = 0;
+    dq_batch_end();
+}
+// 移交给完成线程 / abort 前（仍在生产者线程）：收掉本 cmd 的外批，并把本线程暂存全部发布。
+// 完成线程的 finish_cmd 只 drain 它自己的 TLS，发布不到的旧记录会在命令池销毁后被发出。
+static void dq_pass_batch_handoff(struct nvn_gpu_cmd_s *c) {
+    dq_pass_batch_drop(c);
+    dq_batch_flush_force();
+}
+
 static void finish_cmd(struct nvn_gpu_cmd_s *c, int executed) {
     if (!c) return;
     // 放弃的段（abort / 带粘滞错误不提交）没走过 vkEndCommandBuffer 的清空：两级回放队列里可能还有它的记录（往上传片里填、引用它的暂存缓冲 / 管线），
@@ -3357,6 +3372,8 @@ nvn_gpu_rc nvn_gpu_close(uint64_t timeout_ns, nvn_gpu_err *err) {
         report_probe_destroy(&g.pending_probe);
     }
 
+    // ⓪ close 与其它 API 不并发：把其它生产者线程静止的暂存记录先发布 / 终止，再销毁命令池。
+    dq_stage_close_all();
     // ① 丢弃未提交 cmd：原子摘链后由本线程独占销毁，避免与并发 abort 重复释放。
     pthread_mutex_lock(&g_mu);
     struct nvn_gpu_cmd_s *list = g.live;
@@ -7348,6 +7365,9 @@ static void pass_read_sync(struct nvn_gpu_cmd_s *c) {
                 VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
 }
 
+#ifdef S2A_VK_DQ_TEST
+static int g_dq_test_reopen_fail;
+#endif
 // 绘制范围超出当前 renderArea 时保留附件内容，以整区重开。
 static int pass_reopen(struct nvn_gpu_cmd_s *c) {
     if (!c->in_pass || c->q_active >= 0) return 0;   // 查询不能跨通道；声明了 occlusion 的通道从开头就用整区
@@ -7363,6 +7383,13 @@ static int pass_reopen(struct nvn_gpu_cmd_s *c) {
     c->pass_occl = 0;
     xfb_after_pass(c);
     pass_read_sync(c);
+#ifdef S2A_VK_DQ_TEST
+    if (g_dq_test_reopen_fail) {   // 用例：重开失败必须收掉外批，不能把 depth 留给下一次 pass_end
+        dq_pass_batch_drop(c);
+        set_sticky(c, NVN_GPU_E_UNSUPPORTED, "测试：通道重开失败");
+        return 0;
+    }
+#endif
     VkImageView fb_views[9];
     VkAttachmentDescription att[9];
     VkAttachmentReference col[8];
@@ -7371,12 +7398,12 @@ static int pass_reopen(struct nvn_gpu_cmd_s *c) {
     uint32_t natt = 0;
     int has_depth = 0;
     g_pc_use = pc_on();
-    if (pass_p16_reject(c, &d)) return 0;
+    if (pass_p16_reject(c, &d)) { dq_pass_batch_drop(c); return 0; }
     VkRenderPass pass = make_pass(&d, fb_views, att, col, &dref, &natt, &has_depth, att_tex, c->feedback_on, c->feedback_read_mask, NULL);
-    if (!pass) { set_sticky(c, NVN_GPU_E_UNSUPPORTED, "通道重开：渲染通道创建失败"); return 0; }
+    if (!pass) { dq_pass_batch_drop(c); set_sticky(c, NVN_GPU_E_UNSUPPORTED, "通道重开：渲染通道创建失败"); return 0; }
     for (uint32_t i = 0; i < natt; i++) {
         image_barrier(c, att_tex[i], VK_IMAGE_LAYOUT_GENERAL);
-        if (!rc_is(c->sticky, NVN_GPU_OK)) { if (!g_pc_use) vkDestroyRenderPass(g.d, pass, NULL); return 0; }
+        if (!rc_is(c->sticky, NVN_GPU_OK)) { if (!g_pc_use) vkDestroyRenderPass(g.d, pass, NULL); dq_pass_batch_drop(c); return 0; }
     }
     VkFramebufferCreateInfo fi;
     memset(&fi, 0, sizeof fi);
@@ -7389,7 +7416,7 @@ static int pass_reopen(struct nvn_gpu_cmd_s *c) {
     fi.layers = d.layers ? d.layers : 1;
     int fb_cached = 0, fbsl = -1; uint32_t fbgen = 0;
     VkFramebuffer fb = pc_fb(&fi, &fb_cached, &fbsl, &fbgen);
-    if (!fb) { if (!g_pc_use) vkDestroyRenderPass(g.d, pass, NULL); set_sticky(c, NVN_GPU_E_UNSUPPORTED, "通道重开：vkCreateFramebuffer 失败"); return 0; }
+    if (!fb) { if (!g_pc_use) vkDestroyRenderPass(g.d, pass, NULL); dq_pass_batch_drop(c); set_sticky(c, NVN_GPU_E_UNSUPPORTED, "通道重开：vkCreateFramebuffer 失败"); return 0; }
     pc_fb_note_desc(&d, fbsl, fbgen, fb);
     VkRenderPassBeginInfo bi;
     VkClearValue clear[9];
@@ -7406,9 +7433,13 @@ static int pass_reopen(struct nvn_gpu_cmd_s *c) {
     c->pass_desc.area_w = c->pass_desc.area_h = 0;
     c->pass_natt = natt;
     for (uint32_t i = 0; i < natt; i++) c->pass_tex[i] = att_tex[i];
-    if (!pass_rec_add(c, g_pc_use ? VK_NULL_HANDLE : pass, fb_cached ? VK_NULL_HANDLE : fb)) { set_sticky(c, NVN_GPU_E_OOM, "通道列表分配失败"); return 0; }
+    if (!pass_rec_add(c, g_pc_use ? VK_NULL_HANDLE : pass, fb_cached ? VK_NULL_HANDLE : fb)) { dq_pass_batch_drop(c); set_sticky(c, NVN_GPU_E_OOM, "通道列表分配失败"); return 0; }
     return 1;
 }
+#ifdef S2A_VK_DQ_TEST
+int nvn_gpu_vk_test_pass_reopen(nvn_gpu_cmd ch) { struct nvn_gpu_cmd_s *c = ch; return pass_reopen(c); }
+void nvn_gpu_vk_test_reopen_fail(int on) { g_dq_test_reopen_fail = on != 0; }
+#endif
 
 // 延后到实际消费这笔附件写的绘制。此时反馈视图和绘制区域均已确定。
 static int pd_draw_check(struct nvn_gpu_cmd_s *c, const struct nvn_gpu_pipe_s *p) {
@@ -7597,7 +7628,7 @@ static void pass_begin_held(struct nvn_gpu_cmd_s *c, const nvn_gpu_pass_desc *d,
     PBP_STEP(4);
     pass_prof(-1, 0);
     if (!pass_rec_add(c, g_pc_use ? VK_NULL_HANDLE : pass, fb_cached ? VK_NULL_HANDLE : fb)) { set_sticky(c, NVN_GPU_E_OOM, "通道列表分配失败"); return; }
-    if (c->in_pass) dq_batch_begin();   // 外层有界 batch：pass 里的 draw/bind/dispatch 只嵌套，pass_end / 16 KB 水位才发布
+    c->dq_pass_batch_held = dq_batch_begin();   // 外层有界 batch：只记真的取到的那一层
 #undef PBP_STEP
 }
 void nvn_gpu_pass_begin(nvn_gpu_cmd ch, const nvn_gpu_pass_desc *d) { pass_begin_held(ch, d, 0); }
@@ -7616,7 +7647,7 @@ void nvn_gpu_pass_end(nvn_gpu_cmd ch) {
     pass_read_sync(c);
     c->feedback_read_mask = 0;
     if (c->tsq && c->ntsp < TS_PASS_MAX) { vkCmdWriteTimestamp(c->cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, c->tsq, 3 + 2 * c->ntsp); c->ntsp++; }
-    dq_batch_end();   // pass 外层 batch 收口：EndRenderPass / 屏障 / 时间戳也一起发布
+    dq_pass_batch_drop(c);   // pass 外层 batch 收口：EndRenderPass / 屏障 / 时间戳也一起发布
     // render pass / framebuffer 被已录制的命令引用，等 cmd 真正完成后再销毁（finish_cmd）。
 }
 
@@ -11044,7 +11075,10 @@ void nvn_gpu_cmd_abort(nvn_gpu_cmd ch) {
         owned = 1;   // 摘链与销毁所有权原子完成；并发 abort / close 不会重复释放
     }
     pthread_mutex_unlock(&g_mu);
-    if (owned) finish_cmd(c, 0);   // 不执行、不回调、不推进时间线；引用随即解除
+    if (owned) {   // 同线程 abort（契约：一个 cmd 只在一个线程上编码）：先收外批并发布，再销毁
+        dq_pass_batch_handoff(c);
+        finish_cmd(c, 0);   // 不执行、不回调、不推进时间线；引用随即解除
+    }
 }
 
 static void enqueue_segment(struct nvn_gpu_vk *vk, struct vk_segment *s) {
@@ -11171,6 +11205,7 @@ static nvn_gpu_rc commit_impl(nvn_gpu_cmd ch, uint64_t signal, nvn_gpu_done_fn d
         snprintf(s->why, sizeof s->why, "signal %llu 未严格大于上一次合法提交 %llu（F=%llu）",
                  (unsigned long long)signal, (unsigned long long)last, (unsigned long long)f);
         nvn_gpu_rc result = fail(err, NVN_GPU_E_ARG, "%s", s->why);
+        dq_pass_batch_handoff(c);   // 移交完成线程前：仍有未发布记录的话，完成线程的 drain 看不到
         enqueue_segment(&g, s);
         pthread_mutex_unlock(&g_submit_mu);
         return result;   // worker owns s after enqueue; never read its why here
@@ -11188,6 +11223,7 @@ static nvn_gpu_rc commit_impl(nvn_gpu_cmd ch, uint64_t signal, nvn_gpu_done_fn d
         snprintf(s->why, sizeof s->why, "%s", why);
         fail(err, code.code, "%s", s->why);   // preserve the first cause before worker takes ownership
         publish_signal(signal, 1);
+        dq_pass_batch_handoff(c);   // 移交完成线程前：仍有未发布记录的话，完成线程的 drain 看不到
         enqueue_segment(&g, s);
         pthread_mutex_unlock(&g_submit_mu);
         return code;
@@ -11237,6 +11273,7 @@ static nvn_gpu_rc commit_impl(nvn_gpu_cmd ch, uint64_t signal, nvn_gpu_done_fn d
                 s->executed = 1;
                 publish_signal(signal, 0);
                 if (g.cold_enabled) cold_commit_writes(c);
+                dq_pass_batch_handoff(c);   // 移交完成线程前：仍有未发布记录的话，完成线程的 drain 看不到
                 enqueue_segment(&g, s);   // 此后 cmd 归 worker（finish_cmd 负责摘链）
                 pthread_mutex_unlock(&g_submit_mu);
                 return rc(NVN_GPU_OK);
@@ -11260,6 +11297,7 @@ static nvn_gpu_rc commit_impl(nvn_gpu_cmd ch, uint64_t signal, nvn_gpu_done_fn d
     s->rc = err->rc;
     snprintf(s->why, sizeof s->why, "%s", err->why);
     publish_signal(signal, 1);
+    dq_pass_batch_handoff(c);   // 移交完成线程前：仍有未发布记录的话，完成线程的 drain 看不到
     enqueue_segment(&g, s);
     pthread_mutex_unlock(&g_submit_mu);
     return err->rc;
