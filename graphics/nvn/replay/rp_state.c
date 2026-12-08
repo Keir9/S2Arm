@@ -183,7 +183,22 @@ static int state_apply(struct rp_state *S, struct rp_target *R, int live, uint8_
                 }
             }
             return 1; }
-        case OP_BIND_TEX: case OP_BIND_TEX1: { p_bind_handles t1; const p_bind_handles *b = bind_rec(op, a, &t1);
+        case OP_BIND_TEX1: {
+            const p_bind_tex1 *b1 = a;
+            if (__builtin_expect(!(b1->slot & BIND_TEX1_AT), 1)) {   // 常见形态：非 defer、无 AT、单槽
+                const int stage = b1->stage, slot = b1->slot;
+                if (stage < 0 || stage >= 6 || slot < 0 || slot >= RP_NTEX) return 1;
+                const uint64_t hh = b1->h, tid = hh & 0xfffff, sid = (uint32_t)hh >> 20;
+                const uint64_t h = (tid + (uint64_t)b1->tbase) | ((uint64_t)(sid ? sid + (uint32_t)b1->sbase : 0) << 20);
+                if (S->tex[stage][slot] != h) {
+                    S->tex[stage][slot] = h; ARGS(stage); VERL(tex[stage]);
+                    if (slot >= 128) LIVE(rp_tex_sep_gen[stage]++);
+                }
+                return 1;
+            }
+            /* fall through：带 AT 的槽要读游戏内存里的句柄，走通用解包 */
+        }
+        case OP_BIND_TEX: { p_bind_handles t1; const p_bind_handles *b = bind_rec(op, a, &t1);
             if (b->n < 0 || b->n > 32) { LIVE_UNIMPL("rec", "bind_tex_count_overwritten", a); return 1; }
             p_bind_handles hb; b = bh_fresh(b, op == OP_BIND_SAMP, live, &hb);
             if (b->stage >= 0 && b->stage < 6 && b->first >= 0 && b->first + b->n <= RP_NTEX && memcmp(&S->tex[b->stage][b->first], b->h, 8 * (size_t)b->n)) {

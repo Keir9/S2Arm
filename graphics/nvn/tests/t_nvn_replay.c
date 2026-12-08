@@ -1026,6 +1026,30 @@ static void t_deferred_bind(void) {   // 延后绑定：回放到这条时才读
     CHECK(rp_S.samp_bound[1][11] && rp_S.samp[1][11] == ((uint64_t)10 << 20)); // 句柄 0 属于录制时的池
 }
 
+// OP_BIND_TEX1 快路：非 defer / 无 AT / 单槽直接写 S->tex + 脏位；同值不脏；tbase/sbase 照加；
+// 128 起的分离槽要升 rp_tex_sep_gen；带 AT 的仍走通用解包（读游戏内存里的句柄）。
+static void t_tex1_fast(void) {
+    rp_state_reset();
+    p_bind_tex1 b = { .stage = 1, .slot = 5, .h = 7u | 3u << 20, .tbase = 0, .sbase = 0 };
+    rp_args_dirty[1] = 0;
+    CHECK(rp_state_op(OP_BIND_TEX1, &b, sizeof b) == 1 && rp_S.tex[1][5] == (7u | 3u << 20));
+    if (rp_S.tex[1][5] != (7u | 3u << 20)) printf("RED S3-tex1：槽 5 = %#llx，期望 %#llx\n", (unsigned long long)rp_S.tex[1][5], (unsigned long long)(7u | 3u << 20));
+    rp_args_dirty[1] = 0;
+    CHECK(rp_state_op(OP_BIND_TEX1, &b, sizeof b) == 1 && rp_args_dirty[1] == 0);   // 同值不标脏
+    b.tbase = 10; b.sbase = 20; b.h = 1u | 2u << 20;
+    CHECK(rp_state_op(OP_BIND_TEX1, &b, sizeof b) == 1 && rp_S.tex[1][5] == (11u | 22u << 20));
+    const uint64_t g0 = rp_tex_sep_gen[1];
+    b.slot = 128; b.h = 4u | 5u << 20; b.tbase = 0; b.sbase = 0;
+    CHECK(rp_state_op(OP_BIND_TEX1, &b, sizeof b) == 1 && rp_S.tex[1][128] == (4u | 5u << 20) && rp_tex_sep_gen[1] == g0 + 1);
+    if (rp_tex_sep_gen[1] != g0 + 1) printf("RED S4-sep：分离槽代号 %llu，期望 %llu\n", (unsigned long long)rp_tex_sep_gen[1], (unsigned long long)(g0 + 1));
+    struct { p_bind_tex1 b; uint64_t guest; } at;
+    memset(&at, 0, sizeof at);
+    const uint64_t guest_h = 9u | 4u << 20;
+    at.b.stage = 1; at.b.slot = 6 | BIND_TEX1_AT; at.guest = (uint64_t)(uintptr_t)&guest_h;
+    CHECK(rp_state_op(OP_BIND_TEX1, &at, sizeof at) == 1 && rp_S.tex[1][6] == guest_h);
+    if (rp_S.tex[1][6] != guest_h) printf("RED S5-at：AT 槽 6 = %#llx，期望 %#llx\n", (unsigned long long)rp_S.tex[1][6], (unsigned long long)guest_h);
+}
+
 static void t_program_stages(void) {
     prog_t pa, pb; memset(&pa, 0, sizeof pa); memset(&pb, 0, sizeof pb);
     pa.magic = pb.magic = MAGIC('P', 'R', 'O', 'G'); pa.serial = 11; pb.serial = 22;
@@ -12961,6 +12985,7 @@ int main(int argc, char **argv) {
     t_same_env_lazy();   // same_list 输入变了不采环境（环境本身仍每段按判定时刻采，不跨段复用）
 #endif
     t_vattr_repeat();
+    t_tex1_fast();
     t_deferred_bind();
     t_program_stages();
     t_program_bind_stages();

@@ -482,6 +482,8 @@ s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/rp_prefix_mutation_test.py"
 s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/rp_rec_mutation_test.py"
 # 回放长期状态跨线程延续守卫（游戏两队列两线程交替提交）：提交起点清状态（模拟每线程一份）必红（纯宿主 C + pthread）
 s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/rp_state_thread_mutation_test.py"
+# OP_BIND_TEX1 快路：不写槽 / 不升分离槽代号 / AT 也走快路，3 个变异各撤一处必红（纯宿主 C）
+s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/tex1_fast_mutation_test.py"
 # 原创 Maxwell 经生产请求、真实编译器与生产结果解析；GPU 像素由 Vulkan 门禁另验。
 s2a_gate_step "$PY" "$android_dir/tests/gs_compiler_chain_test.py"
 # 细分请求保留 GS 空槽，用真实统一编译器生成并装载 TCS/TES。
