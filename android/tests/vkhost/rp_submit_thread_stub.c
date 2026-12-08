@@ -6,3 +6,8 @@
 #include <stdint.h>
 
 _Atomic uintptr_t g_sub_tp;
+
+// 夹具不链 rp_pass.c（测试自带 rp_pass_peek_draw 等替身，避免和真实现重复定义）。
+// 其余 rp_draw.c 引用到的通道 / 遮挡入口给最小桩：夹具不开遮挡，也不需要真实通道代际。
+int rp_occl_want(void) { return 0; }
+uint64_t rp_pass_gen(void) { return 0; }
