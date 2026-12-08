@@ -99,7 +99,7 @@ say "dotnet $(dotnet --version) / python $(python3.12 --version | cut -d" " -f2)
 if ! command -v rustc >/dev/null 2>&1; then
     say "装 Rust $RUSTC_WANT"
     curl -sSf https://sh.rustup.rs -o /tmp/rustup-init.sh
-    sh /tmp/rustup-init.sh -s -- -y --profile minimal --default-toolchain "$RUSTC_WANT" >/dev/null
+    sh /tmp/rustup-init.sh -y --profile minimal --default-toolchain "$RUSTC_WANT" >/dev/null
 fi
 . "$HOME/.cargo/env"
 say "rustc $(rustc --version)"
