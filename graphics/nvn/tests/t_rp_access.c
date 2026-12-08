@@ -88,6 +88,6 @@ int main(void) {
     t_clear_keeps_capacity();
     t_no_false_negative();
     t_no_false_negative_image();
-    printf("rp access bloom: %d checks, %d failures\n", g_checks, g_fail);
+    printf("%s t_rp_access：%d checks, %d failures\n", g_fail ? "✗" : "✓", g_checks, g_fail);
     return g_fail != 0;
 }

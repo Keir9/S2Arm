@@ -90,6 +90,6 @@ int main(void) {
     t_img_only();
     t_mixed();
     t_no_false_negative();
-    printf("rp access type gate: %d checks, %d failures\n", g_checks, g_fail);
+    printf("%s t_rp_access_type：%d checks, %d failures\n", g_fail ? "✗" : "✓", g_checks, g_fail);
     return g_fail != 0;
 }

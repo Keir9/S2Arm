@@ -189,7 +189,7 @@ int main(void) {
     rp_gwp_seq_test_reset();
     check(actr_any(address(ANCHOR, OLD_OFF), WRITE_LEN) == -1, "宿主缺省仍关闭");
     rp_buf_reset();
-    printf("✓ gwp_seq：%d 读者，6 个发布阶段，%d 次活动表增删，%u 次锚池命中，0 假阴\n",
+    printf("✓ t_gwp_seq_concurrent：%d 读者，6 个发布阶段，%d 次活动表增删，%u 次锚池命中，0 假阴\n",
            READERS, CHURN_ROUNDS * 2, checks);
     return 0;
 }
