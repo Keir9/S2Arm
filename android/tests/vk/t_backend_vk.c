@@ -9457,7 +9457,47 @@ static void c206_arm(int on, const char *tag) {   // on = 1：产品行为（缺
     CHECK(OK(nvn_gpu_close(5000000000ull, &ce)), "C206 %s 会话三 close：%d %s", tag, ce.rc.code, ce.why);
     nvn_gpu_vk_test_ref_seen(1);
 }
-static void c206_ref_seen(void) {
+// C206b：一批绑定里首项是「已 release、但被旧段保活」的缓冲，后项 ent 越界。
+// 逐项 cmd_ref_at 会先报首项 E_ARG；批取后必须在记后项 E_LAYOUT 之前先把前缀按原顺序处理。
+static void c206_bind_first_error(const char *dir) {
+    if (!dir) return;
+    nvn_gpu_layout_ent ce;
+    memset(&ce, 0, sizeof ce);
+    ce.set = 0; ce.cls = NVN_GPU_RES_SSBO; ce.access = NVN_GPU_ACC_W; ce.binding = 0; ce.count = 1;
+    ce.stages = 1u << NVN_GPU_SH_CS;
+    nvn_gpu_layout cl;
+    memset(&cl, 0, sizeof cl);
+    cl.ent = &ce; cl.nent = 1; cl.push_off = 0; cl.push_bytes = 4;
+    nvn_gpu_shader sh = NULL;
+    nvn_gpu_pipe cp = mk_cpipe(dir, "pushc.comp", &cl, &sh);
+    CHECK(cp != NULL, "C206b 计算管线为空");
+    if (!cp) return;
+    if (!open_backend()) { nvn_gpu_shader_release(sh); return; }
+    nvn_gpu_err e;
+    nvn_gpu_buf a = make_buf(64, NVN_GPU_MEM_SHARED, NULL);
+    nvn_gpu_cmd c0 = begin_cmd();
+    nvn_gpu_buf_use(c0, a);                 // 旧段持有一份引用：release 之后指针仍有效
+    nvn_gpu_buf_release(a, NULL, NULL);
+    nvn_gpu_cmd c1 = begin_cmd();
+    nvn_gpu_set_pipe(c1, cp);
+    nvn_gpu_binding b[2];
+    memset(b, 0, sizeof b);
+    b[0].ent = 0; b[0].cls = NVN_GPU_RES_SSBO; b[0].u.b.buf = a; b[0].u.b.len = 64;
+    b[1].ent = 63; b[1].cls = NVN_GPU_RES_SSBO; b[1].u.b.buf = a; b[1].u.b.len = 64;   // 布局只有 ent 0：越界
+    nvn_gpu_bind(c1, NVN_GPU_SH_CS, b, 2);
+    nvn_gpu_rc r = nvn_gpu_cmd_commit(c1, 1, on_done, NULL, &e);
+    CHECK(r.code == NVN_GPU_E_ARG, "C206b 首错期望 E_ARG（首项已 release），实为 %d %s", r.code, e.why);
+    if (r.code == NVN_GPU_E_ARG)
+        CHECK(strstr(e.why, "release 之后仍在使用句柄（buf "), "C206b 首错原文应指首项 release：%s", e.why);
+    nvn_gpu_fence_wait(1, S2A_TEST_FENCE_NS, &e);
+    nvn_gpu_cmd_abort(c0);   // 旧段放掉最后一份引用，缓冲随之销毁
+    nvn_gpu_shader_release(sh);
+    nvn_gpu_err ce2;
+    CHECK(OK(nvn_gpu_close(5000000000ull, &ce2)), "C206b close：%d %s", ce2.rc.code, ce2.why);
+    printf("C206b 批取首错：首项已 release、后项 ent 越界 → 仍报首项 E_ARG\n");
+}
+static void c206_ref_seen(const char *dir) {
+    c206_bind_first_error(dir);
     c206_arm(1, "缺省档");
     c206_arm(0, "对照档（测试钩子关备忘）");
     printf("C206 段内已引用句柄备忘：重复引用只记一次 / release 之后再用照样报错且报错的不进备忘 / 无关 release 作废备忘 / 归还次数对得上 / 新段不继承旧段的备忘 / 并发无竞争，缺省与对照两档已核对\n");
@@ -12269,7 +12309,7 @@ int main(int argc, char **argv) {
     }
     if (getenv("S2A_TEST_C206_ONLY")) {   // 开发时只跑 C206（段内已引用句柄备忘；run.sh 不设这个变量）
         memset(&g_desc, 0, sizeof g_desc); g_desc.host_device = &g_dev; g_desc.app_label = "nvn-backend-vk-test";
-        c206_ref_seen();
+        c206_ref_seen(argc > 1 ? argv[1] : NULL);
         printf("nvn_gpu Vulkan 后端 C206 单跑：%s（%d 处不符）\n", g_fail ? "红" : "绿", g_fail);
         s2a_vk_device_destroy(&g_dev, 1);
         return g_fail ? 1 : 0;
@@ -12744,7 +12784,7 @@ int main(int argc, char **argv) {
 #endif
     c202_stg_pool();   // 缺省档与对照档各自开 / 关会话（围栏号从各自会话重新算）
     c210_stg_chunk();  // C210 暂存写分块：默认合并与逐条拷贝各开一局
-    c206_ref_seen();   // C206 段内已引用句柄备忘：缺省档与对照档各三个会话
+    c206_ref_seen(argv[1]);   // C206 段内已引用句柄备忘：缺省档与对照档各三个会话
 
     c205_all(argv[1]);   // C205 图形管线散列表：每个臂自己一个会话
     c207_all(argv[1]);   // C207 诊断读数互不清零：自己一个会话（计时开关、逐笔读数周期都在用例里开 / 还原）

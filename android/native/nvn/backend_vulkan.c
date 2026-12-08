@@ -1793,7 +1793,7 @@ static void cmd_ref_at(struct nvn_gpu_cmd_s *c, void *obj, int type, const char 
 //   逐项哈希/查表（语义不变）；表未命中项先整批预留引用表空间，再持锁检查
 //   released / bump，最后一次性追加，OOM 时一条引用都不 bump。
 struct cmd_ref_req { void *obj; int type; };
-static void cmd_ref_many(struct nvn_gpu_cmd_s *c, const struct cmd_ref_req *req, uint32_t n, const char *fn, int line) {
+static int cmd_ref_many(struct nvn_gpu_cmd_s *c, const struct cmd_ref_req *req, uint32_t n, const char *fn, int line) {
     enum { CMD_REF_BATCH_MAX = 128 };
     struct cmd_ref_req miss[CMD_REF_BATCH_MAX];
     unsigned slot[CMD_REF_BATCH_MAX];
@@ -1818,9 +1818,9 @@ static void cmd_ref_many(struct nvn_gpu_cmd_s *c, const struct cmd_ref_req *req,
         }
         miss[nm] = req[i]; slot[nm] = sl; tag[nm] = tg; nm++;
     }
-    if (!nm) return;
+    if (!nm) return 1;
     if (g_draw_tm) __atomic_fetch_add(&g_ref_n, nm, __ATOMIC_RELAXED);
-    if (!cmd_ref_reserve_n(c, nm)) { set_sticky(c, NVN_GPU_E_OOM, "引用表分配失败"); return; }
+    if (!cmd_ref_reserve_n(c, nm)) { set_sticky(c, NVN_GPU_E_OOM, "引用表分配失败"); return 0; }
     gmu_lock_rt();
     for (uint32_t i = 0; i < nm; i++) {
         if (ref_released(miss[i].obj, miss[i].type)) {
@@ -1828,7 +1828,7 @@ static void cmd_ref_many(struct nvn_gpu_cmd_s *c, const struct cmd_ref_req *req,
             static const char *const names[] = {"?", "buf", "tex", "view", "samp"};
             set_sticky(c, NVN_GPU_E_ARG, "release 之后仍在使用句柄（%s %p，录制于 %s:%d）",
                        miss[i].type >= REF_BUF && miss[i].type <= REF_SAMP ? names[miss[i].type - REF_BUF + 1] : names[0], miss[i].obj, fn, line);
-            return;
+            return 0;
         }
     }
     for (uint32_t i = 0; i < nm; i++) ref_bump(miss[i].obj, miss[i].type);
@@ -1842,6 +1842,16 @@ static void cmd_ref_many(struct nvn_gpu_cmd_s *c, const struct cmd_ref_req *req,
             if (c->refseen) c->refseen[slot[i]] = tag[i];
         }
     }
+    return 1;
+}
+
+// 冷错误路径：先按原顺序处理已经收集的绑定项，再记后项错误。逐项 cmd_ref_at 的
+// 行为是「第一项出错就返回」，批取后不能先看到后面那项的布局错误而吞掉首项 E_ARG。
+static int cmd_ref_flush_prefix(struct nvn_gpu_cmd_s *c, struct cmd_ref_req *refs, uint32_t *nrefs, const char *fn, int line) {
+    if (!*nrefs) return 1;
+    if (!cmd_ref_many(c, refs, *nrefs, fn, line)) return 0;
+    *nrefs = 0;
+    return 1;
 }
 
 #include "backend_vulkan_mirror.inc"
@@ -8192,22 +8202,26 @@ void nvn_gpu_bind(nvn_gpu_cmd ch, nvn_gpu_stage st, const nvn_gpu_binding *b, ui
     struct cmd_ref_req refs[128];
     for (uint32_t i = 0; i < n && i < 64; i++) {
         if (pmask && b[i].ent < 64 && c->pool_binds[st][b[i].ent]) {
+            if (!cmd_ref_flush_prefix(c, refs, &nrefs, __func__, __LINE__)) return;
             set_sticky(c, NVN_GPU_E_LAYOUT, "普通绑定与池表使用相同布局项"); return;
         }
         if (snent && b[i].ent >= snent) {
+            if (!cmd_ref_flush_prefix(c, refs, &nrefs, __func__, __LINE__)) return;
             set_sticky(c, NVN_GPU_E_LAYOUT, "绑定项 %u 的 ent %u 越界", i, b[i].ent);
             return;
         }
         const nvn_gpu_layout_ent *e = snent ? &sents[b[i].ent] : NULL;
-        if (e && e->cls != b[i].cls) { set_sticky(c, NVN_GPU_E_LAYOUT, "绑定项 %u 类别 %u != 布局 %u", i, b[i].cls, e->cls); return; }
+        if (e && e->cls != b[i].cls) { if (!cmd_ref_flush_prefix(c, refs, &nrefs, __func__, __LINE__)) return; set_sticky(c, NVN_GPU_E_LAYOUT, "绑定项 %u 类别 %u != 布局 %u", i, b[i].cls, e->cls); return; }
         const uint32_t bcls = b[i].cls;
         struct nvn_gpu_tex_s *bt = (bcls == NVN_GPU_RES_TEX || bcls == NVN_GPU_RES_TEX_SAMP || bcls == NVN_GPU_RES_IMAGE) ? bind_tex_of(&b[i]) : NULL;
         if (bt && bt->samples == 1 && (bt->target == NVN_TEXTURE_TARGET_2D_MULTISAMPLE || bt->target == NVN_TEXTURE_TARGET_2D_MULTISAMPLE_ARRAY)) {
+            if (!cmd_ref_flush_prefix(c, refs, &nrefs, __func__, __LINE__)) return;
             set_sticky(c, NVN_GPU_E_UNSUPPORTED, "msaa_sampled_single: 多重采样纹理降为单采样后不能作为多采样着色器输入"); return;
         }
         c->binds[st][count].b = b[i];
         if (bcls == NVN_GPU_RES_TEX_SAMP) {
             if (!b[i].u.ts.view || !b[i].u.ts.samp) {
+                if (!cmd_ref_flush_prefix(c, refs, &nrefs, __func__, __LINE__)) return;
                 set_sticky(c, NVN_GPU_E_LAYOUT, "TEX_SAMP 绑定缺 view 或 samp");
                 return;
             }
@@ -8217,18 +8231,20 @@ void nvn_gpu_bind(nvn_gpu_cmd ch, nvn_gpu_stage st, const nvn_gpu_binding *b, ui
         else if (bcls == NVN_GPU_RES_SAMP && b[i].u.samp) { if (nrefs < 128) refs[nrefs++] = (struct cmd_ref_req){b[i].u.samp, REF_SAMP}; }
         else if (bcls == NVN_GPU_RES_IMAGE) {
             if (!b[i].u.view || !(b[i].u.view->usage & VK_IMAGE_USAGE_STORAGE_BIT)) {
+                if (!cmd_ref_flush_prefix(c, refs, &nrefs, __func__, __LINE__)) return;
                 set_sticky(c, NVN_GPU_E_LAYOUT, "IMAGE 绑定需要具有存储用途的视图");
                 return;
             }
             if (nrefs < 128) refs[nrefs++] = (struct cmd_ref_req){b[i].u.view, REF_VIEW};
         }
         else if (bcls == NVN_GPU_RES_TBUF || bcls == NVN_GPU_RES_IMAGE_TBUF) {
+            if (!cmd_ref_flush_prefix(c, refs, &nrefs, __func__, __LINE__)) return;
             if (!cmd_ref_texel_view(c, b[i].u.view, bcls)) return;
         }
         else if ((bcls == NVN_GPU_RES_UBO || bcls == NVN_GPU_RES_SSBO) && b[i].u.b.buf) { if (nrefs < 128) refs[nrefs++] = (struct cmd_ref_req){b[i].u.b.buf, REF_BUF}; }
         count++;
     }
-    cmd_ref_many(c, refs, nrefs, __func__, __LINE__);
+    if (!cmd_ref_many(c, refs, nrefs, __func__, __LINE__)) return;   // 失败已记粘滞错误，不提交半张绑定表
     c->nbinds[st] = count;
     c->stage_img_mask[st] = bind_stage_img_mask(&c->binds[st][0].b, count);
 }
