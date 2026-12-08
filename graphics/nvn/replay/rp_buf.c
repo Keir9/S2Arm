@@ -428,6 +428,10 @@ static void pages_invalidate_locked(struct shadow *s, uint64_t off, uint64_t len
     }
 }
 #include "rp_buf_alias.inc"
+
+// 宿主夹具不链 rp_exec.c 时也要有 g_sub_tp（本文件用到 rp_submit_thread.h 的内联判定）。
+// 生产链接里 rp_exec.c 的强定义覆盖；多个弱定义由链接器取一个。
+__attribute__((weak)) _Atomic uintptr_t g_sub_tp;
 int rp_buf_has_aliases(void) { return __atomic_load_n(&aliases_live, __ATOMIC_ACQUIRE) != 0; }
 
 // 回放在 CPU 上改了游戏内存 [addr, addr + n)（rp_write_note 调）：落在不受写跟踪的池里就作废镜像里的对应页。

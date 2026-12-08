@@ -3864,6 +3864,10 @@ int rp_tex_storage_aliases(const tex_t *a, const tex_t *b) {
 
 #include "rp_rscale.inc"
 
+// 宿主夹具不链 rp_exec.c 时也要有 g_sub_tp（本文件用到 rp_submit_thread.h 的内联判定）。
+// 生产链接里 rp_exec.c 的强定义覆盖；多个弱定义由链接器取一个。
+__attribute__((weak)) _Atomic uintptr_t g_sub_tp;
+
 // ---------- 帧录（rp_frec.inc）：登记表存盘 / 恢复 ----------
 // 存的是「回放一帧之前必须先有」的登记：贴图 / 图像登记快照（tex_t / view_t 原样，里面的地址指向游戏窗口，回放按原址映射）、
 //   采样器登记参数、CPU 写过的贴图序号、GPU 写过的池、贴图池容量。后端对象（存储、视图、采样器句柄）一律不存，回放时按需现建。

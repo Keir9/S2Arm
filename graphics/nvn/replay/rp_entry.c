@@ -482,3 +482,7 @@ int nvn_be_fps_target(void) { return dm_fps_setting && dm_fps_setting() == 30 ? 
 // 弱链接[replay]：nvn_gpu_ts_total_ns
 // 弱链接[replay]：s2a_maps_overlap
 #include "rp_frec.inc"   // 帧录：要读本文件的池表与全局开关
+
+// 宿主夹具不链 rp_exec.c 时也要有 g_sub_tp（本文件用到 rp_submit_thread.h 的内联判定）。
+// 生产链接里 rp_exec.c 的强定义覆盖；多个弱定义由链接器取一个。
+__attribute__((weak)) _Atomic uintptr_t g_sub_tp;
