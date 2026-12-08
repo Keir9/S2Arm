@@ -576,6 +576,52 @@ static void on_retire(void *u) {
 
 static void sleep_ms(int ms) { struct timespec ts; ts.tv_sec = ms / 1000; ts.tv_nsec = (long)(ms % 1000) * 1000000L; nanosleep(&ts, NULL); }
 
+extern void *nvn_gpu_vk_test_fb_alloc(void);
+extern void nvn_gpu_vk_test_fb_free(void *p);
+extern void nvn_gpu_vk_test_fb_stats(uint64_t *calls, uint64_t *reuse, uint32_t *free_n);
+extern void nvn_gpu_vk_test_fb_drain(void);
+extern void nvn_gpu_vk_test_plain_sampler_stats(uint64_t *fast, uint64_t *created);
+extern void *nvn_gpu_vk_test_plain_sampler(void *samp);
+static void *plain_sampler_churn(void *p) {
+    for (int i = 0; i < 5000; i++) if (!nvn_gpu_vk_test_plain_sampler(p)) return (void *)1;
+    return NULL;
+}
+static void *fb_pool_churn(void *unused) {
+    (void)unused;
+    for (int i = 0; i < 2000; i++) {
+        void *p = nvn_gpu_vk_test_fb_alloc();
+        if (p) nvn_gpu_vk_test_fb_free(p);
+    }
+    return NULL;
+}
+// 反馈对象池：首轮 N 个才 calloc，归还后第二轮全部复用；并发 alloc/free 不崩（TSan 档同时查竞争）。
+static void t_feedback_pool(void) {
+    enum { N = 64 };
+    void *p[N];
+    uint64_t c0 = 0, r0 = 0, c1 = 0, r1 = 0, c2 = 0, r2 = 0; uint32_t f0 = 0, f1 = 0, f2 = 0;
+    nvn_gpu_vk_test_fb_drain();
+    nvn_gpu_vk_test_fb_stats(&c0, &r0, &f0);
+    for (int i = 0; i < N; i++) { p[i] = nvn_gpu_vk_test_fb_alloc(); CHECK(p[i] != NULL, "反馈池：首次分配 %d 失败", i); }
+    nvn_gpu_vk_test_fb_stats(&c1, &r1, &f1);
+    CHECK(c1 == c0 + N, "反馈池：首轮期望只 calloc %d 个（%llu → %llu）", N, (unsigned long long)c0, (unsigned long long)c1);
+    for (int i = 0; i < N; i++) nvn_gpu_vk_test_fb_free(p[i]);
+    nvn_gpu_vk_test_fb_stats(&c1, &r1, &f1);
+    CHECK(f1 >= N, "反馈池：首轮归还后池里期望 ≥ %d（%u）", N, f1);
+    for (int i = 0; i < N; i++) { p[i] = nvn_gpu_vk_test_fb_alloc(); CHECK(p[i] != NULL, "反馈池：复用分配 %d 失败", i); }
+    nvn_gpu_vk_test_fb_stats(&c2, &r2, &f2);
+    CHECK(c2 == c1, "反馈池：第二轮不应再 calloc（%llu → %llu）", (unsigned long long)c1, (unsigned long long)c2);
+    CHECK(r2 >= r1 + N, "反馈池：第二轮期望全部从池取用（%llu → %llu）", (unsigned long long)r1, (unsigned long long)r2);
+    for (int i = 0; i < N; i++) nvn_gpu_vk_test_fb_free(p[i]);
+    pthread_t th[4];
+    int made = 1;
+    for (int i = 0; i < 4; i++) if (pthread_create(&th[i], NULL, fb_pool_churn, NULL) != 0) made = 0;
+    if (made) for (int i = 0; i < 4; i++) pthread_join(th[i], NULL);
+    CHECK(made, "反馈池：并发线程创建失败");
+    nvn_gpu_vk_test_fb_stats(NULL, NULL, &f2);
+    CHECK(f2 <= 2048, "反馈池：空闲链超过上限（%u）", f2);
+    nvn_gpu_vk_test_fb_drain();
+    printf("反馈池：首轮 calloc %d 个、第二轮复用 %d 个、并发 4×2000 次 alloc/free\n", N, N);
+}
 static int wait_until(atomic_int *v, int target, int ms) {
     for (int i = 0; i < ms; i++) {
         if (atomic_load(v) >= target) return 1;
@@ -5981,6 +6027,34 @@ static void c976r_reduction(const char *dir) {
             printf("C976r 归约 %s：期望 %.2f → 读到 %g\n", k[i].name, k[i].want, got[0][0]);
         }
         nvn_gpu_samp_release(samp);
+    }
+    // 普通采样变体的原子快路：同一个 reduction 采样器第二次绑定不能再进 g_mu / 再建 plain_sampler。
+    if (g_dev.sampler_minmax_enabled && g_dev.minmax_image_mapping) {
+        samp_par sp; memset(&sp, 0, sizeof sp);
+        sp.minf = NVN_MIN_FILTER_LINEAR; sp.magf = NVN_MAG_FILTER_LINEAR;
+        sp.ws = sp.wt = sp.wr = NVN_WRAP_MODE_CLAMP_TO_EDGE; sp.reduction = NVN_SAMPLER_REDUCTION_MIN;
+        nvn_gpu_samp same = NULL; memset(&e, 0, sizeof e);
+        nvn_gpu_rc rr = nvn_gpu_samp_create(&sp, &same, &e);
+        CHECK(OK(rr) && same, "C976r 快路采样器：%d %s", rr.code, e.why);
+        if (OK(rr) && same) {
+            uint64_t f0 = 0, c0 = 0, f1 = 0, c1 = 0, f2 = 0, c2 = 0;
+            nvn_gpu_vk_test_plain_sampler_stats(&f0, &c0);
+            void *v0 = nvn_gpu_vk_test_plain_sampler(same);
+            CHECK(v0 != NULL, "C976r 快路：首次取 plain 变体为空");
+            nvn_gpu_vk_test_plain_sampler_stats(&f1, &c1);
+            void *v1 = nvn_gpu_vk_test_plain_sampler(same);
+            CHECK(v1 == v0, "C976r 快路：第二次取 plain 变体应返回同一句柄");
+            nvn_gpu_vk_test_plain_sampler_stats(&f2, &c2);
+            CHECK(c1 == c0 + 1, "C976r 快路：首次绑定应只建 1 个 plain sampler（%llu → %llu）", (unsigned long long)c0, (unsigned long long)c1);
+            CHECK(c2 == c1, "C976r 快路：第二次绑定不应再建 plain sampler（%llu → %llu）", (unsigned long long)c1, (unsigned long long)c2);
+            CHECK(f2 > f1, "C976r 快路：第二次绑定应走原子快路（fast %llu → %llu）", (unsigned long long)f1, (unsigned long long)f2);
+            pthread_t th[4]; int made = 1, bad = 0;
+            for (int i = 0; i < 4; i++) if (pthread_create(&th[i], NULL, plain_sampler_churn, same) != 0) made = 0;
+            if (made) for (int i = 0; i < 4; i++) { void *r = NULL; pthread_join(th[i], &r); if (r) bad = 1; }
+            CHECK(made && !bad, "C976r 快路：4 线程同一采样器并发取 plain 变体失败（made=%d bad=%d）", made, bad);
+            printf("C976r 快路：plain sampler 建 %llu 次、原子命中 %llu 次、4 线程并发通过\n", (unsigned long long)c1, (unsigned long long)f2);
+            nvn_gpu_samp_release(same);
+        }
     }
     nvn_gpu_tex_release(t);
     // 即使本机没有支持归约的四分量格式，也可让校验层检查两个扩展结构同时建采样器。
@@ -12087,6 +12161,8 @@ int main(int argc, char **argv) {
     if (getenv("S2A_TEST_ERROR697_ONLY")) return error697_only();
     if (getenv("S2A_TEST_PRESENT_UPSCALE_ONLY")) return present_upscale_only();
     if (!getenv("S2A_TEST_LOGICOP_ONLY")) t29_format_expand();
+    t_feedback_pool();
+    if (getenv("S2A_TEST_FB_POOL_ONLY")) { printf("FB_POOL failures=%d\n", g_fail); return g_fail ? 1 : 0; }
     char why[256] = {0};
     if (s2a_vk_device_create(&g_dev, why, sizeof why) != 0) {
         printf("SKIP? 建 Vulkan 设备失败：%s\n", why);

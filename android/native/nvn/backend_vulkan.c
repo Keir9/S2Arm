@@ -444,6 +444,42 @@ struct feedback_copy {
 enum { LOSS_PROGRAMS_PER_SEGMENT = 16 };
 enum { DIAG_LAND_BUCKETS = 6 };
 
+// 反馈快照对象（struct feedback_copy）跨段复用：原来每张快照 calloc/free 一次，9400 上 0.61 ms 的
+// calloc 里 77.8% 来自这里。全局空闲链 + 上限，段收尾成批归还；对象取出时清零，语义与 calloc 相同。
+enum { FB_POOL_MAX = 2048 };
+static pthread_mutex_t g_fb_pool_mu = PTHREAD_MUTEX_INITIALIZER;
+static struct feedback_copy *g_fb_pool_free;
+static uint32_t g_fb_pool_n;
+static uint64_t g_fb_pool_calls, g_fb_pool_reuse;   // 测试读数：真正 calloc 次数 / 从池取用次数
+static struct feedback_copy *feedback_alloc(void) {
+    pthread_mutex_lock(&g_fb_pool_mu);
+    struct feedback_copy *f = g_fb_pool_free;
+    if (f) { g_fb_pool_free = f->next; g_fb_pool_n--; g_fb_pool_reuse++; }
+    pthread_mutex_unlock(&g_fb_pool_mu);
+    if (f) { memset(f, 0, sizeof *f); return f; }
+    f = calloc(1, sizeof *f);
+    if (f) __atomic_fetch_add(&g_fb_pool_calls, 1, __ATOMIC_RELAXED);
+    return f;
+}
+static void feedback_free_list(struct feedback_copy *f) {   // 成批归还；返回 NULL 也安全
+    if (!f) return;
+    pthread_mutex_lock(&g_fb_pool_mu);
+    while (f) {
+        struct feedback_copy *next = f->next;
+        if (g_fb_pool_n < FB_POOL_MAX) { f->next = g_fb_pool_free; g_fb_pool_free = f; g_fb_pool_n++; }
+        else free(f);
+        f = next;
+    }
+    pthread_mutex_unlock(&g_fb_pool_mu);
+}
+static void feedback_pool_drain(void) {
+    pthread_mutex_lock(&g_fb_pool_mu);
+    struct feedback_copy *f = g_fb_pool_free;
+    g_fb_pool_free = NULL; g_fb_pool_n = 0;
+    pthread_mutex_unlock(&g_fb_pool_mu);
+    while (f) { struct feedback_copy *next = f->next; free(f); f = next; }
+}
+
 struct nvn_gpu_cmd_s {
     struct vk_segment segment; // reserve before recording: commit cannot lose done to allocation failure
     struct vk_land_slot *land_slot;
@@ -2397,14 +2433,16 @@ static void finish_cmd(struct nvn_gpu_cmd_s *c, int executed) {
     free(c->cold_events);
     // 放弃 / 提交前失败的段仍可能有 DQ 待录命令引用快照；先排空录制，再销毁。
     if (c->feedback && !executed) vk_dq_drain();
+    struct feedback_copy *fb_free = NULL;
     while (c->feedback) { // 必须先销毁快照视图，再归还下面持有的图像引用
         struct feedback_copy *f = c->feedback; c->feedback = f->next;
         if (f->view && !f->borrowed) vkDestroyImageView(g.d, f->view, NULL);   // 借用的视图属于被借的那一条，由它销毁
         // 段执行完（executed = 1 只在栅栏等到之后由完成线程传进来）：快照图已转出 UNDEFINED、GPU 不再用它，下面归还最后一份引用时可以放回快照池。
         // 段没执行：新建的图可能还是 UNDEFINED，不进池（fb_ready 保持 0，照旧销毁）。快照图同一时刻只属于一段，这一位只由持有它的段写。
         if (executed && f->snap) f->snap->fb_ready = 1;
-        free(f);
+        f->next = fb_free; fb_free = f;
     }
+    feedback_free_list(fb_free);
     pthread_mutex_lock(&g_mu);
     for (uint32_t i = 0; i < c->n_newimg; i++) {   // 段没执行：图像还是 UNDEFINED，放回待转表（放不回就留给下面的归还：没人再用它）
         if (!executed && !c->newimg[i]->released) newimg_add_locked(c->newimg[i]);
@@ -3627,6 +3665,7 @@ nvn_gpu_rc nvn_gpu_close(uint64_t timeout_ns, nvn_gpu_err *err) {
     }
     texmem_drain(g.d);
     seg_drain();
+    feedback_pool_drain();   // 段都完成了：反馈对象空闲链随会话收掉
     bc_pool_drain();   // 复用池里的 BC 解码临时资源：在解码器（管线 / 布局）之前拆
     bc_sub_drain();    // 再拆它们切自的显存大块（此时已没有切片在用）
     if (g.bc) nvn_vk_bcdec_destroy(g.dev, g.bc);
@@ -8261,18 +8300,45 @@ static VkImageView feedback_view(struct nvn_gpu_cmd_s *c, struct nvn_gpu_view_s 
 }
 // 普通采样变体沿用原过滤、寻址和边框设置，关闭比较和 min/max。
 // s 已被命令引用保活；g_mu 同时保护创建、边框配额和销毁。
-static VkSampler samp_plain_variant(struct nvn_gpu_samp_s *s) {
+#ifdef S2A_LAND_READBACK_TEST
+static uint64_t g_plain_sampler_fast, g_plain_sampler_create;
+#endif
+// 普通采样变体只需建一次：命中后只做一次 acquire load，不再为每个 reduction 采样器绑定拿 g_mu。
+// 调用方（write_binds）已用 cmd_ref 保住 s；nvn_gpu_samp_release 要等引用归零才销毁 plain_sampler，
+// 所以命中路径读到的句柄在本笔录制期间稳定。noinline：别把这段并进 bind_descriptor_groups，守住体积门禁。
+static __attribute__((noinline)) VkSampler samp_plain_variant(struct nvn_gpu_samp_s *s) {
+#ifdef S2A_LAND_READBACK_TEST
+    VkSampler fast = __atomic_load_n(&s->plain_sampler, __ATOMIC_ACQUIRE);
+    if (fast) { __atomic_fetch_add(&g_plain_sampler_fast, 1, __ATOMIC_RELAXED); return fast; }
+#else
+    VkSampler fast = __atomic_load_n(&s->plain_sampler, __ATOMIC_ACQUIRE);
+    if (fast) return fast;
+#endif
     pthread_mutex_lock(&g_mu);
     if (!s->plain_sampler && (!s->plain_custom || g.border_live < g.dev->custom_border_max)) {
-        if (vkCreateSampler(g.d, &s->plain_info, NULL, &s->plain_sampler) == VK_SUCCESS && s->plain_custom) {
-            g.border_live++;
-            s->border_slots++;
+        VkSampler made = VK_NULL_HANDLE;
+        if (vkCreateSampler(g.d, &s->plain_info, NULL, &made) == VK_SUCCESS) {
+            __atomic_store_n(&s->plain_sampler, made, __ATOMIC_RELEASE);
+#ifdef S2A_LAND_READBACK_TEST
+            __atomic_fetch_add(&g_plain_sampler_create, 1, __ATOMIC_RELAXED);
+#endif
+            if (s->plain_custom) {
+                g.border_live++;
+                s->border_slots++;
+            }
         }
     }
-    VkSampler sampler = s->plain_sampler;
+    VkSampler sampler = __atomic_load_n(&s->plain_sampler, __ATOMIC_ACQUIRE);
     pthread_mutex_unlock(&g_mu);
     return sampler;
 }
+#ifdef S2A_LAND_READBACK_TEST
+void nvn_gpu_vk_test_plain_sampler_stats(uint64_t *fast, uint64_t *created) {
+    if (fast) *fast = __atomic_load_n(&g_plain_sampler_fast, __ATOMIC_RELAXED);
+    if (created) *created = __atomic_load_n(&g_plain_sampler_create, __ATOMIC_RELAXED);
+}
+void *nvn_gpu_vk_test_plain_sampler(void *samp) { return samp_plain_variant(samp); }
+#endif
 
 // 把某阶段本笔绑定写进 wr/ii/bi；返回写入条数，出错置粘滞返回 -1。
 // 缺成员的新类别（IMAGE / TBUF / IMAGE_TBUF）报 E_LAYOUT；老类别保持 NULL 句柄空资源写法不变。
@@ -11919,6 +11985,16 @@ uint64_t nvn_vk_dbg_view_stat(int which) {
     }
     return r;
 }
+
+// 反馈对象池的宿主单测钩子：只碰反馈对象空闲链，不碰设备。
+void *nvn_gpu_vk_test_fb_alloc(void) { return feedback_alloc(); }
+void nvn_gpu_vk_test_fb_free(void *p) { struct feedback_copy *f = p; if (f) { f->next = NULL; feedback_free_list(f); } }
+void nvn_gpu_vk_test_fb_stats(uint64_t *calls, uint64_t *reuse, uint32_t *free_n) {
+    if (calls) *calls = __atomic_load_n(&g_fb_pool_calls, __ATOMIC_RELAXED);
+    if (reuse) *reuse = __atomic_load_n(&g_fb_pool_reuse, __ATOMIC_RELAXED);
+    if (free_n) { pthread_mutex_lock(&g_fb_pool_mu); *free_n = g_fb_pool_n; pthread_mutex_unlock(&g_fb_pool_mu); }
+}
+void nvn_gpu_vk_test_fb_drain(void) { feedback_pool_drain(); }
 
 // 测试钩子：让某个 signal 的段在 fence 等待时报失败（走真实的失败终止路径）。
 void nvn_gpu_vk_test_fail_fence(uint64_t signal) {
