@@ -28,6 +28,10 @@
 #include "direct/program_cache.h"
 #include "direct/libpack_vk.h"   // s2a_libpack_hits / misses / rejects：状态闸探测不许动库自己的计数
 #include "nvn/nvn_vk_prog_warm.h"
+
+// 本夹具只验着色器发射；rp_draw.c 不在链接集里，nvk_shader.c 注册后调的程序
+// 静态事实给空实现满足链接（发射路径不读 facts / read_mask）。
+void rp_prog_facts_update(struct rp_prog *p) { (void)p; }
 #ifdef S2A_TEST_WARM_FOUT
 #include "nvn/nvn_vk_pipe_warm.h"
 static const char *warm_fout_mode, *warm_fout_case;
