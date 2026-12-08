@@ -32074,3 +32074,4 @@ step	bcc3f0af74c44568	ad8be108ffc76fe7	0	拉取式顶点库 _bp 深度入口合�
 key	ad8be108ffc76fe7	*
 step	ad8be108ffc76fe7	f66e7f1c9e5b05db	0	拉取式顶点输入变体 _bp 移出翻译、拆成独立程序集 S2A.Dsh.Pull（出库层 Build.cs PullBuild 从 _b.metal 现生成，主翻译器编译上引用不了它）：翻译只删了出包时写 _bp 文件的那段，_b.metal / _b.json 与设备现编产物不变（读码确认、没扫款），没有受影响键
 release	0.7.3	f66e7f1c9e5b05db
+release	0.7.4	f66e7f1c9e5b05db
