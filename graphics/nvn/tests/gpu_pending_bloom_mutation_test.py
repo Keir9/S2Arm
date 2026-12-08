@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# 门禁手动：需要重编 rp_buf.c 副本并跑原生单测（python3 graphics/nvn/tests/gpu_pending_bloom_mutation_test.py）
+# 【负对照开始】下面的变异体按设计跑红；反证输出到【负对照结束】为止
+# 【负对照结束】
 """在途写池地址窗口 Bloom（rp_buf.c actr_bloom_*，Wave Q3）的点变异：
 每个变异体在 build/ 下的副本里只重编 rp_buf.c 再链接，源码树不动。
   · t_gwp_bloom：池跨 16 MB 边界时两个桶都置位（写落在第二个桶、查询跨边界也不许漏）；

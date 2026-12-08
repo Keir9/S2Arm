@@ -225,6 +225,7 @@ static int unit(void) {   // 取视图跟踪：不归备忘管的不沿用；沿
         void rp_draw_same_test_report(int);
         void rp_draw_same_stats(uint64_t *, uint64_t *, uint64_t *);
         void rp_same_reset(void);
+        const int diag_save = g_perf_diag_flag; g_perf_diag_flag = 0;   // 这个用例核的就是 diag=0；别的用例把缺省 1 留着
         rp_same_reset(); g_report_lines = 0;
         for (int i = 0; i < 20001; i++) rp_draw_same_test_report(1);
         uint64_t sm[5], rd[5], draws = 0; rp_draw_same_stats(sm, rd, &draws);
@@ -232,6 +233,7 @@ static int unit(void) {   // 取视图跟踪：不归备忘管的不沿用；沿
         rp_same_reset(); g_report_lines = 0;
         for (int i = 0; i < 20001; i++) rp_draw_same_test_report(2);
         CHECK(g_report_lines == 1);
+        g_perf_diag_flag = diag_save;
     }
     printf("unit %d 项 %d 红\n", g_checks, g_fail); printf("%s t_nvn_draw_same：单元 %s\n", g_fail ? "✗" : "✓", g_fail ? "有红" : "全过"); return g_fail;
 }
