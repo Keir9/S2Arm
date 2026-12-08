@@ -10797,6 +10797,44 @@ static void t_draw(void) {   // 绘制：状态在绘制时才变成后端的管
     g_resolve_rc = 0; nvn_be_tex_release(&rtt); nvn_be_tex_release(&tx); nvn_be_pool_del(g_pmem); pass_fresh();
 }
 
+// 整组沿用的细粒度写区间（lb_gen_clean）：① 只写无关区间 → 整组仍沿用；② 写本组 UBO 区间 → 必重建；
+// ③ patch_ubo 快补改了 CBUF 槽后，再写新区间 → 必重建（快补后的组不认细粒度沿用）。
+static void t_lb_gen_clean(void) {
+    pass_fresh(); memset(g_pg_gen, 0, sizeof g_pg_gen); g_pg_tracked = 1; g_dirty_now = 100; memset(g_pmem, 0, sizeof g_pmem); g_arena_used = 0;
+    g_gdraws = g_resolve_rc = 0; memset(g_nfb, 0, sizeof g_nfb);
+    uint64_t base = (uint64_t)(uintptr_t)g_pmem; nvn_be_pool_add(g_pmem, sizeof g_pmem);
+    memset(&g_fprog, 0, sizeof g_fprog); for (int st = 0; st < RP_PROG_INLINE_STAGES; ++st) for (int i = 0; i < RP_PROG_ENT_MAX; ++i) g_fprog.ent[st][i].src_reg2 = UINT16_MAX; g_fprog.sh[0] = &g_fsh[0]; g_fprog.support_bytes = 2608; g_fprog.attr_mask = 1; g_fprog.color_out_mask = 0xffffffffu;
+    g_fprog.nent[0] = 3; g_fprog.ent[0][0].cls = NVN_GPU_RES_UBO; g_fprog.ent[0][0].src_kind = NVN_RB_SUPPORT;
+    g_fprog.ent[0][1].cls = NVN_GPU_RES_UBO; g_fprog.ent[0][1].src_kind = NVN_RB_CBUF; g_fprog.ent[0][1].src_reg = 2;
+    g_fprog.ent[0][2].cls = NVN_GPU_RES_UBO; g_fprog.ent[0][2].src_kind = NVN_RB_CBUF; g_fprog.ent[0][2].src_reg = 3;
+    tex_t rtt = mk_tex(93, 0, NVN_FORMAT_RGBA8, 64, 36, 1, 0);
+    uint8_t *A = g_pmem + PG + 128, *C = g_pmem + PG + 512, *D = g_pmem + PG + 1024;
+    memset(A, 0x11, 64); memset(C, 0xC1, 64); memset(D, 0xD1, 64);
+    stream s = {0}; put_set_rt(&s, &rtt, NULL);
+    p_bind_vattr *va = put(&s, OP_BIND_VATTR, sizeof *va); va->n = 1; va_st a0 = {.fmt = 0x2A, .offset = 0, .stream = 1}; memcpy(&va->st[0], &a0, 4);
+    p_bind_vstream *vs = put(&s, OP_BIND_VSTREAM, sizeof *vs); vs->n = 2; vs->st[1].stride = 16;
+    p_bind_vbuf_single *vb = put(&s, OP_BIND_VBUF, sizeof *vb); vb->first = 1; vb->size = 64; vb->addr = base + 2 * PG + 32 - 0x1000;
+    p_bind_buf *ub = put(&s, OP_BIND_UBO, sizeof *ub); ub->stage = 0; ub->index = 2; ub->addr = (uint64_t)(uintptr_t)A; ub->size = 64;
+    ub = put(&s, OP_BIND_UBO, sizeof *ub); ub->stage = 0; ub->index = 3; ub->addr = (uint64_t)(uintptr_t)C; ub->size = 64;
+    p_draw *dn = put(&s, OP_DRAW, sizeof *dn); dn->prim = 4; dn->count = 3;   // ① 首笔
+    { uint8_t *r = put(&s, OP_UPDATE_UB, 16 + 64); uint64_t d = base + 3 * PG, n = 64; memcpy(r, &d, 8); memcpy(r + 8, &n, 8); memset(r + 16, 0x44, 64); }
+    dn = put(&s, OP_DRAW, sizeof *dn); dn->prim = 4; dn->count = 3;             // ② 只写无关区间：整组沿用
+    { uint8_t *r = put(&s, OP_UPDATE_UB, 16 + 64); uint64_t d = (uint64_t)(uintptr_t)A, n = 64; memcpy(r, &d, 8); memcpy(r + 8, &n, 8); memset(r + 16, 0x55, 64); }
+    dn = put(&s, OP_DRAW, sizeof *dn); dn->prim = 4; dn->count = 3;             // ③ 写本组 A 区间：必重建
+    ub = put(&s, OP_BIND_UBO, sizeof *ub); ub->stage = 0; ub->index = 2; ub->addr = (uint64_t)(uintptr_t)D; ub->size = 64;
+    dn = put(&s, OP_DRAW, sizeof *dn); dn->prim = 4; dn->count = 3;             // ④ 快补 idx2 → D
+    { uint8_t *r = put(&s, OP_UPDATE_UB, 16 + 64); uint64_t d = (uint64_t)(uintptr_t)D, n = 64; memcpy(r, &d, 8); memcpy(r + 8, &n, 8); memset(r + 16, 0x66, 64); }
+    dn = put(&s, OP_DRAW, sizeof *dn); dn->prim = 4; dn->count = 3;             // ⑤ 写快补后的 D 区间：必重建
+    end(&s);
+    memset(g_bind_calls, 0, sizeof g_bind_calls);
+    submit1(&s); fake_complete(NVN_GPU_DONE_OK);
+    CHECK(g_gdraws == 5);
+    CHECK(g_bind_calls[0] == 4);   // ① 首绑、③ 重建、④ 快补、⑤ 重建；② 只写无关区间不重发
+    { uint8_t want[64]; memset(want, 0x66, 64); CHECK(g_fb[0][1].u.b.len == 64 && !memcmp(g_arena + g_fb[0][1].u.b.off, want, 64)); }
+    { uint8_t want[64]; memset(want, 0xC1, 64); CHECK(g_fb[0][2].u.b.len == 64 && !memcmp(g_arena + g_fb[0][2].u.b.off, want, 64)); }
+    nvn_be_tex_release(&rtt); nvn_be_pool_del(g_pmem); pass_fresh();
+}
+
 static void t_bind_reuse(void) {   // 按脏位少发绑定：没变的阶段不发；同一段里同一区间的常量缓冲只落一份暂存；回放时在 CPU 上改过缓冲内容就必须重取
     pass_fresh(); memset(g_pg_gen, 0, sizeof g_pg_gen); g_pg_tracked = 1; g_dirty_now = 100; memset(g_pmem, 0, sizeof g_pmem); g_arena_used = 0;
     g_gdraws = g_resolve_rc = 0; memset(g_nfb, 0, sizeof g_nfb);
@@ -10824,11 +10862,11 @@ static void t_bind_reuse(void) {   // 按脏位少发绑定：没变的阶段不
     dn = put(&s, OP_DRAW, sizeof *dn); dn->prim = 4; dn->count = 3;             // ⑤ 绑定状态没动，内容变了
     end(&s);
     // 逐笔看：把整条流拆成五次看不到中间状态，所以在替身的绘制回调之外用「每笔之后的累计」推——这里按最终累计核，期望逐项手算：
-    //   ① 顶点、片元各发 1 次（1,1）；② 都不发（1,1）；③ 顶点换了常量缓冲发 1 次，片元不发（2,1）；④ 同上（3,1）；⑤ 回放时改过缓冲内容：两个阶段都保守重取重发（4,2）——片元那组内容其实一样，由后端按「缓冲 + 偏移 + 长度」判相等。
+    //   ① 顶点、片元各发 1 次（1,1）；② 都不发（1,1）；③ 顶点换了常量缓冲发 1 次，片元不发（2,1）；④ 同上（3,1）；⑤ 回放时改的是顶点绑的甲区间：顶点重取重发（4），片元没有常量缓冲、改的区间与它无关，细粒度沿用不再重发（1）。
     memset(g_bind_calls, 0, sizeof g_bind_calls); uint64_t a_before = g_arena_used;
     submit1(&s); fake_complete(NVN_GPU_DONE_OK);
     CHECK(g_gdraws == 5);
-    CHECK(g_bind_calls[0] == 4 && g_bind_calls[1] == 2);
+    CHECK(g_bind_calls[0] == 4 && g_bind_calls[1] == 1);
     // 暂存区：对齐 64。支持块 2608 → 占到 2624（41 个 64）；甲 64、乙 64、改后的甲 64。④ 回到甲时用的是 ① 那一片，不再落新的：共 2608 + 3 × 64，按 64 对齐后 2624 + 192 = 2816。
     CHECK(g_arena_used - a_before == 2816);
     { uint8_t want[64]; memset(want, 0x33, 64); CHECK(g_fb[0][1].u.b.len == 64 && !memcmp(g_arena + g_fb[0][1].u.b.off, want, 64)); }   // ⑤ 绑的是改过之后的内容
@@ -13136,6 +13174,7 @@ int main(int argc, char **argv) {
     t_c1_slab_fallback();
 #endif
     t_bind_reuse();
+    t_lb_gen_clean();
     t_begin_fail();
     t_fps_target_segments();
     t_pool_stats();

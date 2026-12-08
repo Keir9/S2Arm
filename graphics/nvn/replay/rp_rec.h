@@ -30,10 +30,12 @@ struct sub;   // 完成后副作用表（rp_exec.c 内部类型）
 //   cpu：逐项暂存片的 CPU 地址（nvk_bind_part=2 逐项比对内容用）
 struct rp_lb {
     nvn_gpu_cmd c;
-    uint64_t seg, gen, reg_gen;
+    uint64_t seg, gen, reg_gen, wmark;   // wmark：这一组落定时的写入记号（lb_gen_clean 按它逐区间判）
     const struct rp_prog *pg;
     uint32_t base_instance, n;
     int ok;
+    uint8_t ncbuf_r, cbuf_r_over;   // 这一组绑的暂存常量缓冲区间；记满 / 有存储缓冲或镜像常量缓冲时 cbuf_r_over = 1
+    struct { uint64_t addr; uint32_t len; } cbuf_r[16];
     uint16_t bof[RP_PROG_ENT_MAX];
     nvn_gpu_binding b[RP_PROG_ENT_MAX];
     uint64_t ub_a[RP_PROG_ENT_MAX], ub_s[RP_PROG_ENT_MAX];

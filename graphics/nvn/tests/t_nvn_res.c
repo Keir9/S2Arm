@@ -587,6 +587,11 @@ static void t_res_prog_facts(void) {
     CHECK(g_fprog.read_mask[0][0] == ((UINT64_C(1) << 0) | (UINT64_C(1) << 4)) && g_fprog.read_mask[0][1] == 0);
     CHECK(g_fprog.read_mask[1][0] == ((UINT64_C(1) << 0) | (UINT64_C(1) << 2)) && g_fprog.read_mask[1][1] == 0);
     CHECK(g_fprog.read_mask[2][0] == 0 && g_fprog.read_mask[2][1] == 0);
+    // same_tex 静态事实：阶段 1 有 IMG（复杂）、阶段 2 有 TBUF/IMG（复杂）；tex_mask 只收 TEX/TEXU/IMG。
+    CHECK(g_fprog.tex_mask_ready && g_fprog.tex_complex == 1);
+    CHECK(g_fprog.tex_mask[0][0] == 0 && g_fprog.tex_mask[0][1] == 0);
+    CHECK(g_fprog.tex_mask[1][0] == ((UINT64_C(1) << 1) | (UINT64_C(1) << 2)) && g_fprog.tex_mask[1][1] == 0);
+    CHECK(g_fprog.tex_mask[2][0] == (UINT64_C(1) << 2) && g_fprog.tex_mask[2][1] == 0);
     res_prog_min();
     g_fprog.nent[0] = RP_PROG_FACTS_MAX + 1;
     for (uint32_t i = 0; i < g_fprog.nent[0]; i++) { g_fprog.ent[0][i].src_kind = NVN_RB_SBUFP; g_fprog.ent[0][i].src_reg = 16; }   // 只让 sbufp 列表溢出（sbuf 列表要求 reg < 16）
