@@ -10534,6 +10534,77 @@ void nvn_gpu_clear_kept_batch(nvn_gpu_cmd c, const nvn_gpu_kept_clear *items, un
     if (batch && rc_is(c->sticky, NVN_GPU_OK)) full_barrier(c);
 }
 
+// ---- 通道外清（rp_pass.c thin_clear_outside / 纯清零通道）----
+// 复用 clear_view 的布局迁移 + barrier：颜色走 clear_view，深度模板走这里有 aspects/stencil 的版本。
+// DQ：vkCmdClear*Image / vkCmdPipelineBarrier 都已被 nvn_vk_dq.inc 的宏包成录制记录，不在这里裸调；
+//     begin/end 只在同一生产者线程（回放线程）内把同组多个 clear 的 full_barrier 合并成一次。
+static _Thread_local int g_clear_att_batch;
+
+static void clear_view_ds(nvn_gpu_cmd ch, nvn_gpu_view vh, uint32_t aspects, float depth, uint32_t stencil, int batched) {
+    { struct nvn_gpu_cmd_s *cc = ch; if (cc && cc->in_pass && rc_is(cc->sticky, NVN_GPU_OK)) { set_sticky(cc, NVN_GPU_E_ORDER, "通道外清在通道内"); return; } }
+    struct nvn_gpu_cmd_s *c = ch;
+    if (!c || !rc_is(c->sticky, NVN_GPU_OK)) return;
+    struct nvn_gpu_view_s *v = vh;
+    if (!v || !v->tex) { set_sticky(c, NVN_GPU_E_ARG, "通道外清视图为空"); return; }
+    struct nvn_gpu_tex_s *t = v->tex;
+    if (v->nvn_format != t->nvn_format) { set_sticky(c, NVN_GPU_E_UNSUPPORTED, "通道外清不支持视图覆盖格式"); return; }
+    aspects &= t->aspect & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT);
+    if (!aspects) return;
+    VkImageSubresourceRange range = {aspects, v->base_level, v->levels, v->base_layer, v->layers};
+    VkImageLayout layout = batched ? VK_IMAGE_LAYOUT_GENERAL : xfer_layout(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    if (!batched) full_barrier(c);
+    image_barrier(c, t, layout);
+    VkClearDepthStencilValue ds = {depth, stencil};
+    vkCmdClearDepthStencilImage(c->cb, t->image, layout, &ds, 1, &range);
+#if __has_include("backend_vulkan_late_depth.inc")
+    if (aspects & VK_IMAGE_ASPECT_DEPTH_BIT)   // 只清模板不能撤掉深度的 late-depth 标记（该特性树才有此 include）
+        late_depth_record(c, t, range.baseMipLevel, range.levelCount, range.baseArrayLayer, range.layerCount, 0);
+#endif
+    if (!batched) {
+        if (g.xfer_general) full_barrier(c);
+        else image_barrier(c, t, VK_IMAGE_LAYOUT_GENERAL);
+    }
+    cmd_ref(c, t, REF_TEX);
+}
+
+int nvn_gpu_clear_att_image_ok(nvn_gpu_view vh, uint32_t aspects) {
+    struct nvn_gpu_view_s *v = vh;
+    if (!v || !v->tex) return 0;
+    struct nvn_gpu_tex_s *t = v->tex;
+    if (v->nvn_format != t->nvn_format) return 0;
+    if (nvn_vk_format_is_compressed(t->format)) return 0;
+    if (!(t->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT)) return 0;
+    const int ds = nvn_vk_format_is_depth(t->format) != 0;
+    if (!aspects) return !ds;
+    if (!ds || (aspects & ~(VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT))) return 0;
+    if (aspects & ~(t->aspect)) return 0;
+    return 1;
+}
+
+void nvn_gpu_clear_att_begin(nvn_gpu_cmd ch) {
+    struct nvn_gpu_cmd_s *c = ch;
+    if (!c || c->in_pass || g_clear_att_batch) return;
+    g_clear_att_batch = 1;
+    full_barrier(c);
+}
+void nvn_gpu_clear_att_end(nvn_gpu_cmd ch) {
+    struct nvn_gpu_cmd_s *c = ch;
+    if (!g_clear_att_batch) return;
+    g_clear_att_batch = 0;
+    if (c && rc_is(c->sticky, NVN_GPU_OK)) full_barrier(c);
+}
+void nvn_gpu_clear_att_image(nvn_gpu_cmd ch, nvn_gpu_view vh, uint32_t aspects, const void *color16, float depth, uint32_t stencil) {
+    struct nvn_gpu_view_s *v = vh;
+    if (!nvn_gpu_clear_att_image_ok(v, aspects)) return;
+    if (!aspects) {
+        nvn_fmt_info fi;
+        const int is_int = nvn_fmt_info_of(v->nvn_format, &fi) && (fi.kind == NVN_FMT_UINT || fi.kind == NVN_FMT_SINT);
+        clear_view(ch, v, (const float *)color16, (const uint32_t *)color16, is_int, 0, g_clear_att_batch);
+    } else {
+        clear_view_ds(ch, v, aspects, depth, stencil, g_clear_att_batch);
+    }
+}
+
 // 现解贴图（bc_decoded）的压缩原数据影子：显存里存的是解码后的格式，游戏按压缩字节回读（贴图 → 缓冲拷贝）时要的是原字节。
 // 这种贴图不能当渲染目标、不能当存储图像，也不接受压缩字节直拷（见 tex_create / copy_buf_tex_impl），内容只来自 bc_upload，
 // 所以在上传时留一份原字节就是准确的回读来源，不用重新压缩。影子是一块 GPU 缓冲，写它和读它都录在同一条命令流里：

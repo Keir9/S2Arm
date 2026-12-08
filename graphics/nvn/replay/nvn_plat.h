@@ -84,8 +84,8 @@ int nvn_plat_flag(const char *name, int dflt);
 #define NVK_TEX_GPU_LAND_DEFAULT 1
 #endif
 
-// 薄通道 b：纯清除通道改通道外清（nvk_thin_clear，rp_pass.c thin_clear_outside）的缺省值：鸿蒙开（#288），安卓缺省关（同步时新增、没有安卓读数；安卓后端也还没有 nvn_gpu_clear_att_image）。
-#if defined(__OHOS__)
+// 薄通道 b：纯清除通道改通道外清（nvk_thin_clear，rp_pass.c thin_clear_outside）的缺省值：鸿蒙 / 安卓开；debug.s2a.nvk_thin_clear=0 可回退。
+#if defined(__OHOS__) || defined(__ANDROID__)
 #define NVK_THIN_CLEAR_DEFAULT 1
 #else
 #define NVK_THIN_CLEAR_DEFAULT 0

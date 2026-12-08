@@ -6674,14 +6674,18 @@ int nvn_gpu_clear_att_image(nvn_gpu_cmd c, nvn_gpu_view v, uint32_t aspects, con
     return 1;
 }
 static void t_thin_clear(void) {
-    for (int k = 0; k < 3; k++) {   // ① ② ③
+    for (int k = 0; k < 4; k++) {   // ① mixed ② backend 拒绝 ③ 纯颜色零载入 ④ 颜色+深度模板纯清零
         pass_fresh(); g_flag_clear_only_attachments = 1; g_thin_ok = k != 1; g_thin_n = 0; g_thin_npd_at = -1;
         tex_t a = mk_tex(951, 0, NVN_FORMAT_RGBA8, 16, 16, 1, 0), b = mk_tex(952, 0x4000, NVN_FORMAT_RGBA8, 8, 16, 1, 0);
+        tex_t z = mk_tex(953, 0, NVN_FORMAT_DEPTH24_STENCIL8, 16, 16, 1, 0);
         memset(b.mem, 0x7e, (size_t)b.L.size);
         stream s = {0};
         const tex_t *colors[] = {&a, &b};
-        if (k == 2) put_set_rt(&s, &a, NULL); else put_set_rt_n(&s, colors, 2, NULL);
+        if (k == 3) put_set_rt(&s, &a, &z);
+        else if (k == 2) put_set_rt(&s, &a, NULL);
+        else put_set_rt_n(&s, colors, 2, NULL);
         p_clear_color *cl = put(&s, OP_CLEAR_COLOR, sizeof *cl); cl->index = 0; cl->mask = 0xf; cl->rgba[2] = 1;
+        if (k == 3) { p_clear_ds *cd = put(&s, OP_CLEAR_DS, sizeof *cd); cd->depth_mask = 1; cd->stencil_mask = 0xff; cd->depth = 0.5f; cd->stencil = 3; }
         end(&s);
         uint64_t p0[RP_PERF_N]; rp_perf_take(p0);
         submit1(&s); fake_complete(NVN_GPU_DONE_OK);
@@ -6690,7 +6694,17 @@ static void t_thin_clear(void) {
             CHECK(g_npd == 0 && g_thin_n == 1 && g_thin_w == 16 && g_thin_asp == 0 && g_thin_c2 == 1.0f);
             CHECK(p1[RP_PERF_P_THIN_CLR] == 1 && p1[RP_PERF_P_THIN_CLR_LOADS] == 1 && p1[RP_PERF_P_LAND_SUBMIT] == 1 && nvn_be_tex_gpu_owned(a.serial) == 1);
         } else if (k == 1) CHECK(g_npd == 2 && g_thin_n == 0 && p1[RP_PERF_P_THIN_CLR] == 0 && g_pd[0].w == 16 && g_pd[0].color[0].load == NVN_GPU_LOAD_CLEAR);
-        else CHECK(g_npd == 1 && g_thin_n == 0 && p1[RP_PERF_P_THIN_CLR] == 0 && g_pd[0].color[0].load == NVN_GPU_LOAD_CLEAR);
+        else if (k == 2) {
+            const int ok = g_npd == 0 && g_thin_n == 1 && g_thin_asp == 0;
+            CHECK(ok);
+            if (!ok) printf("【红】thin clear case 2：纯清零应通道外清（通道 %d、外清 %d、aspects %u）\n", g_npd, g_thin_n, g_thin_asp);
+            CHECK(p1[RP_PERF_P_THIN_CLR] == 1 && p1[RP_PERF_P_THIN_CLR_LOADS] == 0 && nvn_be_tex_gpu_owned(a.serial) == 1);
+        } else {
+            const int ok = g_npd == 0 && g_thin_n == 2 && g_thin_asp == 6;
+            CHECK(ok);
+            if (!ok) printf("【红】thin clear case 2：颜色+DS 纯清零应通道外清（通道 %d、外清 %d、aspects %u）\n", g_npd, g_thin_n, g_thin_asp);
+            CHECK(p1[RP_PERF_P_THIN_CLR] == 1 && p1[RP_PERF_P_THIN_CLR_LOADS] == 0 && nvn_be_tex_gpu_owned(a.serial) == 1);
+        }
         printf("thin clear case %d：通道 %d 个、通道外清 %d 次、改通道外清 %llu、省白载入 %llu、落地（提交收尾）%llu\n", k, g_npd, g_thin_n,
                (unsigned long long)p1[RP_PERF_P_THIN_CLR], (unsigned long long)p1[RP_PERF_P_THIN_CLR_LOADS], (unsigned long long)p1[RP_PERF_P_LAND_SUBMIT]);
     }
@@ -7450,6 +7464,36 @@ static void t_occlusion(void) {
 // #2486：游戏从不复位、只报告（真机计数器开机起一直累加，游戏取两次报告之差）。期望按 NVN 语义手算：
 //   第一次报告开始计数、报 0；之后那笔画在槽 0（样本 6）→ 第二次报告 6；下一次提交再画一笔（样本 4）再报告 → 跨段累计 10。
 //   第一次报告在没声明槽的段里：就地交段（同第一次复位），后半段带槽。旧实现从不开始计数：槽 0 不开、三次报告全是 0（r1 = 0，红）。
+// 遮挡计数开启（游戏碰过一次 SAMPLES_PASSED）后，park_land_group 的纯清零通道仍要能走 thin_clear_outside；
+// 且这个清零通道不能声明 occlusion、不能吃掉下一笔绘制的遮挡槽。
+static void t_thin_clear_with_occlusion(void) {
+    pass_fresh(); g_flag_clear_only_attachments = 1; g_thin_ok = 1;
+    // pass_fresh 会重开会话、清掉遮挡账；之后做一次 SAMPLES_PASSED 复位，让当前段声明遮挡槽。
+    tex_t warm = mk_tex(957, 0, NVN_FORMAT_RGBA8, 16, 16, 1, 0);
+    stream o = {0}; q_env(&o); put_set_rt(&o, &warm, NULL); q_draw(&o);
+    q_counter(&o, OP_RESET_COUNTER, NVN_COUNTER_TYPE_SAMPLES_PASSED, NULL); end(&o);
+    submit1(&o); fake_complete(NVN_GPU_DONE_OK);
+    CHECK(rp_occl_want());
+    g_thin_n = 0; g_npd = 0; g_nocc_log = 0;
+    tex_t a = mk_tex(956, 0, NVN_FORMAT_RGBA8, 16, 16, 1, 0);
+    stream s = {0}; put_set_rt(&s, &a, NULL);
+    p_clear_color *cl = put(&s, OP_CLEAR_COLOR, sizeof *cl); cl->index = 0; cl->mask = 0xf; cl->rgba[2] = 1;
+    end(&s);
+    uint64_t p0[RP_PERF_N]; rp_perf_take(p0);
+    submit1(&s); fake_complete(NVN_GPU_DONE_OK);
+    uint64_t p1[RP_PERF_N]; rp_perf_take(p1);
+    const int thin_ok = g_thin_n == 1 && g_npd == 0 && g_nocc_log == 0 && p1[RP_PERF_P_THIN_CLR] == 1;
+    CHECK(thin_ok);
+    if (!thin_ok) printf("【红】thin+occlusion：纯清零应外清、不开遮挡通道（外清 %d、通道 %d、遮挡 %d）\n", g_thin_n, g_npd, g_nocc_log);
+    // 下一笔绘制照常声明遮挡槽，清零通道没有留下“已声明”状态。
+    stream d = {0}; q_env(&d); q_counter(&d, OP_RESET_COUNTER, NVN_COUNTER_TYPE_SAMPLES_PASSED, NULL); put_set_rt(&d, &a, NULL); q_draw(&d); end(&d);
+    submit1(&d); fake_complete(NVN_GPU_DONE_OK);
+    const int next_ok = g_npd == 1 && g_pd[0].occlusion == 1;
+    CHECK(next_ok);
+    if (!next_ok) printf("【红】thin+occlusion：下一笔绘制的遮挡槽被清零通道干扰（通道 %d、occl %d）\n", g_npd, g_pd[0].occlusion);
+    pass_fresh(); g_thin_ok = 0; g_flag_clear_only_attachments = 0;
+}
+
 static void t_occl_report_without_reset(void) {
     pass_fresh(); g_rcond = 0; g_gdraws = 0; g_nocc_log = 0; g_tick = 5;
     uint64_t r0[2] = {~0ull, ~0ull}, r1[2] = {~0ull, ~0ull}, r2[2] = {~0ull, ~0ull}; int mc0 = g_main_commits;
@@ -12330,6 +12374,7 @@ int main(int argc, char **argv) {
     t_occlusion();
     t_occl_report_without_reset();
     t_occl_first_reset_cap();
+    t_thin_clear_with_occlusion();
     t_msoff();
     t_render_cond();
     t_dispatch();

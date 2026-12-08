@@ -468,6 +468,17 @@ static atomic_int g_nchk;   // 判过的检查数：汇总行打出来，绿要�
     } while (0)
 #define OK(r) ((r).code == NVN_GPU_OK)
 
+extern int nvn_gpu_clear_att_image_ok(nvn_gpu_view v, uint32_t aspects);
+extern void nvn_gpu_clear_att_image(nvn_gpu_cmd c, nvn_gpu_view v, uint32_t aspects, const void *color16, float depth, uint32_t stencil);
+extern void nvn_gpu_clear_att_begin(nvn_gpu_cmd c);
+extern void nvn_gpu_clear_att_end(nvn_gpu_cmd c);
+static nvn_gpu_pipe color_pipe(const char *dir, int inst);
+static void full_dyn(nvn_gpu_dyn *d);
+static nvn_gpu_buf full_vb(void);
+static int load_shader_pair(const char *dir, const char *vs_name, const char *fs_name,
+                            const nvn_gpu_layout *vlay, const nvn_gpu_layout *flay,
+                            nvn_gpu_shader *vs, nvn_gpu_shader *fs, void **vsmem, void **fsmem);
+static void fill_gpipe_desc(nvn_gpu_pipe_desc *pd, nvn_gpu_shader vs, nvn_gpu_shader fs, uint32_t dfmt);
 struct done_rec { uint64_t signal; uint32_t status; int code; };
 static struct done_rec g_done[64];
 static atomic_int g_ndone;
@@ -1171,6 +1182,69 @@ static void t06_publish_order(void) {
     CHECK(atomic_load(&g_order_bad) == 0, "done 被调时已完成值已推进（发布顺序错）");
     nvn_gpu_buf_release(b, NULL, NULL);
     wait_done(4);
+}
+
+// 通道外清（nvn_gpu_clear_att_image）：4x4 RGBA8 + D24S8 先写，再外清，读回颜色/深度；随后 LOAD 通道画一笔，
+// 让 SyncVal 核 clear→LOAD 的深度读依赖。DQ 开关两档都由 run.sh 默认套件覆盖。
+static void t11b_clear_att_image_outside(const char *dir) {
+    // 本用例插在固定 signal 2/3 的两个老用例之间：先换一个干净会话，避免全量套件里 signal 2 已被 t11 用过。
+    nvn_gpu_err ce = {0};
+    CHECK(OK(nvn_gpu_close(5000000000ull, &ce)), "clear_att_image 前置 close：%s", ce.why);
+    if (!open_backend()) { CHECK(0, "clear_att_image 前置重开会话失败"); return; }
+    nvn_gpu_err e; memset(&e, 0, sizeof e);
+    nvn_gpu_shader vs = NULL, fs = NULL; void *vm = NULL, *fm = NULL;
+    if (!load_shader_pair(dir, "tri3.vert", "solid_blue.frag", NULL, NULL, &vs, &fs, &vm, &fm)) {
+        CHECK(0, "clear_att_image：读不到 tri3/solid_blue"); return;
+    }
+    nvn_gpu_pipe_desc ppd; fill_gpipe_desc(&ppd, vs, fs, NVN_FORMAT_DEPTH24_STENCIL8);
+    ppd.sfmt = NVN_FORMAT_DEPTH24_STENCIL8;
+    nvn_gpu_pipe pipe = NULL;
+    CHECK(OK(nvn_gpu_pipe_get(&ppd, NVN_GPU_PIPE_SYNC, &pipe, &e)) && pipe, "clear_att_image pipe：%d %s", e.rc.code, e.why);
+    nvn_gpu_shader_release(vs); nvn_gpu_shader_release(fs); free(vm); free(fm);
+    if (!pipe) return;
+    nvn_gpu_tex out = make_tex(4, 4, NVN_FORMAT_RGBA8, NVN_GPU_TEX_RENDER | NVN_GPU_TEX_SAMPLED);
+    nvn_gpu_tex ds = make_tex(4, 4, NVN_FORMAT_DEPTH24_STENCIL8, NVN_GPU_TEX_RENDER);
+    nvn_gpu_view ov = make_view(out), dv = make_view(ds);
+    nvn_gpu_buf rb = make_buf(16 * 4, NVN_GPU_MEM_SHARED, NULL), rbd = make_buf(16 * 4, NVN_GPU_MEM_SHARED, NULL);
+    nvn_gpu_buf vb = full_vb();
+    nvn_gpu_cmd c = begin_cmd();
+    nvn_gpu_pass_desc p; memset(&p, 0, sizeof p);
+    p.ncolor = 1; p.color[0].view = ov; p.color[0].load = NVN_GPU_LOAD_CLEAR; p.color[0].store = NVN_GPU_STORE_STORE; p.color[0].clear.f[3] = 1;
+    p.depth.view = dv; p.depth.load = NVN_GPU_LOAD_CLEAR; p.depth.store = NVN_GPU_STORE_STORE;
+    p.stencil.view = dv; p.stencil.load = NVN_GPU_LOAD_CLEAR; p.stencil.store = NVN_GPU_STORE_STORE;
+    p.w = 4; p.h = 4; p.layers = 1;
+    nvn_gpu_pass_begin(c, &p); nvn_gpu_pass_end(c);
+    const float red[4] = {1, 0, 0, 1};
+    CHECK(nvn_gpu_clear_att_image_ok(ov, 0), "clear_att_image：颜色视图应可外清");
+    CHECK(nvn_gpu_clear_att_image_ok(dv, 2 | 4), "clear_att_image：DS 视图应可外清");
+    nvn_gpu_clear_att_begin(c);
+    nvn_gpu_clear_att_image(c, ov, 0, red, 0, 0);
+    nvn_gpu_clear_att_image(c, dv, 2 | 4, NULL, 0.5f, 3);
+    nvn_gpu_clear_att_end(c);
+    nvn_gpu_copy_tex_buf(c, out, 0, 0, NULL, rb, 0, 16, 16 * 4);
+    nvn_gpu_copy_tex_buf(c, ds, 0, 0, NULL, rbd, 0, 16, 16 * 4);
+    p.color[0].load = NVN_GPU_LOAD_LOAD; p.depth.load = NVN_GPU_LOAD_LOAD; p.stencil.load = NVN_GPU_LOAD_LOAD;
+    nvn_gpu_pass_begin(c, &p);
+    nvn_gpu_set_pipe(c, pipe);
+    nvn_gpu_dyn dyn; full_dyn(&dyn); dyn.nvp = 1; dyn.vp[0][2] = dyn.vp[0][3] = 4; dyn.sc[2] = dyn.sc[3] = 4;
+    nvn_gpu_set_dyn(c, &dyn);
+    nvn_gpu_set_vbuf(c, 0, vb, 0);
+    nvn_gpu_draw_args da; memset(&da, 0, sizeof da); da.prim = 4; da.count = 3; da.instances = 1;
+    nvn_gpu_draw(c, &da);
+    nvn_gpu_pass_end(c);
+    nvn_gpu_rc r = nvn_gpu_cmd_commit(c, 2, on_done, NULL, &e);
+    CHECK(OK(r), "clear_att_image commit：%d %s", r.code, e.why);
+    r = nvn_gpu_fence_wait(2, S2A_TEST_FENCE_NS, &e);
+    CHECK(OK(r), "clear_att_image wait：%d %s", r.code, e.why);
+    const uint8_t *px = buf_cpu(rb);
+    CHECK(px[0] == 255 && px[1] == 0 && px[2] == 0 && px[3] == 255, "clear_att_image 颜色读回 %02x%02x%02x%02x", px[0], px[1], px[2], px[3]);
+    const uint32_t *d = (const uint32_t *)(const void *)buf_cpu(rbd);
+    CHECK((d[0] & 0xFFFFFFu) == 0x800000u, "clear_att_image 深度读回 %06x", d[0] & 0xFFFFFFu);
+    // D24S8 的 copy 回读只保证深度面；模板面由后续 LOAD 通道的 VVL/SyncVal 走通，不按高位字节断言
+    printf("clear_att_image：颜色 RGBA=%02x%02x%02x%02x、深度=%06x\n", px[0], px[1], px[2], px[3], d[0] & 0xFFFFFFu);
+    nvn_gpu_view_release(ov); nvn_gpu_view_release(dv);
+    nvn_gpu_tex_release(out); nvn_gpu_tex_release(ds);
+    nvn_gpu_buf_release(vb, NULL, NULL); nvn_gpu_buf_release(rb, NULL, NULL); nvn_gpu_buf_release(rbd, NULL, NULL);
 }
 
 // 等待语义：从没提交过的值 E_ARG；纯查询不产生副作用。
@@ -12144,6 +12218,15 @@ int main(int argc, char **argv) {
         s2a_vk_device_destroy(&g_dev, 1);
         return g_fail ? 1 : 0;
     }
+    if (argc > 2 && !strcmp(argv[2], "--clear-att-only")) {
+        if (!open_backend()) return 1;
+        t11b_clear_att_image_outside(argv[1]);
+        nvn_gpu_err ce = {0};
+        CHECK(OK(nvn_gpu_close(5000000000ull, &ce)), "clear_att_image close：%s", ce.why);
+        s2a_vk_device_destroy(&g_dev, 1);
+        printf("CLEAR_ATT failures=%d\n", g_fail);
+        return g_fail ? 1 : 0;
+    }
     if (argc > 2 && !strcmp(argv[2], "--sampler-minmax-only")) {
         if (!open_backend()) return 1;
         c976r_reduction(argv[1]);
@@ -12227,6 +12310,7 @@ int main(int argc, char **argv) {
     if (!open_backend()) return 1;
     t09_release_only();
     t11_clear_color();
+    t11b_clear_att_image_outside(argv[1]);
     t12_upload_copy_tex();
     t13_clear_depth();
     t14_textured_triangle(argv[1]);
