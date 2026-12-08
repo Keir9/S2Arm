@@ -293,7 +293,7 @@ static void dq_stage_flush(dq_stage *s) {
     dq_publish_tail(w);
 }
 static void dq_batch_flush(void) { dq_stage_flush(&g_dq_stage); }
-static void dq_batch_flush_force(void) { dq_stage_flush(&g_dq_stage); }   // 移交 / close 前：不改变 depth，只把本线程暂存全部发布
+static DQ_U void dq_batch_flush_force(void) { dq_stage_flush(&g_dq_stage); }   // 移交 / close 前：不改变 depth，只把本线程暂存全部发布
 static int dq_batch_begin(void) {
     dq_stage *const s = &g_dq_stage;   // TLS 只取一次
     if (!DQ_ON() || !g_dq_ring) return 0;   // 关着 / 还没建：包装直接调驱动，不暂存
@@ -314,7 +314,7 @@ static void dq_batch_guard_end(dq_batch_guard *g) { if (g->on) dq_batch_end(); }
 
 // close 线程调用（契约：close 与其它 API 不并发）：其它生产者线程是静止的，把它们 TLS 里
 // 未发布的记录发布掉并清深度，避免 finish_cmd 销毁命令池后旧记录再被发布。
-static void dq_stage_close_all(void) {
+static DQ_U void dq_stage_close_all(void) {
     if (!g_dq_ring) return;
     pthread_mutex_lock(&g_dq_stage_mu);
     for (dq_stage *s = g_dq_stages; s; s = s->next) {

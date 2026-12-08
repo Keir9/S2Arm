@@ -76,21 +76,19 @@ def main():
             src = dq_orig if target == 'inc' else backend_orig
             if src.count(old) != 1:
                 sys.exit('%s：变异锚点数量不对（%d）' % (name, src.count(old)))
-            with tempfile.TemporaryDirectory(prefix='s2a-dq-neg-') as td:
+            build = ROOT / 'build'
+            build.mkdir(exist_ok=True)
+            with tempfile.TemporaryDirectory(prefix='s2a-dq-neg-', dir=build) as td:
                 td = Path(td)
-                backend_text = backend_orig
                 if target == 'inc':
-                    inc = td / 'nvn_vk_dq.inc'
-                    inc.write_text(src.replace(old, new), encoding='utf-8')
-                    anchor = '#include "nvn_vk_dq.inc"'
-                    if backend_text.count(anchor) != 1:
-                        sys.exit('%s：include 锚点数量不对' % name)
-                    backend_text = backend_text.replace(anchor, '#include "%s"' % inc)
+                    # 临时 backend 与临时 inc 同目录：引号 include 先找源文件目录
+                    (td / 'nvn_vk_dq.inc').write_text(src.replace(old, new), encoding='utf-8')
+                    backend_text = backend_orig
                 else:
                     backend_text = src.replace(old, new)
                 variant = td / 'backend_vulkan.c'
                 variant.write_text(backend_text, encoding='utf-8')
-                r = run_with(variant)
+                r = run_with(variant.relative_to(ROOT))
             out = r.stdout + r.stderr
             if r.returncode == 0:
                 sys.exit(name + '：变异体居然通过了')
