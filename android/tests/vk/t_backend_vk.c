@@ -1010,15 +1010,18 @@ static void dq_real_commit_fail(void) {
     nvn_gpu_cmd c = begin_cmd();
     if (!t || !v || !c) { if (v) nvn_gpu_view_release(v); if (t) nvn_gpu_tex_release(t); return; }
     nvn_gpu_pass_desc p = dq_test_pass(v, 16, 16);
+    dq_test_begin();   // 同线程另一层 batch（模拟交错录制的另一个 cmd）：移交时 drop 只减到 1，必须靠强制发布
     nvn_gpu_pass_begin(c, &p);
     dq_test_clear(c);
-    CHECK(dq_test_depth() == 1 && dq_test_len() > 0, "DQ real commit: 提交前 pass 外批开着（depth=%d len=%zu）", dq_test_depth(), dq_test_len());
+    CHECK(dq_test_depth() == 2 && dq_test_len() > 0, "DQ real commit nested: 提交前两层 batch 开着（depth=%d len=%zu）", dq_test_depth(), dq_test_len());
     atomic_store(&g_dq_pass_done, 0);
     nvn_gpu_err e = {0};
     nvn_gpu_rc r = nvn_gpu_cmd_commit(c, 1, dq_pass_done, NULL, &e);   // 通道还开着：失败段移交完成线程
-    CHECK(r.code == NVN_GPU_E_ORDER, "DQ real commit: 开 pass 提交期望 E_ORDER → %d %s", r.code, e.why);
-    CHECK(wait_until(&g_dq_pass_done, 1, 5000), "DQ real commit: 失败段 5 秒内没走完成回调");
-    CHECK(dq_test_depth() == 0 && dq_test_len() == 0, "DQ real commit: 移交后生产者 TLS 期望归零 → depth=%d len=%zu", dq_test_depth(), dq_test_len());
+    CHECK(r.code == NVN_GPU_E_ORDER, "DQ real commit nested: 开 pass 提交期望 E_ORDER → %d %s", r.code, e.why);
+    CHECK(wait_until(&g_dq_pass_done, 1, 5000), "DQ real commit nested: 失败段 5 秒内没走完成回调");
+    CHECK(dq_test_depth() == 1 && dq_test_len() == 0, "DQ real commit nested: 移交前必须发布本 cmd 记录 → depth=%d len=%zu", dq_test_depth(), dq_test_len());
+    dq_test_end();
+    CHECK(dq_test_depth() == 0 && dq_test_len() == 0, "DQ real commit nested: 收掉外层后归零 → depth=%d len=%zu", dq_test_depth(), dq_test_len());
     dq_test_drain();   // 归零后才 drain：负控（未发布）会先红在断言上，不把旧记录真发给驱动
     nvn_gpu_view_release(v); nvn_gpu_tex_release(t);
     printf("DQ real commit：开 pass 提交失败，完成线程退休后 TLS 归零\n");
