@@ -459,8 +459,8 @@ static void t_res_bind_fast(void) {
 // ---------- ③ DRV0 结构性解耦：base_instance 只重建布局里有 NVN_RB_DRV0 的阶段 ----------
 // 顶点阶段布局有 DRV0，片元只有 DRV2。同一程序连续两笔只换首实例：
 //   ① 首笔：五个阶段各发一次（后三个阶段空，发零条），顶点驱动段 0x644 = 3；
-//   ② 第二笔首实例 7：顶点阶段必须重建（0x644 换成 7），片元 / 空阶段不读 DRV0，整组沿用
-//      （BIND_FAST +4，g_bind_calls[1..4] 不涨）。
+//   ② 第二笔首实例 7：顶点阶段只补 DRV0（0x644 换成 7），片元 / 空阶段不读 DRV0，整组沿用
+//      （BIND_FAST +5：一次 DRV0 快补 + 四个阶段整组沿用；g_bind_calls[1..4] 不涨）。
 //   修前：首实例变让所有阶段都不能沿用，g_bind_calls[1..4] 全涨。
 static void t_res_drv0_binst(void) {
     pass_fresh(); res_fresh();
@@ -494,8 +494,8 @@ static void t_res_drv0_binst(void) {
     CHECK(g_gdraws == 2 && g_bind_calls[0] == 2 && g_bind_calls[1] == 1 && g_bind_calls[2] == 1 && g_bind_calls[3] == 1 && g_bind_calls[4] == 1);
     CHECK(g_nfb[0] == 1 && g_fb[0][0].u.b.buf == &g_arena_buf && *(uint32_t *)(g_arena + g_fb[0][0].u.b.off + 0x644) == 7);
     rp_perf_take(pf);
-    CHECK(pf[RP_PERF_BIND_FAST] == RP_PROG_STAGES - 1);                 // 片元 + 三个空阶段：不读 DRV0，整组沿用
-    CHECK(pf[RP_PERF_KEEP_F_BI] == 1);                                  // 只有读 DRV0 的顶点阶段按首实例判不能沿用
+    CHECK(pf[RP_PERF_BIND_FAST] == RP_PROG_STAGES);                     // 顶点一次 DRV0 快补 + 片元 / 三个空阶段整组沿用
+    CHECK(pf[RP_PERF_KEEP_F_BI] == 0);                                  // 只有读 DRV0 的顶点阶段换首实例，已由快补接住，不再整组拒绝
     nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
     nvn_be_tex_release(&rtt); nvn_be_pool_del(g_pmem);
     pass_fresh();
@@ -658,7 +658,7 @@ static void t_res_drv_key_trim(void) {
         case 0: CHECK(g_gdraws == 1 && hits == 0); CHECK(d0[0x110 / 4] == (uint32_t)A && d0[0x118 / 4] == 64 && d0[0x644 / 4] == 0); break;
         case 1: CHECK(hits == 2); break;                                                       // 没地址槽长度：两片都不重做
         case 2: CHECK(hits == 1); CHECK(d0[0x118 / 4] == 128); break;                          // 有地址槽长度：DRV0 重做
-        case 3: CHECK(hits == 1); CHECK(d0[0x644 / 4] == 9); break;                            // 首实例
+        case 3: CHECK(hits == 0); CHECK(d0[0x644 / 4] == 9); break;                            // 首实例：走 DRV0 快补，直接拷旧片改 0x644，不查内容键
         case 4: CHECK(hits == 1); CHECK(d2[0x48 / 4] == 0x444); break;                         // 组合贴图 5
         case 5: CHECK(hits == 1); CHECK(d2[0x568 / 4] == 0x555); break;                        // 采样器 0
         case 6: CHECK(hits == 1); CHECK(d2[0x130 / 4] == 0x666); break;                        // 图像 2

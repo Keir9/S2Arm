@@ -5,7 +5,7 @@
 """DRV0 结构性解耦与空阶段跳过的点变异（rp_draw.c bind_stage_at）。
 
 正对照：t_nvn_res 整套绿。每个变异体在 build/ 下的副本里重编 rp_draw.c，t_nvn_res 必须红在指定断言：
-  旧行为（首实例变了所有阶段都不能沿用）/ 读 DRV0 的阶段也不重建 / 去掉空阶段跳过。
+  DRV0 快补被整组沿用快路挡掉 / 读 DRV0 的阶段也不补首实例 / 去掉空阶段跳过。
 源码树不动。
 
 用法：python3 drv0_binst_mutation_test.py
@@ -51,10 +51,10 @@ def run(name, code):
 HELPER = 'static int prog_stage_reads_drv0(const struct rp_prog *pg, int pi) {\n'
 SKIP = '    if (gfx && pg->nent[pi] == 0 && g_lb[pi].ok && g_lb[pi].n == 0 && g_bind_keep[pi] &&'
 mutations = [
-    ('旧行为：所有阶段都按首实例判不能沿用', HELPER, HELPER + '    return 1;\n',
-     'g_bind_calls[1] == 1'),
-    ('读 DRV0 的阶段也不按首实例重建', HELPER, HELPER + '    return 0;\n',
-     'g_fb[0][0].u.b.buf == &g_arena_buf'),
+    ('DRV0 快补被整组沿用快路挡掉', 'if (keep && !patch_ubo && !patch_bi && bind_fast_mode()) {', 'if (keep && !patch_ubo && bind_fast_mode()) {',
+     '0x644) == 7'),
+    ('读 DRV0 的阶段也不补首实例', HELPER, HELPER + '    return 0;\n',
+     '0x644) == 7'),
     ('空阶段不跳过', SKIP, '    if (0 && gfx && pg->nent[pi] == 0 && g_lb[pi].ok && g_lb[pi].n == 0 && g_bind_keep[pi] &&',
      'g_bind_calls[3] == 1'),
 ]

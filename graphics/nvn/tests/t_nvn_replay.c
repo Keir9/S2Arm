@@ -10797,6 +10797,43 @@ static void t_draw(void) {   // 绘制：状态在绘制时才变成后端的管
     g_resolve_rc = 0; nvn_be_tex_release(&rtt); nvn_be_tex_release(&tx); nvn_be_pool_del(g_pmem); pass_fresh();
 }
 
+// base_instance 只补 DRV0：两笔只差基础实例时整组沿用、只换驱动段那一片；换存储缓冲（状态脏）必须完整重建。
+#ifdef S2A_GPU_LAND_TEST
+static void t_drv0_bi_patch(void) {
+    extern unsigned rp_test_bind_bi_hits(void);
+    if (nvn_plat_flag("nvk_bind_part", 0)) return;   // 部分沿用档不走这条快路（T_BIND_PART=1/2）
+    pass_fresh(); memset(g_pg_gen, 0, sizeof g_pg_gen); g_pg_tracked = 1; g_dirty_now = 100; memset(g_pmem, 0, sizeof g_pmem); g_arena_used = 0;
+    g_gdraws = g_resolve_rc = 0; memset(g_nfb, 0, sizeof g_nfb);
+    const unsigned bi0 = rp_test_bind_bi_hits();
+    uint64_t base = (uint64_t)(uintptr_t)g_pmem; nvn_be_pool_add(g_pmem, sizeof g_pmem);
+    memset(&g_fprog, 0, sizeof g_fprog); for (int st = 0; st < RP_PROG_INLINE_STAGES; ++st) for (int i = 0; i < RP_PROG_ENT_MAX; ++i) g_fprog.ent[st][i].src_reg2 = UINT16_MAX; g_fprog.sh[0] = &g_fsh[0]; g_fprog.support_bytes = 2608; g_fprog.attr_mask = 1; g_fprog.color_out_mask = 0xffffffffu;
+    g_fprog.nent[0] = 2; g_fprog.ent[0][0].cls = NVN_GPU_RES_UBO; g_fprog.ent[0][0].src_kind = NVN_RB_SUPPORT;
+    g_fprog.ent[0][1].cls = NVN_GPU_RES_UBO; g_fprog.ent[0][1].src_kind = NVN_RB_DRV0;
+    tex_t rtt = mk_tex(94, 0, NVN_FORMAT_RGBA8, 64, 36, 1, 0);
+    stream s = {0}; put_set_rt(&s, &rtt, NULL);
+    p_bind_vattr *va = put(&s, OP_BIND_VATTR, sizeof *va); va->n = 1; va_st a0 = {.fmt = 0x2A, .offset = 0, .stream = 1}; memcpy(&va->st[0], &a0, 4);
+    p_bind_vstream *vs = put(&s, OP_BIND_VSTREAM, sizeof *vs); vs->n = 2; vs->st[1].stride = 16;
+    p_bind_vbuf_single *vb = put(&s, OP_BIND_VBUF, sizeof *vb); vb->first = 1; vb->size = 64; vb->addr = base + 2 * PG + 32 - 0x1000;
+    p_draw *dn = put(&s, OP_DRAW, sizeof *dn); dn->prim = 4; dn->count = 3; dn->base_instance = 0;   // ① 首笔
+    dn = put(&s, OP_DRAW, sizeof *dn); dn->prim = 4; dn->count = 3; dn->base_instance = 5;             // ② 只换基础实例
+    end(&s);
+    memset(g_bind_calls, 0, sizeof g_bind_calls);
+    submit1(&s); fake_complete(NVN_GPU_DONE_OK);
+    CHECK(g_gdraws == 2);
+    CHECK(g_bind_calls[0] == 2 && rp_test_bind_bi_hits() == bi0 + 1);   // ② 必须走「只补 DRV0」快路，不能整组重建
+    { uint32_t bi = 0; memcpy(&bi, g_arena + g_fb[0][1].u.b.off + 0x644, 4); CHECK(bi == 5); }
+    stream t = {0}; put_set_rt(&t, &rtt, NULL);
+    p_bind_buf *sb = put(&t, OP_BIND_SSBO, sizeof *sb); sb->stage = 0; sb->index = 1; sb->addr = base + 4 * PG; sb->size = 256;
+    dn = put(&t, OP_DRAW, sizeof *dn); dn->prim = 4; dn->count = 3; dn->base_instance = 5;             // ③ 换存储缓冲：状态脏，完整重建
+    end(&t);
+    submit1(&t); fake_complete(NVN_GPU_DONE_OK);
+    CHECK(g_gdraws == 3 && g_bind_calls[0] == 3);
+    { uint32_t bi = 0; memcpy(&bi, g_arena + g_fb[0][1].u.b.off + 0x644, 4); CHECK(bi == 5); }
+    { uint64_t want = base + 4 * PG; int found = 0; for (uint32_t o = 0; o + 8 <= 2560; o += 8) { uint64_t v; memcpy(&v, g_arena + g_fb[0][1].u.b.off + o, 8); found |= v == want; } CHECK(found); }
+    nvn_be_tex_release(&rtt); nvn_be_pool_del(g_pmem); pass_fresh();
+}
+#endif
+
 // 整组沿用的细粒度写区间（lb_gen_clean）：① 只写无关区间 → 整组仍沿用；② 写本组 UBO 区间 → 必重建；
 // ③ patch_ubo 快补改了 CBUF 槽后，再写新区间 → 必重建（快补后的组不认细粒度沿用）。
 static void t_lb_gen_clean(void) {
@@ -13175,6 +13212,9 @@ int main(int argc, char **argv) {
 #endif
     t_bind_reuse();
     t_lb_gen_clean();
+#ifdef S2A_GPU_LAND_TEST
+    t_drv0_bi_patch();
+#endif
     t_begin_fail();
     t_fps_target_segments();
     t_pool_stats();

@@ -2099,8 +2099,12 @@ static int bind_stage_at(struct rp_rec *R, nvn_gpu_cmd c, const struct rp_prog *
                          const nvn_gpu_view *tv, const nvn_gpu_samp *ts, const uint64_t *uboa, const void *rec);
 static int g_bind_vac; static nvn_gpu_binding g_vac_b[3];   // 顶点存储拆分的计算版这一组（定义与说明见 vac_dispatch）
 static unsigned g_bind_patch_n;   // 「整组沿用 + 只刷新常量缓冲」快补的命中次数（只给用例 / 读数）
+static unsigned g_bind_bi_n;      // 「整组沿用 + 只刷新基础实例」快补的命中次数（只给用例 / 读数）
 #ifdef S2A_TEST_SEL_MEMO
 unsigned rp_test_bind_patch_hits(void) { return g_bind_patch_n; }
+#endif
+#ifdef S2A_GPU_LAND_TEST
+unsigned rp_test_bind_bi_hits(void) { return g_bind_bi_n; }
 #endif
 // 只重建一项常量缓冲绑定：完整构造与「整组沿用 + 只有常量缓冲变」的快补共用同一份，
 // 跳过条件 / 暂存口径 / g_lb 记录不会两边走样。o 已清零并填好 ent / cls；成功 1，具名跳过 0（已记未接）。
@@ -2169,7 +2173,7 @@ static int bind_stage_at(struct rp_rec *R, nvn_gpu_cmd c, const struct rp_prog *
     if (!gfx) g_ub_cache_valid = g_ub_none_pending = 0;   // 计算 / 顶点转计算版没有这一笔的预解析，别拿图形阶段的结论
     int has_tbuf = 0, npool = 0;
     // 沿用上一笔：只限图形两个阶段；存储缓冲（要同步镜像、登记 GPU 写）和贴图（视图会轮转）每笔照取
-    int keep = 0;
+    int keep = 0, patch_bi = 0;
     {   // 逐条判「整组沿用」能不能成立，并记下失败原因（读数：真机上这一条几乎从不成立，要先看清是被哪一项否掉的）
         int why = -1;
         if (gfx && !g_ind_drv_ok[st] && !(st == NVN_GPU_SH_FS && g_cold_drv.buf) && g_bind_keep[pi] && g_lb[pi].ok) {   // #941：本笔用 GPU 写出的 DRV0 的阶段不能沿用
@@ -2178,8 +2182,12 @@ static int bind_stage_at(struct rp_rec *R, nvn_gpu_cmd c, const struct rp_prog *
             else if (g_lb[pi].gen != rp_cpu_write_gen && !lb_gen_clean(R, pi)) why = RP_PERF_KEEP_F_GEN;
             else if (g_lb[pi].reg_gen != rp_tex_reg_gen()) why = RP_PERF_KEEP_F_REG;
             else if (g_lb[pi].pg != pg) why = RP_PERF_KEEP_F_PG;
-            else if (prog_stage_reads_drv0(pg, pi) && g_lb[pi].base_instance != base_instance) why = RP_PERF_KEEP_F_BI;
-            else {
+            else if (prog_stage_reads_drv0(pg, pi) && g_lb[pi].base_instance != base_instance) {
+                if (gfx && bind_fast_mode() && !bind_part_mode()) {
+                    patch_bi = 1; keep = 1;
+                    if (g_lb[pi].gen != rp_cpu_write_gen) { g_lb[pi].gen = rp_cpu_write_gen; g_lb[pi].wmark = rp_write_mark(); }
+                } else why = RP_PERF_KEEP_F_BI;
+            } else {
                 if (g_lb[pi].gen != rp_cpu_write_gen) { g_lb[pi].gen = rp_cpu_write_gen; g_lb[pi].wmark = rp_write_mark(); }   // 内容确认没变：挂到当前代号上
                 keep = 1;
             }
@@ -2193,7 +2201,7 @@ static int bind_stage_at(struct rp_rec *R, nvn_gpu_cmd c, const struct rp_prog *
     // 描述符组在 Vulkan 里也不随管线对象失效，只有布局不兼容才必须重发。真机上一帧 383 次换管线、程序却没变，
     // 全被这条挡掉了（读数见「分时（绑定）」行）。
     const int patch_ubo = keep && rp_args_ubo[st];
-    if (keep && !patch_ubo && bind_fast_mode()) {
+    if (keep && !patch_ubo && !patch_bi && bind_fast_mode()) {
         if (fast_items_ok(R, pg, pi, st, tv, ts)) { if (g_pipe_set) rp_perf_add(RP_PERF_KEEP_F_PIPESET, 1); rp_perf_add(RP_PERF_BIND_FAST, 1); return 1; }
         rp_perf_add(RP_PERF_KEEP_F_ITEMS, 1);
     }
@@ -2201,7 +2209,7 @@ static int bind_stage_at(struct rp_rec *R, nvn_gpu_cmd c, const struct rp_prog *
     // （它天然跳过 CBUF），直接在 g_lb[pi].b 上刷新 CBUF 槽再整组交后端，省掉 memset / 全项 switch / 整组 memcpy。
     // 边界：C1 / DRV0 / SUPPORT 受 keep 的代际与段号约束；推送常量变化会清 g_bind_keep，走不到这里；
     // UBO 有没有绑变了时 cbuf_bind_one 按原路具名跳过，失败一律 g_lb.ok=0，下一笔完整重建，不留半更新的脏态。
-    if (gfx && keep && patch_ubo && bind_fast_mode() && !bind_part_mode() && fast_items_ok(R, pg, pi, st, tv, ts)) {
+    if (gfx && keep && patch_ubo && !patch_bi && bind_fast_mode() && !bind_part_mode() && fast_items_ok(R, pg, pi, st, tv, ts)) {
         if (g_lb[pi].n > RP_PROG_ENT_MAX) { g_lb[pi].ok = 0; return skip("bind_patch_slot_lost", rec); }
         int changed = 0;
         for (uint32_t i = 0; i < pg->nent[pi]; i++) {
@@ -2225,6 +2233,36 @@ static int bind_stage_at(struct rp_rec *R, nvn_gpu_cmd c, const struct rp_prog *
               if (g_btm) { const uint64_t be = dt_now(); g_bt[1] += be - bb; g_bt[2]++; } }
         }
         return 1;
+    }
+    // base_instance 快补：只改 DRV0 切片里的 0x644 一个字，其余绑定沿用。
+    // 只认「ssbo 表 / 程序 / 段 / 布局键都没变，只有基础实例变了」：其它绑定状态变了会先让 keep 失败，走完整重建。
+    if (gfx && keep && patch_bi && !patch_ubo && bind_fast_mode() && !bind_part_mode() && fast_items_ok(R, pg, pi, st, tv, ts)) {
+        int changed = 0, bad = 0;
+        for (uint32_t i = 0; i < pg->nent[pi] && !bad; i++) {
+            const nvn_gpu_layout_ent *e = &rp_prog_ent(pg, pi)[i];
+            if (e->src_kind != NVN_RB_DRV0) continue;
+            if (i >= RP_PROG_ENT_MAX || !g_lb[pi].cpu[i]) { bad = 1; break; }
+            const uint32_t at = g_lb[pi].bof[i];
+            if (at >= g_lb[pi].n || at >= RP_PROG_ENT_MAX) { bad = 1; break; }
+            nvn_gpu_slice sl;
+            if (!alloc_copy(c, DRV0_BYTES, g_lb[pi].cpu[i], &sl)) { bad = 1; break; }
+            memcpy(sl.cpu + 0x644, &base_instance, 4);   // patch_bi：只改基础实例
+            nvn_gpu_binding nb = g_lb[pi].b[at];
+            nb.u.b.buf = sl.buf; nb.u.b.off = sl.off; nb.u.b.len = DRV0_BYTES;
+            if (memcmp(&g_lb[pi].b[at], &nb, sizeof nb)) { g_lb[pi].b[at] = nb; g_lb[pi].cpu[i] = sl.cpu; changed = 1; }
+        }
+        if (!bad) {
+            g_lb[pi].base_instance = base_instance;
+            g_bind_bi_n++;
+            rp_perf_add(RP_PERF_BIND_FAST, 1);
+            if (changed) {
+                const nvn_gpu_stage gst_p = st == 5 || g_bind_vac ? NVN_GPU_SH_CS : (nvn_gpu_stage)st;
+                { const uint64_t bb = g_btm ? dt_now() : 0; nvn_gpu_bind(c, gst_p, g_lb[pi].b, g_lb[pi].n);
+                  if (g_btm) { const uint64_t be = dt_now(); g_bt[1] += be - bb; g_bt[2]++; } }
+            }
+            return 1;
+        }
+        rp_perf_add(RP_PERF_KEEP_F_ITEMS, 1);
     }
     // 空阶段：后端手里本来就是零条时，换程序 / 代号 / 首实例都不用再发一次零条。
     //   上一组非空（n != 0）或不可信（!ok）时仍走完整构造，必须发零条把旧绑定清掉（见绘制循环的注释）。
