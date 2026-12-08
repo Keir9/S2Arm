@@ -38,7 +38,7 @@ BUNDLED = {IMPACTOR_EXE: '68a38f0f313bf51835cd685369f1285b86d744ddc4c9d237317385
 #   自带产物同一套自编 v2.7.3-s2a8 的 Linux 目标（tools/plumesign_build.py），哈希随发版钉在这里，打了不一样的内核就拒打（同 Windows）
 IMPACTOR_LINUX = 'Impactor-linux-x86_64.AppImage'
 PLUMESIGN_LINUX = 'plumesign-linux-x86_64'
-BUNDLED_LINUX = {PLUMESIGN_LINUX: '2773f2413031c3f748730bd0b808cbb552fa4f1dc2323e40ed9a2a1765d8c578'}   # s2a8 通用壳（补丁 0001～0007），Linux x86_64
+BUNDLED_LINUX = {PLUMESIGN_LINUX: '38e06bed3a4522d598dc5a7b6913bc9e45ca866b64e7c2597ac59f9d7b0e3b0b'}   # s2a8 通用壳（补丁 0001～0008；0008 让 --udid 查设备也认 USBMUXD_SOCKET_ADDRESS），Linux x86_64
 # Mac 启动器随包同版 plumesign（0.6.0 通用壳：Mac 的 Apple ID 改用它登录、签名，自管私钥，免费团队也能签程序库）。
 #   自编 v2.7.3-s2a8 通用版（补丁 0001～0007；0006 按公钥复用证书，导入的 SideStore 证书也认，#2015；0007 多个团队时不弹选单）（Mac 实机，rustc 1.94.0，固定目标目录）；Mac 发版要公证，随包时由 sign_release.sh 用我们的开发者身份重签外层签名，内容不改
 PLUMESIGN_MAC = 'plumesign-macos-universal'
