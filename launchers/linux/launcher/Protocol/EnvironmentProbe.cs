@@ -49,7 +49,7 @@ public static class EnvironmentProbe
         info.Arguments = Arguments(
             paths,
             "python -X utf8 pack/jobs/winenv.py --json --request \"%S2A_UI_REQUEST%\"",
-            "python3 -X utf8 pack/jobs/linuxenv.py --json --request \"$S2A_UI_REQUEST\"");
+            "python3 -X utf8 pack/jobs/linuxenv_ios.py --json --request \"$S2A_UI_REQUEST\"");
         return info;
     }
 

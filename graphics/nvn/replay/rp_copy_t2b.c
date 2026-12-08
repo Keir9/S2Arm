@@ -3,6 +3,13 @@
 // 贴图到缓冲的录制回放：GPU 拷到池镜像，段成功后才回写真实写过的行。
 #include "rp_exec.h"
 #include "rp_res.h"
+#include "rp_rscale.h"
+// 内部分辨率（rp_rscale.h）：这些入口在 rp_res.c / rp_pass.c 里；只编回放核一部分的宿主单测不链它们（地址为空），开关关着时也走不到调用
+// 弱链接[replay]：rp_rs_native
+#pragma weak rp_rs_native
+// 弱链接[replay]：rp_rec_t2b（逐帧记录 rec=，rp_draw.c；只编回放核一部分的单测不链它）
+void rp_rec_t2b(const tex_t *t, uint32_t lv, const NVNcopyRegion *r, uint64_t dst, uint64_t bytes);
+#pragma weak rp_rec_t2b
 #include "nvn_unimpl.h"
 #include "nvn_fmt_info.h"
 #include <stdint.h>
@@ -79,6 +86,7 @@ void rp_op_copy_t2b(nvn_gpu_cmd c, const p_copy_b2t *o, const void *rec) {
             .level = lv, .has_level = 1,
         });
     }
+    if (rp_rs_on()) rp_rs_native(c, t, "拷进缓冲（读回）");   // 内部分辨率：读回按游戏坐标，缩放存储先换回原尺寸（关着时一句返回）
     nvn_gpu_tex gpu = rp_tex_resolve(t, c);
     if (!gpu) return;
     nvn_gpu_buf buf = NULL; uint64_t off = 0;
@@ -88,6 +96,7 @@ void rp_op_copy_t2b(nvn_gpu_cmd c, const p_copy_b2t *o, const void *rec) {
     }
     if (!nvn_gpu_buf_cpu(buf)) { nvn_unimpl("buf", "t2b_mirror_not_cpu_visible", rec); return; }
     if (!rp_post_gpu_write_rows(o->src, bytes, row, img, rows, (uint32_t)nz)) { nvn_unimpl("buf", "t2b_write_registration", rec); return; }
+    if (rp_rec_t2b) rp_rec_t2b(t, lv, &o->r, o->src, total);
     NVNcopyRegion r = o->r; r.zoffset = 0; r.depth = 1;
     for (int32_t z = 0; z < nz; z++) {
         uint32_t layer = l0 + (uint32_t)o->r.zoffset + (uint32_t)z;

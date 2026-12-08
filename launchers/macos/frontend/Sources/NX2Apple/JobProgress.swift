@@ -72,7 +72,12 @@ struct JobProgress: Equatable {
     func sinceAdvance(at now: Date) -> Double? { advancedAt.map { max(0, now.timeIntervalSince($0)) } }
 
     /// 作业结束：最后一步的用时到此为止。
-    mutating func finish(at now: Date = Date()) { track.finish(at: now.timeIntervalSince1970) }
+    /// 作业结束。succeeded：成功收尾时整单记满（作业层成功结果那条事件带 overall = 1，但它到的时候作业页多半已按出口标成结束、
+    ///   ingest 不再收，整单就停在上一条的 0.99；控制口 /state 的 overall 据此验收会判错）。失败 / 取消停在原处（同 pack/jobs/overall.py）
+    mutating func finish(at now: Date = Date(), succeeded: Bool = false) {
+        track.finish(at: now.timeIntervalSince1970)
+        if succeeded, overall != nil { overall = 1 }
+    }
 
     /// 本阶段计数占比（没有总量为 nil）。
     var fraction: Double? { guard let done, let total, total > 0 else { return nil }; return min(1, done / total) }

@@ -24,7 +24,7 @@ src=(
     graphics/nvn/gfx/nvn/{nvn_dirty,nvn_fmt_expand,nvn_tex}.c
     graphics/nvn/gfx/tex/nvn_deswizzle.c
     android/native/nvn/{backend_vulkan,nvn_pipe_flight,nvn_vk_pipe_once,nvn_vk_format,nvn_vk_bcdec,nvn_vk_driver_cache}.c
-    android/native/direct/{vk_device,gs_path,sha256}.c
+    android/native/direct/{vk_device,gs_path}.c runtime/src/s2a_sha256.c
     android/native/capprobe/capprobe_host.c
 )
 cc -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter \

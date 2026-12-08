@@ -101,6 +101,56 @@ class ShellIpaExport(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in folder.iterdir()), ["S2Arm.ipa"])
         self.assertEqual((folder / "S2Arm.ipa").read_bytes(), b"previous")
 
+    def test_windows_held_previous_ipa_is_replaced_not_refused(self):
+        # #2648：Windows 上旧 S2Arm.ipa 被别的程序开着时，不带 POSIX 语义的 os.replace（MoveFileEx）换它报 WinError 5、次次都败。
+        #   在 Mac 上按 Windows 语义模拟：os.replace 目标已存在就抛 PermissionError(winerror=5)；POSIX 语义替换（winproc.replace_file）能换，
+        #   不带共享删除的占用方前两次也拒、第三次放开。期望（手写）：换成新 ipa、不留 .partial；占用一直不放 → 抛原错、上一份照旧
+        import core
+        import os
+        folder = Path(self.c.library) / "S2Arm 游戏包"; folder.mkdir()
+        (folder / "S2Arm.ipa").write_bytes(b"previous")
+        real_replace = os.replace
+
+        def refused():
+            e = PermissionError(13, "拒绝访问。")
+            e.winerror = 5
+            return e
+
+        def move_file_ex(src, dst):
+            if Path(dst).exists():
+                raise refused()
+            return real_replace(src, dst)
+
+        class NtOs:
+            name = "nt"
+            def __getattr__(self, k):
+                return getattr(os, k)
+
+        holds = [2]
+        def posix_replace(src, dst):
+            if holds[0]:
+                holds[0] -= 1
+                raise refused()
+            return real_replace(src, dst)
+
+        self.c.r["widget"] = False
+        with patch.object(os, "replace", move_file_ex), patch.object(core, "os", NtOs()), \
+                patch.object(core.winproc, "replace_file", posix_replace), patch.object(core.time, "sleep", lambda s: None):
+            r = self.export()
+            self.assertEqual(self.names(r["ipa"]), [APP])
+            self.assertEqual(holds, [0], "前两次被拒后重试换上")
+            self.assertEqual(sorted(p.name for p in folder.iterdir() if p.name.endswith(".partial")), [])
+            # 负对照：占用一直不放 → 有界重试后照抛原错，不吞；上一份不动、半个临时文件清掉
+            print('【负对照开始】', flush=True)
+            self.addCleanup(print, '【负对照结束】', flush=True)
+            before = (folder / "S2Arm.ipa").read_bytes()
+            holds[0] = 10 ** 6
+            with patch.object(packer, "assemble_shell", lambda c, dest=None: (self.fake_shell(c, dest=dest)[0], [], "SHELL2")):
+                with self.assertRaises(PermissionError):
+                    install._write_shell_ipa(self.c)
+            self.assertEqual((folder / "S2Arm.ipa").read_bytes(), before)
+            self.assertEqual(sorted(p.name for p in folder.iterdir() if p.name.endswith(".partial")), [])
+
     def test_update_phone_export_routes_here(self):
         # 「导出新版 S2Arm」（更新作业带 mode=export）开关开着也出通用 ipa
         self.assembled = 0

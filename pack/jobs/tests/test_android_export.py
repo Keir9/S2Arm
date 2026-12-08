@@ -11,6 +11,7 @@ import struct
 import sys
 import tarfile
 import tempfile
+import threading
 import types
 import unittest
 from unittest import mock
@@ -21,6 +22,14 @@ sys.path.insert(0, str(JOBS))
 sys.path.insert(0, str(ROOT))
 import android_export  # noqa: E402
 import export_plan  # noqa: E402
+import milestones as ms  # noqa: E402
+
+
+def job_attrs(test):
+    """整单进度（milestones 发计划 / 进段 / 记历史）要的几样，真 Context 都有：锁、事件、私有目录（本机历史写在这里）"""
+    tmp = tempfile.TemporaryDirectory()
+    test.addCleanup(tmp.cleanup)
+    return dict(guard=threading.RLock(), emit=lambda *a, **k: None, private=Path(tmp.name))
 
 
 class SwitchTests(unittest.TestCase):
@@ -58,9 +67,10 @@ class BannerTests(unittest.TestCase):
         # 游戏库这款文件夹里有商店横图 → 交给安卓出包（S2A_ANDROID_BANNER）；没有就不交
         with tempfile.TemporaryDirectory() as tmp:
             banner = Path(tmp) / "banner.jpg"
-            c = mock.Mock(engine=Path(tmp), r={"gameId": "0100000000ABCDEF"})
+            c = mock.Mock(engine=Path(tmp), r={"gameId": "0100000000ABCDEF"}, library=Path(tmp), **job_attrs(self))
+            c.catalog.return_value = {"games": []}
             seen = []
-            fake = mock.Mock(build=lambda c, extra_env=None: seen.append(dict(extra_env)) or {})
+            fake = mock.Mock(build=lambda c, extra_env=None, on_line=None: seen.append(dict(extra_env)) or {})
             with mock.patch.dict(os.environ, {"S2A_ANDROID_EXPORT": "1"}), \
                     mock.patch.dict(sys.modules, {"pack.targets.android": mock.Mock(adapter=fake), "pack.targets.android.adapter": fake}), \
                     mock.patch.object(android_export, "engine_dir", return_value=None), \
@@ -155,7 +165,19 @@ RAW = {"exefs/main.npdm": b"npdm" * 9, "ctl/control.nacp": b"nacp" * 50, "aoc.ts
 DERIVED = {"s2a_caps.tsv": b"plat\tandroid\n", "icon.jpg": b"\xff\xd8jpg", "exefs/addr_need.tsv": b"need\n",
            "shaders/direct/b-x-vk/lib.idx": b"lib"}   # 照旧按文件进 .s2arm 的 pack/
 PROGRAM = {"modules/main.patched.bin": MODULE, "modules/main.fixups.tsv": b"# TARGET\tandroid\n", "modules/nro/a.patched.bin": b"nro"}
-ROMFS = {"romfs.std": b"std-romfs-image"}   # make_pack 包里的 RomFS 行：产物根没有 RomFS（不跑 romfs_index），这行只核「不列进 index、不进 .s2arm」
+def tiny_std(name, payload):
+    """按标准 RomFS 公开格式手写的最小镜像（同 tests/img_test.py ⑯）：根目录 + 一个文件（头 0x50、目录 / 文件哈希表与元数据、数据区 0x200 起）"""
+    nm = name.encode(); nmp = nm + b"\0" * (-len(nm) % 4)
+    dmeta = struct.pack("<6I", 0, 0xFFFFFFFF, 0xFFFFFFFF, 0, 0xFFFFFFFF, 0)
+    fmeta = struct.pack("<IIQQII", 0, 0xFFFFFFFF, 0, len(payload), 0xFFFFFFFF, len(nm)) + nmp
+    dho, dmo = 0x50, 0x54; fho = dmo + len(dmeta); fmo = fho + 4; data = 0x200
+    b = struct.pack("<10Q", 0x50, dho, 4, dmo, len(dmeta), fho, 4, fmo, len(fmeta), data) + struct.pack("<I", 0) + dmeta + struct.pack("<I", 0) + fmeta
+    return b + b"\0" * (data - len(b)) + payload
+
+
+# make_pack 包里的 RomFS 行：产物根没有 RomFS（不跑 romfs_index），这行核「不列进 index、不进 .s2arm」。12-07 起产物根没有 RomFS 时 pack/img.py write 取资源包里这份
+#   原版镜像写 RomFS 段（adoptProduct 收的程序件根同形），所以要是合法的标准 RomFS（原先假字节 b"std-romfs-image" 只因不读才没事）
+ROMFS = {"romfs.std": tiny_std("data.bin", b"std-romfs-image")}
 REWRITE_ABI = "android-sp-safe-v1"   # 安卓改写约定（make_pack.REWRITE_ABI / BootContract.REWRITE_ABI），手机导入按 s2arm.json rewriter_id 严格比对
 
 
@@ -235,12 +257,12 @@ def two_piece_problems(folder):
     artifact = json.loads(files.get("pack/game-build-artifact.json", b"{}"))
     if (manifest.get("version"), artifact.get("romfs"), artifact.get("contentRoot")) != (2, "game.img", "sha256-" + hashlib.sha256(index).hexdigest()):
         bad.append(f"manifest 版本 / artifact romfs / contentRoot 不对：{manifest.get('version')} {artifact.get('romfs')} {artifact.get('contentRoot')}")
-    for rel, data in RAW.items():
+    for rel, data in {**RAW, **ROMFS}.items():   # 包里的 RomFS 镜像进 .img 的 RomFS 段（12-07：产物根没有 RomFS 时 img.write 取它，原先这种形态出的 .img 没有 RomFS 段）
         if data not in img:
             bad.append(f".img 里没有原始资源 {rel}")
-    for rel, data in {**DERIVED, **PROGRAM, **ROMFS}.items():
+    for rel, data in {**DERIVED, **PROGRAM}.items():
         if data in img:
-            bad.append(f"派生件 / 程序 / 包里的 RomFS 镜像 {rel} 不该进 .img")
+            bad.append(f"派生件 / 程序 {rel} 不该进 .img")
     for rel in {**RAW, **PROGRAM, **ROMFS}:
         if "pack/" + rel in files:
             bad.append(f"{rel} 不该进 .s2arm 的 pack/（原始资源在 .img 里，模块在 program/）")
@@ -266,8 +288,8 @@ class TwoPieceTests(unittest.TestCase):
         runs = []
         events = {}
 
-        def run(cmd, log, env=None, cwd=None):
-            runs.append(dict(cmd=[str(x) for x in cmd], env=dict(env or {})))
+        def run(cmd, log, env=None, cwd=None, on_line=None):
+            runs.append(dict(cmd=[str(x) for x in cmd], env=dict(env or {}), on_line=on_line))
             out = Path(str(cmd[cmd.index("--out") + 1]))
             delivery = out / self.package.DELIVERY
             made = self.base / "made"
@@ -286,15 +308,25 @@ class TwoPieceTests(unittest.TestCase):
                                   fonts_dir=lambda: self.base, env=lambda: {"PATH": os.defpath}, run=run, runs=runs, events=events)
         return c
 
-    def build(self, c):
+    def build(self, c, module=None, **kw):
         import library
         import core
         with mock.patch.object(library, "require_game"), mock.patch.object(library, "selected_packages", return_value=[]), \
-                mock.patch.object(self.adapter, "selected_sources", return_value=["src"]), \
+                self.shared_extract(), \
                 mock.patch("host_update.engine_compat", return_value=dict(hostAbi=3, dmshChain="c1")), \
                 mock.patch.object(core, "packed_by", return_value={"packed_by_version": "v0.7.0", "packed_by_build": "abcdef012"}), \
                 mock.patch("ipa.dotnet_sdk", return_value=(self.base, self.base / "dotnet")):
-            return self.adapter.build(c)
+            return (module or self.adapter).build(c, **kw)
+
+    @contextlib.contextmanager
+    def shared_extract(self):
+        """共用解包（build.ensure_extract）与查补丁（patches.prepare）换成替身：解包目录 = <临时>/extract；prepare 记下调用、照真实现的样子往 env 写补丁索引目录"""
+        self.prepared = []
+        def prepare(c, game, extraction, env, target="mac"):
+            self.prepared.append((game["id"], str(extraction), target))
+            env["S2A_CPATCH_DIRS"] = "/idx/widescreen"
+        with mock.patch("build.ensure_extract", return_value=self.base / "extract"), mock.patch("patches.prepare", side_effect=prepare):
+            yield
 
     def test_two_piece_shape_pairing_and_result_fields(self):
         result = self.build(self.context())
@@ -305,6 +337,51 @@ class TwoPieceTests(unittest.TestCase):
                          (str(folder / (NAME + ".s2arm")), str(folder / (NAME + ".img")), str(folder)))
         self.assertEqual(result["outputBytes"], (folder / (NAME + ".s2arm")).stat().st_size + (folder / (NAME + ".img")).stat().st_size)
         self.assertEqual(two_piece_problems(folder), [])
+
+    def test_on_line_reaches_oneclick(self):
+        """作业层给的逐行认行器（milestones.OneclickLines）原样交给一键出包（c.run 的 on_line）：不交，整单进度从头到尾停在解包"""
+        sink = lambda text: None
+        c = self.context()
+        self.build(c, on_line=sink)
+        self.assertIs(c.runs[-1]["on_line"], sink)
+
+    def test_negative_control_on_line_dropped_is_caught(self):
+        print('【负对照开始】', flush=True)   # 按设计红的反证输出不进门禁红步摘要（tools/test_wired_lint.py 负对照标记）
+        self.addCleanup(print, '【负对照结束】', flush=True)
+        src = Path(self.adapter.__file__).read_text(encoding="utf-8")
+        self.assertEqual(src.count(", on_line=on_line)"), 2)   # Mac / Windows 两个分支
+        old = types.ModuleType("adapter_without_on_line")   # 改前：一键出包输出没人认
+        old.__file__ = self.adapter.__file__
+        exec(compile(src.replace(", on_line=on_line)", ")"), self.adapter.__file__, "exec"), old.__dict__)
+        c = self.context()
+        self.build(c, old, on_line=lambda text: None)
+        self.assertIsNone(c.runs[-1]["on_line"])
+
+    def test_patches_prepared_like_ios_and_reach_oneclick(self):
+        """同 iPhone 出包：解包后调 patches.prepare（target = android，按 S 级优化勾选），它写进 env 的补丁索引原样交给一键出包；一键出包从共用解包目录往下（--from-extract）。
+        期望手写：prepare 调一次、参数 (程序号, 解包目录, android)；oneclick 的 env 带 S2A_CPATCH_DIRS=/idx/widescreen、命令带 --from-extract <解包目录>"""
+        c = self.context()
+        self.build(c)
+        extract = str(self.base / "extract")
+        self.assertEqual(self.prepared, [(GID, extract, "android")])
+        self.assertEqual(len(c.runs), 1)
+        cmd = c.runs[0]["cmd"]
+        self.assertEqual(cmd[cmd.index("--from-extract") + 1], extract)
+        self.assertEqual(c.runs[0]["env"].get("S2A_CPATCH_DIRS"), "/idx/widescreen")
+        # 负对照：撤掉 prepare 那一行（修前的安卓出包）→ 补丁索引到不了一键出包
+        print('【负对照开始】', flush=True)   # 按设计红的反证输出不进门禁红步摘要（tools/test_wired_lint.py 负对照标记）
+        self.addCleanup(print, '【负对照结束】', flush=True)
+        src = Path(self.adapter.__file__).read_text(encoding="utf-8")
+        line = "            patches.prepare(c, game, extraction, env, target='android')\n"
+        self.assertEqual(src.count(line), 1)
+        old = types.ModuleType("adapter_without_prepare")
+        old.__file__ = self.adapter.__file__
+        exec(compile(src.replace(line, ""), self.adapter.__file__, "exec"), old.__dict__)
+        c2 = self.context()
+        with mock.patch.object(old, "deliver", return_value=(Path(os.devnull), Path(os.devnull))):
+            self.build(c2, old)
+        self.assertEqual(self.prepared, [])
+        self.assertIsNone(c2.runs[0]["env"].get("S2A_CPATCH_DIRS"))
 
     def test_negative_controls_make_the_shape_check_red(self):
         print('【负对照开始】', flush=True)   # 按设计红的反证输出不进门禁红步摘要（tools/test_wired_lint.py 负对照标记）
@@ -329,7 +406,7 @@ class TwoPieceTests(unittest.TestCase):
         def attempt(module, c):
             import library
             with mock.patch.object(library, "require_game"), mock.patch.object(library, "selected_packages", return_value=[]), \
-                    mock.patch.object(module, "selected_sources", return_value=["src"]), mock.patch("ipa.dotnet_sdk", return_value=(None, None)), \
+                    self.shared_extract(), mock.patch("ipa.dotnet_sdk", return_value=(None, None)), \
                     mock.patch("toolchain.reader", return_value=Path("/App/Binaries/Reader/nx_unpack")), \
                     mock.patch.object(module, "deliver", return_value=(Path(os.devnull), Path(os.devnull))):
                 try:
@@ -342,19 +419,65 @@ class TwoPieceTests(unittest.TestCase):
         self.assertEqual(len(c.runs), 1)
         self.assertNotIn("DOTNET", c.runs[0]["env"])
         self.assertNotIn("DOTNET_ROOT", c.runs[0]["env"])
-        if os.name != "nt":   # 自带读取器交给 oneclick.sh（同 iPhone 出包）：它见到 S2A_PREBUILT_TOOLS + S2A_NX_UNPACK 就不找 .NET SDK
+        if sys.platform == "darwin":   # Mac 自带读取器交给 oneclick.sh（同 iPhone 出包）：它见到 S2A_PREBUILT_TOOLS + S2A_NX_UNPACK 就不找 .NET SDK
             self.assertEqual(c.runs[0]["env"].get("S2A_NX_UNPACK"), "/App/Binaries/Reader/nx_unpack")
         self.assertEqual(attempt(self.adapter, self.context()), "dotnet_sdk_missing" if os.name != "nt" else "ok")   # 源码树开发构建照旧要 SDK
         # 负对照：判法恢复成旧的（不看 engineBundle，只要 SDK）→ 随包模式也报 dotnet_sdk_missing
         print('【负对照开始】', flush=True)   # 按设计红的反证输出不进门禁红步摘要（tools/test_wired_lint.py 负对照标记）
         self.addCleanup(print, '【负对照结束】', flush=True)
         src = Path(self.adapter.__file__).read_text(encoding="utf-8")
-        new = "packaged = os.name == 'nt' or bool(c.r.get('engineBundle'))"
+        new = "packaged = os.name == 'nt' or bool(c.r.get('engineBundle')) or bool(env.get('S2A_PREBUILT_TOOLS'))"
         self.assertEqual(src.count(new), 1)
         old = types.ModuleType("adapter_old_dotnet_rule")
         old.__file__ = self.adapter.__file__
         exec(compile(src.replace(new, "packaged = os.name == 'nt'"), self.adapter.__file__, "exec"), old.__dict__)
         self.assertEqual(attempt(old, self.context(engineBundle=True)), "dotnet_sdk_missing" if os.name != "nt" else "ok")
+
+
+    def test_linux_bundle_runs_python_orchestration(self):
+        """Linux 随包运行时（作业环境里有 S2A_PREBUILT_TOOLS，core.Context.env 的 Linux 分支给）：同 Windows 走 pack/orch/oneclick_win.py 的 Python 编排，
+        不落到 Mac 的 oneclick.sh、不要 .NET SDK、不塞 Mac 自带读取器；字体 / 密钥经 S2A_FONTS / S2A_KEYS 交下去。期望手写"""
+        class LinuxSys:
+            platform = "linux"
+            def __getattr__(self, key): return getattr(sys, key)
+        def attempt(module, c, sdk=(None, None)):
+            import library
+            with mock.patch.object(library, "require_game"), mock.patch.object(library, "selected_packages", return_value=[]), \
+                    self.shared_extract(), mock.patch("ipa.dotnet_sdk", return_value=sdk), \
+                    mock.patch("toolchain.reader", side_effect=AssertionError("Linux 不取 Mac 自带读取器")), \
+                    mock.patch.object(module, "sys", LinuxSys()), \
+                    mock.patch.object(module, "deliver", return_value=(Path(os.devnull), Path(os.devnull))):
+                try:
+                    module.build(c)
+                except android_export.Failure as e:
+                    return e.code
+            return "ok"
+        def context():
+            c = self.context()
+            c.env = lambda: {"PATH": os.defpath, "S2A_PREBUILT_TOOLS": "/opt/S2Arm/Engine/Binaries/Prepare"}
+            return c
+        c = context()
+        self.assertEqual(attempt(self.adapter, c), "ok")
+        cmd, env = c.runs[0]["cmd"], c.runs[0]["env"]
+        self.assertEqual(cmd[3:5], ["-m", "pack.orch.oneclick_win"])
+        self.assertFalse([x for x in cmd if x.endswith("oneclick.sh")])
+        self.assertEqual((env.get("S2A_FONTS"), env.get("S2A_KEYS")), (str(self.base), str(self.base / "keys")))
+        self.assertNotIn("DOTNET", env); self.assertNotIn("S2A_NX_UNPACK", env)
+        # 负对照：改前的分支（只有 Windows 走 Python 编排、Linux 不算随包）→ Linux 上要 .NET SDK；给了 SDK 也落到 oneclick.sh
+        print('【负对照开始】', flush=True)   # 按设计红的反证输出不进门禁红步摘要（tools/test_wired_lint.py 负对照标记）
+        self.addCleanup(print, '【负对照结束】', flush=True)
+        src = Path(self.adapter.__file__).read_text(encoding="utf-8")
+        rule = " or bool(env.get('S2A_PREBUILT_TOOLS'))"
+        branch = "if os.name == 'nt' or sys.platform.startswith('linux'):"
+        self.assertEqual((src.count(rule), src.count(branch)), (1, 1))
+        old = types.ModuleType("adapter_before_linux")
+        old.__file__ = self.adapter.__file__
+        exec(compile(src.replace(rule, "").replace(branch, "if os.name == 'nt':"), self.adapter.__file__, "exec"), old.__dict__)
+        self.assertEqual(attempt(old, context()), "dotnet_sdk_missing")
+        __import__("shutil").rmtree(self.library / "Android")   # 替身一键出包每次新建交付目录：清掉上一回的
+        c2 = context()
+        self.assertEqual(attempt(old, c2, sdk=(self.base, self.base / "dotnet")), "ok")
+        self.assertTrue(c2.runs[0]["cmd"][1].endswith("oneclick.sh"))
 
 
 REASON_CASES = [   # (adb 原文, pm path 查到通用 App 没有, 期望原因)：按接口约定手写
@@ -439,7 +562,8 @@ class BuildJobTests(unittest.TestCase):
         made = dict(target="android", s2arm="/l/A/G/n.s2arm", img="/l/A/G/n.img", folder="/l/A/G", outputBytes=9)
         from pack.targets.android import adapter
         for serial in (None, "SER1"):
-            c = types.SimpleNamespace(r=dict(installSerial=serial) if serial else {}, engine=ROOT, begin=lambda *_: None)
+            c = types.SimpleNamespace(r=dict(installSerial=serial) if serial else {}, engine=ROOT, begin=lambda *_: None,
+                                      library=Path("/nonexistent"), catalog=lambda: {"games": []}, **job_attrs(self))
             with mock.patch.dict(os.environ, {"S2A_ANDROID_EXPORT": "1"}), mock.patch.object(adapter, "build", return_value=dict(made)), \
                     mock.patch.object(android_export, "fetch_adb", return_value="adb"), \
                     mock.patch.object(android_export, "push_to_phone") as push, \
@@ -452,12 +576,13 @@ class BuildJobTests(unittest.TestCase):
                 push.assert_not_called()
 
 
-def adb_missing_problems(job):
+def adb_missing_problems(job, test):
     """带 installSerial、adb 下载失败：判据 → 不符的条目；空 = 合格。
     两件套照出（adapter.build 跑过）、报 android_install_failed、reason=adb_missing、facts 带两个文件路径、没去推"""
     made = dict(target="android", s2arm="/l/A/G/n.s2arm", img="/l/A/G/n.img", folder="/l/A/G", outputBytes=9)
     from pack.targets.android import adapter
-    c = types.SimpleNamespace(r=dict(installSerial="SER1"), engine=ROOT, begin=lambda *_: None)
+    c = types.SimpleNamespace(r=dict(installSerial="SER1"), engine=ROOT, begin=lambda *_: None,
+                              library=Path("/nonexistent"), catalog=lambda: {"games": []}, **job_attrs(test))
     bad = []
     with mock.patch.dict(os.environ, {"S2A_ANDROID_EXPORT": "1"}), mock.patch.object(adapter, "build", return_value=dict(made)) as build, \
             mock.patch.object(android_export, "fetch_adb", side_effect=android_export.Failure("下载失败", code="adb_download_failed")), \
@@ -480,19 +605,19 @@ def adb_missing_problems(job):
 
 class AdbMissingTests(unittest.TestCase):
     def test_adb_missing_still_builds_and_reports_push_failure(self):
-        self.assertEqual(adb_missing_problems(android_export.build_job), [])
+        self.assertEqual(adb_missing_problems(android_export.build_job, self), [])
 
     def test_negative_control_fetch_before_build_is_caught(self):
         print('【负对照开始】', flush=True)   # 按设计红的反证输出不进门禁红步摘要（tools/test_wired_lint.py 负对照标记）
         self.addCleanup(print, '【负对照结束】', flush=True)
         src = Path(android_export.__file__).read_text(encoding="utf-8")
-        new = '    result = adapter.build(c, extra_env=extra)   # 两件套照出'
+        new = '        result = adapter.build(c, extra_env=extra, on_line=lines)   # 两件套照出'
         self.assertEqual(src.count(new), 1)
         old = types.ModuleType("android_export_old_fetch_first")   # 改前：出包前先 fetch_adb
         old.__file__ = android_export.__file__
-        exec(compile(src.replace(new, '    fetch_adb(c)\n' + new), android_export.__file__, "exec"), old.__dict__)
+        exec(compile(src.replace(new, '        fetch_adb(c)\n' + new), android_export.__file__, "exec"), old.__dict__)
         with mock.patch.object(old, "fetch_adb", side_effect=android_export.Failure("下载失败", code="adb_download_failed")):
-            problems = adb_missing_problems(old.build_job)
+            problems = adb_missing_problems(old.build_job, self)
         self.assertIn("两件套没出", problems)
         self.assertTrue(any(p.startswith("码是 adb_download_failed") for p in problems), problems)
 
@@ -514,7 +639,7 @@ class ReuseTests(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def fake_build(self, c, extra_env=None):
+    def fake_build(self, c, extra_env=None, on_line=None):
         self.builds += 1
         out = self.lib / "Android" / self.GID
         out.mkdir(parents=True, exist_ok=True)
@@ -529,7 +654,8 @@ class ReuseTests(unittest.TestCase):
             r["installSerial"] = serial
         if sgrade is not None:
             r["sgrade"] = sgrade
-        c = types.SimpleNamespace(r=r, engine=ROOT, library=self.lib, begin=lambda *_: None, catalog=lambda: {"games": [self.game]})
+        c = types.SimpleNamespace(r=r, engine=ROOT, library=self.lib, begin=lambda *_: None, catalog=lambda: {"games": [self.game]},
+                                  **job_attrs(self))
         with mock.patch.dict(os.environ, {"S2A_ANDROID_EXPORT": "1"}), mock.patch.object(adapter, "build", side_effect=self.fake_build), \
                 mock.patch.object(android_export, "fetch_adb", return_value="adb"), \
                 mock.patch.object(android_export, "push_to_phone") as push, \
@@ -578,6 +704,218 @@ class ReuseTests(unittest.TestCase):
         n = self.builds
         r, _ = self.job()
         self.assertEqual((self.builds, r.get("reused")), (n + 1, None))
+
+
+
+class CatalogStatusTests(unittest.TestCase):
+    """游戏库目录的安卓状态（catalog_status，12-05）：没出过 → None；出过 → 两件套路径 + 出包版本 + update 原因码。
+    期望按约定手写：原因码只有 game / launcher / engine 三种；两件套被动过 / 删掉 / 记录没了 → None（当没出过）"""
+    SHARED = dict(packedBy=dict(packed_by_version="1.0", packed_by_build="abc"), engine="")
+    GID = ReuseTests.GID
+    setUp, tearDown, fake_build, job = ReuseTests.setUp, ReuseTests.tearDown, ReuseTests.fake_build, ReuseTests.job   # 借出包替身，不重跑 ReuseTests 的用例
+
+    def status(self, shared=SHARED):
+        c = types.SimpleNamespace(library=self.lib)
+        return android_export.catalog_status(c, self.game, shared)
+
+    def test_never_packed(self):
+        self.assertIsNone(self.status())
+
+    def test_packed_fields(self):
+        self.job(serial=None)
+        out = self.lib / "Android" / self.GID
+        got = self.status()
+        self.assertEqual({k: got[k] for k in ("s2arm", "img", "folder", "packedBy", "update")},
+                         dict(s2arm=str(out / "N.s2arm"), img=str(out / "N.img"), folder=str(out),
+                              packedBy=dict(packed_by_version="1.0", packed_by_build="abc"), update=[]))
+        self.assertEqual(got["at"], os.stat(out / "N.s2arm").st_mtime_ns // 1_000_000_000)
+
+    def test_update_reasons(self):
+        """每变一项只多出对应的原因码；回到一致后为空"""
+        self.job(serial=None)
+        out = self.lib / "Android" / self.GID
+        cases = [("不变", self.status(), [])]
+        cases.append(("出包版本变了", self.status(dict(self.SHARED, packedBy=dict(packed_by_version="1.1", packed_by_build="def"))), ["launcher"]))
+        cases.append(("预编引擎变了", self.status(dict(self.SHARED, engine="e" * 64)), ["engine"]))
+        cases.append(("共用身份取不到：不判 launcher / engine", self.status(None), []))
+        self.game["packages"][1]["version"] = 131072
+        cases.append(("更新版本变了", self.status(), ["game"]))
+        cases.append(("三项都变", self.status(dict(packedBy={}, engine="e")), ["game", "launcher", "engine"]))
+        self.game["packages"][1]["version"] = 65536
+        cases.append(("改回来", self.status(), []))
+        self.assertEqual([(n, got["update"]) for n, got, want in cases if got is None or got["update"] != want], [])
+        self.assertTrue((out / android_export.RECEIPT).is_file())
+
+    def test_gone_or_touched_is_none(self):
+        out = self.lib / "Android" / self.GID
+        cases = []
+        for name, act in (("动过 .img", lambda: os.utime(out / "N.img", ns=(1, 1))),
+                          ("删了 .s2arm", lambda: (out / "N.s2arm").unlink()),
+                          ("记录没了", lambda: (out / android_export.RECEIPT).unlink())):
+            self.job(serial=None)
+            ok_before = self.status() is not None
+            act()
+            cases.append((name, ok_before and self.status() is None))
+        self.assertEqual([n for n, ok in cases if not ok], [])
+
+
+class PhoneGamesTests(unittest.TestCase):
+    """手机总控台（12-05）：phone_games 读手机上 媒体目录/games/<程序号>/game.img 的 IMG 头比资源包号。期望按约定手写"""
+    A, B, C = "0100000000000A00", "0100000000000B00", "0100000000000C00"
+
+    @staticmethod
+    def head(gid, pid):   # pack/img.py HDR：<8sII16s64s5Q
+        return struct.pack("<8sII16s64s5Q", b"S2AIMG01", 1, 0, gid.encode(), pid.encode(), 0, 0, 0, 0, 0)
+
+    def adb(self, installed=True, blocks=None, version="0.7.1"):
+        def fake(adb, serial, *args, timeout=600):
+            cmd = " ".join(map(str, args))
+            if "pm path" in cmd:
+                return (0, "package:/data/app/base.apk\n") if installed else (1, "")
+            if "dumpsys package" in cmd:
+                return 0, f"    versionCode=7001 minSdk=34\n    versionName={version}\n"
+            if "game.img" in cmd:
+                out = ""
+                for name, data in blocks or []:
+                    out += f"== /sdcard/Android/media/org.s2arm.android/games/{name}/\n"
+                    out += "".join(f" {b:02x}" + ("\n" if i % 16 == 15 else "") for i, b in enumerate(data)) + "\n"
+                return 0, out
+            raise AssertionError(cmd)
+        return fake
+
+    def test_not_installed(self):
+        with mock.patch.object(android_export, "_adb", side_effect=self.adb(installed=False)):
+            self.assertEqual(android_export.phone_games("adb", "S", {}), dict(appInstalled=False, appVersion=None, games=[]))
+
+    def test_games_against_library(self):
+        library = {self.A: dict(name="甲", packId="p" * 64, packedBy=dict(packed_by_version="0.7.1")),
+                   self.B: dict(name="乙", packId="q" * 64, packedBy=dict(packed_by_version="0.7.0")),
+                   self.C: dict(name="丙", packId=None, packedBy=None)}
+        blocks = [(self.A.lower(), self.head(self.A, "p" * 64)), (self.B, self.head(self.B, "x" * 64)),
+                  (self.C, self.head(self.C, "y" * 64)), ("notagame", self.head(self.A, "p" * 64)),
+                  ("0100000000000D00", b"not an image" * 20), ("*", b"")]
+        with mock.patch.object(android_export, "_adb", side_effect=self.adb(blocks=blocks)):
+            got = android_export.phone_games("adb", "S", library)
+        self.assertEqual(got, dict(appInstalled=True, appVersion="0.7.1", games=[
+            dict(gameId=self.A, name="甲", packId="p" * 64, matchesLibrary=True, packedBy=dict(packed_by_version="0.7.1")),
+            dict(gameId=self.B, name="乙", packId="x" * 64, matchesLibrary=False, packedBy=None),
+            dict(gameId=self.C, name="丙", packId="y" * 64, matchesLibrary=None, packedBy=None)]))
+
+    def test_img_pack_id(self):
+        self.assertEqual(android_export.img_pack_id(self.head(self.A, "abc")), "abc")
+        self.assertIsNone(android_export.img_pack_id(b"S2AIMG01" + b"\0" * 10))
+        self.assertIsNone(android_export.img_pack_id(b"NOTIMG01" + b"\0" * 200))
+
+    def test_devices_job_games_only_when_asked(self):
+        c = types.SimpleNamespace(r=dict(games=True), catalog=lambda: {"games": []})
+        devs = [dict(serial="S1", state="device", model="m"), dict(serial="S2", state="unauthorized", model="n")]
+        with mock.patch.dict(os.environ, {"S2A_ANDROID_EXPORT": "1"}), mock.patch.object(android_export, "fetch_adb", return_value="adb"), \
+                mock.patch.object(android_export, "list_devices", side_effect=lambda _: [dict(d) for d in devs]), \
+                mock.patch.object(android_export, "phone_games", return_value=dict(appInstalled=True, appVersion="v", games=[])) as pg:
+            got = android_export.devices_job(c)
+            pg.assert_called_once_with("adb", "S1", {})   # 没连好的手机不去读
+            self.assertEqual(got["devices"][0]["appInstalled"], True); self.assertNotIn("games", got["devices"][1])
+            c.r = {}
+            self.assertEqual(android_export.devices_job(c)["devices"], devs)   # 不带 games：形状不变
+
+
+class ProgressTests(unittest.TestCase):
+    """整单进度（12-05：出安卓包从头到尾 0%、只写「正在准备出包…」）：与打 iPhone 包同一套里程碑——开工发安卓计划、进解包，
+    一键出包逐行输出经 adapter.build 的 on_line 切段，推到手机前进「推到手机」，成功记本机历史（kind = 计划名，体积按选中原件 sha256 去重求和）。
+    样例行与期望段序手写（行序同 test_oneclick_lines.py）"""
+    GID = ReuseTests.GID
+    MADE_SIZE_GB = 4.0   # 原件 3 GB + 更新 1 GB；同一 sha256 的重复项只算一次
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.lib = Path(tmp.name)
+        self.game = {"id": self.GID, "name": "N", "packages": [
+            {"type": "base", "titleId": self.GID, "version": 0, "sha256": "a" * 64, "size": 3_000_000_000},
+            {"type": "update", "titleId": self.GID[:-3] + "800", "version": 65536, "sha256": "b" * 64, "size": 1_000_000_000}]}
+        self.attrs = job_attrs(self)
+
+    def job(self, lines=(), serial=None, module=None):
+        """跑一单 build_job（adapter.build 换成替身：把样例行逐行交给 on_line，再出两件套）→ (发过的计划, 进过的段, 推送时所在的段, 本机历史末行)"""
+        module = module or android_export
+        from pack.targets.android import adapter
+        plans = []
+
+        def fake_build(c, extra_env=None, on_line=None):
+            for t in lines:
+                if on_line:
+                    on_line(t)
+            out = self.lib / "Android" / self.GID
+            out.mkdir(parents=True, exist_ok=True)
+            (out / "N.s2arm").write_bytes(b"s2arm")
+            (out / "N.img").write_bytes(b"img")
+            return dict(target="android", s2arm=str(out / "N.s2arm"), img=str(out / "N.img"), folder=str(out), outputBytes=1)
+        r = dict(gameId=self.GID, **({"installSerial": serial} if serial else {}))
+        c = types.SimpleNamespace(r=r, engine=ROOT, library=self.lib, begin=lambda *_: None, catalog=lambda: {"games": [self.game]},
+                                  **dict(self.attrs, emit=lambda kind, *a, **k: plans.append([m["id"] for m in k["milestones"]]) if kind == "plan" else None))
+        pushed_at = []
+        with mock.patch.dict(os.environ, {"S2A_ANDROID_EXPORT": "1"}), mock.patch.object(adapter, "build", side_effect=fake_build), \
+                mock.patch.object(module, "fetch_adb", return_value="adb"), \
+                mock.patch.object(module, "push_to_phone", side_effect=lambda *a: pushed_at.append(c.milestone)), \
+                mock.patch.object(module, "engine_dir", return_value=None), \
+                mock.patch("core.packed_by", return_value=dict(packed_by_version="1.0", packed_by_build="abc")), \
+                mock.patch.object(module.layout, "path", return_value=Path("/nonexistent/banner.jpg")), \
+                mock.patch.object(ms, "enter", wraps=ms.enter) as enter:
+            module.build_job(c)
+        rows = (self.attrs["private"] / "stats" / "prepare.jsonl").read_text().splitlines()
+        return plans, [call.args[1] for call in enter.call_args_list], pushed_at, json.loads(rows[-1])
+
+    def test_mac_lines(self):
+        from test_oneclick_lines import ANALYZE, MAC_ANDROID_TAIL, MAC_HEAD
+        plans, entered, pushed_at, row = self.job(MAC_HEAD + MAC_ANDROID_TAIL)
+        self.assertEqual(plans, [["unpack", "refresh", *ANALYZE, "direct", "android"]])
+        self.assertEqual(entered, ["unpack", "refresh", "android"])   # 产物根里没有直连临时版本：不进编译着色器库，也不卡住
+        self.assertEqual(pushed_at, [])
+        self.assertEqual((row["kind"], row["size_gb"], row["gameId"], sorted(row["seconds"])),
+                         ("android_dual", self.MADE_SIZE_GB, self.GID, ["android", "refresh", "unpack"]))
+
+    def test_mac_lines_with_phone(self):
+        from test_oneclick_lines import ANALYZE, MAC_ANDROID_TAIL, MAC_HEAD
+        plans, entered, pushed_at, row = self.job(MAC_HEAD + MAC_ANDROID_TAIL, serial="SER1")
+        self.assertEqual(plans, [["unpack", "refresh", *ANALYZE, "direct", "android", "push"]])
+        self.assertEqual(entered, ["unpack", "refresh", "android", "push"])
+        self.assertEqual(pushed_at, ["push"])   # 推之前已进「推到手机」
+        self.assertEqual(row["kind"], "android_push")
+
+    def test_windows_lines(self):
+        from test_oneclick_lines import win_android_lines
+        plans, entered, pushed_at, row = self.job(win_android_lines(), serial="SER1")
+        self.assertEqual(entered, ["unpack", "refresh", "direct", "android", "push"])
+        self.assertEqual(row["kind"], "android_push")
+
+    def test_repush_only_plan(self):
+        from test_oneclick_lines import win_android_lines
+        self.job(win_android_lines(), serial="SER1")
+        plans, entered, pushed_at, row = self.job(win_android_lines(), serial="SER1")   # 两件套没变：只推
+        self.assertEqual((plans, entered, pushed_at, row["kind"]), ([["push"]], ["push"], ["push"], "android_repush"))
+
+    def test_negative_controls(self):
+        """改回旧样子（不把认行器交给 adapter.build / 不发计划 / 删掉 Windows 安卓步名）→ 上面的判据各自变红"""
+        from test_oneclick_lines import MAC_ANDROID_TAIL, MAC_HEAD, win_android_lines
+        print('【负对照开始】', flush=True)   # 按设计红的反证输出不进门禁红步摘要（tools/test_wired_lint.py 负对照标记）
+        self.addCleanup(print, '【负对照结束】', flush=True)
+        src = Path(android_export.__file__).read_text(encoding="utf-8")
+
+        def mutant(name, old, new):
+            self.assertEqual(src.count(old), 1, old)
+            m = types.ModuleType(name)
+            m.__file__ = android_export.__file__
+            exec(compile(src.replace(old, new), android_export.__file__, "exec"), m.__dict__)
+            return m
+        no_line = mutant("android_export_no_on_line", "extra_env=extra, on_line=lines)", "extra_env=extra)")
+        _, entered, _, _ = self.job(MAC_HEAD + MAC_ANDROID_TAIL, serial="SER1", module=no_line)
+        self.assertEqual(entered, ["unpack", "push"], "不交认行器：一键出包期间一段都不进")
+        no_plan = mutant("android_export_no_plan", '    ms.plan(c, size_gb, "android_push" if serial else "android_dual")\n', "")
+        plans, _, _, row = self.job(MAC_HEAD + MAC_ANDROID_TAIL, module=no_plan)   # 不推：不走「两件套没变只推」那条路
+        self.assertEqual((plans, row["kind"]), ([], "build"), "没发计划：界面没有分段，记历史的 kind 也不是安卓计划")
+        with mock.patch.dict(ms.WIN_MILESTONES, android=()), mock.patch.dict(ms.WIN_START_MILESTONES, android=()):
+            _, entered, _, _ = self.job(win_android_lines())
+        self.assertEqual(entered, ["unpack"], "删掉安卓步名表：Windows 一键出包期间一段都不进")
 
 
 if __name__ == "__main__":

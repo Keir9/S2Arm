@@ -20,6 +20,9 @@ from unittest import mock
 R = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(R)); sys.path.insert(0, str(R / 'translator')); sys.path.insert(0, str(R / 'graphics/tools')); sys.path.insert(0, str(R / 'graphics/widen/scan')); sys.path.insert(0, str(R / 'graphics/tools/shbake'))
 from pack.orch import oneclick_win, stages   # noqa: E402
+oneclick_win.LINUX = False   # 本文件的用例按 Windows / Mac 两支写（门禁机是 Linux 也一样）；Linux 出包机的用例自己显式打开（LinuxAndroid）
+# 环境自检子进程按 Windows / Mac 两支跑：门禁机是 Linux 时 oneclick_win.LINUX 为真、会走只出安卓那支，子进程里先关掉再进 main（同本文件导入后那行）
+ONECLICK_NONLINUX = [sys.executable, '-X', 'utf8', '-c', 'import sys; from pack.orch import oneclick_win as o; o.LINUX = False; sys.exit(o.main())']
 from pack import rewriter   # noqa: E402
 import spvc_inproc, nxfmt, ui_lyt, dsh_batch, nxsh_extract   # noqa: E402
 
@@ -31,8 +34,8 @@ def exe(p, body='#!/bin/sh\nexit 0\n'):
     p = Path(p); p.parent.mkdir(parents=True, exist_ok=True); p.write_text(body); p.chmod(0o755); return p
 
 
-def nx_unpack_ident():   # 规则另算：pack/nx_unpack 下 *.cs、*.csproj 按路径排序拼接，sha256 前 12 位
-    fs = sorted(glob.glob(str(R / 'pack/nx_unpack/*.cs')) + glob.glob(str(R / 'pack/nx_unpack/*.csproj')))
+def nx_unpack_ident():   # 规则另算：pack/nx_unpack 下 *.cs、*.csproj 按路径排序拼接，再接仓根 Directory.Build.props，sha256 前 12 位
+    fs = sorted(glob.glob(str(R / 'pack/nx_unpack/*.cs')) + glob.glob(str(R / 'pack/nx_unpack/*.csproj'))) + [str(R / 'Directory.Build.props')]
     return hashlib.sha256(b''.join(Path(f).read_bytes() for f in fs)).hexdigest()[:12]
 
 
@@ -223,7 +226,7 @@ class Check(Base):   # ⑨
         exe(b / 'dotnet', f'#!/bin/sh\n[ "$1" = --list-runtimes ] && echo "{runtimes}"\nexit 0\n')
         env = dict(os.environ, PATH=f'{b}:/usr/bin:/bin', PYTHONUTF8='1', DOTNET=str(b / 'dotnet'))
         if pre: env['S2A_PREBUILT_TOOLS'] = str(pre)
-        p = subprocess.run([sys.executable, '-X', 'utf8', '-m', 'pack.orch.oneclick_win', '--check', '--target', 'mac'], cwd=R, capture_output=True, text=True, env=env)
+        p = subprocess.run([*ONECLICK_NONLINUX, '--check', '--target', 'mac'], cwd=R, capture_output=True, text=True, env=env)
         return {l[2:].split('：', 1)[0]: l[:1] for l in p.stdout.splitlines() if l[:1] in '✅❌'}
 
     def test_prebuilt_items(self):

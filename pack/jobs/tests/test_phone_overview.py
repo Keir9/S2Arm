@@ -229,6 +229,36 @@ class PhoneOverview(unittest.TestCase):
         self.c.r.pop("probe", None)
         self.assertNotIn("certImported", next(p for p in self.overview()["phones"] if p["device"] == "D"), "没现查：不知道就不带")
 
+    def test_same_apple_id_other_computer_gets_update(self):
+        """#2461（12-07 维护者「放开」）：手机上那份是同一个 Apple ID 在另一台电脑上用启动器装的（包名正好是这台会装的 io.s2arm.games.<登录团队小写>）
+        → 照给「更新 S2Arm」、标 sameAccount、签名方式写 Apple ID；AltStore 接大写团队号的、别的团队的、这台没登录 / 用证书的照旧没有。期望手写"""
+        import install
+        mine, alt_upper, other = "io.s2arm.games.abcde12345", "io.s2arm.games.ABCDE12345", "io.s2arm.games.zzzzz99999"
+        owners = {"SAME": ("external", mine), "ALT": ("external", alt_upper), "OTHER": ("external", other)}
+        online = {k: "usb" for k in owners}
+        four = ["exportShellIpa", "pushS2arm", "exportS2arm", "handOverIdentity"]
+        with patch.object(install, "login_team", lambda c: "ABCDE12345"):
+            got = {p["device"]: p for p in self.overview(probe=True, online=online, owners=owners)["phones"]}
+        self.assertEqual((got["SAME"]["actions"], got["SAME"].get("sameAccount"), got["SAME"]["signMode"], got["SAME"]["installedBy"]),
+                         (["updateShell"] + four, True, "appleId", "external"))
+        for k in ("ALT", "OTHER"):
+            self.assertEqual((got[k]["actions"], got[k].get("sameAccount"), got[k]["signMode"]), (four, None, "external"), k)
+        with patch.object(install, "login_team", lambda c: None):   # 没登录 / 用自己的证书签
+            got = {p["device"]: p for p in self.overview(probe=True, online=online, owners=owners)["phones"]}
+        self.assertEqual(got["SAME"]["actions"], four)
+        self.c.r.pop("probe", None)   # 没现查：按推过时记下的 externalBundleId 同样判
+        layout.save_device(self.c, "REC", dict(externalBundleId=mine, games={}))
+        with patch.object(install, "login_team", lambda c: "ABCDE12345"):
+            rec = next(p for p in self.overview()["phones"] if p["device"] == "REC")
+        self.assertEqual((rec["actions"][0], rec.get("sameAccount")), ("updateShell", True))
+
+    def test_login_team_none_with_devcert(self):
+        """用自己的开发者证书签名时不看 Apple ID 账号存档：login_team → None（不读 Impactor / plumesign）"""
+        import install
+        import devcert
+        with patch.object(devcert, "active", lambda c: True), patch.object(install, "win_install_mod", lambda c: self.fail("证书模式不该读账号存档")):
+            self.assertIsNone(install.login_team(self.c))
+
     def test_external_phone_from_record_without_probe(self):
         """推过一次（push_game 记下 externalBundleId、没有壳号）后，不查手机也认得出是别的工具装的"""
         layout.save_device(self.c, "ALT-2", dict(externalBundleId="io.s2arm.games.abc", games={}))

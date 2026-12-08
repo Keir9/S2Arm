@@ -146,7 +146,7 @@ elif [ -s "$D/rec/gal.rec" ]; then
     else row "④3D 镜头比" 不过 "投影认不出，场景目标 ${sw:-?}×${sh:-?} 不是屏幕比"; fi
   else row "④3D 镜头比" 不过 "$(tail -1 "$D/proj.txt")"; fi
   P=$D/play; if [ ! -x "$P/bin/galplay" ]; then   # 回放器：同 tests/visual/gate.sh 编法，私有目录
-    make -C "$R/graphics/metal" OUT="$P/gal" "$P/gal/libnxgal.dylib" -j8 > "$P.make.log" 2>&1 && timeout 400 dotnet build -c Release --artifacts-path "$P/art" -p:OutDir="$P/bin/" "$R/tests/visual/galplay" > "$P.build.log" 2>&1 && cp "$P/gal/libnxgal.dylib" "$P/bin/"; fi
+    make -C "$R/graphics/metal" OUT="$P/gal" "$P/gal/libnxgal.dylib" -j8 > "$P.make.log" 2>&1 && env S2A_DOTNET_TIMEOUT_S=400 dotnet build -c Release --artifacts-path "$P/art" -p:OutDir="$P/bin/" "$R/tests/visual/galplay" > "$P.build.log" 2>&1 && cp "$P/gal/libnxgal.dylib" "$P/bin/"; fi
   hp=; how=   # 录像里的上屏序号从 1 起（共 NFR 次）；逐帧找第一张有效场景深度（有绘制、不全是清屏值：游戏 30 帧上屏 60 次时隔一次才画）
   for k in $(seq 1 "$NFR"); do
     S2A_SHADER_PACK="$src/shaders" timeout 200 "$P/bin/galplay" "$D/rec/gal.rec" "$D/replay$k" --depth "$k" --frames "$k" > "$D/replay$k.log" 2>&1

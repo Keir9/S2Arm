@@ -24,6 +24,7 @@ typedef struct { int interval; } win_t;
 static _Atomic int g_game_itv = 1;
 static _Atomic int g_itv_cap;   // 出图间隔上限（社区帧率补丁改 sdk 交换间隔时设，e78782b17）；用例不设 = 不封
 static _Atomic uint64_t g_itv2_since;
+static int s2a_cpatch_itv_cond(void) { return 0; }   /* runtime/src/cpatch.c FPSLocker 条件锁帧（#2580）：本测试不涉及，同 hle_nvn.c 的弱缺省回 0 */
 static int g_hz = 60;
 static void present_cfg(const win_t *o) { (void)o; }
 static int present_itv(const win_t *o) { return o->interval > 0 ? o->interval : 1; }

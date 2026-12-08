@@ -74,10 +74,12 @@ def ab_row(repo, pid, bid):   # 本款本构建号的同局 A/B 结论行（同�
     return m[-1] if m else None
 
 
-def sources(root):
+def sources(root, cpatch=None):
+    """cpatch：社区补丁装载器表；缺省 = 产物根的 cpatch.tsv（苹果改写阶段写在那里）。安卓的表由出包时的改写（android/tools/make_pack.py）出，
+    不在产物根，出完后用 --cpatch 交同一张表重判"""
     def has(n): return os.path.exists(os.path.join(root, n))
     fs = os.listdir(root) if os.path.isdir(root) else []
-    cp = rows(os.path.join(root, 'cpatch.tsv'))
+    cp = rows(cpatch or os.path.join(root, 'cpatch.tsv'))
     def nonempty(n):
         with open(os.path.join(root, n), encoding='utf-8', errors='replace') as f:
             return any(l.strip() and not l.startswith('#') for l in f)
@@ -405,9 +407,9 @@ def patch_ab(repo, pid, bid, want):   # 本款本构建号最新一条同局 A/B
     return a if a and a.get('结论') == want and (a.get('日期') or '') >= PATCH_AB_SINCE else None
 
 
-def decide(repo, root, all_caps=False, target='apple'):
-    """target ∈ IMPL 的键（apple / android）：强信号失效键、验证账内容哈希、已实测行全部按该平台口径查（F7：苹果验过的行不放行安卓包）"""
-    pid, bid = ident(root); src = sources(root)
+def decide(repo, root, all_caps=False, target='apple', cpatch=None):
+    """target ∈ IMPL 的键（apple / android）：强信号失效键、验证账内容哈希、已实测行全部按该平台口径查（F7：苹果验过的行不放行安卓包）；cpatch 见 sources"""
+    pid, bid = ident(root); src = sources(root, cpatch)
     if patch_only():
         fps = '社区帧率补丁' in src['fps60']
         # 满屏两者合成一套（维护者 11-15「批了，两者合成一套」，取代 11-13 撤我方通用满屏的满屏那一半）：有社区满屏补丁的款补丁在宿主压过本键（runtime/src/caps.c）；
@@ -418,7 +420,9 @@ def decide(repo, root, all_caps=False, target='apple'):
         if wv and pid and bid:
             sw = strong(repo, pid, bid, signal_hashes(repo_reader(repo), target))[0]['widen']
         widen = (1, '缺省开：本包在宽屏已验证名单（没有社区满屏补丁时用我方通用满屏，维护者 11-15 两者合成一套）') if wv and not sw else \
-            (0, sw or '16:9：没有社区满屏补丁、也不在宽屏已验证名单（维护者 11-15 两者合成一套：验过的才开我方通用满屏）')
+            (0, sw) if sw else \
+            (0, '我方通用满屏关：有社区满屏补丁，宿主按补丁画幅铺满（补丁优先，runtime/src/widen.c ws_yield）') if '社区宽屏补丁' in src['widen'] else \
+            (0, '16:9：没有社区满屏补丁、也不在宽屏已验证名单（维护者 11-15 两者合成一套：验过的才开我方通用满屏）')
         ab = patch_ab_green(repo, pid, bid) if fps else None
         # 判红（11-24 #2201 维护者）：原因带「逻辑速度同局 A/B 红」，宿主据此在档位梯子压回时不给「再试 60 帧」（runtime/src/caps.c s2a_caps_fps_fast）
         red = patch_ab(repo, pid, bid, '红') if fps and not ab else None
@@ -463,6 +467,10 @@ if __name__ == '__main__':
     if '--target' in a:
         i = a.index('--target'); target = a[i + 1] if i + 1 < len(a) else ''; del a[i:i + 2]
         if target not in IMPL: print(__doc__.strip().splitlines()[0]); sys.exit(2)
+    cpatch = None   # --cpatch <表>：decide 用这张社区补丁表代替产物根的 cpatch.tsv（安卓出包时改写才出表，见 sources）
+    if '--cpatch' in a:
+        i = a.index('--cpatch'); cpatch = a[i + 1] if i + 1 < len(a) else ''; del a[i:i + 2]
+        if not os.path.isfile(cpatch): print(f'【红】--cpatch 给的社区补丁表不在：{cpatch}', file=sys.stderr); sys.exit(2)
     if len(a) in (1, 2) and a[0] == 'signal-hash':   # 登记强信号时填的「内容哈希」：打一行 widen=<哈希> fps60=<哈希>；第 2 个参数 = 仓库（缺省本仓库）
         print(' '.join(f'{k}={v}' for k, v in signal_hashes(repo_reader(a[1] if len(a) == 2 else os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), target).items()))
     elif a == ['signal-files']:   # 强信号失效键覆盖的实现文件（冒号分隔、仓库相对路径、按 target 平台）：本模块读它们只按去注释的判定文本算哈希，pack/stage_caps.sh 交给 S2A_DEPS_KEYED、不再按原始字节整份进键
@@ -477,7 +485,7 @@ if __name__ == '__main__':
         # --both：一个进程里先发布口径、再 --all-caps 口径各打一行（引擎推导只做一次，pack/stage_caps.sh 一次出两份清单）
         clean = lambda s: ' '.join(str(s).replace('\t', ' ').split())
         for all_caps in ((False, True) if '--both' in a else ('--all-caps' in a,)):
-            d = decide(a[1], a[2], all_caps, target)
+            d = decide(a[1], a[2], all_caps, target, cpatch)
             print('\t'.join([str(d['fps60'][0]), clean(d['fps60'][1]), str(d['widen'][0]), clean(d['widen'][1]), str(d['fps60_display'])]))
     else:
         print(__doc__.strip().splitlines()[0]); sys.exit(2)

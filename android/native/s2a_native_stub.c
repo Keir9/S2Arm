@@ -51,6 +51,8 @@ int s2a_screen_h(void) { int w, h; return s2a_android_screen_metrics(&w, &h) ? h
 void s2a_boot_mark(const char *stage) { strncpy(g_boot_mark, stage ? stage : "", sizeof g_boot_mark - 1); }
 
 int s2a_cpatch_fps_unit(const char *id) { (void)id; unbacked(__func__); return 0; }   // runtime/src/cpatch.c：这份帧率补丁选中档（FpsLocker.cs 按份问）；诊断库 = 没选中
+void s2a_cpatch_fps_cond_clear(void) { unbacked(__func__); }   // runtime/src/cpatch.c：清掉 FPSLocker 条件锁帧（FpsLocker.cs 选中集合变了先清，#2580）；诊断库没有 = 空
+int s2a_cpatch_fps_cond_add(uint64_t off, int size, int sgn, int op, int64_t val, int fps) { (void)off; (void)size; (void)sgn; (void)op; (void)val; (void)fps; unbacked(__func__); return -1; }   // 同上登记；诊断库 = 不收
 int s2a_cpatch_snap_gen(void) { unbacked(__func__); return 0; }   // runtime/src/cpatch.c：即时存档恢复次数（FpsLocker.cs 见它变了重写）；诊断库不恢复快照 = 0
 const char *s2a_cpatch_tables_dir(void) { unbacked(__func__); return ""; }   // runtime/src/cpatch.c：随包补丁表目录（FpsLocker.cs 找帧率配置）；诊断库没有 = 空串，服务层照常跳过
 int s2a_cpatch_cheat(const char *file, const char *name, int on) { (void)file; (void)name; (void)on; unbacked(__func__); return 0; }   // runtime/src/cpatch.c：编进包的金手指开关（Cheats.cs）；0 = 包里没有，交运行时 Tamper   // runtime/src/fps.c：60 帧此刻是否真在生效（服务层 FpsLocker.cs 每秒问）；诊断库里不跑核心 = 不生效
@@ -115,3 +117,5 @@ const char *s2a_cheats_dir(void) { return ""; }   // 安卓没有金手指界面
 // 系统键盘桥接：诊断目标没有输入框，回 0 = 不交互（服务层退回自动应答，不算失败）
 int s2a_host_text_input(int64_t id, const char *json, s2a_text_input_cb cb) { (void)id; (void)json; (void)cb; return 0; }
 void s2a_host_text_input_cancel(int64_t id) { (void)id; }
+// 安卓输入框（android/core-runtime/AndroidTextInput.cs）启动时来登记；诊断目标没有公用分发，登记了也不会被调到
+void s2a_text_input_provide(s2a_text_input_begin_fn begin, s2a_text_input_cancel_fn cancel) { (void)begin; (void)cancel; }

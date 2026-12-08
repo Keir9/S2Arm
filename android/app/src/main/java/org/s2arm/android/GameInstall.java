@@ -1178,7 +1178,9 @@ final class GameInstall {
      */
     static int sweep(File gamesDir) {
         int removed = 0;
-        File[] games = gamesDir.listFiles(File::isDirectory);
+        File[] retiring = gamesDir.listFiles(f -> f.isDirectory() && f.getName().matches("\\.[0-9A-F]{16}\\.deleting"));
+        if (retiring != null) for (File r : retiring) { deleteTree(r); removed++; }   // 删游戏删到一半（进程被杀）剩下的，见 uninstall
+        File[] games = gamesDir.listFiles(f -> f.isDirectory() && !f.getName().startsWith("."));
         if (games != null) for (File g : games) {
             // 逐款取锁：这一款正在跑 / 正在装就跳过（下次再清），不碰它的半成品
             try (GameStorage lease = GameStorage.acquireIn(gamesDir, g.getName())) {
@@ -1329,6 +1331,57 @@ final class GameInstall {
             out.write(data);
             out.getFD().sync();
         }
+    }
+
+    /**
+     * 删一款游戏（游戏库长按卡片「删除游戏」，12-06 维护者）：删这款的私有包目录 games/<程序号>/（版本、对象库、current.json），
+     * 和两件套导入放在共享存储的 game.img / game.img.prev（mediaGames/<程序号>/ 下只删这两个文件，目录空了才删目录，玩家放的别的文件不碰）。
+     * 另删这款的着色器 / 程序缓存目录 cacheDir（GameSession 会话状态目录下的 direct-cache，调用方给；可重建，重新导入后第一次进游戏多等一会），计进腾出大小。
+     * 不动的：存档与每款附属数据都在包目录外、只按程序号定路径（GameSession.saveRoot = user/0/saves/<程序号>，游玩时间 / 金手指 / mods 在其下），
+     * 重新导入同一款照样读到；原地登记的游戏只删私有元数据（in-place.json），共享存储上的原件不碰（版本目录里只有元数据）。
+     * 拿这款的锁做（GameStorage）：游戏在跑、正在导入 / 清理这一款时抛 GameStorage.Busy，什么都不删。
+     * 先把包目录改名成 .<程序号>.deleting（游戏库扫描跳过点开头的目录）再删，删到一半被杀也不会剩一款「坏游戏」，下次启动 sweep 收尾。
+     * 返回删掉的字节数（只算真文件，不跟随符号链接）。
+     */
+    static long uninstall(File gamesDir, File mediaGames, File cacheDir, String titleId) throws IOException {
+        try (GameStorage lease = GameStorage.acquireIn(gamesDir, titleId)) {
+            long bytes = footprint(gamesDir, mediaGames, cacheDir, titleId);
+            File game = new File(gamesDir, titleId), retiring = new File(gamesDir, "." + titleId + ".deleting");
+            if (Files.exists(game.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                deleteTree(retiring);
+                if (!game.renameTo(retiring)) throw new IOException("cannot retire " + game);
+                directorySync.sync(gamesDir);   // 改名先落盘：之后进程被杀，扫描看到的只会是「没有这款」
+                deleteTree(retiring);
+            }
+            if (mediaGames != null) {
+                File media = new File(mediaGames, titleId);
+                new File(media, BootContract.IMAGE).delete();
+                new File(media, BootContract.IMAGE + ".prev").delete();
+                media.delete();   // 只在空了时成功
+            }
+            if (cacheDir != null) deleteTree(cacheDir);
+            return bytes;
+        }
+    }
+
+    /** 删这款能腾出多少空间（确认框里写）：私有包目录 + 共享存储上的 game.img / .prev + 着色器缓存，只算真文件、不跟随符号链接。 */
+    static long footprint(File gamesDir, File mediaGames, File cacheDir, String titleId) {
+        long bytes = treeBytes(new File(gamesDir, titleId)) + (cacheDir == null ? 0 : treeBytes(cacheDir));
+        if (mediaGames != null) {
+            File media = new File(mediaGames, titleId);
+            bytes += treeBytes(new File(media, BootContract.IMAGE)) + treeBytes(new File(media, BootContract.IMAGE + ".prev"));
+        }
+        return bytes;
+    }
+
+    private static long treeBytes(File f) {
+        java.nio.file.Path p = f.toPath();
+        if (Files.isSymbolicLink(p)) return 0;
+        if (f.isFile()) return f.length();
+        long sum = 0;
+        File[] children = f.listFiles();
+        if (children != null) for (File c : children) sum += treeBytes(c);
+        return sum;
     }
 
     static void deleteTree(File f) {

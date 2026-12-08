@@ -75,7 +75,8 @@ public sealed record LibraryGame(string Id, string Name, string Version, string 
     GameLocation? Location = null, bool IphoneRestorable = false, GameSizes? Sizes = null, bool NeedsKeys = false, string IphoneInstallDevice = "",
     bool OnPhone = false, string Banner = "", bool SGrade = false, bool IphoneExportable = false, DownstreamOffer? Downstream = null,
     bool SGradeUpgrading = false, bool SGradeIncomplete = false, string? SGradeState = null, double? SGradeProgress = null, double? IphoneExpires = null,
-    string IphoneInstallKind = "")   // S 级优化单款升级正在跑 / 上次中途退出没做完（catalog sgradeUpgrading / sgradeIncomplete，11-18）   // SGrade：已打上 S 级优化（catalog sgrade，pack/jobs/library.py sgrade_badge）→ 封面左上角金色 S（同 Mac）
+    string IphoneInstallKind = "",
+    bool AndroidReady = false, IReadOnlyList<string>? AndroidUpdate = null)   // AndroidReady / AndroidUpdate：出过安卓两件套、和上次出包比变了的输入（catalog androidReady / android.update，0.7.2；旧作业层没有 → false / null）   // S 级优化单款升级正在跑 / 上次中途退出没做完（catalog sgradeUpgrading / sgradeIncomplete，11-18）   // SGrade：已打上 S 级优化（catalog sgrade，pack/jobs/library.py sgrade_badge）→ 封面左上角金色 S（同 Mac）
 {
     /// <summary>免费签名还剩几天（到期 = 0）：只在作业层判出「那台手机现在用的就是启动器免费签的那份」（free）且给了到期时刻 expires 时有，
     /// expires 是签好的包里的真值、读不到时作业层按 7 天估（pack/jobs/layout.py install_record），这里不再自己加天数；其余为 null。同 Mac GameSummary.iphoneDaysLeft</summary>
@@ -256,7 +257,10 @@ public sealed record LibraryCatalog(IReadOnlyList<LibraryGame> Games, bool KeysR
                     game.TryGetProperty("sgradeUpgrading", out var sgu) && sgu.ValueKind == JsonValueKind.True,
                     game.TryGetProperty("sgradeIncomplete", out var sgi) && sgi.ValueKind == JsonValueKind.True,
                     game.TryGetProperty("sgradeState", out var sgs) && sgs.ValueKind == JsonValueKind.String ? sgs.GetString() : null,
-                    game.TryGetProperty("sgradeProgress", out var sgp) && sgp.ValueKind == JsonValueKind.Number ? sgp.GetDouble() : null, iphoneExpires, iphoneKind));
+                    game.TryGetProperty("sgradeProgress", out var sgp) && sgp.ValueKind == JsonValueKind.Number ? sgp.GetDouble() : null, iphoneExpires, iphoneKind,
+                    game.TryGetProperty("androidReady", out var ar) && ar.ValueKind == JsonValueKind.True,
+                    game.TryGetProperty("android", out var an) && an.ValueKind == JsonValueKind.Object && an.TryGetProperty("update", out var au) && au.ValueKind == JsonValueKind.Array
+                        ? au.EnumerateArray().Where(u => u.ValueKind == JsonValueKind.String).Select(u => u.GetString()!).ToList().AsReadOnly() : null));
             }
             var keys = result.GetProperty("keys");
             return new(games.AsReadOnly(), keys.GetProperty("ready").GetBoolean(),

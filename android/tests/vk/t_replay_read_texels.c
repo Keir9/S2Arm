@@ -27,6 +27,9 @@ uint64_t rp_side_commit(nvn_gpu_cmd c) {
     g_last = f; return OK(rc) ? f : 0;
 }
 nvn_gpu_tex rp_tex_resolve(const tex_t *t, nvn_gpu_cmd c) { (void)t; (void)c; return g_src; }
+// 贴图持有窗口（rp_res.c）：本夹具只有一个线程、不销毁贴图，开关窗口无事可做
+void rp_tex_hold_begin(void) {}
+void rp_tex_hold_end(void) {}
 int rp_buf_resolve(nvn_gpu_cmd c, uint64_t addr, uint64_t len, nvn_gpu_buf *buf, uint64_t *off) {
     (void)c;
     if (!g_t2b_dst || addr != DS_ADDR || len != 2 * DS_SLICE) return 0;

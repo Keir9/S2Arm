@@ -27,6 +27,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
 extern void *h_nvnBootstrapLoader(const char *name);
 extern int mtl_last_commit_error(void);
@@ -221,6 +223,26 @@ int main(int argc, char **argv) { @autoreleasepool {
     phase=old?"N2（DM_NVN_STALE_FILL=1 反证）：同偏移 RG32F 拿回存储里的 NaN":"N2：同偏移 RG32F 不写读回，读到 N1 落回的红色半精度原始字节（不是存储里旧的 NaN）";
     REQUIRE(make_tex_p(&n2,&np,SIDE_SIZE,NVN_FORMAT_RG32F,0,N,N,0)==8*4096);
     begin(); record_read(&n2); submit(); expect_all8(old?nan8:red8); API(nvnTextureFinalize)(&n2); API(nvnMemoryPoolFinalize)(&np); done();
+    // O（落回时游戏已不让访问的页，12-05 D-G6MA 电车 GO：游戏把池里一页改成 ---，提交开头落回整段 memcpy 读它 SIGBUS）：同 N，O1 RGBA16F（存储 32 KB = 两个 16 KB 页）清红；
+    //   第二页改成不可访问，O2 同偏移 RG32F 不写读回（触发落回）。期望不崩；第一页的 texel 读到 O1 落回的红色原始字节；第二页落回跳过（写不进去），
+    //   上传经宿主只读别名（host_rd）照样读到存储里原有的半精度 NaN：两边各 N×N / 2。旧实现在落回处 SIGBUS
+    if (!old && getpagesize() == 16384) {
+        void *os=side_storage(); NVNmemoryPool op; NVNtexture o1,o2;
+        for (size_t i=0; i<(size_t)N*N*4; i++) ((uint16_t *)os)[i]=0x7e00;
+        phase="O1：CPU 可写池 RGBA16F（两页）当渲染目标清红";
+        make_pool(&op,os,SIDE_SIZE,NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED|NVN_MEMORY_POOL_FLAGS_GPU_CACHED); REQUIRE(make_tex_p(&o1,&op,SIDE_SIZE,NVN_FORMAT_RGBA16F,0,N,N,0)==8*4096);
+        begin(); clear_rt(&o1,N,N,redh); submit(); API(nvnTextureFinalize)(&o1); done();
+        REQUIRE(mprotect((uint8_t *)os+16384,16384,PROT_NONE)==0);   // 第二页：游戏解除映射 / 改成不可访问
+        phase="O2：同偏移 RG32F 读回，第二页不可访问（落回不碰它、不崩）";
+        REQUIRE(make_tex_p(&o2,&op,SIDE_SIZE,NVN_FORMAT_RG32F,0,N,N,0)==8*4096);
+        begin(); record_read(&o2); submit();
+        { const uint8_t *got=(const uint8_t *)cmd_storage+READ_OFFSET; unsigned nr=0, nz=0, other=0;   // nz：存储原有的 NaN
+          int first=-1; for (int i=0; i<N*N; i++, texels++) { if (!memcmp(got+i*8,red8,8)) nr++; else if (!memcmp(got+i*8,nan8,8)) nz++; else { other++; if (first<0) first=i; } }
+          if (nr!=N*N/2 || nz!=N*N/2 || other) { fprintf(stderr,"FAIL [%s] 红 %u、原 NaN %u、其他 %u（期望 %d / %d / 0）",phase,nr,nz,other,N*N/2,N*N/2);
+              if (first>=0) { fprintf(stderr,"；第一个其他 texel %d：",first); for (int b=0; b<8; b++) fprintf(stderr,"%02x",got[first*8+b]); } fprintf(stderr,"\n"); count_fails++; } }
+        REQUIRE(mprotect((uint8_t *)os+16384,16384,PROT_READ|PROT_WRITE)==0);
+        API(nvnTextureFinalize)(&o2); API(nvnMemoryPoolFinalize)(&op); done(); free(os);
+    }
     free(ks); free(ls); free(ms); free(ns);
     if (count_fails) { fprintf(stderr,"FAIL t_nvn_stale_fill：%u 组按计数核不符\n",count_fails); return 1; }
     API(nvnCommandBufferFinalize)(&commands); API(nvnQueueFinalize)(&queue);

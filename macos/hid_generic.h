@@ -102,6 +102,18 @@ static inline int s2a_hidg_jc_body_pid(int pid, const char *name) {
     if ((pid == 0x2006 || pid == 0x2007) && s2a_hidg_is_pro(name) && !strcasestr(name, "Joy-Con")) return 0x2009;
     return pid;
 }
+// 子命令 0x02（请求设备信息）的回复 → 机身：0 左 Joy-Con、1 右 Joy-Con、2 Pro / 别的、-1 不是这条回复（#2697）。
+//   r 是去掉报告号的 0x21 报告：[12] 应答（最高位 1 = 成功）、[13] 回的子命令号、[14..15] 固件版本、[16] 机身类型（1 左、2 右、3 Pro）。
+//   一对第三方分体手柄切到 Joy-Con 模式时两只都报 Pro 的产品号 0x2009，机身只能从这里认
+static inline int s2a_hidg_devinfo_side(const uint8_t *r, size_t len) {
+    if (!r || len < 17 || !(r[12] & 0x80) || r[13] != 0x02) return -1;
+    return r[16] == 1 ? 0 : r[16] == 2 ? 1 : 2;
+}
+// 报 0x2009 的设备按设备信息认出是左 / 右 Joy-Con：按 0x2006 / 0x2007 认（六轴轴向、按设备读、拆单只都照一代 Joy-Con）；其余照原产品号
+static inline int s2a_hidg_devinfo_pid(int pid, int side) {
+    if (pid != 0x2009) return pid;
+    return side == 0 ? 0x2006 : side == 1 ? 0x2007 : pid;
+}
 // 系统原生认得的厂商：微软 / 索尼 / 任天堂
 static inline int s2a_hidg_native_vendor(int vid) { return vid == 0x045e || vid == 0x054c || vid == 0x057e; }
 #define S2A_HIDG_GC_WAIT_US 2000000ull   // GameController 说认得时等它列出的时长（同参考实现 HIDPAD_GC_WAIT）

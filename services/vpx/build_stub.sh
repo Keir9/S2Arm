@@ -24,8 +24,7 @@ H1=$( { cat "$0" "$ROOT/services/vpx/stub.c"; echo "$MIN"; } | shasum -a 256 | c
 C=${S2A_VPX_STUB_CACHE:-${S2A_RUN_ROOT:-$HOME/.s2arm/run}/s2arm/cache/vpx-stub}; mkdir -p "$C"
 source "$ROOT/tools/nospace.sh"; C=$(s2a_nospace "$C") || { echo "🔴 vpx-stub：建不了缓存目录的无空格别名" >&2; exit 1; }
 # 几棵树同时编同一键时排队（同 dav1d/build.sh）
-until mkdir "$C/.lock" 2> /dev/null; do p=$(cat "$C/.lock/pid" 2> /dev/null || true); [ -n "$p" ] && ! kill -0 "$p" 2> /dev/null && rm -rf "$C/.lock"; sleep 0.5; done
-echo $$ > "$C/.lock/pid"; trap 'rm -rf "$C/.lock"' EXIT
+source "$ROOT/tools/plock.sh"; plock_take "$C/.lock.flock" - || { echo "🔴 vpx-stub：取不到编译锁（$C/.lock.flock）" >&2; exit 1; }   # 内核文件锁（tools/plock.sh）：持锁者退出（含 kill -9）内核即放锁；原 mkdir 锁在「建了锁目录、还没写 pid」时被杀会让后来者永远干等
 OUT=$C/$RID-$H1
 CC="xcrun --sdk $SDK clang -arch $ARCH $MIN"
 TCV=$($CC --version 2> /dev/null | sed -n 1p) || TCV=

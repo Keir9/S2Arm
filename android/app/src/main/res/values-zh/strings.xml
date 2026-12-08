@@ -4,6 +4,7 @@
     <string name="preview_description">安卓宿主调试构建，尚未接入游戏运行。</string>
     <string name="native_unavailable">原生宿主无法启动，详情见 S2Arm 日志。</string>
     <string name="import_game">导入游戏包…</string>
+    <string name="panel_close">关闭</string>
     <string name="import_save">导入存档备份…</string>
     <string name="import_save_select_game">请先选择要导入存档的游戏。</string>
     <string name="import_save_reading">正在检查存档备份…</string>
@@ -34,6 +35,9 @@
     <string name="import_how">怎么拷进来</string>
     <string name="library_image_missing_title">需要游戏数据</string>
     <string name="library_image_missing_text">%1$s 的游戏数据（.img）不见了，可能被移走或删掉了。把电脑上出的 %1$s.s2arm 和 %1$s.img 一起放回「%2$s」文件夹，回到这里会重新导入。</string>
+    <string name="library_unusable_title">这款游戏起不来</string>
+    <string name="library_unusable_app_text">%1$s 是给别的 App 版本出的包，和当前 App 不配，起不来。在电脑上用新版启动器重新出包，再推到手机上一次。</string>
+    <string name="library_unusable_broken_text">%1$s 的包读不了，可能没传完或已损坏。在电脑上重新推到手机上一次。</string>
     <string name="import_how_title">导入游戏</string>
     <string name="import_how_text">每款游戏有两个文件：名字.s2arm 和 名字.img。把两个都放进手机上的这个文件夹：\n%1$s\n回到 S2Arm 就会自动导入，导入完文件夹会清空。\n\n• 数据线连电脑：手机上选「传输文件」，在电脑上打开这个文件夹，把两个文件拖进去。\n• 手机上的文件管理器：把下载好的两个文件移动到这个文件夹。\n• 电脑上的 S2Arm：手机用数据线连着电脑时，S2Arm 出完包可以把两个文件直接推进这个文件夹。\n• 在聊天、下载等 App 里点 .s2arm，选「用 S2Arm 打开」也行；.img 还是要放进这个文件夹。</string>
     <string name="import_dismiss">知道了</string>
@@ -83,6 +87,11 @@
 
     <!-- 触屏菜单（四指长按）与编辑条；术语对齐 iOS 的 zh-Hans 文案 -->
     <string name="touch_menu_title">触屏布局</string>
+    <string name="warm_progress">后台预热 %1$s/%2$s</string>
+    <string name="warm_title">后台预热</string>
+    <string name="warm_eta_seconds">，约 %d 秒</string>
+    <string name="warm_eta_minutes">，约 %d 分钟</string>
+    <string name="warm_first">\u0020+ 首遇 %d</string>
     <!-- 游戏内左上角齿轮（开这个菜单）的无障碍名，同 iOS common.settings -->
     <string name="ingame_settings">设置</string>
     <string name="touch_menu_edit_positions">编辑按键位置</string>
@@ -202,6 +211,14 @@
     <string name="library_switch_waiting">正在结束「%1$s」…</string>
     <string name="library_switch_timeout">正在运行的游戏 20 秒内没有退出。请稍等片刻再点一次。</string>
     <string name="library_switch_cancel">取消</string>
+    <string name="library_delete">删除游戏</string>
+    <string name="library_delete_cancel">取消</string>
+    <string name="library_delete_title">删除「%1$s」？</string>
+    <string name="library_delete_message">会删掉这款游戏的包，腾出约 %1$s。\n\n存档会保留：以后重新导入同一款游戏，可以接着玩。\n\n删除后不能恢复。</string>
+    <string name="library_delete_busy_playing">这款游戏正在运行，先退出游戏再删除。</string>
+    <string name="library_delete_busy_import">正在导入游戏，导入完成后再删除。</string>
+    <string name="library_deleted">已删除「%1$s」，腾出 %2$s，存档已保留。</string>
+    <string name="library_delete_failed">没删成「%1$s」。重新打开 S2Arm 再试一次；还不行请在设置里报告问题。</string>
     <string name="library_your_games">你的游戏</string>
     <string name="library_position">第 %1$d 个，共 %2$d</string>
     <string name="library_empty">还没有游戏</string>
@@ -290,6 +307,11 @@
     <string name="game_language_restart">下次打开这款游戏时生效。</string>
     <string name="game_language_fallback">这款不支持%1$s，起局用%2$s。</string>
     <string name="game_language_got_it">知道了</string>
+    <!-- 游戏音量（GameVolumeSettings，文案同 iOS vpad.menu.volume / vpad.volume.mute） -->
+    <string name="game_volume">声音</string>
+    <string name="game_volume_item">声音：%1$s</string>
+    <string name="game_volume_mute">静音</string>
+    <string name="game_volume_save_failed">这款的声音设置没存下来。</string>
     <!-- 金手指面板（CheatsPanel，同 iOS ios/vpad_cheats.m）：逐字同 iOS ios/l10n 的 cheats.*（%@ 写成 %1$s、%2$s），cheats_delete 同 common.delete -->
     <string name="cheats_title">金手指</string>
     <string name="cheats_import">导入 txt</string>
@@ -373,4 +395,33 @@
     <string name="guide_next">下一步</string>
     <string name="guide_start">开始玩</string>
     <string name="guide_art_code_hint">把这个码贴到群里或 GitHub 帖子</string>
+    <string name="odpack_entry">在手机上出包（Beta）</string>
+    <string name="odpack_beta_note">Beta：建议开发者先试，欢迎反馈一起完善</string>
+    <string name="odpack_how">选你手机上放游戏原件（NSP / XCI：本体、更新、DLC）和 prod.keys 的目录。原件原地读，不用挪动。出包要几十分钟，期间屏幕保持常亮；有的手机（如 vivo）切到后台会被系统暂停，回到这页接着跑，想切后台照常跑就在系统设置里允许 S2Arm 后台运行。出好后自动导入游戏库。</string>
+    <string name="odpack_bg_settings">允许后台运行（去系统设置）</string>
+    <string name="odpack_folder">游戏目录：%1$s</string>
+    <string name="odpack_folder_none">还没选游戏目录</string>
+    <string name="odpack_pick_folder">选择游戏目录</string>
+    <string name="odpack_change_folder">换目录</string>
+    <string name="odpack_pick_keys_note">这个目录里没有 prod.keys，请选一下你的 prod.keys 文件。</string>
+    <string name="odpack_scanning">正在读游戏目录…</string>
+    <string name="odpack_no_games">%1$s 里没有 .nsp / .xci / .nsz / .xcz 文件</string>
+    <string name="odpack_space">原件共 %1$s。出包过程中还要约 %2$s 空闲空间（手机现在剩 %3$s）；空间不够会在中途报错停下。</string>
+    <string name="odpack_no_folder">请先选放游戏原件的目录。</string>
+    <string name="odpack_start">开始出包</string>
+    <string name="odpack_cancel">取消</string>
+    <string name="odpack_back">返回</string>
+    <string name="odpack_step_download">下载出包环境</string>
+    <string name="odpack_step_prepare">准备出包环境</string>
+    <string name="odpack_step_pack">出包中：解包、改写、系统数据、着色器</string>
+    <string name="odpack_step_assemble">打两件套</string>
+    <string name="odpack_step_deliver">放进导入文件夹</string>
+    <string name="odpack_done">出好了：%1$s 正在导入游戏库</string>
+    <string name="odpack_failed">出包失败：%1$s</string>
+    <string name="odpack_cancelled">已取消</string>
+    <string name="odpack_no_payload">这版 App 不能在手机上出包。请到发布页下载正式版 S2Arm 安卓 App 后再试。</string>
+    <string name="odpack_notification">正在出包</string>
+    <string name="odpack_channel">出包</string>
+    <string name="game_session_channel">游戏会话</string>
+    <string name="game_session_active">游戏运行中，切到后台保持运行</string>
 </resources>

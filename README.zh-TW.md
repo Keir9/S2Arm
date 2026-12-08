@@ -5,13 +5,25 @@
 > [!NOTE]
 > **[s2arm.com](https://s2arm.com) 是 S2Arm 的官方網站。** S2Arm 免費開源，從不接受任何捐贈；請只從 [s2arm.com](https://s2arm.com) 或本 GitHub 儲存庫取得 S2Arm。
 
-**把你自己的 Switch 遊戲，原生帶到 iPhone、iPad 和 Mac。** 遊戲程式碼改寫成原生 ARM64，直接在裝置的處理器上執行；圖形直連 Metal。0.6.0 起，手機上只裝一個 S2Arm App，所有遊戲都在它的遊戲庫裡；在 Mac 或 Windows 的啟動器裡把遊戲一款一款「推到 iPhone」就能玩。
+**把你自己的 Switch 遊戲，原生帶到 iPhone、iPad、Mac 和 Android（Beta）。** 遊戲程式碼改寫成原生 ARM64，直接在裝置的處理器上執行；圖形在蘋果裝置上直連 Metal，在 Android 上走 Vulkan。0.6.0 起，手機上只裝一個 S2Arm App，所有遊戲都在它的遊戲庫裡；在 Mac 或 Windows 的啟動器裡把遊戲一款一款「推到 iPhone」就能玩。
 
-平台：iPhone / iPad（iOS / iPadOS 18 起）· Mac（Apple 晶片，macOS 15 起）· Mac 或 Windows 啟動器 · 授權：Apache-2.0 · **遊戲原件自備**
+平台：iPhone / iPad（iOS / iPadOS 18 起）· Mac（Apple 晶片，macOS 15 起）· Android（Beta：Snapdragon 8+ Gen 1 / 天璣 9000 及以上，Android 14 起）· Mac 或 Windows 啟動器 · 授權：Apache-2.0 · **遊戲原件自備**
 
 [下載啟動器](https://s2arm.com) · [全部版本](https://github.com/jhaizhou-ops/S2Arm/releases) · [證據頁](docs/validation/证据.md)
 
 <p align="center"><img src="docs/images/v060/poster-01.zh-Hans.png" width="420" alt="一個 App 裝下所有遊戲"></p>
+
+## 0.7.0 有什麼新東西
+
+### Android（Beta）
+
+Android 版首次開放，標 Beta，歡迎開發者一起測試、一起完善。形態和 iPhone 一樣：手機上只裝一次通用 S2Arm Android App（發布頁附件 `S2Arm-Android.apk`）；每款遊戲在 Mac 或 Windows 啟動器裡匯出時選「Android」，得到同一次出包的 `.s2arm` 和 `.img` 兩個檔案，放進 App 的匯入資料夾就能玩；手機用傳輸線連著時，啟動器會直接推過去。
+
+支援範圍：Snapdragon 8+ Gen 1 及以上、天璣 9000 及以上，Android 14 及以上。安裝細節和已實測能進遊戲的款，見 [0.7.0 發版說明](https://github.com/jhaizhou-ops/S2Arm/releases/tag/v0.7.0)。
+
+### 0.7.0 的其他改進
+
+即時存檔恢復更穩（0.6.13 的兩個已知問題都已修好）；一批 Switch 2 遊戲開局即退已修；0.6.11 起可程式化混合讓部分畫面的 GPU 時間多出數倍，已根修；記憶體緊的裝置更不容易被系統結束；Mac 加了遊戲內金手指面板。完整列表見發版說明。
 
 ## 0.6.0 有什麼新東西
 
@@ -75,6 +87,12 @@
 
 注意：同一個 Apple ID 只在一台電腦的 AltServer 上管理；兩台電腦都用會互相作廢憑證，AltStore 會跳出「Multiple AltServers」。7 天到期前在 AltStore 點「Refresh All」即可，S2Arm 裡不用再做什麼。
 
+### Android（Beta）
+
+1. 從[發布頁](https://github.com/jhaizhou-ops/S2Arm/releases/tag/v0.7.0)下載 `S2Arm-Android.apk` 裝到手機上。有的手機（例如 vivo）會跳出一頁說這個 App「未經安全檢測」：勾選頁面下方的確認框，再點「繼續安裝」。以前裝過自簽的 S2Arm Android App、或每款一個 App 的舊包，請先解除安裝。
+2. 在 Mac 或 Windows 啟動器裡選遊戲，匯出時選「Android」。
+3. 手機用傳輸線連著時，啟動器會直接推過去並打開 App；沒連時，把 `.s2arm` 和 `.img` 拷到手機的 `Android/media/org.s2arm.android/放这里导入/`（每台手機上這個資料夾都叫這個簡體中文名），打開 App 自動匯入。兩個檔案必須來自同一次出包。
+
 ### 從 0.5 升級
 
 你手機上原來的遊戲、存檔和遊戲資料都會留著，不用重新出包，也不用重傳遊戲資料。
@@ -132,8 +150,9 @@ Mac 和 Windows 啟動器都開放了控制介面 `s2armctl`：AI 助手可以�
 | 平台 | 支援 |
 |---|---|
 | iPhone / iPad | iOS / iPadOS 18 起；一個 S2Arm App 裡裝所有遊戲 |
-| Mac | Apple 晶片，macOS 15 起；啟動器裝 App、推遊戲，也能直接在 Mac 上玩 |
-| Windows | 圖形啟動器：裝 App、推遊戲、匯出 .s2arm |
+| Mac | Apple 晶片，macOS 15 起；啟動器裝 App、推遊戲，也能直接在 Mac 上玩；也能出 Android 包 |
+| Windows | 圖形啟動器：裝 App、推遊戲、匯出 .s2arm；也能出 Android 包 |
+| Android（Beta） | Android 14 起，Snapdragon 8+ Gen 1 / 天璣 9000 及以上；一個通用 S2Arm App，每款遊戲兩個檔案 |
 
 [證據](docs/validation/证据.md#平台与系统)
 

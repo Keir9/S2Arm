@@ -1,19 +1,24 @@
 // 混合管线（nvn_hybrid.inc）：首遇没有精确管线的绘制，用这对着色器的拉取管线先画。直接包含生产 nvn_mtl.m 调 pso_get_；精确版顶点着色器现编，
 //   拉取版是 mk 编好的 <key>_bp.metallib（t_nvn_hybrid_bp.metal：前导 dm_vlayout / dm_fetch 从翻译器 Pull.cs 原样摘出，入口照 Pull.cs 写出的形状），由宿主 pull_fn 从库目录载入。
 //   期望按规则手写，不由被测实现推出：
-//   ⓪ 两半接口：库容器名 <key>_bp → 种类 55（lib_pack_core.inc / LibPack.cs）、_bp.json 不是一种；反射 pull {entry main0, slot 16} 认、槽不是 16 / 入口不是 main0 / 没有 pull 不认；
-//      合批键（_b.json 带 fn_prefix）的拉取库照样载入（_bp 逐键编、入口不带前缀）
+//   ⓪ 两半接口：库容器名 <key>_bp → 种类 55（lib_pack_core.inc / LibPack.cs）、_bp.json 不是一种；反射 pull {main0_d, depth runtime, slot 16} 认作新包（2）、
+//      旧包 {main0, entry_z, slot 16} / {main0, slot 16} 认作旧包（1）、槽不是 16 / 入口 main1 / main0_d 缺 depth / main0 带 depth / 没有 pull 不认（0）；
+//      合批键（_b.json 带 fn_prefix）的拉取库照样载入（_bp 逐键编、入口不带前缀）：新包取 main0_d（不论 vs->ventry 是 main0 还是 main0_z）；
+//      旧包（库 bbbb… 只有 main0 / main0_z）按 vs->ventry 取 main0 / main0_z。随包文件名的入口（shasum 现算）：新包两种深度模式都是 main0_d，旧包 main0 / main0_z
 //   ① 第一次首遇、这对的拉取基础管线还没有：照旧拿精确管线（不是拉取的，g_pso_pull 0），后台踢出 1 条基础管线
 //   ② 基础管线建好后，同一对换一种画布格式（新管线键）首遇：拿到拉取管线（g_pso_pull 1，不是精确那条），精确那条已在后台表里（状态 1 / 2）；特化计数 +1
 //   ③ 同一键再取：精确那条编好前给同一条拉取管线（不再特化），编好后给精确的（g_pso_pull 0）
-//   ④ 布局块：流 0 基址 0x...2（不按 4 对齐）→ 填的基址是它按 4 下取整、属性偏移 + 2；步长、除数原样；没登记的流（流 1 指向池外）不填、它的属性字 0
+//   ④ 布局块：流 0 基址 0x...2（不按 4 对齐）→ 填的基址是它按 4 下取整、属性偏移 + 2；步长、除数原样；没登记的流（流 1 指向池外）不填、它的属性字 0；
+//      深度位 = 顶点着色器载入时的深度模式（load_depth_zero 0 → 0、1 → 1）
 //   ⑤ 拉取管线真能画：先核测试自己的 Metal 4 编码能画（无顶点输入的常量色三角形读回 (0.5, 0.25, 0.25, 1)）；再用槽 16 绑布局块画同样 3 个顶点的 RGBA16F 版、
 //      流基址余 2（元素地址都是偶数：16 位分量的对齐，Pull.cs / t_vs_pull 的契约；32 位分量要 4 的倍数，Metal 顶点抓取同），一条拉取管线吃另一种顶点格式（基础管线不带顶点布局）；
 //      精确管线（建时 RGBA32F）画对齐的 RGBA32F 副本。片元输出插值后的顶点属性：4×4 目标的像素 (1, 1) 中心在 NDC (-0.25, 0.25)，
 //      读回 half 逐位 = b400 3400 3400 3c00（-0.25, 0.25, 0.25, 1），两条管线相同
-//   ⑥ 随包拉取基础管线（hybrid_pkg_base）：本机 metal-tt 按设备描述出的归档放在 <映射表同级>/pipelines/p<sha256("<顶点键>\t<片元键>\tmain0") 前 40 位>.mtl4archive（shasum 现算）：
+//   ⑥ 随包拉取基础管线（hybrid_pkg_base）：本机 metal-tt 按设备描述出的归档放在 <映射表同级>/pipelines/p<sha256("<顶点键>\t<片元键>\tmain0_d") 前 40 位>.mtl4archive（shasum 现算）：
 //      查随包归档在后台队列（hybrid_q），三种都是第一次首遇拿不到拉取管线、后台踢 1；等队列做完：有这一对 → 随包命中 +1，同一对换画布格式再首遇拿到拉取管线；
 //      包里没有 → 「包里没有」+1；文件名对但内容是别的片元的 → 「有文件查不中」+1
+//   ⑥b 深度模式：同一对、近平面 0 模式载入的顶点着色器（ventry main0_z）查同一份 main0_d 归档 → 随包命中 +1、包里没有 +0；
+//      旧包（bbbb…，旧启动器只出了 main0 的归档）：GL 模式（main0）查 main0 名的归档 → 命中 +1；近平面 0 模式（main0_z）→ 包里没有 +1（旧包照旧，新包才合一）
 //   ⑦ iPhone 包的逐对 lzfse（hybrid_pkg_open）：归档用系统 compression_tool -encode -a lzfse 压成 <名>.mtl4archive.lzfse、不放原样：
 //      只有 .lzfse → 第一次首遇拉取管线 0、后台踢 1；等队列做完随包命中 +1、「解压」+1、解压耗时 > 0，临时目录里没有留下 s2a_pb_<进程号>_* 解压副本，换画布格式再首遇拿到拉取管线；
 //      .lzfse 截掉后一半 → 拉取管线 0、后台踢 1、等队列做完「有文件查不中」+1、「解压」+0、不崩，标准错误里一行【黄】点名这对顶点 / 片元键；
@@ -51,12 +56,13 @@ static NvShader *shader(id<MTLLibrary> lib, NSString *fn, const char *key, int s
 }
 static NSString *g_pkg_dir;
 // ⑥ 的随包文件名：「p」+ sha256("<顶点键>\t<片元键>\t<入口>") 前 40 位十六进制 + .mtl4archive，用系统 shasum 现算（不经被测实现）
-static NSString *pkg_name(const char *vk, const char *fk) {
-    char cmd[256]; snprintf(cmd, sizeof cmd, "printf '%%s\\t%%s\\tmain0' %s %s | shasum -a 256", vk, fk);
+static NSString *pkg_name_e(const char *vk, const char *fk, const char *entry) {
+    char cmd[256]; snprintf(cmd, sizeof cmd, "printf '%%s\\t%%s\\t%%s' %s %s %s | shasum -a 256", vk, fk, entry);
     FILE *p = popen(cmd, "r"); REQUIRE(p); char h[80] = {0}; REQUIRE(fgets(h, sizeof h, p)); pclose(p); h[40] = 0;
     return [NSString stringWithFormat:@"p%s.mtl4archive", h];
 }
-// 用本机 metal-tt 按设备描述（拉取顶点 main0 + 片元、8 个颜色附件留空、不带顶点描述、其余缺省）出一份 Metal 4 归档：本机 GPU 架构、本机系统大版本
+static NSString *pkg_name(const char *vk, const char *fk) { return pkg_name_e(vk, fk, "main0_d"); }
+// 用本机 metal-tt 按设备描述（拉取顶点入口 + 片元、8 个颜色附件留空、不带顶点描述、其余缺省）出一份 Metal 4 归档：本机 GPU 架构、本机系统大版本
 static int pkg_make(NSString *vlib, NSString *vfn, NSString *flib, NSString *ffn, NSString *out) {
     NSString *un = @"{\"pixel_format\":\"Unspecialized\",\"write_mask\":\"Unspecialized\",\"blending_state\":\"Unspecialized\",\"alpha_blend_operation\":\"Unspecialized\",\"rgb_blend_operation\":\"Unspecialized\","
                     "\"destination_alpha_blend_factor\":\"Unspecialized\",\"destination_rgb_blend_factor\":\"Unspecialized\",\"source_alpha_blend_factor\":\"Unspecialized\",\"source_rgb_blend_factor\":\"Unspecialized\"}";
@@ -120,14 +126,30 @@ static int run(int hybrid) {
     if (hybrid) {
         VERIFY(lp_kind_of("aaaaaaaaaaaaaaaa_bp", 0) == 55 && LP_K_BP == 55 && lp_kind_of("aaaaaaaaaaaaaaaa_bp", 1) == -1, "⓪ 库容器：<key>_bp → 种类 %d（期望 55）、_bp.json → %d（期望 -1）",
                lp_kind_of("aaaaaaaaaaaaaaaa_bp", 0), lp_kind_of("aaaaaaaaaaaaaaaa_bp", 1));
-        int r_ok = pull_refl_ok(@{@"pull": @{@"entry": @"main0", @"entry_z": @"main0_z", @"slot": @16, @"inputs": @[@0]}}), r_slot = pull_refl_ok(@{@"pull": @{@"entry": @"main0", @"slot": @17}}),
-            r_ent = pull_refl_ok(@{@"pull": @{@"entry": @"main1", @"slot": @16}}), r_none = pull_refl_ok(@{@"stage": @"vs"});
-        VERIFY(r_ok && !r_slot && !r_ent && !r_none, "⓪ 反射 pull：{main0, 16} %d（期望 1）、槽 17 %d、入口 main1 %d、没有 pull %d（期望都 0）", r_ok, r_slot, r_ent, r_none);
+        int r_new = pull_refl_ok(@{@"pull": @{@"entry": @"main0_d", @"depth": @"runtime", @"slot": @16, @"inputs": @[@0]}}),
+            r_old = pull_refl_ok(@{@"pull": @{@"entry": @"main0", @"entry_z": @"main0_z", @"slot": @16, @"inputs": @[@0]}}), r_old1 = pull_refl_ok(@{@"pull": @{@"entry": @"main0", @"slot": @16}}),
+            r_slot = pull_refl_ok(@{@"pull": @{@"entry": @"main0_d", @"depth": @"runtime", @"slot": @17}}), r_ent = pull_refl_ok(@{@"pull": @{@"entry": @"main1", @"slot": @16}}),
+            r_nodep = pull_refl_ok(@{@"pull": @{@"entry": @"main0_d", @"slot": @16}}), r_dep0 = pull_refl_ok(@{@"pull": @{@"entry": @"main0", @"depth": @"runtime", @"slot": @16}}), r_none = pull_refl_ok(@{@"stage": @"vs"});
+        VERIFY(r_new == 2 && r_old == 1 && r_old1 == 1 && !r_slot && !r_ent && !r_nodep && !r_dep0 && !r_none,
+               "⓪ 反射 pull：新包 {main0_d, runtime, 16} %d（期望 2）、旧包 {main0, entry_z, 16} %d / {main0, 16} %d（期望 1）；槽 17 %d、入口 main1 %d、main0_d 缺 depth %d、main0 带 depth %d、没有 pull %d（期望都 0）",
+               r_new, r_old, r_old1, r_slot, r_ent, r_nodep, r_dep0, r_none);
     }
-    vs->has_pull = pull_refl_ok(@{@"pull": @{@"entry": @"main0", @"slot": @16, @"inputs": @[@0]}}); REQUIRE(vs->has_pull);
+    { int r = pull_refl_ok(@{@"pull": @{@"entry": @"main0_d", @"depth": @"runtime", @"slot": @16, @"inputs": @[@0]}}); vs->has_pull = r != 0; vs->pull_rt = r == 2; REQUIRE(vs->has_pull && vs->pull_rt); }
     vs->fnpfx = @"s0123456789abcdef_";   // 当作合批键：_b 的函数带前缀（vs->fn 已直接给），_bp 逐键编不带
-    if (hybrid) { id<MTLFunction> pf = pull_fn(vs);
-        VERIFY(pf && [pf.name isEqual:@"main0"] && vs->pfn_state == 1, "⓪ 合批键的拉取库从库目录载入：入口 %s（期望 main0）、状态 %d（期望 1）", pf.name.UTF8String ?: "-", vs->pfn_state); REQUIRE(pf); }
+    // 同一键在近平面 0 模式下载入的那个顶点着色器对象（生产里深度模式不同是另一个 NvShader：shader_identity 带深度位）：ventry main0_z
+    NvShader *vsz = shader(lib, @"main0", "aaaaaaaaaaaaaaaa_b", 0); vsz->ventry = @"main0_z"; vsz->load_depth_zero = 1; vsz->has_pull = 1; vsz->pull_rt = 1;
+    // 旧包的顶点着色器（库 bbbb… 只有 main0 / main0_z，反射 {main0, entry_z}）：GL 模式 ventry main0、近平面 0 模式 ventry main0_z
+    NvShader *vso = shader(lib, @"main0", "bbbbbbbbbbbbbbbb_b", 0), *vsoz = shader(lib, @"main0", "bbbbbbbbbbbbbbbb_b", 0); vsoz->ventry = @"main0_z"; vsoz->load_depth_zero = 1;
+    { int r = pull_refl_ok(@{@"pull": @{@"entry": @"main0", @"entry_z": @"main0_z", @"slot": @16, @"inputs": @[@0]}}); vso->has_pull = vsoz->has_pull = r != 0; vso->pull_rt = vsoz->pull_rt = r == 2; REQUIRE(vso->has_pull && !vso->pull_rt); }
+    if (hybrid) { id<MTLFunction> pf = pull_fn(vs), pz = pull_fn(vsz), po = pull_fn(vso), poz = pull_fn(vsoz);
+        VERIFY(pf && [pf.name isEqual:@"main0_d"] && vs->pfn_state == 1, "⓪ 合批键的拉取库从库目录载入：入口 %s（期望 main0_d）、状态 %d（期望 1）", pf.name.UTF8String ?: "-", vs->pfn_state); REQUIRE(pf);
+        VERIFY(pz && [pz.name isEqual:@"main0_d"], "⓪ 新包、近平面 0 模式（ventry main0_z）：拉取入口 %s（期望 main0_d）", pz.name.UTF8String ?: "-");
+        VERIFY(po && [po.name isEqual:@"main0"] && poz && [poz.name isEqual:@"main0_z"], "⓪ 旧包（库里没有 main0_d）：GL 模式拉取入口 %s（期望 main0）、近平面 0 模式 %s（期望 main0_z）", po.name.UTF8String ?: "-", poz.name.UTF8String ?: "-");
+        NvShader *fn0 = shader(lib, @"fa", "eeeeeeeeeeeeeeee_b", 1);
+        NSString *n_gl = hybrid_pkg_name(vs, fn0), *n_z = hybrid_pkg_name(vsz, fn0), *n_o = hybrid_pkg_name(vso, fn0), *n_oz = hybrid_pkg_name(vsoz, fn0);
+        VERIFY([n_gl isEqual:pkg_name("aaaaaaaaaaaaaaaa_b", "eeeeeeeeeeeeeeee_b")] && [n_z isEqual:n_gl], "⓪ 新包随包文件名：GL 模式 %s、近平面 0 模式 %s（期望都 = 入口 main0_d 的 shasum）", n_gl.UTF8String, n_z.UTF8String);
+        VERIFY([n_o isEqual:pkg_name_e("bbbbbbbbbbbbbbbb_b", "eeeeeeeeeeeeeeee_b", "main0")] && [n_oz isEqual:pkg_name_e("bbbbbbbbbbbbbbbb_b", "eeeeeeeeeeeeeeee_b", "main0_z")],
+               "⓪ 旧包随包文件名：GL 模式 %s（期望入口 main0 的 shasum）、近平面 0 模式 %s（期望入口 main0_z 的 shasum）", n_o.UTF8String, n_oz.UTF8String); }
     NvProg *pr = [NvProg new]; pr->sh[0] = vs; pr->sh[1] = fs;
     // 顶点数据：池里 3 个 RGBA32F 顶点，流 0 基址故意不按 4 对齐（+2）
     static uint8_t *pool; REQUIRE(!posix_memalign((void **)&pool, 16384, 65536)); memset(pool, 0, 65536); nvn_be_pool_add(pool, 65536);
@@ -151,7 +173,9 @@ static int run(int hybrid) {
     // 精确那条后台编译先闸住（g_pp_test_hold）：② / ③ 判「精确那条还在编」时它一定没编完。原先靠编译慢：门禁机上归档 / 系统缓存热时 kick 后几微秒就编好，
     //   ② 不走拉取管线判红（11-22 main d354d4f0a / b577e8c1c 两次，本机冷缓存 3/3 绿）
     if (hybrid) g_pp_test_hold = dispatch_semaphore_create(0);
+    s2a_warm_state wf; s2a_warm_progress(&wf); long pf0 = wf.pending_first;   // 首遇在编（#502）：闸住前的读数
     uint64_t made0 = g_hy_made; id ps2 = pso_get_(pr, nil); int pull2 = g_pso_pull, st2 = pso_pend_state(&k2);
+    s2a_warm_progress(&wf); long pf2 = wf.pending_first;
     if (!hybrid) { VERIFY(ps2 && !pull2, "反证 DM_PSO_HYBRID=0：② 拿到精确管线 %d、g_pso_pull %d（期望 0）", ps2 != nil, pull2); return 0; }
     VERIFY(ps2 && pull2 && ps2 != ps1 && (st2 == 1 || st2 == 2) && g_hy_made - made0 == 1, "② 基础管线已建好的首遇：拉取管线 g_pso_pull %d（期望 1）、拿到管线 %d（期望 1）、与 ① 同一条 %d（期望 0）、精确那条在后台表里（状态 %d，期望 1 / 2）、特化 +%llu（期望 1）",
            pull2, ps2 != nil, ps2 == ps1, st2, (unsigned long long)(g_hy_made - made0));
@@ -159,9 +183,14 @@ static int run(int hybrid) {
     id ps3 = pso_get_(pr, nil); int pull3 = g_pso_pull;
     if (pull3) VERIFY(ps3 == ps2 && g_hy_made - made0 == 1, "③ 精确那条还在编：与 ② 同一条拉取管线 %d（期望 1）、不再特化（特化 +%llu，期望 1）", ps3 == ps2, (unsigned long long)(g_hy_made - made0));
     VERIFY(pull3, "③ 闸住期间同键再取：仍给拉取管线（g_pso_pull %d，期望 1）", pull3);
+    // ⑨ 首遇在编计数（#502 菜单「+ 首遇 n」）：精确那条闸在后台 → 比闸住前多 1（期望手算：② 只踢了这一条首遇管线）；同键再取（③）不重复计
+    s2a_warm_progress(&wf);
+    VERIFY(pf2 == pf0 + 1 && wf.pending_first == pf0 + 1, "⑨ 首遇在编：闸住前 %ld、② 之后 %ld、③ 之后 %ld（期望后两个都是 %ld）", pf0, pf2, wf.pending_first, pf0 + 1);
     dispatch_semaphore_signal(g_pp_test_hold); g_pp_test_hold = nil;   // 放行：精确那条开始编
     int waited = 0; for (; waited < 3000 && pso_pend_state(&k2) != 2; waited++) usleep(10000);   // 等精确那条后台编好，兜底 30 秒（原 5 秒）；等不到下一行判红
     int st4 = pso_pend_state(&k2); id ps4 = pso_get_(pr, nil);
+    { int w8 = 0; for (; w8 < 3000 && (s2a_warm_progress(&wf), wf.pending_first) != pf0; w8++) usleep(10000);   // 后台块出口减 1 在置 done 之后，稍等
+      VERIFY(wf.pending_first == pf0, "⑨ 首遇在编：精确那条编完后回到 %ld（实际 %ld，等了约 %d ms）", pf0, wf.pending_first, w8 * 10); }
     VERIFY(ps4 && !g_pso_pull && ps4 != ps2, "③ 精确那条编好后：给精确管线（g_pso_pull %d，期望 0）、拿到管线 %d（期望 1）、仍是 ② 那条拉取管线 %d（期望 0）；取之前后台状态 %d（期望 2）、等了约 %d ms",
            g_pso_pull, ps4 != nil, ps4 == ps2, st4, waited * 10);
     // ④ 布局块（手算）
@@ -173,6 +202,8 @@ static int run(int hybrid) {
            (unsigned long long)L.s[0].base, (unsigned long long)(gpu & ~3ull), L.s[0].stride, L.s[0].divisor, w.fmt, w.offset, (unsigned long long)(gpu & 3), w.stream);
     S.vbuf[1].address = 0x1234560; S.vbuf[1].size = 64; S.nattr = 2; S.attr[1].fmt = 0x2E; S.attr[1].stream = 1; pull_layout_fill(&L, vs);
     VERIFY(L.s[1].base == 0 && L.attr[1] == 0, "④ 池外的流 1：基址 %#llx、属性 1 字 %#x（期望都 0：读 0）", (unsigned long long)L.s[1].base, L.attr[1]);
+    { pull_layout L0, L1; pull_layout_fill(&L0, vs); pull_layout_fill(&L1, vsz);
+      VERIFY(L0.depth_zero == 0 && L1.depth_zero == 1, "④ 深度位：GL 模式载入的顶点着色器 %u（期望 0）、近平面 0 模式载入的 %u（期望 1）", L0.depth_zero, L1.depth_zero); }
     S.nattr = 1; S.vbuf[1].address = 0;
     // ⑤ 真画：编码自检、拉取管线（非对齐流、槽 16 布局块）、精确管线（对齐副本、顶点描述）
     if (@available(macOS 26.0, iOS 26.0, *)) {
@@ -213,8 +244,8 @@ static int run(int hybrid) {
     {
         NSString *ld = @(libdir), *vlib = [ld stringByAppendingPathComponent:@"aaaaaaaaaaaaaaaa_bp.metallib"], *flib = [ld stringByAppendingPathComponent:@"hybrid_fs.metallib"];
         REQUIRE([NSFileManager.defaultManager createDirectoryAtPath:g_pkg_dir withIntermediateDirectories:YES attributes:nil error:nil]);
-        REQUIRE(pkg_make(vlib, @"main0", flib, @"fb", [g_pkg_dir stringByAppendingPathComponent:pkg_name("aaaaaaaaaaaaaaaa_b", "eeeeeeeeeeeeeeee_b")]));
-        REQUIRE(pkg_make(vlib, @"main0", flib, @"fz", [g_pkg_dir stringByAppendingPathComponent:pkg_name("aaaaaaaaaaaaaaaa_b", "9999999999999999_b")]));
+        REQUIRE(pkg_make(vlib, @"main0_d", flib, @"fb", [g_pkg_dir stringByAppendingPathComponent:pkg_name("aaaaaaaaaaaaaaaa_b", "eeeeeeeeeeeeeeee_b")]));
+        REQUIRE(pkg_make(vlib, @"main0_d", flib, @"fz", [g_pkg_dir stringByAppendingPathComponent:pkg_name("aaaaaaaaaaaaaaaa_b", "9999999999999999_b")]));
         id<MTLLibrary> fl = [g_dev newLibraryWithURL:[NSURL fileURLWithPath:flib] error:&e]; REQUIRE(fl);
         NvShader *fsb = shader(fl, @"fb", "eeeeeeeeeeeeeeee_b", 1), *fsz = shader(fl, @"fz", "ffffffffffffffff_b", 1), *fsy = shader(fl, @"fy", "9999999999999999_b", 1);
         NvShader *fss[3] = {fsb, fsz, fsy}; int pulled[3], again = 0; uint64_t kicked[3], hit[3], nofile[3], miss[3];
@@ -231,10 +262,28 @@ static int run(int hybrid) {
                pulled[1], (unsigned long long)kicked[1], (unsigned long long)nofile[1], (unsigned long long)hit[1], (unsigned long long)miss[1]);
         VERIFY(!pulled[2] && kicked[2] == 1 && !hit[2] && !nofile[2] && miss[2] == 1, "⑥ 文件在、内容是别的片元的：拉取管线 %d（期望 0）、后台踢 %llu（期望 1）、有文件查不中 +%llu（期望 1）、随包命中 +%llu、包里没有 +%llu（期望都 0）",
                pulled[2], (unsigned long long)kicked[2], (unsigned long long)miss[2], (unsigned long long)hit[2], (unsigned long long)nofile[2]);
+        // ⑥b 深度模式与旧包：近平面 0 模式的新包顶点着色器查 ⑥ 那份 main0_d 归档；旧包库 bbbb… 的 main0 归档按旧入口名放
+        {
+            NSString *volib = [ld stringByAppendingPathComponent:@"bbbbbbbbbbbbbbbb_bp.metallib"];
+            REQUIRE(pkg_make(volib, @"main0", flib, @"fb", [g_pkg_dir stringByAppendingPathComponent:pkg_name_e("bbbbbbbbbbbbbbbb_b", "eeeeeeeeeeeeeeee_b", "main0")]));
+            NvShader *vb6[3] = {vsz, vso, vsoz}; uint64_t bh[3], bn[3], bk[3]; int bagain = 0;
+            for (int i = 0; i < 3; i++) {
+                NvProg *p = [NvProg new]; p->sh[0] = vb6[i]; p->sh[1] = fsb;
+                uint64_t st0[7], st1[7], k0 = g_hy_kicked; mtl_hybrid_pkg_stats(st0);
+                (void)get_held(p); bk[i] = g_hy_kicked - k0; hy_drain(); mtl_hybrid_pkg_stats(st1); bh[i] = st1[0] - st0[0]; bn[i] = st1[1] - st0[1];
+                if (i == 0) bagain = pulled_again(p);
+            }
+            VERIFY(bk[0] == 1 && bh[0] == 1 && !bn[0] && bagain, "⑥b 新包、近平面 0 模式：后台踢 %llu（期望 1）、随包命中 +%llu（期望 1：与 GL 模式同一份 main0_d 归档）、包里没有 +%llu（期望 0）、换画布格式再首遇拿到拉取管线 %d（期望 1）",
+                   (unsigned long long)bk[0], (unsigned long long)bh[0], (unsigned long long)bn[0], bagain);
+            VERIFY(bk[1] == 1 && bh[1] == 1 && !bn[1], "⑥b 旧包、GL 模式（main0）：后台踢 %llu（期望 1）、随包命中 +%llu（期望 1：旧包在新宿主上照旧查中）、包里没有 +%llu（期望 0）",
+                   (unsigned long long)bk[1], (unsigned long long)bh[1], (unsigned long long)bn[1]);
+            VERIFY(bk[2] == 1 && !bh[2] && bn[2] == 1, "⑥b 旧包、近平面 0 模式（main0_z，旧启动器没出）：后台踢 %llu（期望 1）、随包命中 +%llu（期望 0）、包里没有 +%llu（期望 1）",
+                   (unsigned long long)bk[2], (unsigned long long)bh[2], (unsigned long long)bn[2]);
+        }
         // ⑦ 逐对 lzfse：D 对（fd，片元键 dddd…）只有压过的；C 对（fc，片元键 cccc…）压过的截掉后一半
         NSString *pd = [g_pkg_dir stringByAppendingPathComponent:pkg_name("aaaaaaaaaaaaaaaa_b", "dddddddddddddddd_b")], *pc = [g_pkg_dir stringByAppendingPathComponent:pkg_name("aaaaaaaaaaaaaaaa_b", "cccccccccccccccc_b")];
-        REQUIRE(pkg_make(vlib, @"main0", flib, @"fd", pd) && sh([NSString stringWithFormat:@"compression_tool -encode -a lzfse -i '%@' -o '%@.lzfse' && rm -f '%@'", pd, pd, pd]));
-        REQUIRE(pkg_make(vlib, @"main0", flib, @"fc", pc) && sh([NSString stringWithFormat:@"compression_tool -encode -a lzfse -i '%@' -o '%@.full' && rm -f '%@'", pc, pc, pc]));
+        REQUIRE(pkg_make(vlib, @"main0_d", flib, @"fd", pd) && sh([NSString stringWithFormat:@"compression_tool -encode -a lzfse -i '%@' -o '%@.lzfse' && rm -f '%@'", pd, pd, pd]));
+        REQUIRE(pkg_make(vlib, @"main0_d", flib, @"fc", pc) && sh([NSString stringWithFormat:@"compression_tool -encode -a lzfse -i '%@' -o '%@.full' && rm -f '%@'", pc, pc, pc]));
         NSData *full = [NSData dataWithContentsOfFile:[pc stringByAppendingString:@".full"]]; REQUIRE(full.length > 64);
         REQUIRE([[full subdataWithRange:NSMakeRange(0, full.length / 2)] writeToFile:[pc stringByAppendingString:@".lzfse"] atomically:YES]);
         REQUIRE(![NSFileManager.defaultManager fileExistsAtPath:pd] && ![NSFileManager.defaultManager fileExistsAtPath:pc]);
@@ -255,7 +304,7 @@ static int run(int hybrid) {
                pzc, (unsigned long long)kzc, (unsigned long long)missc, (unsigned long long)unzc, yellow);
         // ⑧ 预热时先取（hybrid_prefetch，预热工人在绘制行建完精确管线后调）：B8 对（fb，片元键 8888…）随包有；Z8 对（fz，片元键 7777…）包里没有
         {
-            REQUIRE(pkg_make(vlib, @"main0", flib, @"fb", [g_pkg_dir stringByAppendingPathComponent:pkg_name("aaaaaaaaaaaaaaaa_b", "8888888888888888_b")]));
+            REQUIRE(pkg_make(vlib, @"main0_d", flib, @"fb", [g_pkg_dir stringByAppendingPathComponent:pkg_name("aaaaaaaaaaaaaaaa_b", "8888888888888888_b")]));
             NvShader *f8 = shader(fl, @"fb", "8888888888888888_b", 1), *z8 = shader(fl, @"fz", "7777777777777777_b", 1);
             pso_key k8, kz; pso_key_fill(&k8, vs, f8, g_pass.cfmt, 0, 0, 1, 0); pso_key_fill(&kz, vs, z8, g_pass.cfmt, 0, 0, 1, 0);
             uint64_t n0 = g_hy_pre_n, h0 = g_hy_pre_hit;
@@ -273,7 +322,7 @@ static int run(int hybrid) {
         REQUIRE([@"#include <metal_stdlib>\nusing namespace metal;\nvertex float4 s2a_warm_v(uint v [[vertex_id]]) { return float4(0, 0, 0, 1); }\nfragment float4 s2a_warm_f() { return float4(0); }\n"
                  writeToFile:ws atomically:YES encoding:NSUTF8StringEncoding error:nil]);
         REQUIRE(sh([NSString stringWithFormat:@"xcrun -sdk macosx metal '%@' -o '%@'", ws, wl]));
-        REQUIRE(pkg_make(vlib, @"main0", flib, @"fb", wa));
+        REQUIRE(pkg_make(vlib, @"main0_d", flib, @"fb", wa));
         uint64_t w0[7], w1[7], w2[7]; mtl_hybrid_pkg_stats(w0);
         NSString *werr = capture_stderr(^{ if (@available(macOS 26.0, iOS 26.0, *)) hybrid_pkg_warm(); }); mtl_hybrid_pkg_stats(w1);
         int wy = [werr rangeOfString:@"【黄】 hybrid pipelines: the package's warm-up pair did not serve"].location != NSNotFound;

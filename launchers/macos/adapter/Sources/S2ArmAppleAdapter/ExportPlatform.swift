@@ -2,7 +2,7 @@ import Foundation
 
 /// 出包平台（11-02 维护者：iPhone / iPad（同一个 iOS 包）、macOS、安卓、鸿蒙，按这个顺序列；同旧启动器 BuildPlatform 的 id）。
 /// Apple TV（tvOS，11-15）与 iPhone 并列，排在它后面。
-/// 鸿蒙留位置、置灰「即将上线，敬请期待」：开放某个平台只改 released 与 target；安卓在开关后（androidEnabled）。
+/// 鸿蒙留位置、置灰「计划中」：开放某个平台只改 released 与 target；安卓在开关后（androidEnabled）。
 public enum ExportPlatform: String, CaseIterable, Identifiable {
     case ios, tvos, mac, android, ohos
 

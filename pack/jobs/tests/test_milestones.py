@@ -23,13 +23,13 @@ class Estimates(unittest.TestCase):
     def test_no_history_means_no_estimate(self):
         # 本机没有记录：每一步都是 None / none，不拿别的游戏的旧实测顶（维护者 10-25）
         d = ms.estimate_details(self.ctx(), 6.2, "ipa_dual")
-        self.assertEqual(len(d), 7)
+        self.assertEqual(len(d), 9)   # MILESTONES 九行：unpack refresh analyze direct host install ipa android push
         for row in d.values():
             self.assertIsNone(row["seconds"]); self.assertEqual((row["source"], row["samples"]), ("none", 0))
 
     def test_plans_per_kind(self):
         # 只有直连（11-07 拆兼容模式 build / ipa 两种只出通用的计划）：打 iPhone 包 / Mac 打包各一种
-        self.assertEqual(set(ms.PLANS), {"ipa_dual", "build_dual", "ipa_downstream"})
+        self.assertEqual(set(ms.PLANS), {"ipa_dual", "build_dual", "ipa_downstream", "android_dual", "android_push", "android_repush"})
         self.assertEqual(ms.PLANS["ipa_downstream"], ["unpack", "ipa"])   # 下游深度方案：共用解包 → 下游做包工具（pack/jobs/downstream.py）
         # 出包不再整份重算原件校验（11-07 维护者：玩家导入之后不会换原件，导入时算过一次 sha256）：任何计划里都没有 verify 段
         for kind, plan in ms.PLANS.items(): self.assertNotIn("verify", plan, kind)
@@ -38,6 +38,12 @@ class Estimates(unittest.TestCase):
         # 直连包（iPhone / Mac 同一条 refresh.sh）：解包 → 改写与准备 → 直连库 →（编 App / 准备主程序与安装）
         self.assertEqual(ms.PLANS["ipa_dual"], ["unpack", "refresh", "analyze", "direct", "ipa"])
         self.assertEqual(ms.PLANS["build_dual"], ["unpack", "refresh", "analyze", "direct", "host", "install"])
+        # 出安卓包同一个一键出包（--target android）：最后一段换成打安卓包；连着手机要推的再加推到手机；两件套能复用的只推
+        self.assertEqual(ms.PLANS["android_dual"], ["unpack", "refresh", "analyze", "direct", "android"])
+        self.assertEqual(ms.PLANS["android_push"], ["unpack", "refresh", "analyze", "direct", "android", "push"])
+        self.assertEqual(ms.PLANS["android_repush"], ["push"])
+        scaled = {m: s for m, _, _, s in ms.MILESTONES}
+        self.assertEqual((scaled["android"], scaled["push"]), (False, True))   # 推送随体积缩放
         ids = {m for m, *_ in ms.MILESTONES}
         for plan in ms.PLANS.values():
             self.assertLessEqual(set(plan), ids)
@@ -148,6 +154,14 @@ class Reuse(unittest.TestCase):
 
     def test_reuse_without_plan_is_noop(self):
         ms.reuse(types.SimpleNamespace(emit=lambda *a, **k: self.fail("不该发计划")), "unpack")
+
+    def test_enter_without_plan(self):
+        # 别的作业调共用解包（build.ensure_extract → ms.enter）时没发过计划：不该因缺计时表崩，按全表计步（解包 = 第 1 步 / 共 9 步，MILESTONES 手数）
+        begun = []
+        c = types.SimpleNamespace(guard=threading.RLock(), r={}, begin=lambda *a: begun.append(a))
+        ms.enter(c, "unpack")
+        self.assertEqual(begun, [("解包", 1, 9)])
+        self.assertEqual(c.milestone, "unpack")
 
 
 class WatcherLifecycle(unittest.TestCase):
@@ -283,3 +297,14 @@ class ExportModeLabelTests(unittest.TestCase):
         self.assertEqual(m.label_of(c, "unpack")[0], "解包")                          # 别的步不变
         c.r = {"mode": "device"}
         self.assertEqual(m.label_of(c, "ipa")[0], "编 App 与签名")
+
+    def test_android_labels_say_android(self):
+        """出安卓包时「准备资源」「编译着色器库」的作用说明不说苹果设备 / 苹果显卡（label_of 改回不看计划种类时这条会红）"""
+        import milestones as m
+        c = types.SimpleNamespace(r={}, milestone_kind="android_push")
+        for mid in ("refresh", "direct"):
+            self.assertNotIn("苹果", m.label_of(c, mid)[1], mid)
+            self.assertIn("安卓", m.label_of(c, mid)[1], mid)
+        self.assertEqual(m.label_of(c, "unpack")[0], "解包")
+        c.milestone_kind = "ipa_dual"
+        self.assertIn("苹果", m.label_of(c, "direct")[1], "打 iPhone 包照旧")

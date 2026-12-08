@@ -7,6 +7,7 @@
 //   ③ 同一次绘制两个重叠三角形依次混合：(1,1,1,.5) 两遍 SRC_ALPHA / ONE_MINUS_SRC_ALPHA（RGB 与 A 同）混进 (0,0,0,0) → (.75,.75,.75,.375)
 //   ④ 第二源（SRC1_ALPHA，输出 1 的 alpha = 0）清掉源 NaN；⑤ 混合常量色 (0,1,0,1) 的 CONSTANT_COLOR 只清 R / B
 //   ⑥ 老库的着色器（没有开关常量）照旧固定混合、记一次退回
+//   ⑪ D-94H2 附件 0 第二源混合 + 别的颜色附件（Metal 的双源只许一个附件、建管线校验中止进程）：附件 0 改在片元里混合；老库片元做不了时换掉第二源系数、记账，都不崩
 //   ⑦ 着色器照生产加载（sh_fn_constants：带函数常量的函数换成不设值的特化）：特化后的函数读不出常量表（Metal 行为），开关仍认得出（加载时先读）；
 //      ①–⑥ 都用这样加载的着色器跑（11-24 真机：特化后再读，开关一律读成 0，可编程混合整套没生效）
 //   ⑧ NVN 高级混合（nvnBlendStateSetAdvancedMode，NV_blend_equation_advanced Rev 10）：包里的片元不带高级混合，首遇时宿主取兜底目录里它的 <键>_b.metal
@@ -14,6 +15,9 @@
 //      全部 46 种模式（ZERO … HSL_LUMINOSITY，含 PINLIGHT、HSL 四种）各画一笔，外加 DISJOINT / CONJOINT 重叠与预乘源；期望由独立参照 graphics/nvn/tests/nv_blend_advanced_ref.py
 //      （逐行照规范原文转写，不依赖被测实现）算出、写在表里。另核：出了 46 个变体、OVERLAY 的变体文件只带它自己的公式
 //   ⑨ 出不了变体（兜底目录里没有这个片元的源码）：按游戏同时设的普通因子画（ONE / ZERO → 源原样），记一次失败
+//   ⑩ #2253 成批合编出的库：混合状态常量 s2a_pbr<n>_c / s2a_pba<n>_c 留在键的命名空间里（0.7.0 合编没提到全局，库里名字成了 n<键>::s2a_pbr0_c），开关行在全局、
+//      入口改名 s<键>_main0（同 Unity.cs Src）。宿主按编号认、按编号设：认出两个输出的状态常量，预乘源 ONE / ONE_MINUS_SRC_ALPHA 混进 (.5,.5,.5,1) 照常
+//      （按名字设时常量没设上，方程 0 / 系数 0，画成 (0,0,0,0)：#2253 标题页精灵整块黑）
 #ifndef NVN_PBLEND_SOURCE
 #define NVN_PBLEND_SOURCE "../gfx/nvn/nvn_mtl.m"
 #endif
@@ -58,6 +62,12 @@ static void read4(tex_t *t, float *out, unsigned n) {
         toBuffer:b destinationOffset:0 destinationBytesPerRow:256 destinationBytesPerImage:256];
     [e endEncoding]; [cb commit]; [cb waitUntilCompleted]; REQUIRE(cb.status==MTLCommandBufferStatusCompleted);
     memcpy(out, b.contents, n*16);
+}
+static void read_u8(tex_t *t, uint8_t out[4]) {   // 8×1 RGBA8 的像素 0
+    id<MTLBuffer> b=[g_dev newBufferWithLength:256 options:MTLResourceStorageModeShared]; REQUIRE(b);
+    id<MTLCommandQueue> q=[g_dev newCommandQueue]; id<MTLCommandBuffer> cb=[q commandBuffer]; id<MTLBlitCommandEncoder> e=[cb blitCommandEncoder];
+    [e copyFromTexture:tex_mtl(t) sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(1,1,1) toBuffer:b destinationOffset:0 destinationBytesPerRow:256 destinationBytesPerImage:256];
+    [e endEncoding]; [cb commit]; [cb waitUntilCompleted]; REQUIRE(cb.status==MTLCommandBufferStatusCompleted); memcpy(out, b.contents, 4);
 }
 static int same(float x, float y) { return (isnan(x) && isnan(y)) || x == y; }
 static int same4(const float *g, const float *w) { for (int i=0;i<4;i++) if (!same(g[i],w[i])) return 0; return 1; }
@@ -123,6 +133,28 @@ int main(void) { @autoreleasepool {
       const float w[] = {.75f,.75f,.75f,.375f};   // RGB：1×.5 + 0 = .5 → 1×.5 + .5×.5 = .75；A：.5×.5 + 0 = .25 → .5×.5 + .25×.5 = .375
       CHECK(same4(got, w), "③ 一次绘制两个重叠三角形依次混合：得 (.75,.75,.75,.375)，真结果 (%g,%g,%g,%g)", got[0],got[1],got[2],got[3]); }
     #undef setup
+    {   // ⑩ 照 0.7.0 合编的样子拼库：开关行留全局，其余（含混合状态常量）进 namespace n<键>，入口改名
+        NSString *m = @(msl), *body = [m substringFromIndex:[m rangeOfString:@"using namespace metal;\n"].location + 23];
+        NSMutableString *glob = [NSMutableString stringWithString:@HEAD], *ns = [NSMutableString string];
+        for (NSString *l in [body componentsSeparatedByString:@"\n"]) [([l hasPrefix:@"constant bool s2a_pb"] ? glob : ns) appendFormat:@"%@\n", l];
+        NSString *src = [NSString stringWithFormat:@"%@namespace nk2253 {\n%@\n}\n", glob,
+            [ns stringByReplacingOccurrencesOfString:@"fragment main0_out main0(" withString:@"fragment main0_out main0 [[host_name(\"sk2253_main0\")]](" ]];
+        REQUIRE([src containsString:@"namespace nk2253 {"] && [ns containsString:@"constant uint s2a_pbr0_c"]);
+        id<MTLLibrary> nlib=[g_dev newLibraryWithSource:src options:co error:&error]; if(!nlib) fprintf(stderr,"MSL %s\n",error.localizedDescription.UTF8String); REQUIRE(nlib);
+        id<MTLFunction> raw=[nlib newFunctionWithName:@"sk2253_main0"]; REQUIRE(raw);
+        int nsnamed = raw.functionConstantsDictionary[@"nk2253::s2a_pbr0_c"] != nil && raw.functionConstantsDictionary[@"s2a_pbr0_c"] == nil;
+        NvShader *nf=shader(nlib,@"sk2253_main0",1); strlcpy(nf->key,"ffffffffffffffff_b",sizeof nf->key);
+        static NvShader *keep_nf; keep_nf=nf; (void)keep_nf;   // 活到测完：管线缓存按着色器对象地址作键，放掉后 ⑥ 新建的着色器可能落在同一地址、撞上这里建的管线
+        CHECK(nsnamed && fs_pb_avail(nf)==3 && nf->pb_stav==3, "⑩ 合编库：状态常量名带命名空间（%d），开关 %#x、按编号认出的状态常量 %#x（应都 0x3）", nsnamed, fs_pb_avail(nf), nf->pb_stav);
+        #define setup() blend(NVN_BLEND_EQUATION_ADD, NVN_BLEND_FUNC_ONE, NVN_BLEND_FUNC_ONE_MINUS_SRC_ALPHA, NVN_BLEND_EQUATION_ADD, NVN_BLEND_FUNC_ONE, NVN_BLEND_FUNC_ONE_MINUS_SRC_ALPHA)
+        NvShader *keep=program->sh[1]; program->sh[1]=nf;
+        { const float dst[] = {.5f,.5f,.5f,1}, src2[] = {.25f,.5f,.75f,.5f, 0,0,0,0};
+          RUN(dst, src2, 1, 3);
+          const float w[] = {.5f,.75f,1,1};   // RGB：源 + .5 × (1 − .5)；A：.5 + 1 × .5
+          CHECK(same4(got, w), "⑩ 合编库的预乘源 ONE / ONE_MINUS_SRC_ALPHA：得 (.5,.75,1,1)，真结果 (%g,%g,%g,%g)（按名字设时 (0,0,0,0)）", got[0],got[1],got[2],got[3]); }
+        program->sh[1]=keep;
+        #undef setup
+    }
     #define setup() blend(NVN_BLEND_EQUATION_ADD, NVN_BLEND_FUNC_SRC1_ALPHA, NVN_BLEND_FUNC_ONE, NVN_BLEND_EQUATION_ADD, NVN_BLEND_FUNC_ONE, NVN_BLEND_FUNC_ZERO)
     { const float dst[] = {.25f,.25f,.25f,.25f}, src[] = {QNAN,QNAN,QNAN,1, 0,0,0,0};
       RUN(dst, src, 1, 3);
@@ -136,6 +168,18 @@ int main(void) { @autoreleasepool {
       const float w[] = {0,2,0,1};
       CHECK(same4(got, w), "⑤ 混合常量色 (0,1,0,1) 的 CONSTANT_COLOR 只清 R / B：得 (0,2,0,1)，真结果 (%g,%g,%g,%g)", got[0],got[1],got[2],got[3]); }
     #undef setup
+    // ⑪ D-94H2：附件 0 第二源混合 + 还有附件 1（RGBA8，不在 #674 的浮点格式里）：Metal 的双源不许多附件、建管线校验直接中止进程。期望手写：
+    //   SRC1_COLOR / ZERO（A：ONE / ZERO），源 (1,1,1,1)、输出 1 = (1,0,1,1)，目标 0 → 附件 0 = (255,0,255,255)
+    #define DUAL_MRT(tag_) do { g_src_at = 0; nvn_be_sub_begin(); state_reset(); S.prog=&p; rp_flush(); memset(&R.rt,0,sizeof R.rt); \
+        R.rt.n=2; R.rt.color[0]=&ta_##tag_; R.rt.color[1]=&tb_##tag_; R.has_rt=1; args_dirty_all(); \
+        blend(NVN_BLEND_EQUATION_ADD, NVN_BLEND_FUNC_SRC1_COLOR, NVN_BLEND_FUNC_ZERO, NVN_BLEND_EQUATION_ADD, NVN_BLEND_FUNC_ONE, NVN_BLEND_FUNC_ZERO); \
+        const float s_[] = {1,1,1,1, 1,0,1,1}; draw_px(s_, 1, 3); finish(); read_u8(&ta_##tag_, px_); } while (0)
+    { tex_t ta_a, tb_a; texture(&ta_a,pool,0x10000,NVN_FORMAT_RGBA8); texture(&tb_a,pool,0x20000,NVN_FORMAT_RGBA8); uint8_t px_[4];
+      uint64_t sub0 = atomic_load(&g_dual_mrt_sub);
+      DUAL_MRT(a);
+      CHECK(px_[0]==255 && px_[1]==0 && px_[2]==255 && px_[3]==255 && atomic_load(&g_dual_mrt_sub)==sub0,
+            "⑪ 双源 + 两个附件：附件 0 改在片元里混合、不崩，得 (255,0,255,255)、没走兜底换系数（真结果 (%u,%u,%u,%u)，兜底 %llu → %llu）",
+            px_[0],px_[1],px_[2],px_[3], (unsigned long long)sub0, (unsigned long long)atomic_load(&g_dual_mrt_sub)); }
     program->sh[1]=shader(olib,@"old_main",1); program->sh[1]->rf.color_mask=1;
     uint64_t fb0 = atomic_load(&g_pb_fallback);
     #define setup() blend(NVN_BLEND_EQUATION_ADD, NVN_BLEND_FUNC_ONE, NVN_BLEND_FUNC_ONE_MINUS_SRC_ALPHA, NVN_BLEND_EQUATION_ADD, NVN_BLEND_FUNC_ONE, NVN_BLEND_FUNC_ONE_MINUS_SRC_ALPHA)
@@ -144,6 +188,14 @@ int main(void) { @autoreleasepool {
       CHECK(isnan(got[0]) && isnan(got[1]) && isnan(got[2]), "⑥ 老库着色器：照旧固定混合（IEEE，目标 NaN 传下来），真结果 (%g,%g,%g,%g)", got[0],got[1],got[2],got[3]);
       CHECK(atomic_load(&g_pb_fallback) == fb0 + 1, "⑥ 退回固定混合记一次（%llu → %llu）", (unsigned long long)fb0, (unsigned long long)atomic_load(&g_pb_fallback)); }
     #undef setup
+    // ⑪ 兜底：片元做不了可编程混合（老库，没有开关常量）时第二源系数换成第一源的：不崩、记账；SRC_COLOR × 源 (1,1,1,1) → (255,255,255,255)
+    { tex_t ta_b, tb_b; texture(&ta_b,pool,0x30000,NVN_FORMAT_RGBA8); texture(&tb_b,pool,0x40000,NVN_FORMAT_RGBA8); uint8_t px_[4];
+      uint64_t sub0 = atomic_load(&g_dual_mrt_sub);
+      DUAL_MRT(b);
+      CHECK(atomic_load(&g_dual_mrt_sub)==sub0+1 && px_[0]==255 && px_[1]==255 && px_[2]==255 && px_[3]==255,
+            "⑪ 老库片元 + 双源 + 两个附件：换第二源系数、不崩，兜底记一次（%llu → %llu），得 (255,255,255,255)（真结果 (%u,%u,%u,%u)）",
+            (unsigned long long)sub0, (unsigned long long)atomic_load(&g_dual_mrt_sub), px_[0],px_[1],px_[2],px_[3]); }
+    #undef DUAL_MRT
     // ⑧ NVN 高级混合：每种模式一笔，src 非预乘（预乘源的几行另给），dst 预乘；普通因子设成 ONE / ZERO（同 0100DCA0064A6000 的人数页），只有走高级混合才不等于源
     { char fbdir[] = "/tmp/t_pblend_ab_XXXXXX"; REQUIRE(mkdtemp(fbdir)); setenv("DM_MSL_FALLBACK", fbdir, 1);
       { char bp[256]; snprintf(bp, sizeof bp, "%s/dddddddddddddddd_b.metal", fbdir); FILE *bf = fopen(bp, "w"); REQUIRE(bf); fputs(msl, bf); fclose(bf); }

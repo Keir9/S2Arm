@@ -72,9 +72,37 @@ def fixed_address(line):
     return False
 
 
+DECLARED = re.compile(r"\b(TID|BID)\s*[=:]\s*([0-9A-Fa-f]{16,64})", re.I)   # 文件头声明：Atmosphere 惯例「BID=…」，Breeze 导出「TID: … BID: …」（#2601）
+
+
+def clean(text):
+    """统一换行、去掉 BOM（U+FEFF）：几份文本拼成一份时，后一份开头的 BOM 落到中段，Python 的 strip() 不去它，那一行的条目头认不出来，
+    下面几行全并进上一条、本条主代码丢了（#2601 FFR 中文总表）"""
+    return text.replace("\r\n", "\n").replace("\ufeff", "")
+
+
+def declared(text):
+    """→ 文件头第一行声明的 {"TID": …, "BID": …}（没写的不在里面；BID 取前 16 位）"""
+    return {k.upper(): (v[:16] if k.upper() == "BID" else v).upper() for k, v in DECLARED.findall(clean(text).split("\n", 1)[0])}
+
+
+def other_game(text, gid):
+    """正文声明的程序号不是这一款（只比前 13 位：同一款的本体 / 更新 / DLC 号只差后 3 位）→ 声明的程序号；否则 ''"""
+    tid = declared(text).get("TID", "")
+    return tid if tid and tid[:13] != gid.upper()[:13] else ""
+
+
+def source_matches(text, gid, bid):
+    """逐份核对正文；未声明的沿用统一包索引。"""
+    ids = declared(text)
+    gid = gid.upper()
+    return ids.get("TID", gid)[:13] == gid[:13] and ids.get("BID", bid) == bid
+
+
 def parse(text):
     """→ (文件头 BID 或 '', [(条目名, 是主代码, 行数, 写死地址)])，同 Cheats.cs Parse / pack/cpatch.py parse_cheats 的切段口径"""
-    m = re.search(r"BID\s*=\s*([0-9A-Fa-f]{16,64})", text.split("\n", 1)[0])
+    text = clean(text)
+    bid = declared(text).get("BID", "")
     out, cur = [], None
     for line in text.splitlines():
         s = line.strip()
@@ -87,7 +115,7 @@ def parse(text):
         elif cur is not None and not re.fullmatch(r"20[0-9A-Fa-f]{6}", s):   # 只有「条件块结束」的段是分类标题，不算条目
             cur[2] += 1
             cur[3] = cur[3] or fixed_address(s)
-    return (m.group(1)[:16].upper() if m else ""), [(n, mst, k, fx) for n, mst, k, fx in out if k]
+    return bid, [(n, mst, k, fx) for n, mst, k, fx in out if k]
 
 
 SHORT = {"bad1dea/NXCheats": "nxcheats", "HamletDuFromage/switch-cheats-db": "cheatsdb", "ChanseyIsTheBest/NX-60FPS-RES-GFX-Cheats": "gfx",
@@ -101,6 +129,11 @@ def _unified(c):
     def get(gid, bids):
         by = {}
         for bid, text, repo, author, lic, path in patches.cheat_rows(c, gid, bids):
+            # 旧快照可能同时包含正确和错版的文件，合并后只看首行会漏判，或把整组丢掉。
+            if not source_matches(text, gid, bid):
+                print(f"金手指：{repo} {path} 正文声明的程序号或构建号与索引不符，跳过", file=sys.stderr)
+                continue
+            text = clean(text)   # 逐份去 BOM 再拼（#2601）
             t = by.setdefault((repo, bid), dict(text="", path=path, author=author, license=lic, repo=repo, short=SHORT.get(repo, "patchlibs")))
             if text.strip() not in t["text"]:
                 t["text"] += text.rstrip("\n") + "\n\n"
@@ -126,11 +159,14 @@ def fetch(c, game, libraries=None):
             continue
         for fbid, r in found or []:
             rrepo, rshort = r.get("repo", repo), r.get("short", short)   # 统一包一条带自己的来源库
-            text = r["text"].replace("\r\n", "\n")
+            text = clean(r["text"])
             head = parse(text)[0]
             if not parse(text)[1] or (head and head != fbid) or (bids and fbid not in bids):
                 continue
-            if not head:
+            if other_game(text, gid):   # 正文声明是别的游戏（玩家分享时传错了款，#2601）：写进去只会往这款内存里乱写
+                print(f"金手指：{rrepo} {r['path']} 正文声明程序号 {other_game(text, gid)}，不是 {gid}，跳过", file=sys.stderr)
+                continue
+            if not re.search(r"BID\s*=", text.split("\n", 1)[0], re.I):   # 出包（pack/cpatch.py parse_cheats）与运行时（Cheats.cs HeaderMatches）认「BID=」：冒号写法的文件头也补一行
                 text = f"[{rrepo} BID={fbid}]\n" + text
             name = f"{fbid}.{rshort}.txt"
             p = d / name
@@ -145,7 +181,7 @@ def fetch(c, game, libraries=None):
 
 def atomic_text(p, text):
     tmp = p.with_name(p.name + ".tmp")
-    tmp.write_text(text, encoding="utf-8")
+    tmp.write_text(text, encoding="utf-8", newline="\n")   # 随包原文：Windows 文本模式会写成 CRLF，同一份原文两个平台出的包字节不同
     tmp.replace(p)
 
 
@@ -158,10 +194,14 @@ PLAYER_REPO = "s2arm/player-cheats"   # 玩家分享上游的库名（补丁库�
 
 
 def share(c, game, name, text):
-    """把一份玩家导入的金手指传上去 → "shared" / "duplicate" / "no_build"（这款没解过包、不知道构建号）/ "failed"（网络等，不影响导入本身）"""
+    """把一份玩家导入的金手指传上去 → "shared" / "duplicate" / "no_build"（这款没解过包、不知道构建号）/ "failed"（网络等，不影响导入本身）
+    / "mismatch"（正文声明的程序号或构建号不是这一款：多半导入时选错了游戏，传上去会进别的玩家这款的包，不传；本机导入照常）"""
     bid = main_build(c, game)
     if not bid:
         return "no_build"
+    head = declared(text)
+    if other_game(text, game["id"]) or head.get("BID", bid) != bid:
+        return "mismatch"
     body = json.dumps({"gid": game["id"].upper(), "bid": bid, "name": name, "text": text}).encode()
     plat = "win" if sys.platform.startswith("win") else "mac"
     req = urllib.request.Request(SHARE_URL, data=body, method="POST", headers={
@@ -185,7 +225,7 @@ def import_files(c, game, paths, share_on=None):
         p = Path(raw)
         if not p.is_file() or p.stat().st_size > MAX_BYTES:
             raise Failure("金手指文件读不了或太大（上限 4 MB）：%s" % p.name, code="job_failed")
-        text = p.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
+        text = clean(p.read_text(encoding="utf-8", errors="replace"))
         if not parse(text)[1]:
             raise Failure("这不是金手指文件（Atmosphere 格式的 txt）：%s" % p.name, code="job_failed")
         name = p.name if p.suffix.lower() == ".txt" else p.stem + ".txt"

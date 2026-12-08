@@ -53,6 +53,48 @@ class CheatsTests(unittest.TestCase):
         cheats.fetch(self.c, self.game, (("a/one", "one", lambda g, b: [(BID, dict(text=other, path="p", author="", license=""))]),))
         self.assertFalse((self.d / f"{BID}.one.txt").exists())                         # 文件头构建号与库里的文件名不符：不收
 
+    def test_fetch_declared_header_and_bom(self):
+        # #2601：Breeze 冒号写法的文件头（TID: … BID: …）也认；正文声明是别的游戏的不收；统一包把几份拼成一份时逐份去 BOM，中段不留 U+FEFF。期望手写
+        def lib(text): return (("s2arm/player-cheats", "player", lambda g, b: [(BID, dict(text=text, path="p", author="", license=""))]),)
+        other_bid = "[Breeze beta99m X 1.0 TID: 010013C00E930000 BID: DC3E4B892043EF23]\n[A]\n04000000 00000010 00000001\n"
+        other_tid = "[Breeze beta99m X 1.0 TID: 010013C00E930000]\n[A]\n04000000 00000010 00000001\n"
+        same = f"[Breeze beta99m Y 1.0 TID: {GID} BID: {BID}]\n[A]\n04000000 00000010 00000001\n"
+        for text in (other_bid, other_tid):
+            cheats.fetch(self.c, self.game, lib(text))
+            self.assertFalse((self.d / f"{BID}.player.txt").exists())                  # 声明的构建号 / 程序号不是这款：不收
+        cheats.fetch(self.c, self.game, lib(same))
+        got = (self.d / f"{BID}.player.txt").read_text(encoding="utf-8")
+        self.assertEqual(got, f"[s2arm/player-cheats BID={BID}]\n" + same)           # 对得上照收；冒号写法也补一行「BID=」给出包与运行时
+        rows = [(BID, "[A]\n04000000 00000010 00000001\n", "r/x", "", "", "p1"), (BID, "\ufeff{Master}\n04000000 00000020 00000002\n04000000 00000024 00000003\n", "r/x", "", "", "p2")]
+        with mock.patch("patches.cheat_rows", return_value=rows, create=True):
+            import patches  # noqa: F401
+            cheats.fetch(self.c, self.game, cheats._unified(self.c))
+        merged = (self.d / f"{BID}.patchlibs.txt").read_text(encoding="utf-8")
+        self.assertNotIn("\ufeff", merged)
+        self.assertEqual(cheats.parse(merged)[1], [("A", False, 1, False), ("Master", True, 2, False)])   # 去 BOM 前 Master 那行认不成条目头、三行全算进 [A]
+
+    def test_unified_checks_each_source_before_merging(self):
+        import patches
+
+        def row(text, path):
+            return BID, text, cheats.PLAYER_REPO, "", "", path
+
+        matching = row(f"[Breeze TID: {GID[:13]}800 BID: {BID}]\n[Matching]\n04000000 00000010 00000001\n", "matching")
+        no_header = row("\ufeff{Master}\r\n04000000 00000020 00000002\r\n", "legacy")
+        wrong_title = row(f"[Breeze TID: 010013C00E930000 BID: {BID}]\n[Wrong title]\n04000000 00000030 00000003\n", "wrong-title")
+        wrong_build = row(f"[Breeze TID: {GID} BID: 1111111111111111]\n[Wrong build]\n04000000 00000040 00000004\n", "wrong-build")
+        output = self.d / f"{BID}.player.txt"
+        for rows in ([wrong_title, matching, no_header, wrong_build],
+                     [wrong_build, matching, no_header, wrong_title],
+                     [matching, no_header, wrong_title, wrong_build]):
+            with self.subTest(order=[r[-1] for r in rows]):
+                output.unlink(missing_ok=True)
+                with mock.patch.object(patches, "cheat_rows", return_value=rows):
+                    self.assertEqual(cheats.fetch(self.c, self.game), [cheats.PLAYER_REPO])
+                merged = output.read_text(encoding="utf-8")
+                self.assertEqual(cheats.parse(merged), (BID, [("Matching", False, 1, False), ("Master", True, 1, False)]))
+                self.assertNotIn("\ufeff", merged)
+
     def test_unknown_build_fetches_all_versions_list_hides_others(self):
         self.bid = ""                                                                  # 还没解过包：各版本都取
         seen = []
@@ -195,6 +237,11 @@ class CheatsTests(unittest.TestCase):
             self.assertEqual(community.save(self.c)["cheatsImported"], [{"name": "mine.txt", "shared": "off"}])
             self.c.r = {"gameId": GID, "cheatsImport": [str(src)]}   # 没给勾选值 = 缺省（11-15 维护者「金手指分享缺省不勾」）：不上传
             self.assertEqual(community.save(self.c)["cheatsImported"], [{"name": "mine.txt", "shared": "off"}])
+        wrong = self.t / "wrong.txt"; wrong.write_text("[Breeze beta99m X 1.0 TID: 010013C00E930000 BID: DC3E4B892043EF23]\n" + TEXT)
+        with mock.patch.object(cheats, "main_build", return_value=BID), mock.patch.object(cheats.urllib.request, "urlopen", side_effect=AssertionError("不该上传")):
+            self.c.r = {"gameId": GID, "cheatsImport": [str(wrong)], "cheatsShare": True}
+            self.assertEqual(community.save(self.c)["cheatsImported"], [{"name": "wrong.txt", "shared": "mismatch"}])   # #2601：正文声明别的游戏，不传；本机照常导入
+        self.assertTrue((self.d / "wrong.txt").is_file())
         def down(req, timeout=0): raise OSError("网络不通")
         with mock.patch.object(cheats, "main_build", return_value=BID), mock.patch.object(cheats.urllib.request, "urlopen", down):
             self.c.r = {"gameId": GID, "cheatsImport": [str(src)], "cheatsShare": True}

@@ -135,7 +135,8 @@ int main(void) {
     } while (!atomic_load(&mapping_done) || writes < 10000);
     assert(pthread_join(mapper, NULL) == 0);
     assert(s2a_mem_write32_checked((uintptr_t)race_page, 99) == -EFAULT);
-    assert(s2a_track_platform_protection((uintptr_t)race_page) == PROT_NONE);
+    // 12-06 起解除的页没被别名引用时保持读写、打洞清零（svc_mem.c unmap_pages_locked），不再改成不可访问
+    assert(s2a_track_platform_protection((uintptr_t)race_page) == (PROT_READ | PROT_WRITE) && *(volatile uint32_t *)race_page == 0);
     pthread_t drainer;
     assert(pthread_create(&drainer, NULL, cycle_drain, NULL) == 0);
     unsigned completed = 0, drain_eagain = 0;

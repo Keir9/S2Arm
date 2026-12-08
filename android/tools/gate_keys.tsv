@@ -49,6 +49,7 @@ rule	shader-misc	android/tests/nvk_shutdown_test.py
 rule	shader-misc	android/tests/nvk_session_budget_test.py
 rule	shader-misc	android/tests/nvk_game_profile_test.py
 rule	shader-misc	android/tests/nvk_shown_timing_test.sh
+rule	shader-misc	android/tests/nvk_wsi_prerot_test.sh
 rule	shader-misc	android/tests/nvk_flag_cache_test.sh
 rule	shader-misc	android/tests/nvk_border_nearest_test.sh
 rule	shader-misc	android/tests/nvk_pass_dep_test.sh
@@ -72,6 +73,7 @@ rule	runtime-host	--build $out --parallel
 rule	runtime-host	--output-on-failure --timeout 30
 rule	runtime-host	android/tests/threaded_host_suites.sh
 rule	runtime-host	android/tools/nvn_vk_
+rule	runtime-host	android/tests/aaudio_power_save_test.sh
 rule	runtime-host	android/tools/vk_poolahb_alias_test.sh
 rule	runtime-host	android/tests/vk_dev_ext_test.sh
 rule	runtime-host	android/tests/vk_api_floor_test.sh
@@ -146,4 +148,5 @@ rule	app	android/codecs/
 rule	app	android/doctor/
 rule	app	android/native/jni_abi.py
 rule	app	android/tests/
+rule	app	$out/execld-shim-test
 rule	app	android/tools/test_compare_apks.py

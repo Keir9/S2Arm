@@ -26,10 +26,14 @@ validation for each final build and device.
 
 This README records the implemented bring-up and its verification scope.
 
-Android community patches follow the same policy as Apple: only internal packs
-built with `S2A_COMMUNITY_PATCHES=1` carry `modules/cpatch.tsv`; without
-`S2A_CPATCH_ON` each patch uses the table's default, `S2A_CPATCH_ON=<ids>` enables
-only those ids and `none` disables all.
+Android community patches follow the same policy as Apple: the export job calls
+`patches.prepare` (target `android`, same mobile filter as iOS) and every patch
+found for the build enters `modules/cpatch.tsv` unless the S-grade option is
+unchecked (`S2A_CPATCH=none`); without `S2A_CPATCH_ON` each patch uses the
+table's default, `S2A_CPATCH_ON=<ids>` enables only those ids and `none`
+disables all. The runtime feeds the real screen aspect to the patch module at
+load, decides "patch first" from the same table read through the APK source,
+and the presenter stretches the picture to the patch's aspect.
 
 The game library's More panel shows "Community patches…" when the selected
 game's pack carries `cpatch.tsv` (#528 item 13). The page lists the patches
@@ -59,6 +63,20 @@ host name, which on Android only marks the choice as explicit (see
 language is not in the game's list, a line says which one the game starts in
 (same fallback as the host: wanted, then English, then the game's first
 language). Takes effect at the next launch; not verified on a device.
+
+"Sound" sets the game's own volume, 0–100, per game, as on iOS (#1186); the
+phone's system volume and other apps are not touched. The library panel has a
+slider for the selected game (applies at the next launch); the in-game
+four-finger menu has five steps (Mute, 25, 50, 75, 100) that apply at once. The
+value lives in `game_volume/<title id>` in the app's private files (no file =
+100), because the library and the `:game` process both change it and
+preferences do not refresh across processes. At launch the `:game` process sets
+`S2A_AUDIO_VOLUME` when the value is not 100; the in-game menu calls
+`S2A_AudioSetVolume` through JNI. Both go to the shared
+`runtime/src/game_volume.c`, which the single library links, and the AAudio
+session (`android/cs/audio/AAudioHardwareDeviceSession.cs`) multiplies by it
+before every write to the ring. 100 is a factor of exactly 1, so output is
+unchanged when it was never set. Not verified on a device.
 
 Cheats work as on iOS, from the in-game four-finger menu ("Cheats"); the library
 has no cheats entry (the maintainers keep the game page to Update and Export).
@@ -258,7 +276,7 @@ the image tag exists; it does not validate the recipe label.
 The image build was verified on 2026-10-22 (about 6 minutes in WSL). Before
 Gradle, the build runs `cs/build.sh` (.NET SDK and NativeAOT libraries) and
 `openssl/build.sh` (OpenSSL 3.5.9 for .NET's crypto); in the single-library
-build `cs/build.sh` also runs `codecs/build.sh` (libopus and libvpx). All of them
+build `cs/build.sh` also runs `codecs/build.sh` (libopus, libvpx, dav1d and libavc; dav1d needs `meson` and `ninja`). All of them
 download pinned, checksum-verified sources on first use and then reuse the cache
 volume, so the first build needs network access. `openssl/build.sh` needs the full Perl that
 this image installs. The `dm-android-build:1` image from `xbl-android` has the
@@ -741,8 +759,10 @@ All of it is listed in one index.
   and the shared address-requirement collector; the Python backend needs the
   pinned Capstone/LZ4 modules. Android defaults are `spin=0`, `sdk_addr_cut=1`;
   explicit `S2A_REWRITE_SPIN` / `S2A_SDK_ADDR_CUT` settings are preserved.
-  Incomplete output, wrong target/ABI, rewrite gaps and nonzero `LOAD_BIAS`
-  are rejected before replacing an old package. The v2 address table is bound
+  Incomplete output, wrong target/ABI, rewrite gaps and an invalid `LOAD_BIAS`
+  are rejected before replacing an old package. A module whose data shares the
+  last text page carries `LOAD_BIAS` (as on Apple): the mapper places
+  `base + DATA_OFF` on a 16 KiB host page, so that page stays writable. The v2 address table is bound
   to the original NSO/NPDM and indexed beside both `exefs/main.npdm` and
   `modules/main.npdm`; changing it changes `contentRoot`.
   This is a development/test adapter for the unified Android target: the
@@ -1210,6 +1230,7 @@ Packaged in the APK, in the same form as the root README's
 | [.NET runtime](https://github.com/dotnet/runtime) (NativeAOT runtime pack `linux-bionic-arm64`) | 10.0.14 (SDK 10.0.403, `compat/tree/global.json`) | MIT (third-party components such as LLVM libunwind under the notices in that package) | The C# service layer's runtime, linked from nuget.org's runtime pack by `cs/build.sh`, either into its own `.so` or into `libs2arm_android.so` (single-library build) |
 | [libopus](https://opus-codec.org) | 1.6.1 (pin and options from `services/opus/build.sh`) | BSD-3-Clause (with patent license notices) | Horizon's hardware Opus decoder (hwopus), linked into `libs2arm_android.so` by the single-library build. Built by `codecs/build.sh` with the NDK, not stored in the repository |
 | [libvpx](https://chromium.googlesource.com/webm/libvpx) | 1.17.0 (pin and options from `services/vpx/build.sh`; VP8 and VP9 decoders, with S2Arm's NVDEC hook patch `services/vpx/patches/`) | BSD-3-Clause plus patent grant (`PATENTS`) | Nvdec's VP8 video, and Nvdec's VP9 video by default (NVDEC jobs through the hook; the managed decoder takes any job libvpx cannot represent exactly; `S2A_NVDEC_VP9=managed` in debuggable builds turns it off), linked into `libs2arm_android.so` by the single-library build. Built by `codecs/build.sh` with the NDK, not stored in the repository |
+| [dav1d](https://code.videolan.org/videolan/dav1d) | 1.5.4 (pin and options from `services/dav1d/build.sh`; 8 / 16-bit, arm64 assembly) | BSD-2-Clause (`assets/licenses/dav1d-COPYING.txt`) | AV1 software decoding for the direct-mode video decoder (`graphics/nvn/gfx/nvn/nvn2_codec.c`, shim `services/dav1d/s2a_av1.c`), linked into `libs2arm_android.so` by the single-library build; CMake forces the weakly referenced shim in with `-u s2a_av1_open` (`core-link/CodecArchives.cmake`). Built by `codecs/build.sh` (`codecs/dav1d-build.sh`, meson + ninja) with the NDK, not stored in the repository |
 
 `verify-apk.py` requires each component's license files in `assets/licenses/`
 when its marker string appears in a packaged library. Matching by content rather

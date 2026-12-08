@@ -16,18 +16,21 @@ extension LauncherView {
         args.enumerated().reduce(sx(key)) { $0.replacingOccurrences(of: "{\($1.offset)}", with: $1.element.description) }
     }
 
-    var consoleEnabled: Bool { model.phoneOverview != nil }
+    var consoleEnabled: Bool { model.consoleShown }
 
     /// 首位卡状态行（随手机实时变；流程稿表格取第一条成立的）
     func consoleStatusText(_ s: S2ArmLauncherModel.ConsoleStatus) -> String {
         switch s {
-        case .introduce: return sx("console.status.introduce")
+        case .introduce:   // 没有 iPhone、只有安卓手机：写连着的那台安卓手机
+            if model.consoleAndroidOnly, let a = model.consoleAndroidPhone { return sx("console.status.android", S2ArmLauncherModel.androidPhoneName(a)) }
+            return sx("console.status.introduce")
         case .updating(let done, let total): return sx("console.status.updating", done + 1 > total ? total : done + 1, total)
         case .notConnected(let seen):   // 写这台的类型（#1962：iPad 不写 iPhone），读不到写「iPhone / iPad」
             let kind = BackendText.deviceKind(model.consolePhone?.kind)
             return seen.map { sx("console.status.notConnected", $0.formatted(.relative(presentation: .named)), kind) } ?? sx("console.status.notConnectedNever", kind)
         case .chooseApp: return sx("console.status.chooseApp")
         case .externalApp: return sx("console.status.externalApp")
+        case .sameAccountApp: return sx("console.status.sameAccountApp")
         case .notInstalled: return sx("console.status.notInstalled")
         case .appOutdated: return sx("console.status.appOutdated")
         case .expired: return sx("console.status.expired")
@@ -84,7 +87,7 @@ extension LauncherView {
     @ViewBuilder func consolePanel(size: CGSize) -> some View {
         let status = model.consoleStatus()
         if status == .introduce {
-            consoleIntro
+            if model.consoleAndroidOnly { consoleAndroidPanel } else { consoleIntro }
         } else if let phone = model.consolePhone {
             ScrollView {
                 VStack(alignment: .leading, spacing: 22) {
@@ -92,12 +95,37 @@ extension LauncherView {
                     consolePhoneSection(phone, status: status)
                     if !phone.apps.isEmpty { consoleAppsSection(phone) }
                     consoleSyncSection(phone)
+                    if model.androidEnabled { consoleAndroidSection(games: false) }
                     consoleHelpSection
                 }.frame(maxWidth: 860, alignment: .leading)
             }
             .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .bottom)))
             .accessibilityIdentifier("console.panel")
         }
+    }
+
+    /// 只有安卓手机（没有 iPhone）：页顶这台安卓手机，安卓一区自带游戏勾选（上面没有 iPhone 的游戏同步可勾），iPhone 介绍放下面一区
+    private var consoleAndroidPanel: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 22) {
+                HStack(alignment: .center, spacing: 18) {
+                    Image(systemName: "iphone").font(.system(size: 64, weight: .thin)).foregroundStyle(.white)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(model.consoleAndroidPhone.map(S2ArmLauncherModel.androidPhoneName) ?? "").font(.manrope(22, .bold))
+                        Text(sx("console.section.android")).font(.manrope(13)).foregroundStyle(.white.opacity(0.75))
+                    }
+                }
+                consoleAndroidSection(games: true)
+                consoleSection(sx("console.status.introduce")) {
+                    Text(sx("console.intro.body")).font(.manrope(13)).foregroundStyle(.white.opacity(0.8)).fixedSize(horizontal: false, vertical: true)
+                    Button { model.consoleIntroStart(language: loc.lang.sharedCode) } label: { Label(sx("console.intro.start"), systemImage: "iphone") }
+                        .controllerButtonStyle(LauncherSecondaryButtonStyle()).controllerID("console.intro.start")
+                }
+                consoleHelpSection
+            }.frame(maxWidth: 860, alignment: .leading)
+        }
+        .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .bottom)))
+        .accessibilityIdentifier("console.android.panel")
     }
 
     /// 只在 Mac 上玩的人：三句介绍 +「连上 iPhone 开始」，不出空表、不出灰按钮墙
@@ -181,7 +209,7 @@ extension LauncherView {
                 }
             }
             if phone.installedBy == .external {
-                Text(sx("console.external.note")).font(.manrope(12)).foregroundStyle(.white.opacity(0.65)).fixedSize(horizontal: false, vertical: true)
+                Text(sx(phone.sameAccount ? "console.sameAccount.note" : "console.external.note")).font(.manrope(12)).foregroundStyle(.white.opacity(0.65)).fixedSize(horizontal: false, vertical: true)
             }
             if let app {
                 HStack(spacing: 12) {
@@ -362,6 +390,61 @@ extension LauncherView {
         case .notPushed, .unknown: return .white.opacity(0.6)
         case .needsData: return .yellow
         }
+    }
+
+    /// 安卓（Beta）手机：勾的游戏逐款出安卓包、出好推到选的这台（exportAndroidOnly，一款一单排队；没变的只推不重出），和 iPhone 互不影响。
+    ///   games：只有安卓手机时这一区自带游戏勾选（上面没有 iPhone 的游戏同步）。这台手机上装了哪些游戏：作业层回了（androidDevices 带 games: true，
+    ///   每台 games）就列名字、出包版本、和游戏库一不一致；没回（旧作业层）写一句「暂时看不到」
+    private func consoleAndroidSection(games: Bool) -> some View {
+        let phone = model.consoleAndroidPhone
+        let installed = S2ArmLauncherModel.androidInstalled(phone)
+        return consoleSection(sx("console.section.android")) {
+            Text(sx(games ? "console.android.onlyNote" : "console.android.note")).font(.manrope(12.5)).foregroundStyle(.white.opacity(0.7)).fixedSize(horizontal: false, vertical: true)
+            AndroidPhoneRow(model: model, language: loc.lang.sharedCode, id: "console.android.phone", games: true)
+            if phone != nil {
+                if let installed {
+                    if installed.isEmpty {
+                        Text(sx("console.android.installedNone")).font(.manrope(12.5)).foregroundStyle(.white.opacity(0.6)).fixedSize(horizontal: false, vertical: true)
+                    } else {
+                        Text(sx("console.android.installedTitle")).font(.manrope(12.5, .semibold)).foregroundStyle(.white.opacity(0.75))
+                        ForEach(installed, id: \.gameId) { g in
+                            let name = g.name.isEmpty ? (model.games.first { $0.id.uppercased() == g.gameId }?.name ?? g.gameId) : g.name
+                            HStack(spacing: 10) {
+                                Text(name).font(.manrope(13, .medium)).lineLimit(1).frame(minWidth: 160, alignment: .leading)
+                                if !g.packedBy.isEmpty { Text(sx("console.android.packedBy", g.packedBy)).font(.manrope(12)).foregroundStyle(.white.opacity(0.55)).lineLimit(1) }
+                                if let same = g.matchesLibrary {
+                                    Text(sx(same ? "console.android.matches" : "console.android.differs")).font(.manrope(12.5)).foregroundStyle(same ? Color.green : Color.orange).lineLimit(2)
+                                }
+                                Spacer(minLength: 0)
+                            }
+                            .accessibilityElement(children: .combine).accessibilityIdentifier("console.android.installed." + g.gameId)
+                        }
+                    }
+                } else {
+                    Text(sx("console.android.installedUnknown")).font(.manrope(12.5)).foregroundStyle(.white.opacity(0.6)).fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("console.android.installedUnknown")
+                }
+            }
+            if games {
+                ForEach(model.games) { game in
+                    let id = game.id.uppercased()
+                    HStack(spacing: 10) {
+                        Toggle("", isOn: Binding(get: { model.consoleSelection.contains(id) },
+                                                 set: { if $0 { model.consoleSelection.insert(id) } else { model.consoleSelection.remove(id) } }))
+                            .toggleStyle(PadToggleStyle(.checkbox)).labelsHidden()
+                        GameArtwork(covers: covers, cover: game.cover).frame(width: 28, height: 28).clipShape(RoundedRectangle(cornerRadius: 5))
+                        Text(game.name).font(.manrope(13, .medium)).lineLimit(1).frame(minWidth: 160, alignment: .leading)
+                        Spacer(minLength: 0)
+                    }
+                    .accessibilityElement(children: .combine).accessibilityIdentifier("console.android.game." + id)
+                }
+            }
+            let ids = model.games.filter { model.consoleSelection.contains($0.id.uppercased()) }.map(\.id)
+            Button(sx("console.android.push").replacingOccurrences(of: "{0}", with: "\(ids.count)")) { model.exportAndroidOnly(ids, serial: model.androidPhone) }
+                .controllerButtonStyle(LauncherSecondaryButtonStyle()).disabled(ids.isEmpty || model.androidPhone == nil)
+                .accessibilityIdentifier("console.android.push")
+        }
+        .onAppear { model.loadAndroidPhones(games: true) }
     }
 
     /// ⑥ 帮助：重看第一次的引导（欢迎页）、故障报修（同顶栏那颗：全局「上传给开发者」）

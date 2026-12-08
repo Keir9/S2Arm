@@ -148,6 +148,15 @@ int main(void) {
       setenv("S2A_CPATCH_ON", "wsauto:fam", 1); int c3 = s2a_cpatch_ws_needs_docked(dir); unsetenv("S2A_CPATCH_ON");
       char got[32]; snprintf(got, sizeof got, "%d %d %d", a, b, c3);
       CHECK(!strcmp(got, "0 1 0"), "⑫ 强制主机档：期望 0 1 0（全开 / 只定画幅 / 只自适应），实得 %s", got); }
+    { // ⑫b 跟补丁切主机档（苹果 host_main.c 与安卓读面起局共用 s2a_cpatch_docked_follow）：手算——不要主机档 → 不切、档位不动；要、原先未设 → 切、档位 1；
+      //   再调（已是 1）→ 不再切；原先 0（掌机）→ 切成 1
+      int s2a_cpatch_docked_follow(int needs);
+      unsetenv("S2A_DOCKED"); int f0 = s2a_cpatch_docked_follow(0); int u0 = getenv("S2A_DOCKED") == NULL;
+      int f1 = s2a_cpatch_docked_follow(1); const char *d1 = getenv("S2A_DOCKED"); int e1 = d1 && !strcmp(d1, "1");
+      int f2 = s2a_cpatch_docked_follow(1);
+      setenv("S2A_DOCKED", "0", 1); int f3 = s2a_cpatch_docked_follow(1); const char *d3 = getenv("S2A_DOCKED"); int e3 = d3 && !strcmp(d3, "1"); unsetenv("S2A_DOCKED");
+      char got[32]; snprintf(got, sizeof got, "%d%d %d%d %d %d%d", f0, u0, f1, e1, f2, f3, e3);
+      CHECK(!strcmp(got, "01 11 0 11"), "⑫b 跟补丁切主机档：期望 01 11 0 11，实得 %s", got); }
     { // ⑬ 玩家导入的 mod 带的代码补丁（编号 mod:，11-15）：开关跟 mod 文件夹走、不看 S2A_CPATCH_ON。手算：表里只一行 mod:x 位 1、0x20 处 11 → 99；
       //   S2A_CPATCH_ON=none 且 S2A_MODS_DIR/TestMod 在 → 开：掩码 0x2、0x20 = 99、0x30 = 00；改名 .off-TestMod（关掉）→ 0、11；没设 none（缺省全开）也照样 0、11
       char md[] = "/tmp/t_cpatch_mod_XXXXXX"; if (!mkdtemp(md)) return 2;

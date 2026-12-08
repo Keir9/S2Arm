@@ -45,7 +45,7 @@ def stubs():
         ' public void setEnabled(boolean enabled){enabledLog.add(new Object[]{this,enabled});}')
     # TextView 替身（text / textId）直接用 game_library_import_test 那一份
     out['android/widget/Button.java'] = '''package android.widget; import android.content.Context; import android.view.View;
- public class Button extends TextView { public static final java.util.List<Button> all=new java.util.ArrayList<>(); private View.OnClickListener listener;
+ public class Button extends TextView { public static final java.util.List<Button> all=new java.util.ArrayList<>(); private View.OnClickListener listener; public void setAllCaps(boolean b){}
  public Button(Context c){super(c);all.add(this);} public void setOnClickListener(View.OnClickListener l){listener=l;}
  public void performClick(){listener.onClick(this);} }'''
     out['android/app/AlertDialog.java'] = _replace(out['android/app/AlertDialog.java'],

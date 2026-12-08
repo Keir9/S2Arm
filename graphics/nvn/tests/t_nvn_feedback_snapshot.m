@@ -197,7 +197,10 @@ static void depth_case(NvProg *reader, prog_t *reader_p, tex_t *depth, tex_t *b,
     draw(triangle,NULL);
     CHECK(g_fb_depth==c1 && g_fb_depth_reuse-r1==1 && g_stat_pass==passes,"second draw on unchanged depth: reuses the copy (new copies %llu, reuses %llu, passes opened %llu)",
         (unsigned long long)(g_fb_depth-c1),(unsigned long long)(g_fb_depth_reuse-r1),(unsigned long long)(g_stat_pass-passes));
-    S.ds.dt=1; S.ds.dw=1; S.ds.df=8; g_pso_dirty=1; draw(triangle,NULL);   // writes depth (and samples it: a fresh copy of the depth before this draw)
+    uint64_t c_dw = g_fb_depth, r_dw = g_fb_depth_reuse, p_dw = g_stat_pass;
+    S.ds.dt=1; S.ds.dw=1; S.ds.df=8; g_pso_dirty=1; draw(triangle,NULL);   // writes depth (and samples it: reuses the copy from before this draw, then stales after it)
+    CHECK(g_fb_depth==c_dw && g_fb_depth_reuse-r_dw==1 && g_stat_pass==p_dw,"depth-writing draw sampling the depth: reuses copy before writing (new copies %llu, reuses %llu, passes %llu)",
+        (unsigned long long)(g_fb_depth-c_dw),(unsigned long long)(g_fb_depth_reuse-r_dw),(unsigned long long)(g_stat_pass-p_dw));
     S.ds.dw=0; g_pso_dirty=1; uint64_t c2=g_fb_depth; draw(triangle,NULL);
     CHECK(g_fb_depth-c2==1,"after a depth-writing draw the next sampling draw copies again (new copies %llu)",(unsigned long long)(g_fb_depth-c2));
     // Stencil writes leave the depth plane a depth-view copy holds as it was: with the stencil test on and an op that writes (REPLACE on pass, write mask 0xff),
@@ -350,6 +353,46 @@ static void depth_case(NvProg *reader, prog_t *reader_p, tex_t *depth, tex_t *b,
     binding("bindless NVN_RB_TEXU depth attachment sampled in its own pass", txuPr->sh[1], depth, 1);
     finish();
     CHECK(!mtl_last_commit_error(), "bindless NVN_RB_TEXU depth sampling: submission completes without a Metal error");
+
+    // 多槽深度快照 MRU 缓存 + DEPTH_FUNC_NEVER 不误失效：
+    // 同一帧在同尺寸的两张深度 A(slot 4)/B(slot 5) 间交替采样 3 轮，仅首次各拷 1 次（+2），后 4 次全部复用；
+    // 单清/写 A 只失效 A、B 仍命中复用；且 dt=1, dw=1, df=NVN_DEPTH_FUNC_NEVER 不触发任何拷贝。
+    {
+        tex_t depth2 = *depth; depth2.serial = nvn_new_serial(); depth2.off = 327680; depth2.mem = upool->mem + 327680;
+        nvn_tex_layout(&depth2.d, &depth2.L); nvn_be_tex_init(&depth2);
+        nvn_be_reg_tex(5, &depth2, NULL);
+        nvn_be_sub_begin(); state_reset(); S.prog = reader_p; S.tex[1][1] = 2;
+        clear(out, 0, 0, 0);
+        dsnap_stale();
+        uint64_t mc0 = g_fb_depth, mr0 = g_fb_depth_reuse;
+        for (int round = 0; round < 3; round++) {
+            rp_flush(); memset(&R.rt, 0, sizeof R.rt); R.rt.n = 3; R.rt.color[2] = out; R.rt.depth = depth; R.has_rt = 1;
+            R.clear_d = 0; S.tex[1][0] = 4; g_pso_dirty = 1; args_dirty_all();
+            draw(triangle, NULL);
+            rp_flush(); memset(&R.rt, 0, sizeof R.rt); R.rt.n = 3; R.rt.color[2] = out; R.rt.depth = &depth2; R.has_rt = 1;
+            R.clear_d = 0; S.tex[1][0] = 5; g_pso_dirty = 1; args_dirty_all();
+            draw(triangle, NULL);
+        }
+        uint64_t m_copies = g_fb_depth - mc0, m_reuses = g_fb_depth_reuse - mr0;
+        dsnap_stale_tex(depth);
+        uint64_t bc0 = g_fb_depth, br0 = g_fb_depth_reuse;
+        rp_flush(); memset(&R.rt, 0, sizeof R.rt); R.rt.n = 3; R.rt.color[2] = out; R.rt.depth = &depth2; R.has_rt = 1;
+        S.tex[1][0] = 5; g_pso_dirty = 1; args_dirty_all();
+        draw(triangle, NULL);
+        uint64_t b_copies = g_fb_depth - bc0, b_reuses = g_fb_depth_reuse - br0;
+        S.ds.dt = 1; S.ds.dw = 1; S.ds.df = NVN_DEPTH_FUNC_NEVER; g_pso_dirty = 1;
+        draw(triangle, NULL);
+        S.ds.dw = 0; S.ds.df = 8; g_pso_dirty = 1;
+        uint64_t nc0 = g_fb_depth, nr0 = g_fb_depth_reuse;
+        draw(triangle, NULL);
+        uint64_t n_copies = g_fb_depth - nc0, n_reuses = g_fb_depth_reuse - nr0;
+        finish();
+        CHECK(m_copies == 2 && m_reuses == 4 && b_copies == 0 && b_reuses == 1 && n_copies == 0 && n_reuses == 1 && !mtl_last_commit_error(),
+              "多深度 A/B MRU 缓存交替 3 轮：仅首轮各拷(%llu==2)、后 4 次全复用(%llu==4)；单失效 A 后 B 仍复用(%llu/%llu==0/1)；DEPTH_FUNC_NEVER 后仍复用(%llu/%llu==0/1)",
+              (unsigned long long)m_copies, (unsigned long long)m_reuses,
+              (unsigned long long)b_copies, (unsigned long long)b_reuses,
+              (unsigned long long)n_copies, (unsigned long long)n_reuses);
+    }
 }
 
 int main(int argc, char **argv) {

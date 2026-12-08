@@ -193,6 +193,10 @@ def fs_tier(hl, layer=None):
     vw = re.search(r'iOS 壳：[^\n]*视图 (\d+)x(\d+) 点', hl)
     if la and sc:
         a = float(la[-1]); w, h = (vw.group(1), vw.group(2)) if vw else (sc.group(1), sc.group(2)); s = max(int(w), int(h)) / min(int(w), int(h))
+        # 竖屏分屏（ios/play_layout.m：上区游戏、下区虚拟按键）：出图层只该铺满游戏区，比的是游戏区宽高比（宽 / 高），不是整屏；
+        #   12-07 真机竖屏局游戏区 440x416 点（1.058）、出图层 1320x1248（1.058）铺满，原先拿整屏 2.173 比判成未满屏
+        sp = re.findall(r'\[S2A 布局\] 分屏 (开|关)，游戏 [0-9.]+,[0-9.]+ ([0-9.]+)x([0-9.]+)', hl)
+        if sp and sp[-1][0] == '开' and float(sp[-1][2]) > 0: s = float(sp[-1][1]) / float(sp[-1][2])
         if abs(a / s - 1) > 0.01: return '局内红', f'直连出图层宽高比 {a:.3f}，屏比 {s:.3f}'
     ing, ui = fs_reds(hl); mk = re.search(r'S2A 标记 MARK：帧 (\d+)', hl)
     segs = [g for g in fs_pillar(hl) if g['局内']]
@@ -223,6 +227,17 @@ def gfx_mode(o):   # 记分板「模式」列（10-24 快速通用模式方案 �
 
 def fs_unverified(o):   # 直连局没有满屏判据（10-26 维护者：直连上屏 nvn_mtl.m 不打「[画] 满屏判据 已开」/「【红】出图未满屏」，两行只有通用上屏 gal_core / gal_present 打）：满屏是未验，不是通过
     return gfx_mode(o) == '直连' and '[画] 满屏判据 已开' not in rd(o, 'host.log')
+
+# 直连局首遇编译（12-06 维护者：真机局评分把首遇编译归成「游戏加载停顿」，判据把我方的问题算到游戏头上）：直连局帧表没有 xlate_n / pso_n / shader_miss 列，
+#   逐帧信号在 host.log「[s2a] [longframe] frame N (…) … new pipelines A + shader libraries B, X ms in all」。分项里 A + B > 0 的长帧一律记我方「首遇编译」。
+#   帧号对法：longframe 的 frame N = frames.tsv 帧号 N + 1 那一行（12-06 0400A3A01EE4C000 iPhone 实机局逐帧对过：帧表 609 / 6089 / 9251 ↔ longframe 608 / 6088 / 9250，
+#   分项建管线 7111 / 1323.6 / 1787.7 ms）
+def longframe_compile(hl):
+    out = {}
+    for m in re.finditer(r'\[longframe\] frame (\d+) .*?new pipelines (\d+) \+ shader libraries (\d+), ([\d.]+) ms in all', hl):
+        if int(m.group(2)) + int(m.group(3)) > 0: out[int(m.group(1)) + 1] = float(m.group(4))
+    return out
+
 
 def frame_mark(o, mk):
     """host.log 原始 MARK 帧 → frames.tsv 取窗起帧：进程内重启过取重启后那段的 MARK，那段没有取起点行 1（tools/ab_span.py frames_mark，同统一账本「重启后段」）"""
@@ -277,7 +292,9 @@ def cells(o, game, truth=None):
     big = [(v, r) for v, r in ((max(int(r.get('wall_us') or 0), int(r['gpu_us']) if (r.get('gpu_us') or '').isdigit() else 0) / 1000, r) for r in rows) if v > 100]
     # >100 ms 帧按归因分（10-22 维护者，测试出包线拆账 19 帧）：首局格只计「我方开销」造成的，全程都算、不分 MARK 前后；游戏自己加载（渲染线程不忙、没交新帧）单列「游戏加载停顿」只作读数
     #   我方 = 当帧宏耗时（macro_us，含宏里发出的绘制处理）≥ 帧时 70%，或当帧有当场翻译 / 建管线 / 现翻着色器。着色器包种入在第 1 帧之前、帧表无逐帧信号，不在此归因
-    ours = [(v, r) for v, r in big if int(r.get('macro_us') or 0) / 1000 >= 0.7 * v or any(int(r.get(k) or 0) for k in ('xlate_n', 'pso_n', 'shader_miss'))]; big_ours = [v for v, _ in ours]
+    lfc = longframe_compile(hl); fno = lambda r: int(r['frame']) if str(r.get('frame') or '').isdigit() else -1
+    comp = [(v, r) for v, r in big if fno(r) in lfc]   # 首遇编译（直连局 host.log longframe 分项，见 longframe_compile）
+    ours = [(v, r) for v, r in big if int(r.get('macro_us') or 0) / 1000 >= 0.7 * v or any(int(r.get(k) or 0) for k in ('xlate_n', 'pso_n', 'shader_miss')) or fno(r) in lfc]; big_ours = [v for v, _ in ours]
     big_game = len(big) - len(big_ours)
     spec_slow = sum(1 for l in hl.split('\n') if '【首遇】管线特化慢' in l)   # 首遇延迟：管线特化单次 > 1 ms（10-21 维护者判据）
     # 首局（10-24 维护者「首局格这种判法太过时了，不管凉机还是热机，过了就行」）：不再要冷局 + 同包热局成对、不再扣热局同位置；任一到 MARK 的局按我方归因判，
@@ -285,7 +302,7 @@ def cells(o, game, truth=None):
     has_miss = bool(rows) and 'shader_miss' in rows[0]; miss = sum(int(r.get('shader_miss') or 0) for r in rows) if has_miss else None
     pso = sum(int(r.get('pso_n') or 0) for r in rows) if rows and 'pso_n' in rows[0] else 0   # 没有 pso_n 列（旧包）按 0 计，有就必须 0
     first = '未测' if not mk or miss is None else '绿' if not big_ours and miss == 0 and pso == 0 and spec_slow == 0 else '红'
-    first_note = f'>100 ms 我方 {len(big_ours)} 帧' + (f'（帧 {",".join(r.get("frame", "?") for _, r in ours[:8])}）' if ours else '') + f'、游戏加载停顿 {big_game}，现建管线 {pso}，首遇特化慢 {spec_slow}'
+    first_note = f'>100 ms 我方 {len(big_ours)} 帧' + (f'（帧 {",".join(r.get("frame", "?") for _, r in ours[:8])}）' if ours else '') + (f'（其中首遇编译 {len(comp)} 帧）' if comp else '') + f'、游戏加载停顿 {big_game}，现建管线 {pso}，首遇特化慢 {spec_slow}'
     fs_on = '[画] 满屏判据 已开' in hl; fs_red = '【红】出图未满屏' in hl or bool(fs_pillar(hl))
     fs = '红' if fs_red else '绿' if fs_on else '未测'; fsn = '未验（直连无判据）' if fs == '未测' and fs_unverified(o) else fs
     tr = '未测'
@@ -301,7 +318,7 @@ def cells(o, game, truth=None):
     xl, pn, pu, sm = sumc('xlate_n'), sumc('pso_n'), sumc('pso_us'), sumc('shader_miss')
     extra = '' if sm is None and xl is None and pn is None else f" / 现翻着色器 {f(sm, '{}')} / 当场翻译程序 {f(xl, '{}')} / 现建管线 {f(pn, '{}')}（{f(pu / 1000 if pu is not None else None, '{:.0f}')} ms）"
     # 「平均 x 帧/秒（要 N）」进读数：记分板按同包近 3 局的中位数判帧率格要用它（vote）
-    reading = f"{f(med, '{:.1f}')} ms / 慢帧 {f(slow, '{:.2f}')}% / {f(pw, '{:.2f}')} W{('（' + ewhy + fkeep + '）') if pw is not None else ''} / >100ms {len(big)}（我方 {len(big_ours)}、游戏加载停顿 {big_game}）/ 首遇特化慢 {spec_slow} / 报红 {len(hred)} / {selfc}{extra}" + (f" / 平均 {avg:.2f} 帧/秒（要 {fps}）" if avg is not None else '')
+    reading = f"{f(med, '{:.1f}')} ms / 慢帧 {f(slow, '{:.2f}')}% / {f(pw, '{:.2f}')} W{('（' + ewhy + fkeep + '）') if pw is not None else ''} / >100ms {len(big)}（我方 {len(big_ours)}{('，其中首遇编译 ' + str(len(comp))) if comp else ''}、游戏加载停顿 {big_game}）/ 首遇特化慢 {spec_slow} / 报红 {len(hred)} / {selfc}{extra}" + (f" / 平均 {avg:.2f} 帧/秒（要 {fps}）" if avg is not None else '')
     if fsok is False: reading = f'【未满屏，读数不作数：{fswhy}】 / {reading}'
     notes = {'能玩': why, '画面': f'满屏 {fsn}，真值 {tr}', '帧率': fwhy, '能耗': ('未满屏，读数不作数；' if fsok is False else '') +(f'{pw:.2f} W' + ('（帧率窗口不完整，不判）' if med is None else f'（{ewhy}{fkeep}）') + f'；{window_power_note(o)}') if pw is not None else (window_power_note(o) or '读不到窗口功率'), '首局': first_note + '，现翻着色器 ' + (str(miss) if miss is not None else '无此列'), '分配': gwhy}
     return {'能玩': play, '画面': pic, '帧率': fr, '能耗': pwc, '首局': first, '分配': gv}, reading, notes

@@ -142,8 +142,20 @@ static void *fire_plan(void *arg) {
     for (; p->slots || p->frac; p++) { t_sleep_ms(6); if (p->slots) fire_slots(p->slots); else fire_frac(p->frac); }
     return NULL;
 }
+// 计划线程不分离：下一个计划开始前等上一个发完、且节拍线程把最后一拍消费掉。wait_tick 按「上次等待返回时的槽位」起算
+//   （按帧节奏，见 nvn_vsync_android.c），上一个用例没发完的拍若落进下一个用例的等待，会被算成前进——12-05 实测空载 30 次红 9–14 次
+//   （第 4 节 120Hz：4a 的第二拍晚到，4b 本该超时却放行）
+static pthread_t g_plan_th; static int g_plan_live;
+static void plan_join(void) {
+    if (g_plan_live) { pthread_join(g_plan_th, NULL); g_plan_live = 0; }
+    for (int i = 0; i < 1000; i++) {
+        pthread_mutex_lock(&fk.mu); int pending = fk.pending; pthread_mutex_unlock(&fk.mu);
+        if (!pending) break;
+        t_sleep_ms(1);
+    }
+}
 #define PLAN(...) do { static const struct planstep p[] = { __VA_ARGS__, {0, 0} }; \
-    pthread_t th; pthread_create(&th, NULL, fire_plan, (void *)p); pthread_detach(th); } while (0)
+    plan_join(); pthread_create(&g_plan_th, NULL, fire_plan, (void *)p); g_plan_live = 1; } while (0)
 
 // 用户回调侧（契约层验证）：记拍数、tick_n、target_at
 static struct { _Atomic uint64_t n; _Atomic int64_t last_n; _Atomic int calls; _Atomic double last_at; } usr;
@@ -161,7 +173,10 @@ void *(*s2a_vsync_test_dlsym(void))(const char *) { return g_use_fake ? fk_dlsym
 
 int main(void) {
     pthread_mutex_init(&fk.mu, NULL); pthread_cond_init(&fk.cv, NULL);
-    atomic_store(&g_last_target, (int64_t)t_now() + 1000000000);
+    // 节拍时刻从固定的绝对时刻起算，不取本机单调时钟（实现只拿节拍时刻互相比）：第 2500 万个 60Hz 槽（约开机 4.82 天）。
+    //   原先取 t_now()，结果取决于跑测试的机器开了多久：相位按整数 16666667 取余时每槽差 1/3 ns，开机 N 天累积 N × 2.16 ms、
+    //   每约 9.6 天绕一圈；这里正卡在累积约 8.33 ms（±8.33 ms 裕度的边上），改前的实现在任何机器上都红（12-05：开机 6 天的机器必红、1.7 天的全绿）
+    atomic_store(&g_last_target, 25000000LL * 1000000000 / 60 + 1000000000);
     char why[96] = "";
 
     // 0a. 不可用回退：ops 探测结果进程内黏住，必须在首次解析前的干净子进程里测

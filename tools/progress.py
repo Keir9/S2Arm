@@ -1,16 +1,17 @@
 """出包进度协议的 Python 写端（格式与 tools/progress.sh 相同：时刻<TAB>阶段<TAB>已完成<TAB>总数；调用方没给 S2A_PROGRESS 就不写）。
 
 用法：from progress import Ticker；tk = Ticker("直连库", total)；每处理完一项 tk.step()（按 1 秒限频写，最后一项必写）。
+done：从第几项接着报（一个计数分几个进程报时，后一个进程从前一个报到的地方起；开头一行照写）。
 """
 import os
 import time
 
 
 class Ticker:
-    def __init__(self, stage, total, every=1.0):
+    def __init__(self, stage, total, every=1.0, done=0, path=None):   # path：调用方自己给进度文件（进程环境里没有 S2A_PROGRESS 时，如作业进程里的后台线程）
         self.stage, self.total, self.every = stage, max(int(total), 0), every
-        self.done, self.last = 0, 0.0
-        self.path = os.environ.get("S2A_PROGRESS")
+        self.done, self.last = min(self.total, max(int(done), 0)), 0.0
+        self.path = path or os.environ.get("S2A_PROGRESS")
         self._write(force=True)
 
     def step(self, n=1):

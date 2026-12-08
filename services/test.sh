@@ -30,7 +30,7 @@ cd "$HERE/S2A.Services.Tests"
 #   中文成功汇总（「0 个错误」）与合法空输出会让 grep 返回 1、整步提前退出，后面的单测一次都不跑；
 #   中文失败诊断与超时的原退出码 42 / 124 也被管道尾巴的 1 覆盖，诊断被筛掉。判定与打印统一在 build_output.sh。
 BLOG=$HERE/S2A.Services.Tests/bin/build.out
-bash "$HERE/build_output.sh" run "$BLOG" timeout 240 "$DOTNET" build -c Release -nologo -v q || exit $?
+bash "$HERE/build_output.sh" run "$BLOG" env S2A_DOTNET_TIMEOUT_S=240 "$DOTNET" build -c Release -nologo -v q || exit $?
 # 生命周期、ARP 与动态 provider 各在独立进程，避免静态服务状态互相污染。
 # 放在完整服务测试之前：即使后续既有 LDN 基线崩溃，这些门禁仍会执行并传播自身失败。
 s2a_modes=$(timeout 60 "$DOTNET" bin/Release/net10.0/S2A.Services.Tests.dll --list-modes) || { echo "服务专项：--list-modes 失败（退出 $?）"; exit 1; }

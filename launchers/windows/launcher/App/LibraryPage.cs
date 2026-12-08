@@ -140,7 +140,7 @@ public sealed partial class EnvironmentWindow
 
     private Control GameCover(LibraryGame game, int size)
     {
-        var cover = WithSGradeProgress(game, WithUpdateHintBadge(game, WithIntegrityBadge(game, GameCoverImage(game, size), size), size), size);
+        var cover = WithSGradeProgress(game, WithUpdateHintBadge(game, WithAndroidBadge(game, WithIntegrityBadge(game, GameCoverImage(game, size), size), size), size), size);
         if (!game.SGrade) return cover;
         var s = Math.Max(20, size / 3.2);
         var badge = new Panel { Width = s, Height = s, Margin = new Thickness(3), HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Top,
@@ -167,6 +167,21 @@ public sealed partial class EnvironmentWindow
         ToolTip.SetTip(badge, B(IntegritySkippedNote));
         Avalonia.Automation.AutomationProperties.SetName(badge, B(IntegritySkippedNote));
         Avalonia.Automation.AutomationProperties.SetAutomationId(badge, "card.integritySkipped");
+        return new Panel { Width = size, Height = size, Children = { cover, badge } };
+    }
+
+    /// <summary>出过安卓两件套的款（catalog androidReady，0.7.2）：封面左下角「安卓（Beta）」胶囊，同「建议更新」角标样式、用「可装到 iPhone」那种就绪绿（同 Mac）。
+    /// 列表缩略图（72）缩小一号；整句一行，放不下就整体等比缩小（不截断、不折行：日文「Android（Beta）」没有断行点，折行会拆词）</summary>
+    private Control WithAndroidBadge(LibraryGame game, Control cover, int size)
+    {
+        if (!game.AndroidReady) return cover;
+        var small = size < 80;
+        var badge = new Border { Margin = new Thickness(small ? 3 : 6), Padding = small ? new Thickness(4, 1.5) : new Thickness(7, 3), CornerRadius = new CornerRadius(10),
+            Background = Brush.Parse("#AD000000"), BorderBrush = Brush.Parse("#9952C87A"), BorderThickness = new Thickness(1),
+            HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Bottom, MaxWidth = size - (small ? 6 : 12),
+            Child = new Viewbox { Stretch = Stretch.Uniform, StretchDirection = StretchDirection.DownOnly,
+                Child = new TextBlock { Text = T("batch.android"), FontSize = small ? 8.5 : 10.5, FontWeight = FontWeight.Bold, Foreground = Brush.Parse("#52C87A") } } };
+        Avalonia.Automation.AutomationProperties.SetAutomationId(badge, "card.android");
         return new Panel { Width = size, Height = size, Children = { cover, badge } };
     }
 
@@ -200,6 +215,16 @@ public sealed partial class EnvironmentWindow
         return wordmarkBitmap = Bitmap.DecodeToWidth(stream, 480);
     }
 
+    /// <summary>游戏库「导出…」（大卡 / 列表卡）去哪，同 Mac homePrimary：做过 iPhone 版 → 导出确认页（签名、装到哪台）；
+    /// 没做过 → 这款的出包页（平台卡里有安卓 Beta；0.7.0 前一律去导出确认页，那页只有 iPhone 设备）</summary>
+    private void OpenExportOrBuild(LibraryGame game)
+    {
+        if (game.IphoneReady) { OpenExport(game); return; }
+        libraryFolder = libraryFolderBox.Text ?? libraryFolder;
+        selectedGame = game.Id;
+        OpenBuild();
+    }
+
     /// <summary>顶部选中游戏的主操作（有横图的大图叠加、无横图的封面卡片两分支共用）：只有两件事——更新（做过 iPhone 版才有，ExportFlow.cs）+「导出…」
     /// （0.6.4 改版，维护者 11-21：原先的「推到 iPhone」「导出自签包」「更新这款 = 推」并进导出确认页；出包页只从右键菜单「出包」进，给其它平台用）。</summary>
     private StackPanel HeroActions(LibraryGame hero)
@@ -207,13 +232,17 @@ public sealed partial class EnvironmentWindow
         var heroActions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10, Margin = new Thickness(0, 6, 0, 0) };
         heroActions.Children.Add(LiveSlot(() => UpdateButton(hero)));   // 更新中只换这一格（进度事件）
         var upgrading = SGradeUpgrading(hero);   // 这款在升 S 级优化：按钮上直接写进度、不可点（11-18 维护者）
-        var exportEnabled = !PhoneBlockedFor(hero) && !upgrading && hero.LocationState is not ("missing" or "offline");   // 出包 / 手机作业在跑也能去（导出那一单自己排队）
+        // 原判据 !PhoneBlockedFor && !upgrading && 位置在：出包 / 手机作业在跑也能去（导出那一单自己排队）；灰时悬停说原因（0.7.3）
+        var exportBlock = ExportChoice.BlockReasonKey(hero.LocationState, upgrading, BlockingJob(hero, j => j.Kind is not (JobKind.Pack or JobKind.Phone or JobKind.Update)), PhoneQueued(hero.Id));
+        var exportEnabled = exportBlock is null;
         var exportText = upgrading ? SGradeUpgradingTitle(hero) : T("library.hero.export");
-        // 一次只一颗主色：建议更新时更新是主色、导出退成次按钮
-        var export = UpdateStateOf(hero) == ExportChoice.Update.Suggested
-            ? Action("library.hero.export", () => OpenExport(hero), exportEnabled)
-            : Primary(exportText, () => OpenExport(hero), exportEnabled);
+        // 一次只一颗主色：建议更新时更新是主色、导出退成次按钮（安卓建议更新同样，0.7.2）。
+        //   退成次按钮只换颜色、不换尺寸（0.7.3）：原先换成 Action 会矮 9 像素，安卓建议更新一出现，这一排和下面安卓那一格就跟着上移
+        var export = Primary(exportText, () => OpenExportOrBuild(hero), exportEnabled);
+        if (UpdateStateOf(hero) == ExportChoice.Update.Suggested || ExportChoice.AndroidUpdateState(androidEnabled, hero.AndroidReady, hero.AndroidUpdate) == ExportChoice.Update.Suggested)
+        { export.Background = Brush.Parse("#29292D"); export.Foreground = Ink; }
         if (upgrading) export.Content = exportText;
+        BlockHint(export, exportBlock);
         export.VerticalAlignment = VerticalAlignment.Center;
         AutomationId(export, "library.hero.export");
         heroActions.Children.Add(export);
@@ -272,6 +301,7 @@ public sealed partial class EnvironmentWindow
             overlay.Children.Add(HeroActions(hero));   // 有横图时按钮也叠在底部渐变上（v0.4.5 修：说明写着「常驻」，之前只画了大图）
             if (UpdateRepackNote(hero) is { } heroRepack) overlay.Children.Add(heroRepack);   // #1961：按钮下一行「要整款重新出包」
             if (UpdateOutcomeLines(hero) is { } heroDone) overlay.Children.Add(heroDone);
+            if (AndroidUpdateBlock(hero) is { } heroAndroid) overlay.Children.Add(heroAndroid);   // 安卓那一格（「出安卓包」/「更新这款」/「无需更新」同一位置）+ 原因，单独一行（同 Mac）
             art.Children.Add(overlay);
             body.Children.Add(new Border { CornerRadius = new CornerRadius(16), ClipToBounds = true, Child = art });
         }
@@ -289,6 +319,7 @@ public sealed partial class EnvironmentWindow
             title.Children.Add(HeroActions(hero));
             if (UpdateRepackNote(hero) is { } heroRepack) title.Children.Add(heroRepack);   // #1961：按钮下一行「要整款重新出包」
             if (UpdateOutcomeLines(hero) is { } heroDone) title.Children.Add(heroDone);
+            if (AndroidUpdateBlock(hero) is { } heroAndroid) title.Children.Add(heroAndroid);   // 安卓那一格（「出安卓包」/「更新这款」/「无需更新」同一位置）+ 原因，单独一行（同 Mac）
             Grid.SetColumn(title, 1); banner.Children.Add(title); body.Children.Add(Card(banner, 20));
         }
 
@@ -329,7 +360,7 @@ public sealed partial class EnvironmentWindow
             if (games.Length > 0) head.Children.Add(SGradeUpgradeEntry());
             body.Children.Add(head);
         }
-        if (catalog is not null && phoneOverview is not null) body.Children.Add(ConsoleRow());   // 首位固定「S2Arm」（0.6.0 开关后面），不算进游戏数
+        if (catalog is not null && ConsoleShown) body.Children.Add(ConsoleRow());   // 首位固定「S2Arm」（0.6.0 开关后面），不算进游戏数；有 iPhone 或安卓手机任一就出
         foreach (var game in games)
         {
             var line = new Grid { ColumnDefinitions = new ColumnDefinitions("72,*,Auto"), ColumnSpacing = 18 };
@@ -338,7 +369,7 @@ public sealed partial class EnvironmentWindow
             detail.Children.Add(Label(game.Name, 18));
             detail.Children.Add(Label(T("library.version") + " · " + game.Version));
             if (game.Missing.Count > 0)
-                detail.Children.Add(Label(T("library.requirements") + " · " + string.Join(" / ", game.Missing)));
+                detail.Children.Add(Label(T("library.requirements") + " · " + string.Join(" / ", game.Missing.Select(B))));   // 缺件原因是作业层原句：按界面语言翻（机读字段不动）
             // iPhone / Mac dual status line
             detail.Children.Add(GameStatusLine(game));
             detail.Children.Add(GameSizesLine(game.Sizes));   // 这款各部分大小（游戏库结构 v3「查」，StoragePage.cs）
@@ -350,7 +381,7 @@ public sealed partial class EnvironmentWindow
             var missing = game.LocationState == "missing";
             var select = missing
                 ? Action("library.select", () => _ = MissingAsync(game), !BusyFor(game))
-                : Action("library.hero.export", () => OpenExport(game), !PhoneBlockedFor(game) && game.LocationState != "offline" && !SGradeUpgrading(game));   // 出包 / 手机作业在跑也能去（排队）；升 S 级优化中不可点
+                : Action("library.hero.export", () => OpenExportOrBuild(game), !PhoneBlockedFor(game) && game.LocationState != "offline" && !SGradeUpgrading(game));   // 出包 / 手机作业在跑也能去（排队）；升 S 级优化中不可点
             if (SGradeUpgrading(game)) select.Content = SGradeUpgradingTitle(game);
             select.VerticalAlignment = VerticalAlignment.Center;
             // secondary: show past result if one exists and game is not currently running
@@ -454,28 +485,35 @@ public sealed partial class EnvironmentWindow
     /// 位置未连接 / 找不到时出包、移动、清缓存不可用。</summary>
     private ContextMenu CardMenu(LibraryGame game)
     {
-        var idle = !BusyFor(game);
+        // 0.7.3：灰的原因（entry.blocked.*）悬停可见。busy = 原判据 idle（没有作业挡着这款）的反面，where = 原判据 idle && Reachable 的反面
+        var job = BlockingJob(game);
+        var busy = ExportChoice.BlockReasonKey(null, job: job);
+        var where = ExportChoice.BlockReasonKey(game.LocationState, job: job);
         var menu = new ContextMenu();
-        void Add(string text, string id, Action action, bool enabled)
+        void Add(string text, string id, Action action, bool enabled, string? block = null)
         {
-            var item = new MenuItem { Header = text, IsEnabled = enabled };
+            var item = new MenuItem { Header = text, IsEnabled = enabled && block is null };
             item.Click += (_, _) => action();
             AutomationId(item, "library.card." + id);
+            BlockHint(item, block);
             menu.Items.Add(item);
         }
-        Add(T("nav.build"), "export", () => { libraryFolder = libraryFolderBox.Text ?? ""; selectedGame = game.Id; OpenBuild(); }, idle && game.Reachable);
-        Add(T("cheats.page.menu"), "cheats", () => OpenCheats(game), idle);
-        Add(T("mods.page.menu"), "mods", () => OpenMods(game), idle);   // 资源替换 mod：看 / 导入 / 删除（ModsPage.cs，同 Mac 启动设置里的「资源 Mod」）   // 金手指：看 / 导入（CheatsPage.cs，同 Mac 启动设置里的金手指）
+        Add(T("nav.build"), "export", () => { libraryFolder = libraryFolderBox.Text ?? ""; selectedGame = game.Id; OpenBuild(); }, true, where);
+        Add(T("cheats.page.menu"), "cheats", () => OpenCheats(game), true, busy);
+        Add(T("mods.page.menu"), "mods", () => OpenMods(game), true, busy);   // 资源替换 mod：看 / 导入 / 删除（ModsPage.cs，同 Mac 启动设置里的「资源 Mod」）   // 金手指：看 / 导入（CheatsPage.cs，同 Mac 启动设置里的金手指）
         menu.Items.Add(new Separator());
         Add(T("library.menu.revealWindows"), "reveal", () => RevealGame(game), (game.Location?.Path ?? "").Length > 0 && game.LocationState != "offline");
-        Add(T("library.menu.move"), "move", () => BeginPicker(() => MoveGameAsync(game)), idle && game.Reachable && game.LocationState != "none");
-        Add(T("library.menu.clearCache"), "clearCache", () => BeginGameJob("clean", game, new() { ["kind"] = "cache" }), idle && game.Reachable && !PackHoldsAll);
+        // 移动：原判据 idle && Reachable && 状态不是 none；清缓存：原判据 idle && Reachable && !PackHoldsAll（出包在跑时对所有款都挡）
+        Add(T("library.menu.move"), "move", () => BeginPicker(() => MoveGameAsync(game)), true,
+            ExportChoice.BlockReasonKey(game.LocationState, job: job, noFolder: game.LocationState == "none"));
+        Add(T("library.menu.clearCache"), "clearCache", () => BeginGameJob("clean", game, new() { ["kind"] = "cache" }), true,
+            ExportChoice.BlockReasonKey(game.LocationState, job: job, packingOther: PackHoldsAll));
         menu.Items.Add(new Separator());
         Add(T("install.remove_game"), "remove", () => { libraryFolder = libraryFolderBox.Text ?? ""; selectedGame = game.Id; Navigate("install"); _ = ConfirmRemoveAsync(game); },
             !libraryBusy && !PhoneQueued(game.Id));
         // 上传诊断只读日志：出包这款时照样能传（不看出包作业）
         Add(T("game.diag"), "diag", () => _ = UploadDiagnosticsAsync(game.Id, null, () => ""), !jobs.Any(j => j.Kind != JobKind.Pack && j.Blocks(game.Id)));   // 同 Mac「更多 → 上传给开发者」；上传没成在弹窗里退回导出
-        Add(T("game.delete"), "delete", () => _ = ConfirmDeleteAsync(game), idle);
+        Add(T("game.delete"), "delete", () => _ = ConfirmDeleteAsync(game), true, busy);
         return menu;
     }
 
@@ -503,7 +541,7 @@ public sealed partial class EnvironmentWindow
         if (target.Length == 0 || !Path.IsPathFullyQualified(target) || target.Contains('"') || !Directory.Exists(target)) return false;
         try
         {
-            using var process = Process.Start(new ProcessStartInfo("explorer.exe", select ? "/select,\"" + target + "\"" : "\"" + target + "\"") { UseShellExecute = false });
+            LauncherReveal.Show(target, select);
         }
         catch (Exception error) when (error is System.ComponentModel.Win32Exception or InvalidOperationException or IOException)
         { librarySummary = "library.failed"; libraryDiagnostics = T("process.start_failed") + " " + error.Message; Render(); }
@@ -525,8 +563,7 @@ public sealed partial class EnvironmentWindow
         link.PointerExited += (_, _) => { text.TextDecorations = null; text.Foreground = Brush.Parse("#A8A6A1"); };
         link.Click += (_, _) =>
         {
-            if (!OperatingSystem.IsWindows()) return;
-            try { using var process = Process.Start(new ProcessStartInfo("explorer.exe", isDir ? "\"" + path + "\"" : "/select,\"" + path + "\"") { UseShellExecute = false }); }
+            try { LauncherReveal.Show(path, !isDir); }
             catch (Exception error) when (error is System.ComponentModel.Win32Exception or InvalidOperationException or IOException) { }
         };
         return link;

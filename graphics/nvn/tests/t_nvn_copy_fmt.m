@@ -13,6 +13,9 @@
 //   7 RGBA8_SRGB → R11G11B10F 缩放（jhaizhou-ops/S2Arm#1493）：源白 → 32x24 目标每像素 0x781E03C0（R11 / G11 的 1.0 = 指数 15 尾数 0 = 0x3C0，B10 的 1.0 = 0x1E0）
 //   8 源层超出源贴图（D-4T8M：iPhone 上画法拷贝给只有 1 层的源建第 2 层的 2D 视图，Metal 校验断言整进程 abort）：64x48 一层 2D 源、源区域 z 偏移 1 缩拷到 32x24 →
 //     不 abort、这笔不画，目标保持拷贝前的 0.5 灰（0xff808080）；修前在 newTextureView 上 abort
+//   9 多重采样源换格式取角（D-85BV：2 倍多重采样 R11G11B10F 场景按左上角拷进单采样 RGBA8_SRGB 再上屏，修前「源贴图类型建不了 2D 视图」整笔丢 → 全程黑屏）：
+//     64x48 两采样 R11G11B10F 源整张清黑、左上 32x24 清白 → 拷左上 32x24 到 32x24 RGBA8_SRGB（原 0.5 灰）→ 每像素 0xffffffff
+//     （白 1.0 的各采样平均仍 1.0，sRGB 编码 255；源无 alpha 读出 1 → 255）。取的是角：若按整张缩放会混进黑；若没画则保持拷贝前的灰
 #include "nvn.h"
 #include "nvn_protos.h"
 #include <stdio.h>
@@ -70,6 +73,15 @@ static void clear_ui(NVNtexture *t, int x, int y, int w, int h, uint32_t v) {
 static void copy(NVNtexture *s, NVNcopyRegion sr, NVNtexture *d, NVNcopyRegion dr) {
     begin(); API(nvnCommandBufferCopyTextureToTexture)(&commands, s, NULL, &sr, d, NULL, &dr, 0); submit();
 }
+static void make_ms(NVNtexture *t, NVNformat fmt, int w, int h, int samples) {
+    NVNtextureBuilder b; API(nvnTextureBuilderSetDefaults)(&b); API(nvnTextureBuilderSetDevice)(&b, &device);
+    API(nvnTextureBuilderSetTarget)(&b, NVN_TEXTURE_TARGET_2D_MULTISAMPLE); API(nvnTextureBuilderSetSize2D)(&b, w, h); API(nvnTextureBuilderSetLevels)(&b, 1);
+    API(nvnTextureBuilderSetFormat)(&b, fmt); API(nvnTextureBuilderSetSamples)(&b, samples); API(nvnTextureBuilderSetFlags)(&b, NVN_TEXTURE_FLAGS_COMPRESSIBLE);
+    size_t al = API(nvnTextureBuilderGetStorageAlignment)(&b), sz = API(nvnTextureBuilderGetStorageSize)(&b);
+    texture_offset = (texture_offset + al - 1) / al * al; REQUIRE(texture_offset + sz <= POOL_SIZE);
+    API(nvnTextureBuilderSetStorage)(&b, &pool, (ptrdiff_t)texture_offset); texture_offset += sz;
+    REQUIRE(API(nvnTextureInitialize)(t, &b));
+}
 static void read(NVNtexture *t, int z, int w, int h, void *out, size_t bytes) {
     NVNcopyRegion r = {0, 0, z, w, h, 1}; memset(out, 0xA5, bytes); API(nvnTextureReadTexels)(t, NULL, &r, out);
 }
@@ -89,6 +101,7 @@ static uint32_t wred(int x, int y) { (void)x; (void)y; return 0xff0000ffu; }
 static uint32_t wzero(int x, int y) { (void)x; (void)y; return 0; }
 static uint32_t w7(int x, int y) { (void)x; (void)y; return 0x781E03C0u; }
 static uint32_t wgrey(int x, int y) { (void)x; (void)y; return 0xff808080u; }
+static uint32_t wwhite(int x, int y) { (void)x; (void)y; return 0xffffffffu; }
 static void unimpl_is_zero(uint64_t u0) { printf("  走到「没实现」%llu 次（期望 0）\n", (unsigned long long)(g_t2t_unimpl - u0)); REQUIRE(g_t2t_unimpl == u0); }
 
 int main(void) {
@@ -151,7 +164,14 @@ int main(void) {
       copy(&S, (NVNcopyRegion){0, 0, 1, W, H, 1}, &D, half);
       read(&D, 0, W / 2, H / 2, got, sizeof got); cmp32(got, W / 2, H / 2, wgrey, "目标保持拷贝前的灰（源第 1 层不存在，这笔不画、不 abort）"); }
 
+    phase = "9 多重采样源换格式取角（D-85BV）";
+    { NVNtexture S, D; make_ms(&S, NVN_FORMAT_R11G11B10F, W, H, 2); make(&D, NVN_FORMAT_RGBA8_SRGB, NVN_TEXTURE_TARGET_2D, W / 2, H / 2, 1);
+      const float white[4] = {1, 1, 1, 1}, black[4] = {0, 0, 0, 0}, grey[4] = {0.5f, 0.5f, 0.5f, 1};
+      begin(); clear_color(&S, 0, 0, W, H, black); clear_color(&S, 0, 0, W / 2, H / 2, white); clear_color(&D, 0, 0, W / 2, H / 2, grey); submit();
+      uint64_t u0 = g_t2t_unimpl; copy(&S, half, &D, half); unimpl_is_zero(u0);
+      read(&D, 0, W / 2, H / 2, got, sizeof got); cmp32(got, W / 2, H / 2, wwhite, "目标每像素 0xffffffff（取左上角、各采样平均）"); }
+
     if (fails) { printf("✗ t_nvn_copy_fmt：%u 项里 %u 项不通\n", checks, fails); return 1; }
-    printf("✓ t_nvn_copy_fmt：8 组 %u 项全过\n", checks);
+    printf("✓ t_nvn_copy_fmt：9 组 %u 项全过\n", checks);
     return 0;
 }

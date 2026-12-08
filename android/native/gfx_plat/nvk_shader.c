@@ -39,6 +39,7 @@
 #include "nvn/nvn_vk_prog_warm.h"   // 跨会话程序清单（note / stats；build 与 quiesce 在本文件实现）
 #include <pthread.h>
 #include <stdarg.h>
+#include <stddef.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -58,7 +59,7 @@
 #define NVK_SHADER_STOP_BIT (1u << 31)
 static _Atomic unsigned g_shader_admission;
 static _Atomic int g_fu_reflection;
-static _Atomic int g_libpack_fout_adapt, g_libpack_c0_reads;
+static _Atomic int g_libpack_fout_adapt, g_libpack_c0_reads, g_libpack_prepare_reuse;
 static uint64_t now_ns(void);
 #if NVN_LONGFRAME_DIAG
 #include "nvk_longframe.inc"
@@ -77,6 +78,8 @@ int nvk_shader_open(void) {
     atomic_store_explicit(&g_fu_reflection, nvn_plat_flag("nvk_fu_reflect_safe", 1) == 1, memory_order_relaxed);
     atomic_store_explicit(&g_libpack_fout_adapt, nvn_plat_flag("nvk_libpack_fout_adapt", 1), memory_order_relaxed);
     atomic_store_explicit(&g_libpack_c0_reads, nvn_plat_flag("nvk_libpack_c0_reads", 1), memory_order_relaxed);
+    // 缺省开。调试属性可在重开会话时关闭，供同包对照和排障。
+    atomic_store_explicit(&g_libpack_prepare_reuse, nvn_plat_flag("nvk_libpack_prepared_reuse", 1), memory_order_relaxed);
     return 0;
 }
 static int shader_enter(void) {
@@ -104,7 +107,9 @@ static int shader_compile_admit(void) {
     }
 }
 
-struct entry { struct rp_prog prog; int failed; int warm; int warm_hit; uint8_t nowindow_seed; uint8_t nowindow_reused; uint8_t numeric_checked; struct s2a_frag_outputs outputs; uint8_t outputs_unknown; uint8_t fact_ok; uint32_t fact_mask[4]; uint8_t res_ok; uint8_t res_key[32]; uint8_t seen; };   // res_key：这份程序的结果合并比对键（结果摘要 / 负载长度 / 阶段数 / c1 的 SHA-256，见 alias_key_hash；结果合并 #1355）；seen：rp_shader_reset 按「同一 entry 只释放一次」去重时的临时标记   // fact_*：结果字节里读出的「编译器实际读了哪些绑定事实」（nvk_shader_fact_cache.h），work_run 里算好，发布后由提交线程入表   // warm：预热带发布；warm_hit：已被真实 draw 采用过一次（验收计数口径）
+struct warm_rep_key { void *sh[RP_PROG_STAGES]; struct nvk_warm_draw draw; };
+struct lp_prepared;
+struct entry { struct rp_prog prog; struct nvk_warm_draw draw; struct lp_prepared *prepared; int failed; int warm; int warm_hit; uint8_t nowindow_seed; uint8_t nowindow_reused; uint8_t numeric_checked; struct s2a_frag_outputs outputs; uint8_t outputs_unknown; uint8_t fact_ok; uint32_t fact_mask[4]; uint8_t res_ok; uint8_t res_key[32]; uint8_t seen; };   // res_key：这份程序的结果合并比对键（结果摘要 / 负载长度 / 阶段数 / c1 的 SHA-256，见 alias_key_hash；结果合并 #1355）；seen：rp_shader_reset 按「同一 entry 只释放一次」去重时的临时标记   // fact_*：结果字节里读出的「编译器实际读了哪些绑定事实」（nvk_shader_fact_cache.h），work_run 里算好，发布后由提交线程入表   // warm：预热带发布；warm_hit：已被真实 draw 采用过一次（验收计数口径）
 static nvn_hmap g_progs = {.klen = 32};   // 内容身份（SHA-256）→ struct entry *。结果合并后，同一份结果的多个身份指向同一个 entry（拥有者只有一个，见 rp_shader_reset）
 // 结果合并（#1355）：比对键（见 alias_key_hash：缓存文件头里的结果摘要 + 负载长度 + 阶段数 + c1）→ struct entry *（只借用；g_progs_mu 下读写；整表随 rp_shader_reset 清）。
 // 同一份编译结果的不同身份共用一个 entry（一份着色器句柄，管线缓存按句柄比，所以管线也合并）。缺省打开；debug.s2a.nvk_alias=0 关闭（只有调试包读，出包版恒走缺省）。
@@ -121,7 +126,7 @@ static int fact_wide(void) { static int v = -1; if (v < 0) v = nvn_plat_flag("nv
 // 锁只覆盖表结构与 entry 标志；parse、建后端着色器、编译都在锁外（否则预热带持锁建对象会挡住回放线程）。
 static pthread_mutex_t g_progs_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_progs_cv = PTHREAD_COND_INITIALIZER;
-static uint64_t g_progs_epoch;   // rp_shader_reset / 下一次 open 推进：换代前开始的后台结果一律不得发布
+static _Atomic uint64_t g_progs_epoch;   // rp_shader_reset / 下一次 open 推进：换代前开始的后台结果一律不得发布
 static int g_warm_quiesced;      // 预热收拢后（本局）后台不得再发布：收尾路径不再依赖线程是否真的退出了
 // 同身份在途：谁先认领谁做，另一个等结果（提交线程超 2 秒打一行红但继续等，契约同 iOS pso_pend_take）。
 enum { INFLIGHT_MAX = 128 };
@@ -169,6 +174,8 @@ static struct { uint64_t session, generation; uint8_t sha[32]; int ok; } g_profi
 // 后台也会读/加：跨局缓存 / 离线库命中数（日志与统计用）。
 static _Atomic uint64_t g_n_offline, g_n_cache, g_n_compiled, g_n_failed;
 uint64_t rp_shader_compiled_programs(void) { return atomic_load_explicit(&g_n_compiled, memory_order_relaxed); }
+static _Atomic uint64_t g_live_ns;   // 现场编译（live_compile）墙钟合计，图形与计算两处；长帧行「现编毫秒」的程序那份
+uint64_t rp_shader_compile_ns(void) { return atomic_load_explicit(&g_live_ns, memory_order_relaxed); }
 // 会话级在途 / 静默 / 代际清场（nvk_shader_open 用它；定义放在状态变量之后）。
 static void shader_session_state_reset(void) {
     pthread_mutex_lock(&g_progs_mu);
@@ -206,16 +213,41 @@ static char *dup_str(const char *s) {
 // ---- 来源缓存（g_progs）与同身份在途 ----
 static int shader_stopped(void) { return (atomic_load_explicit(&g_shader_admission, memory_order_acquire) & NVK_SHADER_STOP_BIT) != 0; }
 static uint64_t mono_ms(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec * 1000ull + (uint64_t)ts.tv_nsec / 1000000ull; }
-// 释放一个 entry（含它持有的后端着色器）。调用方之后不得再持有该指针。
+// 准备产物持有阶段与 C1。每个完整身份的 entry 保留自己的状态，借用者和备忘各持一个引用。
+struct lp_prepared {
+    _Atomic unsigned refs;
+    struct rp_prog prog;
+    struct s2a_frag_outputs outputs;
+    uint8_t outputs_unknown;
+    uint8_t source_key[32];
+    uint16_t formats[2][32];
+    uint64_t epoch, session, generation;
+    size_t bytes;
+};
+
+static void prog_release(struct rp_prog *p) {
+    for (int st = 0; st < RP_PROG_STAGES; st++)
+        if (p->sh[st]) nvn_gpu_shader_release(p->sh[st]);
+    if (p->cold) {
+        nvn_gpu_shader_release(p->cold->fragment);
+        free((void *)p->cold);
+    }
+    for (int st = 0; st < RP_PROG_STAGES; st++) free((void *)p->c1[st]);
+    free(p->tess);
+}
+
+static void lp_prepared_release(struct lp_prepared *p) {
+    if (p && atomic_fetch_sub_explicit(&p->refs, 1, memory_order_acq_rel) == 1) {
+        prog_release(&p->prog);
+        free(p);
+    }
+}
+
+// 释放一个 entry。调用方之后不得再持有该指针。
 static void entry_free(struct entry *e) {
     if (!e) return;
-    for (int st = 0; st < RP_PROG_STAGES; st++) if (e->prog.sh[st]) { nvn_gpu_shader_release(e->prog.sh[st]); e->prog.sh[st] = NULL; }
-    if (e->prog.cold) {
-        nvn_gpu_shader_release(e->prog.cold->fragment);
-        free((void *)e->prog.cold);
-    }
-    for (int st = 0; st < RP_PROG_STAGES; st++) free((void *)e->prog.c1[st]);
-    free(e->prog.tess);
+    if (e->prepared) lp_prepared_release(e->prepared);
+    else prog_release(&e->prog);
     free(e);
 }
 // 程序对象拷一份阶段 st 的 c1 常量段（整段；不足 0x100 的不算捕获，同 source_store / 预热清单的判据）。
@@ -299,16 +331,20 @@ static void orphan_note(struct entry *e) {   // 调用方持 g_progs_mu
 // 被现编版顶替（对象转入孤儿表，借用方手里那份仍有效）。
 // 一组着色器句柄 → 第一个带着它发布的身份（预热清单的代表，见 rp_prog.warm_identity）。句柄由已发布的 entry 持有到会话收尾，
 // 指针在一局内不会复用；g_progs_mu 下读写，随 rp_shader_reset 清。值 = 32 字节身份（malloc，表里持有）。
-static nvn_hmap g_warm_rep = {.klen = sizeof(void *) * RP_PROG_STAGES};
-static void warm_rep_locked(struct rp_prog *p, const uint8_t identity[32]) {
-    void *key[RP_PROG_STAGES];
+// 哈希只读到 draw 末尾，忽略结构尾部对齐填充。
+#define WARM_REP_KEY_BYTES (offsetof(struct warm_rep_key, draw) + sizeof(struct nvk_warm_draw))
+static nvn_hmap g_warm_rep = {.klen = WARM_REP_KEY_BYTES};
+static void warm_rep_locked(struct entry *e, const uint8_t identity[32]) {
+    struct rp_prog *p = &e->prog;
+    // 即使本笔屏蔽了整数输出、当前模块句柄相同，下一局也不能把不同变体的管线事实归到同一代表。
+    struct warm_rep_key key = {.draw = e->draw};
     int any = 0;
-    for (int st = 0; st < RP_PROG_STAGES; st++) { key[st] = (void *)p->sh[st]; any |= p->sh[st] != NULL; }
+    for (int st = 0; st < RP_PROG_STAGES; st++) { key.sh[st] = (void *)p->sh[st]; any |= p->sh[st] != NULL; }
     if (!any) return;
-    uint8_t *rep = nvn_hm_get(&g_warm_rep, key);
+    uint8_t *rep = nvn_hm_get(&g_warm_rep, &key);
     if (!rep && (rep = malloc(32))) {
         memcpy(rep, identity, 32);
-        (void)nvn_hm_put(&g_warm_rep, key, rep);
+        (void)nvn_hm_put(&g_warm_rep, &key, rep);
     }
     if (rep) memcpy(p->warm_identity, rep, 32);
 }
@@ -317,11 +353,15 @@ static const uint8_t *prog_warm_identity(const struct rp_prog *p) {
     for (int i = 0; i < 32; i++) acc |= p->warm_identity[i];
     return acc ? p->warm_identity : p->identity;
 }
-// 记进程序清单：这份程序不是代表，就只给代表那条加一次使用；代表不在清单里（被挤掉）才照记自己。
+// 记进程序清单：这份程序不是代表，就给代表那条加一次使用，自己按「变体」记（rec.alias = 1）——管线预热靠代表就够，
+//   但变体身份不预热发布的话，真实绘制首遇它要在提交线程上从跨局缓存读盘、建程序（12-06 鸿蒙 01004D300C5A：
+//   一窗 100–130 个、长帧里「取程序」538 / 817 毫秒）；变体在预热里排在管线之后（nvk_prog_warm_take_alias）。
+//   代表不在清单里（被挤掉）就照代表记自己。
 static void prog_warm_note(const struct nvk_prog_rec *rec, const struct rp_prog *p) {
     const uint8_t *rep = prog_warm_identity(p);
-    if (memcmp(rep, rec->identity, 32) && nvk_prog_warm_touch(rep)) return;
-    nvk_prog_warm_note(rec);
+    struct nvk_prog_rec r = *rec;
+    r.alias = memcmp(rep, rec->identity, 32) && nvk_prog_warm_touch(rep);
+    nvk_prog_warm_note(&r);
 }
 static int progs_publish(const uint8_t identity[32], struct entry *e, int from_warm, uint64_t epoch, struct entry **existing, int *failed) {
     if (existing) *existing = NULL;
@@ -338,7 +378,7 @@ static int progs_publish(const uint8_t identity[32], struct entry *e, int from_w
     } else {
         e->warm = from_warm;
         if (failed) *failed = e->failed;
-        if (!e->failed) warm_rep_locked(&e->prog, identity);
+        if (!e->failed) warm_rep_locked(e, identity);
         struct entry *old = (struct entry *)nvn_hm_put(&g_progs, identity, e);
         if (old && old != e) orphan_note(old);   // lib_bad 旧项被顶替：转孤儿表，借用方持有的指针仍有效
         if (alias_on() && e->res_ok && !e->failed && !nvn_hm_get(&g_res_tab, e->res_key)) (void)nvn_hm_put(&g_res_tab, e->res_key, e);   // 结果合并：比对键相同的以后由它代表
@@ -588,16 +628,6 @@ static int shader_texture_pool_ready(void) {
 }
 
 // ---- 事实换算（同 nvn_vk_compile_facts.c）----
-static const char *topology(uint32_t prim) {
-    switch (prim) {
-        case 0x0: return "Points";
-        case 0x1: case 0x2: case 0x3: return "Lines";
-        case 0xA: case 0xB: return "LinesAdjacency";
-        case 0x4: case 0x5: case 0x6: case 0x7: case 0x8: case 0x9: case 0xE: return "Triangles";
-        case 0xC: case 0xD: return "TrianglesAdjacency";
-        default: return NULL;
-    }
-}
 // 顶点属性 / 颜色附件的数值类：整数格式按 Uint / Sint，其余（归一化、浮点、打包、未绑定）都是 Float。
 // 带「整数存储、取样时转 float」的顶点格式（I2F / UI2F，0x51–0x68、0x6B、0x6C）是 Float。
 static const char *num_type(uint32_t fmt, int vertex) {
@@ -628,10 +658,11 @@ struct facts {
     struct s2a_compile_graphics_src gfx;
     uint32_t color_writes; // channel masks of bound attachments only
     int unused_unaligned_ssbo;  // 旧口径有非对齐绑定，槽证明后才清掉
-    struct s2a_compile_texture_src tex[S2A_COMPILE_TEXTURE_MAX]; int ntex;
-    char tfmt[S2A_COMPILE_TEXTURE_MAX][S2A_TEX_FORMAT_MAX], tsmp[S2A_COMPILE_TEXTURE_MAX][S2A_TEX_SAMPLER_MAX];
+    int ntex;
     uint32_t ubo_use[6];
     struct img_miss img[RP_PROG_STAGES][8];   // [阶段][高槽]：why = IMGF_*（0 = 事实给了）
+    struct s2a_compile_texture_src tex[S2A_COMPILE_TEXTURE_MAX];
+    char tfmt[S2A_COMPILE_TEXTURE_MAX][S2A_TEX_FORMAT_MAX], tsmp[S2A_COMPILE_TEXTURE_MAX][S2A_TEX_SAMPLER_MAX];
 };
 
 // c2 字 72..86（组合槽 32..39）与图像表重叠，来源同 iOS tex_slot_h。
@@ -725,22 +756,63 @@ static void ubo_default_fact_note(int st, unsigned cbuf, unsigned word, long id)
              ubo_st_name(st), cbuf, word, id, (int)rp_S.tex_base, (int)rp_S.tex_pool_n);
     nvn_plat_log(NVN_PLAT_LOG_INFO, "shader", b);
 }
+// 一笔图形请求内同号只查登记表一次。存有效视图的事实，含缺项；各槽仍独立决定如何处理缺项。
+struct texture_snapshot {
+    int id;
+    uint32_t format, target, layers;
+    uint16_t next;
+    uint8_t present;
+};
+struct texture_snapshots {
+    uint16_t head[256], count;
+    // 每阶段最多 32 个组合槽、8 个图像槽、128 个分离槽和 64 个学到的常量槽。
+    struct texture_snapshot entries[RP_PROG_STAGES * (32 + 8 + 128 + UBO_NEED_COORDS)];
+};
+
+static struct texture_snapshot read_texture_snapshot(int id) {
+    tex_t t;
+    view_t view;
+    int has_view = 0;
+    struct texture_snapshot snap = {.id = id};
+    if (rp_tex_snap_by_id(id, &t, &view, &has_view)) {
+        snap.present = 1;
+        snap.format = has_view && view.set_format ? view.format : t.d.format;
+        snap.target = has_view && view.set_target ? view.target : t.d.target;
+        snap.layers = t.d.depth;
+    }
+    return snap;
+}
+
+static struct texture_snapshot lookup_texture_snapshot(struct texture_snapshots *cache, int id) {
+    if (!cache) return read_texture_snapshot(id);  // 计算请求的常量槽沿用直接查询
+    unsigned bucket = ((uint32_t)id * 2654435761u) >> 24;
+    for (uint16_t link = cache->head[bucket]; link; link = cache->entries[link - 1].next) {
+        if (cache->entries[link - 1].id == id) return cache->entries[link - 1];
+    }
+    struct texture_snapshot snap = read_texture_snapshot(id);
+    snap.next = cache->head[bucket];
+    cache->entries[cache->count++] = snap;
+    cache->head[bucket] = cache->count;
+    return snap;
+}
+
 // 把阶段 st 学到的每个坐标补成编译事实，接在 tex[n0..) 后面（tfmt / tsmp 是各项事实的字符串存放处），返回新的项数；最多填到 cap 项。
 // 图形（struct facts）和计算（resolve_compute_slow 的局部数组）共用这一份：口径只此一处，两边不会各自走样。
-static int ubo_facts_into(int st, struct s2a_compile_texture_src *tex, char (*tfmt)[S2A_TEX_FORMAT_MAX], char (*tsmp)[S2A_TEX_SAMPLER_MAX], int n0, int cap) {
+static int ubo_facts_into(int st, struct s2a_compile_texture_src *tex, char (*tfmt)[S2A_TEX_FORMAT_MAX], char (*tsmp)[S2A_TEX_SAMPLER_MAX], int n0, int cap, struct texture_snapshots *cache) {
     const struct ubo_need *e = ubo_need_find(st);
     int ntex = n0;
     for (unsigned i = 0; e && i < e->n && ntex < cap; i++) {
         long id = ubo_tex_id(st, e->c[i].cbuf, e->c[i].word);
-        tex_t t; view_t tv; int has_tv = 0; struct s2a_nvn_texture_fact nf; char why[96];
+        struct s2a_nvn_texture_fact nf; char why[96];
         if (id < 0) continue;   // ubo_tex_id 已具名报过
-        if (!rp_tex_snap_by_id((int)id, &t, &tv, &has_tv)) {
+        struct texture_snapshot snap = lookup_texture_snapshot(cache, (int)id);
+        if (!snap.present) {
             // 号没登记（越过池容量 / 池里没登记；0xFFFFF 常是游戏的「这一路不用贴图」哨兵）：Ryujinx 取到默认描述符、整笔照画。
             //   事实同组合槽（默认事实只此一份）。不是红行：计数 + 每局首次一行，号越界在读数里仍看得见
             s2a_nvn_default_texture_fact(id, rp_S.tex_base, (uint32_t)rp_S.tex_pool_n, &nf);
             ubo_default_fact_note(st, e->c[i].cbuf, e->c[i].word, id);
-        } else if (request_texture_fact((uint32_t)(has_tv && tv.set_format ? tv.format : t.d.format), (uint32_t)(has_tv && tv.set_target ? tv.target : t.d.target), t.d.depth, &nf, why, sizeof why)) {
-            char b[240]; snprintf(b, sizeof b, "常量缓冲句柄的贴图出不了编译事实：贴图号 %ld 格式 0x%x 目标 %u：%s", id, (unsigned)(has_tv && tv.set_format ? tv.format : t.d.format), (unsigned)(has_tv && tv.set_target ? tv.target : t.d.target), why);
+        } else if (request_texture_fact(snap.format, snap.target, snap.layers, &nf, why, sizeof why)) {
+            char b[240]; snprintf(b, sizeof b, "常量缓冲句柄的贴图出不了编译事实：贴图号 %ld 格式 0x%x 目标 %u：%s", id, snap.format, snap.target, why);
             red1("ubo_handle_no_fact", b); continue;
         }
         int n = ntex++;
@@ -749,7 +821,7 @@ static int ubo_facts_into(int st, struct s2a_compile_texture_src *tex, char (*tf
     }
     return ntex;
 }
-static void ubo_facts_add(struct facts *f, int st) { f->ntex = ubo_facts_into(st, f->tex, f->tfmt, f->tsmp, f->ntex, S2A_COMPILE_TEXTURE_MAX); }
+static void ubo_facts_add(struct facts *f, int st, struct texture_snapshots *cache) { f->ntex = ubo_facts_into(st, f->tex, f->tfmt, f->tsmp, f->ntex, S2A_COMPILE_TEXTURE_MAX, cache); }
 // 快路摘要用：这份着色器学过的每个坐标此刻指向的贴图的编译事实（格式 / 目标 / 深度；读不到记「无」）
 static uint64_t ubo_fact_sig(int st) {
     const struct ubo_need *e = ubo_need_find(st);
@@ -783,9 +855,13 @@ static int adv_blend_fact(const struct rp_shader_req *q) {
     return (int)(m | (unsigned)(bl->adv_overlap & 3u) << 8 | (unsigned)(bl->adv_premul & 1u) << 10);
 }
 static void fill_facts(const struct rp_shader_req *q, const struct s2a_direct_compile_context *pc, struct facts *f, uint32_t stages, int nst) {
-    memset(f, 0, sizeof *f);
+    // gfx 含规范编码器读取的可选字段。清到数组之前，数组只读取本次写满的 [0,ntex)。
+    memset(f, 0, offsetof(struct facts, tex));
+    struct texture_snapshots cache;
+    memset(cache.head, 0, sizeof cache.head);
+    cache.count = 0;
     struct s2a_compile_graphics_src *g = &f->gfx;
-    g->topology = topology(q->prim);
+    g->topology = nvk_topology_name(nvk_warm_topology(q->prim));
     g->rt_count = q->rt_count;
     for (int i = 0; i < q->rt_count && i < 8; i++)
         if (q->rt_format[i]) f->color_writes |= rp_S.chmask.mask & (15u << (4*i));
@@ -814,10 +890,11 @@ static void fill_facts(const struct rp_shader_req *q, const struct s2a_direct_co
     // 组合贴图槽事实：顶点、片元各 32 槽。槽里是「贴图号 | 采样器号 << 20」；没绑过的槽读作池里的第 0 项。
     for (int st = 0; st < nst; st++) if (stages & (1u << st)) for (int slot = 0; slot < 32; slot++) {
         uint64_t h = rp_S.tex[st][slot]; long id = h ? (long)(h & 0xFFFFF) : (long)rp_S.tex_base;
-        tex_t t; view_t tv; int has_tv = 0; struct s2a_nvn_texture_fact nf; char why[96];
-        if (rp_tex_snap_by_id((int)id, &t, &tv, &has_tv)) {
+        struct texture_snapshot snap = lookup_texture_snapshot(&cache, (int)id);
+        struct s2a_nvn_texture_fact nf; char why[96];
+        if (snap.present) {
             // 格式、目标都取绑定视图的（视图自己设了就用它的）：声明的采样数值型要和绑上去的视图一致，坐标归一与否只看有效目标
-            if (request_texture_fact((uint32_t)(has_tv && tv.set_format ? tv.format : t.d.format), (uint32_t)(has_tv && tv.set_target ? tv.target : t.d.target), t.d.depth, &nf, why, sizeof why)) continue;   // 表达不了的格式 / 目标：不出事实，编译器按缺项准确失败
+            if (request_texture_fact(snap.format, snap.target, snap.layers, &nf, why, sizeof why)) continue;   // 表达不了的格式 / 目标：不出事实，编译器按缺项准确失败
         } else s2a_nvn_default_texture_fact(id, rp_S.tex_base, (uint32_t)rp_S.tex_pool_n, &nf);   // 没登记：Ryujinx GetTextureDescriptor 的默认描述符（默认事实只此一份，texture_facts.c）
         int n = f->ntex++;
         memcpy(f->tfmt[n], nf.format, sizeof f->tfmt[n]); memcpy(f->tsmp[n], nf.sampler_type, sizeof f->tsmp[n]);
@@ -828,12 +905,13 @@ static void fill_facts(const struct rp_shader_req *q, const struct s2a_direct_co
         uint64_t handles[8]; graphics_high_handles(st, handles);
         for (int slot = 0; slot < 8; slot++) {
             long id = handles[slot] ? (long)(handles[slot] & 0xFFFFF) : (long)rp_S.tex_base;
-            tex_t t; view_t tv; int has_tv = 0; struct s2a_nvn_texture_fact nf; char why[96];
+            struct texture_snapshot snap = lookup_texture_snapshot(&cache, (int)id);
+            struct s2a_nvn_texture_fact nf; char why[96];
             struct img_miss *miss = &f->img[st][slot];
             miss->why = IMGF_GIVEN; miss->id = (int32_t)id; miss->handle = (uint32_t)handles[slot];
-            if (!rp_tex_snap_by_id((int)id, &t, &tv, &has_tv)) { miss->why = handles[slot] ? IMGF_NO_TEXTURE : IMGF_UNBOUND; continue; }
-            miss->fmt = (uint32_t)(has_tv && tv.set_format ? tv.format : t.d.format);
-            miss->target = (uint32_t)(has_tv && tv.set_target ? tv.target : t.d.target); miss->layers = (uint32_t)t.d.depth;
+            if (!snap.present) { miss->why = handles[slot] ? IMGF_NO_TEXTURE : IMGF_UNBOUND; continue; }
+            miss->fmt = snap.format;
+            miss->target = snap.target; miss->layers = snap.layers;
             if (request_texture_fact(miss->fmt, miss->target, miss->layers, &nf, why, sizeof why)) { miss->why = IMGF_NO_FACT; continue; }
             int n = f->ntex++;
             memcpy(f->tfmt[n], nf.format, sizeof f->tfmt[n]); memcpy(f->tsmp[n], nf.sampler_type, sizeof f->tsmp[n]);
@@ -847,15 +925,15 @@ static void fill_facts(const struct rp_shader_req *q, const struct s2a_direct_co
     for (int st = 0; st < nst; st++) if (stages & (1u << st)) for (int slot = 0; slot < 128; slot++) {
         uint64_t h = rp_S.tex[st][128 + slot];
         long id = h ? (long)(h & 0xFFFFF) : (long)rp_S.tex_base;
-        tex_t t; view_t tv; int has_tv = 0; struct s2a_nvn_texture_fact nf; char why[96];
-        if (!rp_tex_snap_by_id((int)id, &t, &tv, &has_tv)) continue;
-        if (request_texture_fact((uint32_t)(has_tv && tv.set_format ? tv.format : t.d.format),
-                (uint32_t)(has_tv && tv.set_target ? tv.target : t.d.target), t.d.depth, &nf, why, sizeof why)) continue;
+        struct texture_snapshot snap = lookup_texture_snapshot(&cache, (int)id);
+        struct s2a_nvn_texture_fact nf; char why[96];
+        if (!snap.present) continue;
+        if (request_texture_fact(snap.format, snap.target, snap.layers, &nf, why, sizeof why)) continue;
         int n = f->ntex++;
         memcpy(f->tfmt[n], nf.format, sizeof f->tfmt[n]); memcpy(f->tsmp[n], nf.sampler_type, sizeof f->tsmp[n]);
         f->tex[n] = (struct s2a_compile_texture_src){ubo_st_name(st), (uint32_t)(90 + 2 * slot), 2, f->tsmp[n], f->tfmt[n], nf.is_buffer, nf.normalized, 1, nf.array_length};
     }
-    for (int st = 0; st < nst; st++) if (stages & (1u << st)) ubo_facts_add(f, st);   // 句柄在用户常量缓冲里的贴图（见 ubo_need_learn）
+    for (int st = 0; st < nst; st++) if (stages & (1u << st)) ubo_facts_add(f, st, &cache);   // 句柄在用户常量缓冲里的贴图（见 ubo_need_learn）
 }
 
 #include "nvk_shader_fact_cache.h"
@@ -873,6 +951,8 @@ static int layout_ent(const struct fd_binding *b, nvn_gpu_layout_ent *e) {
         else if (b->slot == 1) e->src_kind = NVN_RB_C1;
         else if (b->slot == 2) e->src_kind = NVN_RB_DRV2;   // 驱动的贴图句柄表（着色器自己从表里读句柄时才会出现）
         else if (b->slot >= 3 && b->slot - 3 < 16) { e->src_kind = NVN_RB_CBUF; e->src_reg = (uint16_t)(b->slot - 3); }
+        // NVN2（Switch 2）推常量槽 k = 常量库 c[24 + k]（nvn2_cmd.h；图形各阶段与计算阶段同一口径，同 iOS nvn_refl.m NVN_RB_PUSH）：回放绑本笔之前最后推进来的 256 字节
+        else if (b->slot >= NVN2_PUSH_BANK && b->slot < NVN2_PUSH_BANK + NVN2_PUSH_SLOTS) { e->src_kind = NVN_RB_PUSH; e->src_reg = (uint16_t)(b->slot - NVN2_PUSH_BANK); }
         else return 0;
         return 1;
     }
@@ -911,11 +991,40 @@ static int layout_ent(const struct fd_binding *b, nvn_gpu_layout_ent *e) {
         }
         return 1;
     }
-    // 存储缓冲：只认「NVN 存储槽」这一种来源（反射里的 nvnSlot）。地址来自 UBO 内 SbDescriptor / c1 段的要逐笔读
-    // 常量缓冲内容，首版还没接，准确报红而不是猜槽位。
+    // 存储缓冲：NVN 存储槽（反射里的 nvnSlot）。
     if (b->kind == 1 && b->storage_kind == 1 && b->storage_slot >= 0 && b->storage_slot < 16) {
         e->cls = NVN_GPU_RES_SSBO;
         e->src_kind = NVN_RB_SBUFP;
+        e->src_reg = (uint16_t)b->storage_slot;
+        if (b->storage_writable) e->access = NVN_GPU_ACC_R | NVN_GPU_ACC_W;
+        return 1;
+    }
+    // 存储缓冲的地址放在用户常量缓冲里（与计算阶段同一来源，build_compute 的 map 2 / map 3）：
+    //   storage_kind 2 = UBO 槽 uboSlot 内 uboOffset 处的 8 字节 guest 裸指针（回放 NVN_RB_UBOA，逐笔读指针）；
+    //   storage_kind 3 = uboPtr 指向的 UBO 槽本体当存储缓冲（回放 NVN_RB_UBOP）。
+    //   读指针失败 / 可写来源长度未知时由回放逐笔具名跳过（rp_draw.c uboa_snapshot），这里不猜槽位。
+    if (b->kind == 1 && b->storage_kind == 2 && b->storage_slot >= 0 && b->storage_slot < 16 &&
+        b->storage_cb_offset >= 0 && !(b->storage_cb_offset & 3)) {
+        e->cls = NVN_GPU_RES_SSBO;
+        e->src_kind = NVN_RB_UBOA;
+        e->src_reg = (uint16_t)b->storage_slot;
+        e->src_off = (uint32_t)b->storage_cb_offset;
+        if (b->storage_writable) e->access = NVN_GPU_ACC_R | NVN_GPU_ACC_W;
+        return 1;
+    }
+    // storage_kind 4 = NVN2 推常量槽 storage_slot 内 storage_cb_offset 处的 {8 字节地址, 4 字节大小}（回放 NVN_RB_SBUFQ：逐笔从 rp_S.push 读，同 iOS nvn_mtl.m SBUFQ）
+    if (b->kind == 1 && b->storage_kind == 4 && b->storage_slot >= 0 && b->storage_slot < NVN2_PUSH_SLOTS &&
+        b->storage_cb_offset >= 0 && !(b->storage_cb_offset & 3) && b->storage_cb_offset + 8 <= NVN2_PUSH_BYTES) {
+        e->cls = NVN_GPU_RES_SSBO;
+        e->src_kind = NVN_RB_SBUFQ;
+        e->src_reg = (uint16_t)b->storage_slot;
+        e->src_off = (uint32_t)b->storage_cb_offset;
+        if (b->storage_writable) e->access = NVN_GPU_ACC_R | NVN_GPU_ACC_W;
+        return 1;
+    }
+    if (b->kind == 1 && b->storage_kind == 3 && b->storage_slot >= 0 && b->storage_slot < 16) {
+        e->cls = NVN_GPU_RES_SSBO;
+        e->src_kind = NVN_RB_UBOP;
         e->src_reg = (uint16_t)b->storage_slot;
         if (b->storage_writable) e->access = NVN_GPU_ACC_R | NVN_GPU_ACC_W;
         return 1;
@@ -951,81 +1060,25 @@ static int usrc_put(struct rp_prog *pg, const struct fd_binding *b, nvn_gpu_layo
 
 // 组合采样贴图与存储图像的声明；无法识别时保留 0，不根据绑定对象猜类型。
 //   ifmt（可为 NULL）：存储图像 OpTypeImage 的 Image Format 操作数（SPIR-V 枚举，0 = Unknown），回放按它与数值类选视图格式
-static void sampled_decl(const void *blob, size_t bytes, uint32_t set, uint32_t binding, uint8_t *dtt, uint8_t *dcls, uint8_t *ifmt) {
-    const uint32_t *w = blob;
-    if (!w || bytes < 20 || bytes % 4 || w[0] != 0x07230203u || !w[3] || w[3] > 0x100000u) return;
-    uint32_t bound = w[3]; size_t words = bytes / 4;
-    struct decl_id { size_t off; uint32_t set, binding; };
-    struct decl_id *ids = calloc(bound, sizeof *ids);
-    if (!ids) return;
-    for (uint32_t id = 0; id < bound; id++) ids[id].set = ids[id].binding = UINT32_MAX;
-    for (size_t pos = 5; pos < words;) {
-        uint32_t count = w[pos] >> 16, op = w[pos] & 0xffffu;
-        if (!count || count > words - pos) goto done;
-        const uint32_t *q = w + pos;
-        uint32_t id = 0;
-        switch (op) {
-        case 21: if (count >= 4) id = q[1]; break;   // OpTypeInt
-        case 22: if (count >= 3) id = q[1]; break;   // OpTypeFloat
-        case 25: if (count >= 9) id = q[1]; break;   // OpTypeImage
-        case 27: if (count >= 3) id = q[1]; break;   // OpTypeSampledImage
-        case 28: if (count >= 4) id = q[1]; break;   // OpTypeArray
-        case 29: if (count >= 3) id = q[1]; break;   // OpTypeRuntimeArray
-        case 32: if (count >= 4) id = q[1]; break;   // OpTypePointer
-        case 59: if (count >= 4) id = q[2]; break;   // OpVariable
-        case 71:
-            if (count >= 4 && q[1] < bound) {
-                if (q[2] == 34) ids[q[1]].set = q[3];
-                if (q[2] == 33) ids[q[1]].binding = q[3];
-            }
-            break;
-        default: break;
-        }
-        if (id && id < bound) ids[id].off = pos;
-        pos += count;
+static void sampled_decl(struct fd_stage *stage, uint32_t set, uint32_t binding,
+                         uint8_t *dtt, uint8_t *dcls, uint8_t *ifmt) {
+    const struct fd_image_declaration *d = nvn_vk_image_declaration(stage, set, binding);
+    if (!d) return;
+    unsigned target;
+    switch (d->dim) {
+    case 0: target = d->arrayed ? NVN_TEXTURE_TARGET_1D_ARRAY : NVN_TEXTURE_TARGET_1D; break;
+    case 1:
+        if (d->ms) target = d->arrayed ? NVN_TEXTURE_TARGET_2D_MULTISAMPLE_ARRAY : NVN_TEXTURE_TARGET_2D_MULTISAMPLE;
+        else target = d->arrayed ? NVN_TEXTURE_TARGET_2D_ARRAY : NVN_TEXTURE_TARGET_2D;
+        break;
+    case 2: target = NVN_TEXTURE_TARGET_3D; break;
+    case 3: target = d->arrayed ? NVN_TEXTURE_TARGET_CUBEMAP_ARRAY : NVN_TEXTURE_TARGET_CUBEMAP; break;
+    case 5: target = NVN_TEXTURE_TARGET_BUFFER; break;
+    default: return;
     }
-    for (uint32_t var = 1; var < bound; var++) {
-        if (ids[var].set != set || ids[var].binding != binding || !ids[var].off) continue;
-        const uint32_t *q = w + ids[var].off;
-        if ((q[0] & 0xffffu) != 59 || q[3] != 0) continue;
-        uint32_t id = q[1];
-        if (id >= bound || !ids[id].off) continue;
-        q = w + ids[id].off;
-        if ((q[0] & 0xffffu) != 32) continue;
-        id = q[3];
-        // 限制步数，损坏的类型环不会卡住装载。
-        for (uint32_t step = 0; step < bound && id < bound && ids[id].off; step++) {
-            q = w + ids[id].off;
-            uint32_t op = q[0] & 0xffffu;
-            if (op == 28 || op == 29) { id = q[2]; continue; }
-            if (op == 27) {
-                id = q[2];
-                if (id >= bound || !ids[id].off) break;
-                q = w + ids[id].off;
-            } else if (op != 25) break;
-            if ((q[0] & 0xffffu) != 25) break;
-            uint32_t type = q[2], dim = q[3], depth = q[4], arrayed = q[5], ms = q[6];
-            if (arrayed > 1 || ms > 1 || depth > 2 || type >= bound || !ids[type].off) break;
-            int target = -1;
-            if (dim == 0 && !ms) target = arrayed ? NVN_TEXTURE_TARGET_1D_ARRAY : NVN_TEXTURE_TARGET_1D;
-            else if (dim == 1) target = ms ?
-                (arrayed ? NVN_TEXTURE_TARGET_2D_MULTISAMPLE_ARRAY : NVN_TEXTURE_TARGET_2D_MULTISAMPLE) :
-                (arrayed ? NVN_TEXTURE_TARGET_2D_ARRAY : NVN_TEXTURE_TARGET_2D);
-            else if (dim == 2 && !arrayed && !ms) target = NVN_TEXTURE_TARGET_3D;
-            else if (dim == 3 && !ms) target = arrayed ? NVN_TEXTURE_TARGET_CUBEMAP_ARRAY : NVN_TEXTURE_TARGET_CUBEMAP;
-            else if (dim == 5 && !arrayed && !ms) target = NVN_TEXTURE_TARGET_BUFFER;
-            if (target < 0) break;
-            const uint32_t *sample = w + ids[type].off;
-            uint32_t op_type = sample[0] & 0xffffu;
-            if (op_type != 22 && (op_type != 21 || sample[3] > 1)) break;
-            *dtt = (uint8_t)(target + 1);
-            *dcls = depth == 1 ? 3 : op_type == 21 ? (sample[3] ? 2 : 1) : 0;
-            if (ifmt && q[8] < 256) *ifmt = (uint8_t)q[8];
-            goto done;
-        }
-    }
-done:
-    free(ids);
+    *dtt = (uint8_t)(target + 1);
+    *dcls = d->cls;
+    if (ifmt && d->format < 256) *ifmt = (uint8_t)d->format;
 }
 
 // 驱动的贴图句柄表：贴图槽 s 的句柄在第 8 + 2s 个 32 位字，即第 4 + s 个 8 字节项；32 个槽 → 36 项
@@ -1159,9 +1212,31 @@ static void load_cold_fragment(struct rp_prog *p, const nvn_gpu_shader_src *sour
 //   调用方照旧 mark_bad 退回现编。离线库 / 跨局缓存 / 现编结果传 0。
 static _Atomic uint64_t g_lp_link_refused;   // 出包预编程序因两段接口对不上退回现编的份数（本局）
 // v26 的 64 位程序对象为 12560 字节。新增的普通程序固定开销只包括指针和阶段元数据。
-_Static_assert(sizeof(void *) != 8 || sizeof(struct rp_prog) <= 12656, "rp_prog inline layout grew");
-static struct entry *build(const uint8_t *bytes, size_t len, const struct s2a_source_entry_view views[RP_PROG_STAGES], uint32_t stages,
-                           const uint8_t identity[32], int lib) {
+// 回放核心与 S2Harmony 合成一份后 13432 字节（原 12656）：内部分辨率的片元取图证明 rs_norm / rs_si 各 [3][128]（768）、
+//   选层折叠 layer_sel、顶点存储拆分 vac 指针。rs 两表按内联阶段数（3）开，细分阶段不占（读处只看片元阶段）。
+_Static_assert(sizeof(void *) != 8 || sizeof(struct rp_prog) <= 13432, "rp_prog inline layout grew");
+static int lp_fixed_binding(const nvn_gpu_layout_ent *ent, const struct fd_stage *stage) {
+    if (ent->count != 1) return 0;
+    switch (ent->src_kind) {
+    case NVN_RB_SUPPORT: case NVN_RB_DRV0: case NVN_RB_C1:
+    case NVN_RB_CBUF: case NVN_RB_SBUFP:
+        return 1;
+    case NVN_RB_TEX:
+        return ent->cls == NVN_GPU_RES_TEX_SAMP && ent->src_reg < 32 &&
+               ent->src_reg2 == UINT16_MAX &&
+               s2a_libpack_single_combined(stage->spirv, stage->spirv_bytes, ent->set, ent->binding);
+    default:
+        return 0;
+    }
+}
+
+struct lp_build_options {
+    int fixed, c0_bound, fu_reflection;
+};
+
+static struct entry *build_graphics(const uint8_t *bytes, size_t len,
+                                    const struct s2a_source_entry_view views[RP_PROG_STAGES],
+                                    uint32_t stages, const uint8_t identity[32], int lib, struct lp_build_options *opt) {
     struct entry *e = calloc(1, sizeof *e);
     if (!e) return NULL;
     memcpy(e->prog.identity, identity, 32);
@@ -1188,7 +1263,7 @@ static struct entry *build(const uint8_t *bytes, size_t len, const struct s2a_so
     }
     e->prog.support_bytes = fp.support_bytes; e->prog.attr_mask = fp.stage[0].attr_mask;
     // 两个读集在同一个结果内，开关只改变消费侧，不改变请求 / 缓存键。旧结果没有静态字段时关档保守未知。
-    int c0_bound = nvn_plat_flag("nvk_c0_bound", 1) != 0;
+    int c0_bound = opt ? opt->c0_bound : nvn_plat_flag("nvk_c0_bound", 1) != 0;
     for (int st = 0; st < nst && st < RP_PROG_STAGES; st++)
         if (nvn_vk_binst_unread(&fp.stage[st], c0_bound)) e->prog.binst_unread |= (uint8_t)(1u << st);
     { static _Atomic int c0_said;
@@ -1224,6 +1299,14 @@ static struct entry *build(const uint8_t *bytes, size_t len, const struct s2a_so
     { static _Atomic int said; if (nst >= 2 && nvn_plat_flag("nvk_drawlog", 0) && atomic_fetch_add(&said, 1) < 40) { char m[96]; snprintf(m, sizeof m, "片元输出映射 %#x（片元代码 %zu 字节）", (unsigned)e->prog.color_out_mask, fp.stage[1].spirv_bytes); nvn_plat_log(NVN_PLAT_LOG_INFO, "shader", m); } }
     for (int st = 0; st < nst && !e->failed; st++) {
         if (!fp.stage[st].present) continue;
+        if (opt && opt->fixed) {
+            // 这些能力允许绕过固定的描述符槽。原取库路径照旧，准备复用只认固定绑定表。
+            enum { PHYSICAL_STORAGE_BUFFER_ADDRESSES = 5347, BINDLESS_TEXTURE_NV = 5390 };
+            const struct fd_stage *stage = &fp.stage[st];
+            if (s2a_spirv_declares_cap(stage->spirv, stage->spirv_bytes, PHYSICAL_STORAGE_BUFFER_ADDRESSES) ||
+                s2a_spirv_declares_cap(stage->spirv, stage->spirv_bytes, BINDLESS_TEXTURE_NV))
+                opt->fixed = 0;
+        }
         struct rp_tess_layout *tess = st < RP_PROG_INLINE_STAGES ? NULL : &e->prog.tess[st - RP_PROG_INLINE_STAGES];
         nvn_gpu_layout_ent *ent = tess ? tess->ent : e->prog.ent[st];
         uint8_t *dtt = tess ? tess->dtt : e->prog.dtt[st];
@@ -1244,12 +1327,13 @@ static struct entry *build(const uint8_t *bytes, size_t len, const struct s2a_so
             if ((le->src_kind == NVN_RB_TEXU || le->src_kind == NVN_RB_TBUFU) && !usrc_put(&e->prog, b, le)) { red1("too_many_uniform_handles", b->stage); e->failed = 1; break; }
             if (le->cls == NVN_GPU_RES_TBUF && le->src_kind != NVN_RB_TBUF) { red1("texture_buffer_replay_unsupported", b->stage); e->failed = 1; break; }
             le->stages = b->is_support ? stages : 1u << st;
+            if (opt && opt->fixed && !lp_fixed_binding(le, &fp.stage[st])) opt->fixed = 0;
             if (le->src_kind == NVN_RB_FBC) e->prog.adv_blend = 1;   // 片元自算高级混合：管线对目标 0 不再混合（rp_draw.c）
-            if (b->kind == 2) sampled_decl(fp.stage[st].spirv, fp.stage[st].spirv_bytes, (uint32_t)b->set, (uint32_t)b->binding,
+            if (b->kind == 2) sampled_decl(&fp.stage[st], (uint32_t)b->set, (uint32_t)b->binding,
                 &dtt[e->prog.nent[st]], &dcls[e->prog.nent[st]], NULL);
             // 图形阶段的存储图像（含 imageBuffer）：回放按着色器声明的目标 / 数值类 / 格式选视图（image_resolve / image_tbuf_resolve，同计算阶段 build_compute）；
             //   声明没解析出来（目标记录为 0）时回放照旧用贴图自己的格式
-            if (le->src_kind == NVN_RB_IMG) sampled_decl(fp.stage[st].spirv, fp.stage[st].spirv_bytes, (uint32_t)b->set, (uint32_t)b->binding,
+            if (le->src_kind == NVN_RB_IMG) sampled_decl(&fp.stage[st], (uint32_t)b->set, (uint32_t)b->binding,
                 &dtt[e->prog.nent[st]], &dcls[e->prog.nent[st]], &difmt[e->prog.nent[st]]);
             if (le->cls == NVN_GPU_RES_TBUF && dtt[e->prog.nent[st]] != NVN_TEXTURE_TARGET_BUFFER + 1) {
                 red1("tbuf_shader_type_unproven", b->stage); e->failed = 1; break;
@@ -1260,7 +1344,7 @@ static struct entry *build(const uint8_t *bytes, size_t len, const struct s2a_so
             e->prog.nent[st]++;
         }
         if (e->failed) break;
-        if (atomic_load_explicit(&g_fu_reflection, memory_order_relaxed)) {
+        if (opt ? opt->fu_reflection : atomic_load_explicit(&g_fu_reflection, memory_order_relaxed)) {
             // Both LibPack and live builds reach here with the loaded module and its checked layout.
             static const unsigned model[RP_PROG_STAGES] = {0, 4, 3, 1, 2};
             int need = s2a_spirv_storage_need(fp.stage[st].spirv, fp.stage[st].spirv_bytes, model[st]);
@@ -1285,6 +1369,12 @@ static struct entry *build(const uint8_t *bytes, size_t len, const struct s2a_so
     nvn_vk_program_free(&fp);
     if (e->failed) for (int st = 0; st < RP_PROG_STAGES; st++) if (e->prog.sh[st]) { nvn_gpu_shader_release(e->prog.sh[st]); e->prog.sh[st] = NULL; }
     return e;
+}
+
+static struct entry *build(const uint8_t *bytes, size_t len,
+                           const struct s2a_source_entry_view views[RP_PROG_STAGES],
+                           uint32_t stages, const uint8_t identity[32], int lib) {
+    return build_graphics(bytes, len, views, stages, identity, lib, NULL);
 }
 
 // ---- 解析的不可变输入快照（三段式的第一段）----
@@ -1435,7 +1525,13 @@ static struct work_snap *snap_capture(const struct facts *f, const struct s2a_in
                                       const struct s2a_direct_compile_context *pc, uint32_t stages, int nst) {
     struct work_snap *s = (struct work_snap *)calloc(1, sizeof *s);
     if (!s) return NULL;
-    s->f = *f;
+    // The submit-thread scratch keeps its previous tail. Transfer only live facts
+    // and their backing strings into this zero-initialized, independently owned snapshot.
+    memcpy(&s->f, f, offsetof(struct facts, tex));
+    size_t n = (size_t)f->ntex;
+    memcpy(s->f.tex, f->tex, n * sizeof f->tex[0]);
+    memcpy(s->f.tfmt, f->tfmt, n * sizeof f->tfmt[0]);
+    memcpy(s->f.tsmp, f->tsmp, n * sizeof f->tsmp[0]);
     for (int i = 0; i < s->f.ntex; i++) {   // 指针修正：事实里的字符串原本指向提交线程的 static 存储
         s->f.tex[i].sampler_type = s->f.tsmp[i];
         s->f.tex[i].format = s->f.tfmt[i];
@@ -1535,15 +1631,20 @@ const char *nvk_shader_cs_lib_note(const uint8_t key[8]) {
 enum { LP_ST_UNSEEN, LP_ST_OPEN, LP_ST_MISSING, LP_ST_BAD };
 static _Atomic int g_lp_state;
 static const char *const k_lp_state[] = {"没查过", "已打开", "不在", "坏"};
+static void lp_memo_clear_locked(void);
 static struct s2a_libpack *libpack_for_locked(const char *root) {
     static struct s2a_libpack *lp; static char lp_root[1024], said_root[1024]; static int lp_red;
     if (!lp || strcmp(lp_root, root)) {
         char dir[1200]; snprintf(dir, sizeof dir, "%s/shaders/direct/b-%s-vk", root, DMSH_CHAIN);
-        struct s2a_libpack *np = NULL; int orc = s2a_libpack_open(&np, dir);
-        if (orc == 1) { s2a_libpack_close(lp); lp = np; snprintf(lp_root, sizeof lp_root, "%s", root); atomic_store(&g_lp_state, LP_ST_OPEN);
+        // 新库句柄可复用旧库的堆地址。释放旧代之前，先让同阶段键的合成结果失效。
+        if (lp) lp_memo_clear_locked();
+        s2a_libpack_close(lp);
+        lp = NULL;
+        int orc = s2a_libpack_open(&lp, dir);
+        if (orc == 1) { snprintf(lp_root, sizeof lp_root, "%s", root); atomic_store(&g_lp_state, LP_ST_OPEN);
             char b[1300]; snprintf(b, sizeof b, "出包预编库已打开：%s", dir); nvn_plat_log(NVN_PLAT_LOG_INFO, "shader", b); }
         else {
-            lp = NULL; lp_root[0] = 0; atomic_store(&g_lp_state, orc < 0 ? LP_ST_BAD : LP_ST_MISSING);
+            lp_root[0] = 0; atomic_store(&g_lp_state, orc < 0 ? LP_ST_BAD : LP_ST_MISSING);
             if (orc < 0) { if (!lp_red++) red1("libpack_container_rejected", dir); }
             else if (strcmp(said_root, root)) {   // 不在：每个资源根只说一次（之后每次取程序都还会再试开，不重复打）
                 snprintf(said_root, sizeof said_root, "%s", root);
@@ -1560,11 +1661,53 @@ static struct s2a_libpack *libpack_for_locked(const char *root) {
 //   每次都重读库件、整份核 JSON、把 SPIR-V 转 base64 再合成，是回放线程第一大项。改为按键备忘合成好的字节，命中拷一份
 //   （调用方照旧 free）。本局常量逐字比对，不一致按没备忘走原路并替换；库句柄换了整表清空。总量封顶 LP_MEMO_CAP，
 //   满了不再新记（照走原路，结果不变）。只记命中：没有 / 坏照旧每次如实取。几何程序（0x7）按输入图元挑变体，不进备忘。
-enum { LP_MEMO_KLEN = 69, LP_MEMO_CAP = 64u << 20 };
-struct lp_memo { uint8_t *json; size_t n; uint32_t abi; char *profile_hash, *closure; };
-static nvn_hmap g_lp_memo; static int g_lp_memo_init; static const struct s2a_libpack *g_lp_memo_lp; static size_t g_lp_memo_bytes;
-static _Atomic uint64_t g_n_lp_memo_hit, g_n_lp_memo_full;
-static void lp_memo_free(void *v) { struct lp_memo *m = v; free(m->json); free(m->profile_hash); free(m->closure); free(m); }
+enum { LP_MEMO_KLEN = 69, LP_MEMO_CAP = 64u << 20, LP_PREPARED_CAP = 16u << 20 };
+struct lp_memo {
+    uint8_t *json;
+    size_t n;
+    uint32_t abi;
+    char *profile_hash, *closure;
+    uint64_t revision;
+    struct lp_prepared *prepared;
+};
+struct lp_prepare {
+    const struct work_snap *snap;
+    struct lp_build_options options;
+    uint8_t memo_key[LP_MEMO_KLEN], source_key[32];
+    uint64_t revision;
+    struct entry *entry;
+};
+static nvn_hmap g_lp_memo;
+static int g_lp_memo_init;
+static size_t g_lp_memo_bytes, g_lp_prepared_bytes;
+static uint64_t g_lp_memo_revision;   // 标出这份实际合成结果；换库、换档或替换备忘后旧票据失效
+static _Atomic uint64_t g_n_lp_memo_hit, g_n_lp_memo_full, g_n_lp_prepared_hit;
+
+static void lp_memo_drop_prepared(struct lp_memo *m) {
+    if (!m->prepared) return;
+    g_lp_prepared_bytes -= m->prepared->bytes;
+    lp_prepared_release(m->prepared);
+    m->prepared = NULL;
+}
+static void lp_memo_free(void *v) {
+    struct lp_memo *m = v;
+    lp_memo_drop_prepared(m);
+    free(m->json);
+    free(m->profile_hash);
+    free(m->closure);
+    free(m);
+}
+static void lp_memo_clear_locked(void) {
+    if (g_lp_memo_init) nvn_hm_clear(&g_lp_memo, lp_memo_free);
+    g_lp_memo_bytes = 0;
+}
+static void lp_prepared_reset(void) {
+    pthread_mutex_lock(&g_lp_mu);
+    for (uint32_t i = 0; i < g_lp_memo.cap; i++)
+        if (g_lp_memo.vals[i]) lp_memo_drop_prepared(g_lp_memo.vals[i]);
+    pthread_mutex_unlock(&g_lp_mu);
+}
+
 static int lp_streq(const char *a, const char *b) { return !strcmp(a ? a : "", b ? b : ""); }
 static void lp_memo_key(uint8_t k[LP_MEMO_KLEN], const uint8_t keys[6][8], uint32_t stages,
                         uint32_t state, const struct s2a_libpack_gfx *gfx) {
@@ -1583,30 +1726,150 @@ static void lp_memo_key(uint8_t k[LP_MEMO_KLEN], const uint8_t keys[6][8], uint3
     memcpy(k + 64, &types, 4);
     k[68] = (uint8_t)gfx->static_c0_reads;
 }
-static struct lp_memo *lp_memo_get_locked(const struct s2a_libpack *lp, const uint8_t k[LP_MEMO_KLEN], const struct s2a_direct_compile_context *pc) {
+static struct lp_memo *lp_memo_get_locked(const uint8_t k[LP_MEMO_KLEN], const struct s2a_direct_compile_context *pc) {
     if (!g_lp_memo_init) { nvn_hm_init(&g_lp_memo, LP_MEMO_KLEN); g_lp_memo_init = 1; }
-    if (g_lp_memo_lp != lp) { nvn_hm_clear(&g_lp_memo, lp_memo_free); g_lp_memo_bytes = 0; g_lp_memo_lp = lp; }
     struct lp_memo *m = nvn_hm_get(&g_lp_memo, k);
     if (m && (m->abi != (uint32_t)pc->direct_abi || !lp_streq(m->profile_hash, pc->profile_hash) || !lp_streq(m->closure, pc->translator_closure))) return NULL;
     return m;
 }
-static void lp_memo_put_locked(const uint8_t k[LP_MEMO_KLEN], const struct s2a_direct_compile_context *pc, const uint8_t *json, size_t n) {
+static struct lp_memo *lp_memo_put_locked(const uint8_t k[LP_MEMO_KLEN], const struct s2a_direct_compile_context *pc, const uint8_t *json, size_t n) {
     struct lp_memo *old = nvn_hm_get(&g_lp_memo, k);
-    if (g_lp_memo_bytes + n - (old ? old->n : 0) > LP_MEMO_CAP) { atomic_fetch_add_explicit(&g_n_lp_memo_full, 1, memory_order_relaxed); return; }
+    if (g_lp_memo_bytes + n - (old ? old->n : 0) > LP_MEMO_CAP) { atomic_fetch_add_explicit(&g_n_lp_memo_full, 1, memory_order_relaxed); return NULL; }
     struct lp_memo *m = calloc(1, sizeof *m);
-    if (!m) return;
+    if (!m) return NULL;
     m->json = malloc(n ? n : 1); m->n = n; m->abi = (uint32_t)pc->direct_abi;
     m->profile_hash = pc->profile_hash ? strdup(pc->profile_hash) : NULL; m->closure = pc->translator_closure ? strdup(pc->translator_closure) : NULL;
-    if (!m->json || (pc->profile_hash && !m->profile_hash) || (pc->translator_closure && !m->closure)) { lp_memo_free(m); return; }
+    if (!m->json || (pc->profile_hash && !m->profile_hash) || (pc->translator_closure && !m->closure)) { lp_memo_free(m); return NULL; }
     memcpy(m->json, json, n);
     old = nvn_hm_put(&g_lp_memo, k, m);
     if (old) { g_lp_memo_bytes -= old->n; lp_memo_free(old); }
     g_lp_memo_bytes += n;
+    m->revision = ++g_lp_memo_revision;
+    return m;
 }
+static int lp_prepare_scope(const struct lp_prepared *p, const struct work_snap *s) {
+    return p && p->epoch == s->epoch && p->session == s->pc.session && p->generation == s->pc.generation;
+}
+
+static void lp_prepare_source_key(struct lp_prepare *q, const struct s2a_libpack_color_outputs *color) {
+    const struct work_snap *s = q->snap;
+    s2a_sha256 h;
+    s2a_sha256_init(&h);
+    for (int st = 0; st < s->nst; st++) {
+        const struct s2a_source_entry_view *v = &s->views[st];
+        const uint32_t sizes[] = {v->code_bytes, v->control_bytes, v->c1_bytes};
+        s2a_sha256_update(&h, v->content_sha, sizeof v->content_sha);
+        s2a_sha256_update(&h, sizes, sizeof sizes);
+    }
+    const uint32_t switches[] = {q->options.c0_bound, q->options.fu_reflection, s->lp_gate,
+        s->pc.storage_buffer_offset_alignment, color->write_components,
+        color->uint_locations, color->sint_locations, color->unknown_locations};
+    s2a_sha256_update(&h, switches, sizeof switches);
+    s2a_sha256_final(&h, q->source_key);
+}
+
+// 只核 SPIR-V 和绑定表共同证明的组合槽。对实际读取的槽，目标与归一化必须对得上，
+// 格式首版逐项保留；库件原有的数值类检查在每个完整身份上照跑。
+static int lp_prepare_texture_facts(const struct rp_prog *p, const struct facts *f, uint16_t formats[2][32]) {
+    static const char *const targets[] = {
+        [NVN_TEXTURE_TARGET_1D + 1] = "1d", [NVN_TEXTURE_TARGET_2D + 1] = "2d",
+        [NVN_TEXTURE_TARGET_3D + 1] = "3d", [NVN_TEXTURE_TARGET_CUBEMAP + 1] = "cube",
+    };
+    for (int st = 0; st < 2; st++) {
+        const char *stage = ubo_st_name(st);
+        for (uint32_t i = 0; i < p->nent[st]; i++) {
+            const nvn_gpu_layout_ent *b = &p->ent[st][i];
+            if (b->src_kind != NVN_RB_TEX) continue;
+            unsigned slot = b->src_reg, target = p->dtt[st][i];
+            if (slot >= 32 || formats[st][slot] || target >= sizeof targets / sizeof targets[0] ||
+                !targets[target]) return 0;
+            const struct s2a_compile_texture_src *found = NULL;
+            for (int j = 0; j < f->ntex; j++) {
+                const struct s2a_compile_texture_src *t = &f->tex[j];
+                if (t->handle != 8 + 2 * slot || t->cbuf_slot != -1 || strcmp(t->stage, stage)) continue;
+                if (found) return 0;
+                found = t;
+            }
+            uint16_t idx;
+            if (!found || found->separate || found->is_buffer || !found->normalized ||
+                found->array_length != 1 || strcmp(found->sampler_type, targets[target]) ||
+                s2a_nvn_texture_format_index(found->format, &idx)) return 0;
+            formats[st][slot] = idx + 1;
+        }
+    }
+    return 1;
+}
+
+static struct entry *lp_prepared_clone(struct lp_prepared *p, const struct lp_prepare *q) {
+    const struct work_snap *s = q->snap;
+    if (!lp_prepare_scope(p, s) || memcmp(p->source_key, q->source_key, sizeof p->source_key)) return NULL;
+    for (int st = 0; st < s->nst; st++) {
+        const struct s2a_source_entry_view *v = &s->views[st];
+        if (v->c1_bytes != p->prog.c1_len[st] ||
+            (v->c1_bytes && (!v->c1 || memcmp(v->c1, p->prog.c1[st], v->c1_bytes)))) return NULL;
+    }
+    uint16_t formats[2][32] = {{0}};
+    if (!lp_prepare_texture_facts(&p->prog, &s->f, formats) || memcmp(p->formats, formats, sizeof formats))
+        return NULL;
+
+    struct entry *e = calloc(1, sizeof *e);
+    if (!e) return NULL;
+    e->prog = p->prog;
+    memcpy(e->prog.identity, s->identity, sizeof e->prog.identity);
+    e->outputs = p->outputs;
+    e->outputs_unknown = p->outputs_unknown;
+    e->prepared = p;
+    atomic_fetch_add_explicit(&p->refs, 1, memory_order_relaxed);
+    return e;
+}
+
+static void lp_prepared_publish(struct lp_prepare *q, struct entry *e) {
+    if (!q->revision || !q->options.fixed || e->prog.cold) return;
+    const struct work_snap *s = q->snap;
+    uint16_t formats[2][32] = {{0}};
+    if (!lp_prepare_texture_facts(&e->prog, &s->f, formats)) return;
+    size_t bytes = sizeof(struct lp_prepared);
+    for (int st = 0; st < s->nst; st++) {
+        if (s->views[st].c1_bytes != e->prog.c1_len[st]) return;
+        bytes += ((size_t)e->prog.c1_len[st] + 15u) & ~(size_t)15u;
+    }
+    pthread_mutex_lock(&g_lp_mu);
+    struct lp_memo *m = nvn_hm_get(&g_lp_memo, q->memo_key);
+    if (m && m->revision == q->revision && g_progs_epoch == s->epoch && !shader_stopped() &&
+        !lp_prepare_scope(m->prepared, s)) {
+        const size_t old_bytes = m->prepared ? m->prepared->bytes : 0;
+        struct lp_prepared *p = g_lp_prepared_bytes - old_bytes + bytes <= LP_PREPARED_CAP
+                                ? calloc(1, sizeof *p) : NULL;
+        if (p) {
+            atomic_init(&p->refs, 2);
+            p->prog = e->prog;
+            p->outputs = e->outputs;
+            p->outputs_unknown = e->outputs_unknown;
+            memcpy(p->source_key, q->source_key, sizeof p->source_key);
+            memcpy(p->formats, formats, sizeof formats);
+            p->epoch = s->epoch;
+            p->session = s->pc.session;
+            p->generation = s->pc.generation;
+            p->bytes = bytes;
+            lp_memo_drop_prepared(m);
+            m->prepared = e->prepared = p;
+            g_lp_prepared_bytes += bytes;
+        }
+    }
+    pthread_mutex_unlock(&g_lp_mu);
+}
+
 // 取一份（图形：stages 是只有 vs 0x1、vs+fs 0x3 或 vs+fs+gs 0x7，keys 按 NVN 位序紧排 vs / fs / gs；计算：ckey 非空）。1 = 取到（*bytes 归调用方 free）
 //   绘制快照提供图元与实绑颜色附件数值类，分别用于几何阶段和片元输出变体。后台只读快照。
+static struct nvk_warm_draw libpack_draw(const struct facts *f) {
+    struct nvk_warm_draw draw = {.topology = nvk_topology_from_name(f->gfx.topology)};
+    for (unsigned i = 0; i < 8; i++)
+        nvk_warm_output_type(&draw, i, f->gfx.fragment_output_types[i]);
+    return draw;
+}
+
 static int libpack_fetch(const uint8_t identity[32], const uint8_t (*gkeys)[8], uint32_t stages, const uint8_t *ckey, enum libpack_state state_ok,
-                         const struct facts *facts, const struct s2a_direct_compile_context *pc, uint8_t **bytes, size_t *len) {
+                         const struct nvk_warm_draw *draw, uint32_t writes, const struct s2a_direct_compile_context *pc, uint8_t **bytes, size_t *len, struct lp_prepare *prepare) {
     const char *root = getenv("S2A_SHADER_REVISION_ROOT");
     // 窗口 ABI 必须经过库件校验。关闭时，计算走原对齐拒查与具名诊断。
     if (state_ok == LIBPACK_SSBO_WINDOW && !nvn_plat_flag("nvk_libpack_ssbo_window", 1))
@@ -1647,25 +1910,25 @@ static int libpack_fetch(const uint8_t identity[32], const uint8_t (*gkeys)[8], 
         nvn_gpu_caps caps;
         nvn_gpu_caps_get(&caps);
         struct s2a_libpack_color_outputs color = {0};
-        const int adapt = facts && (stages & 2u) && atomic_load_explicit(&g_libpack_fout_adapt, memory_order_relaxed);
-        if (adapt) {
-            color.write_components = facts->color_writes;
+        const int adapt = draw && (stages & 2u) && atomic_load_explicit(&g_libpack_fout_adapt, memory_order_relaxed);
+        if (adapt || (prepare && draw)) {
+            color.write_components = writes;
             for (unsigned i = 0; i < 8; i++) {
                 if (!(color.write_components >> (4 * i) & 15u)) continue;
-                const char *type = facts->gfx.fragment_output_types[i];
-                if (type && !strcmp(type, "Uint")) color.uint_locations |= 1u << i;
-                else if (type && !strcmp(type, "Sint")) color.sint_locations |= 1u << i;
-                else if (!type || strcmp(type, "Float")) color.unknown_locations |= 1u << i;
+                uint8_t bit = (uint8_t)(1u << i);
+                color.uint_locations |= draw->uint_slots & bit;
+                color.sint_locations |= draw->sint_slots & bit;
+                color.unknown_locations |= draw->unknown_slots & bit;
             }
         }
         const struct s2a_libpack_gfx g = {
-            .topology = facts ? facts->gfx.topology : NULL,
+            .topology = draw ? nvk_topology_name(draw->topology) : NULL,
             .profile_json = pc->profile_json,
             .profile_bytes = pc->profile_bytes,
             .storage_alignment = caps.min_ssbo_align,
             .require_ssbo_window = state_ok == LIBPACK_SSBO_WINDOW,
             .static_c0_reads = atomic_load_explicit(&g_libpack_c0_reads, memory_order_relaxed) != 0,
-            .color_outputs = (color.uint_locations | color.sint_locations) ? &color : NULL,
+            .color_outputs = adapt && (color.uint_locations | color.sint_locations) ? &color : NULL,
         };
         if (ckey) {
             // 出库共享内存闸要设备 maxComputeSharedMemorySize 真值：取本局 provider profile（现编同一来源）；
@@ -1685,13 +1948,22 @@ static int libpack_fetch(const uint8_t identity[32], const uint8_t (*gkeys)[8], 
             const int memo_ok = stages != 0x7u;   // 几何程序按输入图元挑变体，不进备忘
             uint8_t mk[LP_MEMO_KLEN];
             lp_memo_key(mk, (const uint8_t (*)[8])keys, stages, state_ok, &g);
-            const struct lp_memo *m = memo_ok ? lp_memo_get_locked(lp, mk, pc) : NULL;
-            if (m && (*bytes = malloc(m->n ? m->n : 1))) {
-                memcpy(*bytes, m->json, m->n); *len = m->n; lrc = S2A_LIBPACK_HIT;
+            struct lp_memo *m = memo_ok ? lp_memo_get_locked(mk, pc) : NULL;
+            if (prepare && memo_ok) {
+                lp_prepare_source_key(prepare, &color);
+                if (m) prepare->entry = lp_prepared_clone(m->prepared, prepare);
+            }
+            if (m && ((prepare && prepare->entry) || (*bytes = malloc(m->n ? m->n : 1)))) {
+                if (*bytes) { memcpy(*bytes, m->json, m->n); *len = m->n; }
+                lrc = S2A_LIBPACK_HIT;
                 atomic_fetch_add_explicit(&g_n_lp_memo_hit, 1, memory_order_relaxed);
             } else {
                 lrc = s2a_libpack_program_v1(lp, keys, stages, &g, (uint32_t)pc->direct_abi, pc->profile_hash, pc->translator_closure, bytes, len, lw, sizeof lw);
-                if (lrc == S2A_LIBPACK_HIT && memo_ok) lp_memo_put_locked(mk, pc, *bytes, *len);
+                if (lrc == S2A_LIBPACK_HIT && memo_ok) m = lp_memo_put_locked(mk, pc, *bytes, *len);
+            }
+            if (prepare && m && !prepare->entry && !lp_prepare_scope(m->prepared, prepare->snap)) {
+                memcpy(prepare->memo_key, mk, sizeof mk);
+                prepare->revision = m->revision;
             }
             if (lrc == S2A_LIBPACK_HIT) lp_note_keys((const uint8_t (*)[8])keys, stages == 0x7u ? 3 : stages == 0x3u ? 2 : 1, stages);
         }
@@ -1802,7 +2074,7 @@ static int sbu_stage_slots(const uint8_t key[8], unsigned nvn, uint32_t prim, ui
         const uint64_t t0 = now_ns();
         pthread_mutex_lock(&g_lp_mu);
         struct s2a_libpack *lp = libpack_for_locked(root);
-        if (lp) rc = s2a_libpack_stage_sbuf_slots(lp, key, nvn, topology(prim), &m);
+        if (lp) rc = s2a_libpack_stage_sbuf_slots(lp, key, nvn, nvk_topology_name(nvk_warm_topology(prim)), &m);
         pthread_mutex_unlock(&g_lp_mu);
         const uint64_t dt = now_ns() - t0;
         atomic_fetch_add_explicit(&g_sbu_reads, 1, memory_order_relaxed);
@@ -1896,6 +2168,10 @@ static void prog_tally_text(char *b, size_t bn) {
         pthread_mutex_lock(&g_lp_mu); mb = g_lp_memo_bytes; pthread_mutex_unlock(&g_lp_mu);
         if (u0 + 1 < bn) snprintf(b + u0, bn - u0, "、库键不同 整组 %u / 单阶段 %u、库件备忘 命中 %llu / 记满未记 %llu（%zu KB）", (unsigned)nks, (unsigned)nsk,
                                   (unsigned long long)atomic_load(&g_n_lp_memo_hit), (unsigned long long)atomic_load(&g_n_lp_memo_full), mb >> 10);
+        const size_t u1 = strnlen(b, bn);
+        const uint64_t prepared = atomic_load_explicit(&g_n_lp_prepared_hit, memory_order_relaxed);
+        if (prepared && u1 + 1 < bn)
+            snprintf(b + u1, bn - u1, "、库件准备复用 %llu", (unsigned long long)prepared);
     }
 }
 // 状态闸读数一行（与「程序累计」同一节拍）：哪几条闸把程序挡在出包预编库之外。
@@ -2108,24 +2384,38 @@ static int capture_warm_request(const struct work_snap *s, const char *json, siz
     return 0;
 }
 #endif
-static int lib_outputs_ok(const struct entry *e, const struct facts *f, int report) {
-    if (e->outputs_unknown && f->color_writes) {
+static int lib_check_outputs(const struct entry *e, uint32_t writes, const char *const types[8], int report) {
+    if (e->outputs_unknown && writes) {
         if (report) nvn_unimpl("shader", "lib_output_numeric_unproven", NULL);
         return 0;
     }
-    uint32_t written = f->color_writes & e->outputs.components;
+    uint32_t written = writes & e->outputs.components;
     for (unsigned location = 0; written; location++, written >>= 4) {
         if (!(written & 15)) continue;
         unsigned bit = 1u << location;
         const char *declared = e->outputs.uint_locations & bit ? "Uint" :
                                e->outputs.sint_locations & bit ? "Sint" : "Float";
-        const char *required = f->gfx.fragment_output_types[location];
+        const char *required = types[location];
         if (!required || strcmp(declared, required)) {
             if (report) nvn_unimpl("shader", "lib_output_numeric_mismatch", NULL);
             return 0;
         }
     }
     return 1;
+}
+
+static int lib_outputs_ok(const struct entry *e, const struct facts *f, int report) {
+    return lib_check_outputs(e, f->color_writes, f->gfx.fragment_output_types, report);
+}
+
+static int warm_outputs_ok(const struct entry *e, const struct nvk_warm_draw *draw, uint32_t writes) {
+    const char *types[8];
+    for (unsigned i = 0; i < 8; i++) {
+        unsigned bit = 1u << i;
+        types[i] = draw->unknown_slots & bit ? NULL : draw->uint_slots & bit ? "Uint" :
+                   draw->sint_slots & bit ? "Sint" : "Float";
+    }
+    return lib_check_outputs(e, writes, types, 0);
 }
 
 // Compare ordinary textures and texel buffers to the request, separately from descriptor arrays.
@@ -2215,11 +2505,33 @@ static struct entry *work_run(const struct work_snap *s, enum nvn_lf_event lf_re
     //   绑这种管线开始捕获是非法调用（VUID-vkCmdBeginTransformFeedbackEXT-None-04128），Adreno 830 原厂驱动崩在录制线程。
     //   真机 010074F013262000：没声明 Xfb 的笔 4096 笔全是出包预编、现场编 0。现场编译带着 transform_feedback_enabled，编出的程序声明 Xfb；
     //   离线库 / 跨局缓存按身份摘要查，身份本就含捕获状态，不受影响
-    if (!bytes && !s->tf_on && libpack_fetch(s->identity, (const uint8_t (*)[8])s->keys, s->stages, NULL, libpack_state_for_gate(s->lp_gate), &s->f, &s->pc, &bytes, &len)) {
-        struct entry *le = build(bytes, len, s->views, s->stages, s->identity, 1);
-        if (le) { le->prog.z_raw = 1; le->prog.lib_sourced = 1; }
+    struct nvk_warm_draw draw;
+    struct lp_prepare prep = {0};
+    if (!bytes && !s->tf_on) draw = libpack_draw(&s->f);
+    if (!bytes && !s->tf_on && s->f.gfx.has_unaligned_ssbo && (s->stages == 1u || s->stages == 3u) &&
+        atomic_load_explicit(&g_libpack_prepare_reuse, memory_order_relaxed) &&
+        (!nvn_vk_cold_guard_mode || !nvn_vk_cold_guard_mode())) {
+        prep.snap = s;
+        prep.options.fixed = 1;
+        prep.options.c0_bound = nvn_plat_flag("nvk_c0_bound", 1) != 0;
+        prep.options.fu_reflection = atomic_load_explicit(&g_fu_reflection, memory_order_relaxed);
+    }
+    if (!bytes && !s->tf_on && libpack_fetch(s->identity, (const uint8_t (*)[8])s->keys, s->stages, NULL,
+        libpack_state_for_gate(s->lp_gate), &draw, s->f.color_writes, &s->pc, &bytes, &len, prep.snap ? &prep : NULL)) {
+        struct entry *le = prep.entry;
+        if (!le) le = build_graphics(bytes, len, s->views, s->stages, s->identity, 1,
+                                    prep.revision ? &prep.options : NULL);
+        if (le) {
+            le->prog.z_raw = 1; le->prog.lib_sourced = 1;
+            le->draw = draw;
+        }
         free(bytes); bytes = NULL; len = 0;
-        if (le && !le->failed && lib_outputs_ok(le, &s->f, 1) && lib_sampled_numeric_ok(le, &s->f)) { libpack_note_hit(s->identity, "gfx", libpack_state_for_gate(s->lp_gate)); return le; }
+        if (le && !le->failed && lib_outputs_ok(le, &s->f, 1) && lib_sampled_numeric_ok(le, &s->f)) {
+            if (prep.entry) atomic_fetch_add_explicit(&g_n_lp_prepared_hit, 1, memory_order_relaxed);
+            else lp_prepared_publish(&prep, le);
+            libpack_note_hit(s->identity, "gfx", libpack_state_for_gate(s->lp_gate));
+            return le;
+        }
         if (le) entry_free(le);
         libpack_mark_bad(s->identity, NULL);
     }
@@ -2236,7 +2548,7 @@ static struct entry *work_run(const struct work_snap *s, enum nvn_lf_event lf_re
         in.texture_array_length = s->tex_pool_n; in.sampler_array_length = s->samp_pool_n;
         in.transform_feedback_enabled = s->tf_on;
         in.gfx = s->f.gfx;
-        memcpy(in.textures, s->f.tex, sizeof in.textures);
+        memcpy(in.textures, s->f.tex, (size_t)s->f.ntex * sizeof in.textures[0]);
         in.texture_count = s->f.ntex;
         in.handle_table_entries = HANDLE_TABLE_ENTRIES;
         if (s->stages & 0x18u) {
@@ -2279,7 +2591,9 @@ static struct entry *work_run(const struct work_snap *s, enum nvn_lf_event lf_re
         char *json = NULL; size_t jl = 0; char gaps[1024] = "";
         if (s2a_compile_request_build(&in, &json, &jl, gaps, sizeof gaps)) { red1("request_build_failed", gaps); return NULL; }
         struct s2a_compile_outcome oc; memset(&oc, 0, sizeof oc);
+        const uint64_t tc0 = now_ns();
         enum live_status status = live_compile(in.session, in.generation, json, jl, s->identity, s->stages, &oc, lf_reason);
+        atomic_fetch_add_explicit(&g_live_ns, now_ns() - tc0, memory_order_relaxed);
 #ifdef S2A_ANDROID_DEBUG_ENV
         if (status == LIVE_OK && oc.bytes && s->preimage) {
             capture_json = json;
@@ -2361,6 +2675,10 @@ static int nowindow_result_matches(const uint8_t *bytes, size_t len, const struc
         !strcmp(profile, pc->profile_hash);
 }
 
+// 某些宿主只链接程序生产者。没有管线清单时仍按无配方路径在首绘核对。
+extern int nvk_pipe_warm_color_writes(const uint8_t identity[32], uint32_t stages,
+    const struct nvk_warm_draw *draw, uint32_t *writes) __attribute__((weak));
+
 static struct entry *warm_work_run(const struct nvk_prog_rec *rec, int nst) {
     uint8_t *bytes = NULL; size_t len = 0; char why[256] = "";
     struct s2a_direct_compile_context pc;
@@ -2399,15 +2717,29 @@ static struct entry *warm_work_run(const struct nvk_prog_rec *rec, int nst) {
     }
     const enum libpack_state lib_state = rec->lp_ok != 2 ? LIBPACK_OTHER_STATE :
         rec->lp_ssbo_window ? LIBPACK_SSBO_WINDOW : LIBPACK_ALIGNED;
-    // 预热清单不记绘制图元：几何程序这里取不到（topology 传 NULL → miss），等提交线程按本笔图元取
+    uint32_t writes = 0;
+    const struct nvk_warm_draw *draw = NULL;
+    if (!bytes && !compute && nvk_pipe_warm_color_writes &&
+        nvk_pipe_warm_color_writes(rec->identity, rec->stage_mask, &rec->draw, &writes))
+        draw = &rec->draw;
     if (!bytes && libpack_fetch(rec->identity, compute ? NULL : (const uint8_t (*)[8])rec->keys,
-                                compute ? 0 : rec->stage_mask, compute ? rec->keys[0] : NULL, lib_state, NULL, &pc, &bytes, &len)) {
+                                compute ? 0 : rec->stage_mask, compute ? rec->keys[0] : NULL, lib_state, draw, writes, &pc, &bytes, &len, NULL)) {
         struct entry *le = compute ? build_compute(bytes, len, &views[0], rec->identity, rec->keys[0], 1) : build(bytes, len, views, rec->stage_mask, rec->identity, 1);
-        if (le) { if (!compute) le->prog.z_raw = 1; le->prog.lib_sourced = 1; }
+        if (le) {
+            if (!compute) le->prog.z_raw = 1;
+            le->prog.lib_sourced = 1;
+            if (draw) le->draw = *draw;
+        }
         free(bytes); bytes = NULL; len = 0;
-        if (le && !le->failed) { libpack_note_hit(rec->identity, compute ? "warm-cs" : "warm-gfx", lib_state); return le; }
+        if (le && !le->failed) {
+            if (!draw || warm_outputs_ok(le, draw, writes)) {
+                libpack_note_hit(rec->identity, compute ? "warm-cs" : "warm-gfx", lib_state);
+                return le;
+            }
+            warm_diag("程序预热：片元输出与配方不相容（身份 %02x%02x%02x%02x…，写掩码 %#x），留给首绘核对",
+                      rec->identity[0], rec->identity[1], rec->identity[2], rec->identity[3], writes);
+        } else libpack_mark_bad(rec->identity, compute ? rec->keys[0] : NULL);
         if (le) entry_free(le);
-        libpack_mark_bad(rec->identity, compute ? rec->keys[0] : NULL);
     }
     int nowindow_seed = 0;
     if (!bytes && !compute && nvk_warm_nowindow_enabled()) {
@@ -2706,7 +3038,7 @@ static int shader_resolve_graphics(const struct rp_shader_req *q, const struct r
         if (stages & 0x18u) {
             if (!(caps.caps & NVN_GPU_CAP_TESSELLATION)) { nvn_unimpl("shader", "tessellation_not_enabled", NULL); return -1; }
             if (q->prim != NVN_DRAW_PRIMITIVE_PATCHES) { nvn_unimpl("shader", "tessellation_without_patches_topology", NULL); return -1; }
-        } else if (q->prim >= NVN_DRAW_PRIMITIVE_PATCHES || !topology(q->prim)) {
+        } else if (q->prim >= NVN_DRAW_PRIMITIVE_PATCHES || !nvk_warm_topology(q->prim)) {
             nvn_unimpl("shader", "geometry_topology_unimplemented", NULL); return -1;
         }
     }
@@ -2965,6 +3297,7 @@ static int resolve_candidate(const struct rp_shader_req *q, const struct rp_prog
     struct entry *ne = NULL;
     const uint64_t dg_c0 = atomic_load(&g_n_compiled);
     struct work_snap *snap = snap_capture(f, &id, sha, &pc, stages, nst);
+    if (snap) snap->epoch = epoch;
 #ifdef S2A_ANDROID_DEBUG_ENV
     if (snap && nvk_warm_capture_enabled()) {
         snap->preimage = malloc(idlen);
@@ -3081,6 +3414,9 @@ static struct entry *build_compute(const uint8_t *bytes, size_t len, const struc
                 } else if (sg->mapping == NVK_STORAGE_UBO_ADDRESS) {
                     // map 3：UBO 槽 r 内偏移 off 处只放一个 8 字节 guest 裸指针；偏移的合法性在绑定侧按 UBO 实际长度核
                     le->src_kind = NVN_RB_UBOA; le->src_reg = (uint16_t)sg->index; le->src_off = sg->offset; ok = 1;
+                } else if (sg->mapping == NVK_STORAGE_PUSH && sg->index < NVN2_PUSH_SLOTS && sg->offset + 8 <= NVN2_PUSH_BYTES) {
+                    // NVN2 推常量槽 index 内 offset 处的 {地址, 大小}（c[24 + index]，同图形 storage_kind 4）
+                    le->src_kind = NVN_RB_SBUFQ; le->src_reg = (uint16_t)sg->index; le->src_off = sg->offset; ok = 1;
                 }
             }
         } else ok = layout_ent(b, le);
@@ -3093,7 +3429,7 @@ static struct entry *build_compute(const uint8_t *bytes, size_t len, const struc
         if (le->src_kind == NVN_RB_TEXU && !usrc_put(&e->prog, b, le)) { red1("too_many_uniform_handles", "cs"); e->failed = 1; break; }
         if (le->cls == NVN_GPU_RES_TBUF && le->src_kind != NVN_RB_TBUF) { red1("texture_buffer_replay_unsupported", "cs"); e->failed = 1; break; }
         le->stages = 1u << NVN_GPU_SH_CS;
-        if (b->kind == 2 || b->kind == 3) sampled_decl(cp.stage.spirv, cp.stage.spirv_bytes, (uint32_t)b->set, (uint32_t)b->binding,   // 3 = 存储图像：数值类与声明格式给回放选视图格式
+        if (b->kind == 2 || b->kind == 3) sampled_decl(&cp.stage, (uint32_t)b->set, (uint32_t)b->binding,   // 3 = 存储图像：数值类与声明格式给回放选视图格式
             &e->prog.dtt[0][e->prog.nent[0]], &e->prog.dcls[0][e->prog.nent[0]], &e->prog.difmt[0][e->prog.nent[0]]);
         if (le->cls == NVN_GPU_RES_TBUF && e->prog.dtt[0][e->prog.nent[0]] != NVN_TEXTURE_TARGET_BUFFER + 1) {
             red1("tbuf_shader_type_unproven", "cs"); e->failed = 1; break;
@@ -3237,7 +3573,7 @@ static int resolve_compute_slow(const struct rp_prog **out, const struct s2a_dir
     }
     // 句柄在用户常量缓冲里的贴图（cbufSlot 3..18）：按编译器上一次报缺的坐标学（ubo_need_learn，cs 也认），之后这份着色器每次建请求都读那个字、按登记快照给事实。
     //   没学过任何坐标时（绝大多数计算着色器）不走这一步。读不到 / 没登记照图形口径处理（具名报告 / 默认事实），不猜类型。
-    if (g_ubo_need_n) ntex = ubo_facts_into(5, tex, tfmt, tsmp, ntex, CS_TEX_N);
+    if (g_ubo_need_n) ntex = ubo_facts_into(5, tex, tfmt, tsmp, ntex, CS_TEX_N, NULL);
     struct nvk_compute_texture_facts tf = {tex, ntex, 1};
     int unaligned = 0;
     for (int i = 0; i < 16; i++) if (rp_S.ssbo[5][i].addr && pc.storage_buffer_offset_alignment && rp_S.ssbo[5][i].addr % pc.storage_buffer_offset_alignment) unaligned = 1;
@@ -3271,7 +3607,7 @@ static int resolve_compute_slow(const struct rp_prog **out, const struct s2a_dir
         if (!bytes && cdir && !nvn_plat_flag("no_disk_cache", 0) && s2a_program_cache_load(cdir, rq.identity, &bytes, &len, NULL, why, sizeof why) == 0) atomic_fetch_add_explicit(&g_n_cache, 1, memory_order_relaxed);
         // 出包预编库：口径同图形那条（跨局缓存之后、现编之前；同一句柄、同一张不可用表）。键 = 计算阶段 8 字节控制键 rp_S.skey[5]
         struct entry *lpe = NULL;
-        if (!bytes && libpack_fetch(rq.identity, NULL, 0, rp_S.skey[5], unaligned ? LIBPACK_SSBO_WINDOW : LIBPACK_ALIGNED, NULL, &pc, &bytes, &len)) {
+        if (!bytes && libpack_fetch(rq.identity, NULL, 0, rp_S.skey[5], unaligned ? LIBPACK_SSBO_WINDOW : LIBPACK_ALIGNED, NULL, 0, &pc, &bytes, &len, NULL)) {
             lpe = build_compute(bytes, len, &rq.source, rq.identity, rp_S.skey[5], 1);
             free(bytes); bytes = NULL; len = 0;
             if (lpe && !lpe->failed) { lpe->prog.lib_sourced = 1; libpack_note_hit(rq.identity, "cs", unaligned ? LIBPACK_SSBO_WINDOW : LIBPACK_ALIGNED); }
@@ -3279,7 +3615,9 @@ static int resolve_compute_slow(const struct rp_prog **out, const struct s2a_dir
         }
         if (!bytes && !lpe) {
             struct s2a_compile_outcome oc; memset(&oc, 0, sizeof oc);
+            const uint64_t tc0 = now_ns();
             enum live_status status = live_compile(rq.session, rq.generation, rq.json, rq.json_bytes, rq.identity, 32u, &oc, lf_reason);
+            atomic_fetch_add_explicit(&g_live_ns, now_ns() - tc0, memory_order_relaxed);
             if (status == LIVE_ABORT) {
                 s2a_compile_outcome_free(&oc);
                 nvk_compute_request_release(&rq);
@@ -3396,12 +3734,13 @@ void rp_shader_reset(void) {
     }
     free(g_progs.keys); free(g_progs.vals); nvn_hm_init(&g_progs, 32);
     for (uint32_t i = 0; i < g_warm_rep.cap; i++) free(g_warm_rep.vals[i]);
-    free(g_warm_rep.keys); free(g_warm_rep.vals); nvn_hm_init(&g_warm_rep, sizeof(void *) * RP_PROG_STAGES);
+    free(g_warm_rep.keys); free(g_warm_rep.vals); nvn_hm_init(&g_warm_rep, WARM_REP_KEY_BYTES);
     free(g_res_tab.keys); free(g_res_tab.vals); nvn_hm_init(&g_res_tab, 32);   // 结果表只借用 entry，随上面的释放一起清
     memset(g_inflight, 0, sizeof g_inflight);
     g_inflight_n = g_inflight_bg = 0;
     g_warm_quiesced = 0;   // 下一局重新允许（open 也会清）
     pthread_mutex_unlock(&g_progs_mu);
+    lp_prepared_reset();
     g_profile.ok = 0;
     // 快路的表随会话释放：里面存的是 rp_prog*，跨会话留着就是悬空指针。计算程序的快路也存在这张表里
     // （摘要首项是计算专用的域标记），这一次释放一并带走；下一次存项时再按需分配。

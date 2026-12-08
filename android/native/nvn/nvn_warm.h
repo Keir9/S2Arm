@@ -34,6 +34,8 @@ struct nvk_warm_totals {
     int why;                            // 0 = 清单跑完 / 1 = Stop / 2 = 关闭（debug.s2a.nvk_warm=0）/ 3 = 无清单
 };
 void nvk_warm_totals(struct nvk_warm_totals *out);
+// 宿主读的进度 s2a_warm_progress（局内菜单「后台预热 a/b + 首遇 n」）在 nvn_warm.c 实现；声明与结构只有一份，
+//   在 graphics/nvn/gfx/nvn/nvn_warm.h（与 iOS 同名同义）。JNI 出口：bridge.cpp NativeBridge.warmProgress
 
 #ifdef __cplusplus
 }

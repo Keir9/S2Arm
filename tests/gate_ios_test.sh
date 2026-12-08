@@ -5,7 +5,7 @@
 set -u; H=$(cd "$(dirname "$0")/.." && pwd); T=$(mktemp -d); bad=0
 ck() { if eval "$2"; then echo "通 $1"; else echo "不通 $1"; bad=1; fi; }
 # 小仓库（gate_ios.sh 在仓库根跑、把整棵树 rsync 进镜像）
-mkdir -p $T/repo/tools $T/repo/ios $T/repo/pack/orch && cp $H/tools/gate_ios.sh $T/repo/tools/ && cp $H/pack/roots.sh $T/repo/pack/ && cp $H/pack/orch/current.py $T/repo/pack/orch/ && cp $H/ios/embed.py $H/ios/macho_dylib.py $T/repo/ios/ && git -C $T/repo init -q && git -C $T/repo add -A && git -C $T/repo -c user.email=t@t -c user.name=t commit -qm t
+mkdir -p $T/repo/tools $T/repo/ios $T/repo/pack/orch && cp $H/tools/gate_ios.sh $H/tools/plock.sh $H/tools/flock_hold.py $T/repo/tools/ && cp $H/pack/roots.sh $T/repo/pack/ && cp $H/pack/orch/current.py $T/repo/pack/orch/ && cp $H/ios/embed.py $H/ios/macho_dylib.py $T/repo/ios/ && git -C $T/repo init -q && git -C $T/repo add -A && git -C $T/repo -c user.email=t@t -c user.name=t commit -qm t
 # 改写产物（格式有效的假模块：门禁要用它真写一次游戏镜像包）：TEXT_END 0x5000、键页 0x8000、PATCH_OFF 0xC000、patched.bin 0xD000 字节
 mods() { mkdir -p "$1"; head -c 53248 /dev/zero > "$1/main.patched.bin"; printf '# TEXT_END 0x5000\n# PATCH_OFF 0xc000\n# KEY_PAGE_OFF 0x8000\n# KEY_PAGE_SIZE 0x4000\n' > "$1/main.fixups.tsv"; echo g > "$1/main.gates.tsv"; echo n > "$1/main.npdm"; }
 # 共享根：acnh@现行 → acnh@pkg-old（带改写产物）
@@ -62,7 +62,7 @@ ck "无自动候选 → 报红，给显式目录用法，不调用 make" '[ "$rc
 # 出壳输入闭包（11-11：新增出壳输入漏登 shell.tsv 第三次，razor1 让 make ios 读体验规格，门禁不查、到发版出壳才红）：
 #   小仓库加上 pack/shell/closure.py 与输入表（只登记 ios/a.txt），假 make 按 READ 读镜像里的一个文件。
 #   READ=ios/a.txt（登记了）→ 绿、日志有「壳输入闭包」行；READ=ios/b.txt（没登记）→ 红、点名 ios/b.txt、说明编译链接本身通过
-mkdir -p $T/repo/pack/shell $T/repo/pack/stage_inputs; cp $H/pack/shell/closure.py $T/repo/pack/shell/; cp $H/tools/gate_ios.sh $T/repo/tools/
+mkdir -p $T/repo/pack/shell $T/repo/pack/stage_inputs; cp $H/pack/shell/closure.py $T/repo/pack/shell/; cp $H/tools/gate_ios.sh $H/tools/plock.sh $H/tools/flock_hold.py $T/repo/tools/
 printf '入\tios/a.txt\n入\tios/embed.py\n入\tios/macho_dylib.py\n入\ttools\n' > $T/repo/pack/stage_inputs/shell.tsv; echo a > $T/repo/ios/a.txt; echo b > $T/repo/ios/b.txt
 git -C $T/repo add -A && git -C $T/repo -c user.email=t@t -c user.name=t commit -qm closure
 cat > $T/bin/make <<'MK'

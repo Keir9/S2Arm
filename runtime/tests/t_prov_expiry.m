@@ -65,11 +65,15 @@ int main(int argc, char **argv) { @autoreleasepool {
         NSDictionary *j = [NSJSONSerialization JSONObjectWithData:[NSData dataWithContentsOfFile:out] ?: [NSData data] options:0 error:nil];
         NSArray *want = @[sha1(d1), sha1(d2)];
         ck(r == 0 && [j[@"team"] isEqual:@"FGHIJ67890"] && [j[@"bundle_id"] isEqual:@"io.s2arm.games.FGHIJ67890"] && [j[@"app_id"] isEqual:@"FGHIJ67890.io.s2arm.games.FGHIJ67890"]
-           && [j[@"expires"] longLongValue] == 1793336000 && [j[@"cert_sha1"] isEqual:want] && [j[@"schema"] isEqual:@1] && [j[@"alt_installer"] isEqual:@YES],
+           && [j[@"expires"] longLongValue] == 1793336000 && [j[@"cert_sha1"] isEqual:want] && [j[@"schema"] isEqual:@1] && [j[@"alt_installer"] isEqual:@YES] && [j[@"app_id_mismatch"] isEqual:@NO],
            [NSString stringWithFormat:@"app.json：团队 FGHIJ67890、包名 / appid 带团队号后缀、到期 1793336000、两张证书 sha1 %@、alt_installer 真（读到 %d / %@）", want, r, j].UTF8String);
         struct stat a, b; stat(out.fileSystemRepresentation, &a); sleep(1);
         r = s2a_prov_app_json(put(@"t_prov_app.mobileprovision", pl2).UTF8String, "io.s2arm.games.FGHIJ67890", 1, out.fileSystemRepresentation); stat(out.fileSystemRepresentation, &b);
         ck(r == 0 && a.st_mtimespec.tv_sec == b.st_mtimespec.tv_sec && a.st_ino == b.st_ino, "app.json 内容没变：不重写（修改时刻、inode 不变）");
+        // #2714 显式描述文件保留原包名的独立 App：描述文件写 FGHIJ67890.io.s2arm.games.FGHIJ67890、包名是 io.s2arm.games.app.<号> → app_id_mismatch 真（上一例相符为假）
+        r = s2a_prov_app_json(put(@"t_prov_app.mobileprovision", pl2).UTF8String, "io.s2arm.games.app.0100abcd0000e000", 0, out.fileSystemRepresentation);
+        j = [NSJSONSerialization JSONObjectWithData:[NSData dataWithContentsOfFile:out] ?: [NSData data] options:0 error:nil];
+        ck(r == 0 && [j[@"app_id_mismatch"] isEqual:@YES] && [j[@"app_id"] isEqual:@"FGHIJ67890.io.s2arm.games.app.0100abcd0000e000"], "app.json：包名与描述文件 App ID 不符 → app_id_mismatch 真、app_id 仍按本包包名拼");
         r = s2a_prov_app_json("/nonexistent/embedded.mobileprovision", "io.example.adhoc", 0, out.fileSystemRepresentation);
         j = [NSJSONSerialization JSONObjectWithData:[NSData dataWithContentsOfFile:out] ?: [NSData data] options:0 error:nil];
         ck(r == 0 && [j[@"team"] isEqual:@""] && [j[@"bundle_id"] isEqual:@"io.example.adhoc"] && [j[@"cert_sha1"] count] == 0 && [j[@"alt_installer"] isEqual:@NO], "没有描述文件（ad-hoc 包）：team 空串、cert_sha1 空表、包名照写、alt_installer 假");

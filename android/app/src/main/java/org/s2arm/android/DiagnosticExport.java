@@ -47,7 +47,8 @@ final class DiagnosticExport {
         Path profiles = new File(context.getFilesDir(), "devprofile").toPath();   // device profile (android/native/direct/dev_facts.c, #1749)
         return DiagnosticBundleWriter.write(saves, profiles, DiagnosticShareProvider.checkedDirectory(context), redactor::redact,
                                             info(context), exits(context), word, System.currentTimeMillis(), TimeZone.getDefault(),
-                                            DiagnosticBundleWriter.MAX_ZIP_BYTES, note).bundle;
+                                            DiagnosticBundleWriter.MAX_ZIP_BYTES, note,
+                                            PackService.logFile(context).toPath()).bundle;   // 手机出包日志（有就带）
     }
 
     /** This app's own directories, under every spelling a log may use; the rest of each path is kept. */

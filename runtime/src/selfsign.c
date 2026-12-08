@@ -214,9 +214,28 @@ static int build_ents(const char *appid, const char *team, buf *xml, buf *der) {
 }
 
 static int p12_with_mac(const uint8_t *p, size_t n, const char *password, buf *out);
+static int p12_plain(const uint8_t *p, size_t n, const uint8_t **key, size_t *key_n, const uint8_t **cert, size_t *cert_n);
 
 // ---------- Mach-O ----------
 // p12 → 私钥 + 证书链；team = 证书 OU（调用方给，或从证书里取）
+// 系统解不出身份时的兜底：不带 MAC、不加密的明文 PKCS#12（SideStore 导出的格式），按结构直接取私钥与叶证书。所有读证书的路都经 s2a_selfsign_identity：
+//   玩家导入 .p12（s2a_identity_import_p12）、LiveContainer 存的那张（ios/sign_state.m lc_usable、ios/program_resign.m lc_identity）。
+//   12-05 D-8FVH / D-92TD：LiveContainer 存的 SideStore 证书，系统导入「成功」却没有身份（iOS 一项条目都没有 = -1，macOS 有条目没身份 = -2），
+//   原先只有导入 .p12 那条路有这个兜底，LiveContainer 那张就判「解不开」、起局改用玩家另导的（已吊销的）证书重签，程序库注册被拒。
+//   取不到 → 返回系统原来的错误码 err（调用方的报错口径不变）
+static int plain_identity(const void *p12, size_t n, int err, SecKeyRef *key, CFArrayRef *chain) {
+    const uint8_t *kd, *cd; size_t kn, cn;
+    if (p12_plain(p12, n, &kd, &kn, &cd, &cn)) return err;
+    CFDataRef kdat = CFDataCreate(NULL, kd, (CFIndex)kn), cdat = CFDataCreate(NULL, cd, (CFIndex)cn);
+    const void *ak[] = {kSecAttrKeyType, kSecAttrKeyClass}, *av[] = {kSecAttrKeyTypeRSA, kSecAttrKeyClassPrivate};
+    CFDictionaryRef ka = CFDictionaryCreate(NULL, ak, av, 2, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    SecKeyRef k2 = SecKeyCreateWithData(kdat, ka, NULL); SecCertificateRef c = SecCertificateCreateWithData(NULL, cdat);
+    CFRelease(ka); CFRelease(kdat); CFRelease(cdat);
+    if (!k2 || !c) { if (k2) CFRelease(k2); if (c) CFRelease(c); return err; }
+    const void *cv[] = {c}; *chain = CFArrayCreate(NULL, cv, 1, &kCFTypeArrayCallBacks); CFRelease(c); *key = k2;
+    LOG("PKCS#12：系统接口解不出身份（%d），按不带 MAC 的明文 PKCS#12 取到私钥与证书（SideStore 导出的格式）", err);
+    return 0;
+}
 int s2a_selfsign_identity(const void *p12, size_t n, const char *password, SecKeyRef *key, CFArrayRef *chain) {
     CFDataRef d = CFDataCreate(NULL, p12, (CFIndex)n);
     CFStringRef pw = CFStringCreateWithCString(NULL, password ? password : "", kCFStringEncodingUTF8);
@@ -236,11 +255,14 @@ int s2a_selfsign_identity(const void *p12, size_t n, const char *password, SecKe
         free(m.p);
     }
     CFRelease(d); CFRelease(pw); CFRelease(opt);
-    if (st != errSecSuccess || !items || CFArrayGetCount(items) < 1) { if (items) CFRelease(items); return (int)(st ? st : -1); }
+    if (st != errSecSuccess || !items || CFArrayGetCount(items) < 1) {
+        if (items) CFRelease(items);
+        return plain_identity(p12, n, (int)(st ? st : -1), key, chain);
+    }
     CFDictionaryRef it = CFArrayGetValueAtIndex(items, 0);
     SecIdentityRef id = (SecIdentityRef)CFDictionaryGetValue(it, kSecImportItemIdentity);
     CFArrayRef ch = CFDictionaryGetValue(it, kSecImportItemCertChain);
-    if (!id || SecIdentityCopyPrivateKey(id, key) != errSecSuccess) { CFRelease(items); return -2; }
+    if (!id || SecIdentityCopyPrivateKey(id, key) != errSecSuccess) { CFRelease(items); return plain_identity(p12, n, -2, key, chain); }
     if (ch && CFArrayGetCount(ch) > 0) *chain = CFRetain(ch);
     else { SecCertificateRef c = NULL; SecIdentityCopyCertificate(id, &c); const void *cv[] = {c}; *chain = CFArrayCreate(NULL, cv, 1, &kCFTypeArrayCallBacks); if (c) CFRelease(c); }
     CFRelease(items); return 0;
@@ -566,19 +588,8 @@ int s2a_identity_import_p12(const char *home, const void *p12, size_t n, const c
     }
     SecKeyRef key = NULL; CFArrayRef chain = NULL;
     int rc = s2a_selfsign_identity(p12, n, password, &key, &chain);
-    if (rc || !key || !chain || CFArrayGetCount(chain) < 1) {   // 系统导不进：试不带 MAC、不加密的那种（SideStore 导出），按结构直接取
+    if (rc || !key || !chain || CFArrayGetCount(chain) < 1) {   // 明文 PKCS#12（SideStore 导出）的兜底已在 s2a_selfsign_identity 里；到这里是真读不了
         if (key) CFRelease(key); if (chain) CFRelease(chain); key = NULL; chain = NULL;
-        const uint8_t *kd, *cd; size_t kn, cn;
-        if (!p12_plain(p12, n, &kd, &kn, &cd, &cn)) {
-            CFDataRef kdat = CFDataCreate(NULL, kd, (CFIndex)kn), cdat = CFDataCreate(NULL, cd, (CFIndex)cn);
-            const void *ak[] = {kSecAttrKeyType, kSecAttrKeyClass}, *av[] = {kSecAttrKeyTypeRSA, kSecAttrKeyClassPrivate};
-            CFDictionaryRef ka = CFDictionaryCreate(NULL, ak, av, 2, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-            key = SecKeyCreateWithData(kdat, ka, NULL); SecCertificateRef c = SecCertificateCreateWithData(NULL, cdat);
-            CFRelease(ka); CFRelease(kdat); CFRelease(cdat);
-            if (key && c) { const void *cv[] = {c}; chain = CFArrayCreate(NULL, cv, 1, &kCFTypeArrayCallBacks); LOG(".p12 导入：系统接口导不进（%d），按不带 MAC 的明文 PKCS#12 取到私钥与证书（SideStore 导出的格式）", rc); rc = 0; }
-            if (c) CFRelease(c);
-            if (rc) { if (key) CFRelease(key); key = NULL; }
-        }
         if (rc == errSecAuthFailed) return 1;   // -25293：密码不对（明文格式也取不到时才算）
         // -26275：结构上是 p12、系统解不开（D-CW7T）。没输过密码 → 给一次输密码的机会；输过还不行 → 明说读不了，不再循环问
         if (rc == errSecDecode && pfx_shaped(p12, n) && (!key || !chain)) {

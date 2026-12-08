@@ -273,8 +273,10 @@ static class UpdateExportProbe
                 w.GetType().GetMethod("AcceptUpdateReport", F)!.Invoke(w, [stale, UpdateReport("repack", "要整款重新出包")]); Settle(w);
                 Check(fails, "更新回了 repack：不自动排整款重出、不跳出包页", !fake.Created(stale.Id, "iphone") && repackFlag[stale.Id]
                     && (string?)Get(w, "page") != "batch");
-                Check(fails, "更新回了 repack：按钮下给建议 +「重新出包」", ButtonShown()
-                    && Texts(w).Contains("建议重新出包：这次的提速要从原件重新出整个包才能拿到。时间较长，不点也能照旧玩现在这份。"));
+                Check(fails, "更新回了 repack（没说原因）：按钮下给通用建议句 +「重新出包」，那条黄字不重复列", ButtonShown()
+                    && Texts(w).Contains("建议重新出包：这款要从原件重新出整个包才能更新完。时间较长。")
+                    && !Texts(w).Any(t => t.Contains("要整款重新出包")));
+                Check(fails, "更新回了 repack、原因清空：按钮不出灰色「无需更新」", Buttons(w).Any(b => Id(b) == "library.hero.update" && Text(b) == "更新这款") && !Buttons(w).Any(b => Text(b) == "无需更新"));
                 Check(fails, "点「重新出包」：这款排进整款重出（只出 iPhone、不装设备、不连手机）",
                     ClickRepack() && !batchAfter && (bool)Get(w, "batchInstallAfter")! == false && !Jobs(w, "Phone"));
                 Check(fails, "点「重新出包」：排进出包页且清单只有这一款", (string?)Get(w, "page") == "batch"
@@ -294,12 +296,34 @@ static class UpdateExportProbe
             hintMap[stale.Id] = ["shader"]; repackFlag.Remove(stale.Id);
             Check(fails, "repackNote：只缺着色器链、上次没回 repack → 不显示", !NoteShown() && !Ids(w).Contains("update.repackButton"));
             hintMap[stale.Id] = ["hostAbi", "shader"];
-            Check(fails, "repackNote：原因含 hostAbi → 显示建议 +「重新出包」", ButtonShown()
-                && Texts(w).Contains("建议重新出包：这次的提速要从原件重新出整个包才能拿到。时间较长，不点也能照旧玩现在这份。"));
+            Check(fails, "repackNote：原因含 hostAbi → 显示运行环境约定那句 +「重新出包」", ButtonShown()
+                && Texts(w).Contains("建议重新出包：运行环境的约定变了，只换着色器库不够，要从原件重新出整个包。时间较长。"));
             hintMap.Remove(stale.Id); repackFlag[stale.Id] = true;
             Check(fails, "repackNote：上次更新回了 repack → 原因清空后照样显示", ButtonShown());
             Save(w, Path.Combine(outDir, "hero_6_repack_note.png"));
             repackFlag.Remove(stale.Id); hintMap.Remove(stale.Id);
+
+            // 导出 / 推送（作业层 refresh_local 不在游戏页）的黄字原句（pack/jobs/install.py *_ELSEWHERE，照抄）：导出页没有「重新出包」「重新添加原件…」按钮，
+            //   用窗口里真的作业层翻译（内嵌 Localizable.json + 四语叠加）看六种语言：不叫玩家点这两颗按钮、指去游戏页点「更新这款」、各语言有自己的译文。期望手写（同 Mac testExportLinesNeverPointAtMissingButtons）
+            var backend = (BackendText)Get(w, "backend")!;
+            string[] exportLines = [
+                "这款的着色器库这次没能重编：游戏库里重编要用的游戏文件不在了。原件还在，到游戏页点「更新这款」，按那里的提示从原件重新出整个包（时间较长）。",
+                "这款的着色器库这次没能重编：游戏库里重编要用的游戏文件和这款的原件都不在了。到游戏页点「更新这款」，按那里的提示先找回这款的原件，再从原件重新出整个包。",
+                "这款要整款重新出包才能更新完（运行环境的约定变了，只换着色器库不够）：原件还在，到游戏页点「更新这款」，按那里的提示从原件重新出整个包（时间较长）。",
+                "这款要整款重新出包才能更新完（运行环境的约定变了，只换着色器库不够），但这款的原件不在了。到游戏页点「更新这款」，按那里的提示先找回这款的原件，再从原件重新出整个包。"];
+            var labels = new Dictionary<string, (string Update, string[] Missing)>
+            {
+                ["zh-Hans"] = ("「更新这款」", ["「重新出包」", "「重新添加原件…」"]),
+                ["zh-Hant"] = ("「更新這款」", ["「重新出包」", "「重新加入原件…」"]),
+                ["en"] = ("\"Update this game\"", ["\"Rebuild\"", "\"Re-add original…\""]),
+                ["ja"] = ("「このゲームを更新」", ["「再パッケージ」", "「元のファイルを追加し直す…」"]),
+                ["es"] = ("«Actualizar este juego»", ["«Volver a empaquetar»", "«Volver a añadir el original…»"]),
+                ["fr"] = ("« Mettre à jour ce jeu »", ["« Réempaqueter »", "« Rajouter l’original… »"]),
+            };
+            foreach (var (lang, (update, missing)) in labels)
+                Check(fails, $"导出页黄字（{lang}）：不叫点「重新出包」「重新添加原件…」、指去游戏页「更新这款」、有自己的译文",
+                    exportLines.All(line => backend.Translate(line, lang) is var shown && !missing.Any(shown.Contains) && shown.Contains(update)
+                        && (lang == "zh-Hans" || shown != line) && (lang is "zh-Hans" or "zh-Hant" or "en" || shown != backend.Translate(line, "en"))));
         }
         catch (Exception error) { fails.Add("探针异常：" + (error.InnerException ?? error)); }
         finally { w.Close(); Dispatcher.UIThread.RunJobs(); }

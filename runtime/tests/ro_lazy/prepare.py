@@ -8,11 +8,12 @@
   只读 0x1000 MOD0（+0x18 = 模块对象相对 MOD0 的偏移 → 数据 0x2100）、0x1300 动态段（DT_JMPREL / DT_PLTRELSZ / DT_PLTGOT = 0x2000）、
        0x1500 一条 JUMP_SLOT（槽 0x2018 = GOT[3] → target）、0x1600 符号表、紧跟字符串表
   数据 0x2000 GOT（GOT[3] 文件原值 0x200 = PLT 表头）、0x2100 模块对象（0xd0 字节）、0x2200 起五个交接全局
-用法：prepare.py <输出目录> [old|cb|early|oob|ambig]；输出目录写 main.* 改写产物，另写 layout.tsv（单测读的期望偏移）
+用法：prepare.py <输出目录> [old|cb|early|oob|ambig|nosize]；输出目录写 main.* 改写产物，另写 layout.tsv（单测读的期望偏移）
   old：老 SDK 的形态（11-13 一款第一方游戏的 SDK）——函数名单数 RoModule::RestoreFunction、懒绑定入口字段在 +0xb0（新 SDK 复数名、+0xc8）
   early：RestoreFunctions 开头先判表空提前 ret（11-13 一款开放世界游戏 / 0100E8B028B54000 的 SDK）：cbz 跳过一条 ret 再到那两条，原先扫到第一个 ret 就停
   oob：RestoreFunctions 的符号记长远大于模块映像；ambig：范围内两对指令偏移不同。两者宿主都应拒认（入口字段留 0，layout.tsv 的 refuse = 1）
-  cb：更新的 SDK（11-13 Switch 2 两款）——RestoreFunctions 多一个回调参数（PFvPKcE），函数开头有一条带指针认证的早退 retab，字段仍在 +0xc8"""
+  cb：更新的 SDK（11-13 Switch 2 两款）——RestoreFunctions 多一个回调参数（PFvPKcE），函数开头有一条带指针认证的早退 retab，字段仍在 +0xc8
+  nosize：同 cb，但符号表不记 RestoreFunctions 的长度（st_size = 0）——改写器把开头的 retab 换成 ret 后，宿主不能停在这条早退上"""
 import os
 from pathlib import Path
 import shutil
@@ -23,7 +24,8 @@ import sys
 root = Path(__file__).resolve().parents[3]
 out = Path(sys.argv[1]).resolve()
 OLD = len(sys.argv) > 2 and sys.argv[2] == 'old'
-CB = len(sys.argv) > 2 and sys.argv[2] == 'cb'
+NOSIZE = len(sys.argv) > 2 and sys.argv[2] == 'nosize'   # cb 形态、符号不记长度
+CB = len(sys.argv) > 2 and sys.argv[2] in ('cb', 'nosize')
 EARLY = len(sys.argv) > 2 and sys.argv[2] == 'early'
 OOB = len(sys.argv) > 2 and sys.argv[2] == 'oob'       # 符号记长越出模块映像：宿主不读、报红回 -1（入口字段留 0）
 AMBIG = len(sys.argv) > 2 and sys.argv[2] == 'ambig'   # 范围内两对 ldr/str 偏移不同（+0xc8 / +0xb0）：宿主不猜、报红回 -1
@@ -47,6 +49,7 @@ for off, code in ((TARGET, [0x528000e0, RET]),                          # mov w0
                   (BIND, [RET])):
     struct.pack_into('<%dI' % len(code), text, off, *code); FNSIZE[off] = 4 * len(code)
 if OOB: FNSIZE[RESTORE] = 0x100000   # 远大于整个模块映像
+if NOSIZE: FNSIZE[RESTORE] = 0
 
 ro = bytearray(0x1000)
 EH, EF, DYN, RELA, SYM = 0x100, 0x200, 0x300, 0x500, 0x600

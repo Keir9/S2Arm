@@ -137,6 +137,7 @@ RECOVERY = {
     "team_changed": "想接着用原来那个：先不继续，用当初装它的 Apple ID 登录再装。要换到新的：趁原来那个还能打开，先在它的存档管理里导出存档，再点「仍然继续」，装好后在新的里导入。",
     "image_exec_cert": "现在用的证书是分发（发布）证书，缺「调试权限（get-task-allow）」：通用 S2Arm 里的游戏用它签了打不开。在设置里把出法改成「独立 App」（一个 App 一款游戏）就能玩；或改用 Apple ID 登录签名、换成开发证书。",   # 通用壳 + 分发证书（install.phone_signing 黄字；手机端初启失败页同码）
     "app_bundle_fixed": "你的描述文件是显式 App ID，只有一个包名：每款独立 App 和通用 S2Arm 都只能装成它，装一个会顶掉另一个（存档跟着那个 App 走）。想同时装多款，请让证书发放人给通配（*）的描述文件。",   # devcert.bundle_id 显式描述文件（install.put_app 黄字）
+    "app_kept_bundle_rejected": "请让证书发放人给通配（*）的描述文件（App ID 形如「团队号.*」），在出包页重新导入后再推：每款独立 App 各起包名，可以同时装。也可以一次只推一款：只用描述文件那一个包名，装一个会顶掉另一个。",   # #2714 显式描述文件一次推多款保留原包名，设备验签拒（install.kept_bundle_rejected）
     "free_app_limit_note": "免费 Apple ID 有苹果的限制：同时最多装 3 个自己签的 App（AltStore / SideStore 也算），每 7 天最多注册 10 个 App ID；独立 App 每款占一个。装满了就在 iPhone 上删掉不玩的那个再装。",   # install.put_app 免费账号装独立 App 时的提示（只提示不拦）
     "save_carried": "新装的独立 App 用的是从旧 App 复制来的存档：进游戏确认进度没问题，再在 iPhone 上删掉旧 App。",   # install.carry_saves：新独立 App 里的存档是从手机上旧包名的 App / 通用壳复制来的（黄字）
     "save_carry_choose": "在启动器的手机存档里选你要的那一份，还原到新装的独立 App；其余几个 App 里的存档都没动。",   # install.carry_saves：几个 App 都有这款的存档，不替玩家挑（黄字）
@@ -479,6 +480,9 @@ LOG_CAUSES = (
     #   文件不在 / 起来了没打版本 → 缺少 Windows 版 Metal 工具（去苹果开发者下载页装 / 重装）。原先落笼统的「出包未完成」加一句开发者口吻的 --update-lock 提示
     (r"metal_(?:macosx|iphoneos): lock .{0,120}? / actual missing \(start blocked", "app_control_blocked"),  # 非玩家句
     (r"metal_(?:macosx|iphoneos): lock .{0,120}? / actual missing", "win_metal_missing"),  # 非玩家句
+    # 直连库开编前试编 metal.exe 起不来，退出码是系统加载器的（#2693 / D-SEEQ：0xC0000135 缺 DLL；0xC000007B 位数不符；0xC0000139 入口缺失，
+    #   Build.cs 按十进制打，有符号 / 无符号两种写法）：工具装坏或缺运行库，同上归缺少 Windows 版 Metal 工具，不落笼统的「出包未完成」
+    (r"Metal 编译工具没能运行（[^）\n]{0,80}?退出码 (?:-1073741515|-1073741701|-1073741511|3221225781|3221225595|3221225785)）", "win_metal_missing"),  # 非玩家句
     # 解包读原件时路径不在（pack/nx_unpack 打的分类行；诊断#24fb13：原先按阶段落成 content_invalid「文件没下完整」，原件其实是挪走了 / 盘没连上）
     (r"【原因 source_missing】", "input_missing"),  # 非玩家句
     # 随包 bash 起子进程刚建就退（#1762：MSYS 原文「dofork: child -1 - forked process … died unexpectedly, retry 0, exit code 0xC0000142」，连试 6 次）：
@@ -828,6 +832,11 @@ def classify_failure(phase, log, texts=()):
     if hit[0]:
         code, label, line, why = hit
         return code, "归因 %s：%s 里「%s」%s；读过 %s" % (code, label, line, "（" + why + "）" if why else "", read)  # 非玩家句
+    # 解包工具（.NET）自己崩了（12-06 诊断#24fb13 / D-TK5G 等：0.7.2 Windows 解包「Unhandled exception. System.InvalidOperationException:
+    #   'overlapped' has already been freed」，退出码 0xC0000409）：原先按阶段落 content_invalid「文件结构校验没通过」，玩家被告知原件坏了，
+    #   原件其实好好的。日志里认不出更确凿的原因（上面写满 / 内存 / 盘坏等先判）时，未处理异常 = 我们的工具出错，按 package_failed 让玩家复制错误摘要发给我们
+    if phase == "unpack" and any(re.search(r"(?m:^Unhandled exception\. System\.)", text) for _, text in chunks):
+        return "package_failed", "归因 package_failed：解包工具未处理异常崩溃（不是原件内容问题）；读过 %s" % read  # 非玩家句
     code = STAGE_CODES.get(phase, "package_failed")
     return code, "归因 %s：按阶段 %s；%s读过 %s" % (code, phase or "未识别", "".join(r + "；" for r in hit[1]), read)  # 非玩家句
 

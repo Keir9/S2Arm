@@ -37,7 +37,7 @@ namespace S2A.Dsh
             {
                 if (key16 == null || code == null || ctl == null || outDir == null) throw new DshError("bad argument", "空指针参数");
                 key = Marshal.PtrToStringUTF8((IntPtr)key16);
-                if (DshCompiler.StageName(stage) == null) throw new DshError("bad stage", $"阶段 {stage} 不支持（0 vs / 1 ps / 2 cs / 3 gs / 4 ts / 5 ms）");
+                if (DshCompiler.StageName(stage) == null) throw new DshError("bad stage", $"阶段 {stage} 不支持（0 vs / 1 ps / 2 cs / 3 gs / 4 ts / 5 ms / 6 hs / 7 ds）");
                 if (codeLen > int.MaxValue || ctlLen > int.MaxValue) throw new DshError("bad argument", "机器码区或控制段过长");
                 var c = new ReadOnlySpan<byte>(code, (int)codeLen).ToArray(); var k = new ReadOnlySpan<byte>(ctl, (int)ctlLen).ToArray();
                 IntPtr gd = getenv("S2A_GAME_DATA");

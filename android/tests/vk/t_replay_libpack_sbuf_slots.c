@@ -17,8 +17,10 @@
 #include "rp_shader.h"
 #include "rp_state.h"
 #include "rp_res.h"
+#include "replay_draw_only_fixture.h"
 #include "rp_exec.h"
 #include "replay_pass_barrier_fixture.h"
+#include "replay_single_layer_fixture.h"
 #include "nvn_unimpl.h"
 #include "direct/compile_request.h"
 #include "direct/source_store.h"
@@ -91,6 +93,7 @@ nvn_gpu_pool_table rp_pool_table(nvn_gpu_cmd c,int samp,int base,uint32_t n,uint
 nvn_gpu_samp rp_sampler_for_query(void) { return NULL; }
 nvn_gpu_samp rp_samp_by_id(int id) { (void)id; return NULL; }
 nvn_gpu_samp rp_samp_for_tex(int sid, int tid) { (void)tid; return rp_samp_by_id(sid); }   // #1072：替身不判过滤能力
+nvn_gpu_samp rp_samp_or_default(int sid, int tid) { return rp_samp_for_tex(sid, tid); }   // 同 rp_samp_for_tex：替身不给默认采样器（产品 rp_res.c 没登记的号绑默认采样器）
 nvn_gpu_samp rp_samp_for_const_handle(int sid, int tid, int pb, int pn) { (void)pb; (void)pn; return rp_samp_for_tex(sid, tid); }   // 同 rp_samp_for_tex：替身不给默认采样器
 uint32_t rp_fmt_caps(uint32_t f) { return nvn_gpu_format_caps(f); }
 int rp_tex_snap_by_id(int id, tex_t *t, view_t *v, int *h) { (void)id; (void)t; (void)v; (void)h; return 0; }
@@ -99,6 +102,8 @@ uint64_t rp_tex_fact_sig(const uint64_t *h, int n, int b, int count) { (void)h; 
 void rp_tex_mark_gpu_written(const tex_t *t) { (void)t; }
 int rp_tex_debug_state(uint64_t s) { (void)s; return 0; }
 nvn_gpu_tex rp_tex_backend_by_serial(uint64_t s) { (void)s; return NULL; }
+// 独立夹具没有平台抓帧目录。
+const char *nvn_plat_dir(int which) { (void)which; return NULL; }
 const p_set_rt *rp_pass_target(void) { return &target; }
 int rp_pass_slot_attached(int i) { return i == 0; }
 void rp_pass_slot_size(int i, uint32_t *w, uint32_t *h) { (void)i; *w = *h = 4; }

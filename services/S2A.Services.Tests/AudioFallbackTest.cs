@@ -15,7 +15,9 @@ namespace S2A.Services.Tests
     //   ① 建驱动抛异常 → 包着哑驱动、一条红行；② 开输出会话抛异常（鸿蒙模拟器无主音频适配器）→ 无声会话：交来即播完、计数、叫醒音频系统，一条红行；
     //   ③ 会话开得了、Start 抛异常（OHAudio start failed: -2）→ 不往上抛，改无声，同一驱动再开会话直接无声、不再报；
     //   ④ 平台报输出中途失败（ReportOutputFailure，真机掉设备）→ 已在播的会话改无声、一条红行；没有在用的驱动回 false；
-    //   ⑤ 严格模式（S2A_STRICT=1）下也不中止；⑥ 正常驱动：调用全部透传、不报红。
+    //   ⑤ 严格模式（S2A_STRICT=1）下也不中止；⑥ 正常驱动：调用全部透传、不报红；
+    //   ⑦ 无声不是永久的（D-2MP8）：设备能用了，无声会话在下一笔声音时换回新的真实会话——旧会话释放、补开播、已播样本接着数，之后新开的会话直接走真实设备；
+    //      重试间隔没到不试；游戏停着时换回去不开播。
     static class AudioFallbackTest
     {
         private sealed class FakeSession(FakeDriver driver, SampleFormat format, uint rate, uint channels)
@@ -129,6 +131,42 @@ namespace S2A.Services.Tests
                     s.Dispose();
                 }
                 Ck(!AudioFallbackDriver.ReportOutputFailure(new InvalidOperationException("late")), "④ 驱动释放后：ReportOutputFailure 回 false（调用方照旧处理）");
+
+                // ⑦ 试回设备
+                Red.Reset(); lines.Clear();
+                long retry = AudioFallbackDriver.RetryTicks;
+                fake = new FakeDriver { FailOpen = true };
+                try
+                {
+                    using var d = (AudioFallbackDriver)AudioFallbackDriver.Create(() => fake);
+                    AudioFallbackDriver.RetryTicks = long.MaxValue / 2;   // 间隔没到：不试
+                    var s = (HardwareDeviceSessionOutputBase)Open(d);
+                    s.Start(); s.QueueBuffer(Buffer());
+                    fake.FailOpen = false;
+                    s.QueueBuffer(Buffer());
+                    Ck(fake.Last == null && s.GetPlayedSampleCount() == 480, $"⑦ 间隔没到：不试回设备、照旧无声（已播 {s.GetPlayedSampleCount()}，期望 480）");
+                    AudioFallbackDriver.RetryTicks = 0;
+                    s.QueueBuffer(Buffer());
+                    FakeSession r1 = fake.Last;
+                    Ck(r1 != null && r1.Started == 1 && r1.Queued == 1 && s.GetPlayedSampleCount() == 720 && !d.Silent,
+                       $"⑦ 设备能用：换回真实会话、补开播（{r1?.Started}）、这笔交给它（{r1?.Queued}）、已播 {s.GetPlayedSampleCount()}（期望 480 + 240）、驱动不再无声");
+                    Ck(!s.WasBufferFullyConsumed(Buffer()), "⑦ 换回后的查询交给真实会话");
+                    var s2 = (HardwareDeviceSessionOutputBase)Open(d);
+                    Ck(fake.Last != r1 && !s2.WasBufferFullyConsumed(Buffer()), "⑦ 换回后新开的会话直接走真实设备");
+                    s2.Dispose();
+
+                    // 中途又失败 → 无声，再换回：旧的真实会话放掉、已播接着数；游戏停着就不开播
+                    AudioFallbackDriver.ReportOutputFailure(new InvalidOperationException("OHAudio wait failed: -5"));
+                    s.Stop();
+                    int disposed = fake.Disposed;
+                    s.QueueBuffer(Buffer());
+                    FakeSession r2 = fake.Last;
+                    Ck(r2 != r1 && fake.Disposed == disposed + 1 && r2.Started == 0 && s.GetPlayedSampleCount() == 960,
+                       $"⑦ 再失败再换回：旧会话释放（{fake.Disposed - disposed} 次，期望 1）、游戏停着不开播（{r2.Started}）、已播 {s.GetPlayedSampleCount()}（期望 960）");
+                    Ck(Reds() == 1, $"⑦ 红行仍只 {Reds()} 条（期望 1）");
+                    s.Dispose();
+                }
+                finally { AudioFallbackDriver.RetryTicks = retry; }
             }
             catch (Exception error)
             {

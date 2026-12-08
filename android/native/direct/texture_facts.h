@@ -52,7 +52,7 @@ int s2a_nvn_texture_format_at(unsigned index, uint32_t *nvn_format, const char *
 
 // 身份编码用：把上面产出的 Format/SamplerType 名字映回稳定小整数。
 // 名字未知返回 -1；调用方必须明确失败（不能截断、不能退回只比 key）。
-// 索引与 s2a_nvn_texture_format_at / g_targets 同源，新增名字只改一处。
+// 索引与正向表的固定顺序一致；追加名字时同步登记逆查槽，既有名字保持原下标。
 int s2a_nvn_texture_format_index(const char *name, uint16_t *out);
 int s2a_nvn_texture_target_index(const char *name, uint8_t *out);
 // 身份解码用：稳定小整数 → 名字（与 *_index 同一张表；越界返回 -1）。

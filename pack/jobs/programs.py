@@ -2,7 +2,7 @@
 # Copyright 2026 S2Arm contributors
 """游戏程序常驻与现建（11-16 维护者「程序部分极致压缩」）。
 
-常驻（layout.program_store：默认位置根 .programs/<程序号>/，删游戏文件夹 / 释放空间都不碰，只有「删除游戏」才删）：
+常驻（layout.program_store：这款所在存放位置根 .programs/<程序号>/，删游戏文件夹 / 释放空间都不碰，只有「删除游戏」才删）：
   exefs.tar.zst   原始程序（exefs 里的模块与 main.npdm，sgrade.save_program 存的那份）
   recipe.tar.zst  配方：iPhone 程序件（kit）里除「原始程序各模块的改写产物」以外的全部——main.npdm、ctl/control.nacp、icon、随包表
                   （fps / widen / cpatch / cpatch_rows / cheat-src / …）、多程序合集 programs/<n>/、运行时收回的 NRO 模块等推不出来的小件。
@@ -113,7 +113,7 @@ def _decompress(data):
 
 
 def cache(c, gid):
-    return Path(c.work_root) / "cache" / "programs" / gid.upper()
+    return c.tool_root(gid) / "cache" / "programs" / gid.upper()   # 这款所在库的工具缓存下（#2660）
 
 
 def _write(path, base, files):
@@ -213,7 +213,8 @@ def save_recipe(c, gid, full=False):
     if not (kit / "main.npdm").is_file():
         return None
     have = layout.program_store(c, gid) / EXEFS
-    mods = exefs_modules(exefs_dir(c, gid)) if have.is_file() and not full else []
+    exefs = exefs_dir(c, gid) if have.is_file() and not full else None
+    mods = exefs_modules(exefs) if exefs and build_matches(exefs, kit) else []   # 原始程序不是这份 kit 的构建：整份存，不靠它现建
     _write(layout.program_store(c, gid, create=True) / RECIPE, kit, recipe_files(kit, mods))
     return layout.program_store(c, gid) / RECIPE
 
@@ -245,6 +246,8 @@ def rebuild(c, gid):
         _extract(c, arc, built)
         exefs = exefs_dir(c, gid) if (layout.program_store(c, gid) / EXEFS).is_file() else None
         mods = [m for m in exefs_modules(exefs) if not (built / f"{m}.patched.bin").is_file()]   # 配方里已带产物的模块（整份存的老 kit）不重跑
+        if mods and not build_matches(exefs, built):
+            raise Failure(f"{gid} 存着的原始程序（{main_build(exefs)[:16]}）不是这份程序件的构建（{kit_main_build(built)[:16]}），现建不了：请重新打 iPhone 包。")  # 非玩家句
         if mods:
             env = rr.rewrite_env(c, built, exefs, "ios")
             rows = built / "cpatch_rows.tsv"
@@ -286,6 +289,7 @@ MIGRATE_LOCK_WAIT_S = 600   # 迁移一款：压原始程序 + 按配方现建�
 
 
 def _adopt(c, gid):
+    layout.carry_programs(c, gid, c.library, layout.program_root(c, gid))   # #2660 之前常驻一律在默认位置根：搬到这款所在的存放位置
     store = layout.program_store(c, gid)
     old_exefs = [d for d in (store / layout.PROGRAM_EXEFS, layout.path(c, gid, layout.PROGRAM_EXEFS, create=False)) if (d / "main").is_file()]
     old_kits = [d for d in (store / layout.IOS_KIT, layout.image_ios(c, gid, create=False) / layout.IOS_KIT) if (d / "main.npdm").is_file()]
@@ -325,6 +329,39 @@ def _rebuilds_same(c, gid, kit):
         return a == b and all((keep / f).read_bytes() == (built / f).read_bytes() for f in a)
     finally:
         _put_dir(c, keep, kit)
+
+
+def main_build(exefs):
+    """原始程序 main 的构建号（NSO 头 0x40 起的模块号，十六进制小写）；读不到 → 空"""
+    try:
+        with open(Path(exefs) / "main", "rb") as f:
+            head = f.read(0x60)
+    except OSError:
+        return ""
+    return head[0x40:0x60].hex() if head[:4] == b"NSO0" else ""
+
+
+def kit_main_build(kit):
+    """程序件记的 main 构建号（解包时写的 unpack.tsv「builds」行 main:<号>）；没记 → 空"""
+    try:
+        lines = (Path(kit) / "unpack.tsv").read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError):
+        return ""
+    for line in lines:
+        k, _, v = line.partition("\t")
+        if k == "builds":
+            for item in v.split():
+                name, _, bid = item.partition(":")
+                if name == "main":
+                    return bid.lower()
+    return ""
+
+
+def build_matches(exefs, kit):
+    """原始程序与程序件是不是同一构建：程序件没记构建号（老 kit / 替身）→ 判不了、照旧当同一份；记了就要 main 模块号对上（读不出也算对不上）。
+    原始程序与程序件按游戏号各存一份，游戏换了版本、或导入的原件不是出程序件的那一版时会错配——拿错配的原始程序重改 / 现建，手机上跑的是另一版的程序配这一版的资源（12-05 测试链两款首帧前崩 / 读数作废）"""
+    want = kit_main_build(kit)
+    return not want or main_build(exefs).startswith(want)
 
 
 def drop(c, gid):

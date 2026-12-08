@@ -34,6 +34,10 @@ cases = [
     ('device-reject', [(OD, OD + '\n    if (other_device) { bad = "设备不同"; mismatch = 1; }')], 'manifest from another device is accepted whole'),   # 恢复按设备键 / ABI 整份拒
     ('keep-old-files', [('    if (!rc) warm_drop_old(dir);', '    (void)warm_drop_old;')], 'save drops the old-format files'),
     ('note-no-sha-check', [('    if (memcmp(sha, r->identity, 32)) { *why = "规范输入原文的 SHA-256 与身份不符"; return -1; }\n', '')], 'notes without / with a mismatching input'),
+    ('alias-not-saved', [('put_u8(&p, s->rec.alias);', 'put_u8(&p, 0);')], 'pending counts 2 representatives and 2 variants'),   # 变体标记不落盘
+    ('alias-not-tail', [('    int have = g.plan_i < g.plan_a0;', '    int have = g.plan_i < g.plan_n;')], 'take never hands out a variant'),   # take 不止步于变体尾档
+    ('alias-before-reps', [('    int have = g.plan_i >= g.plan_a0 && g.plan_ai < g.plan_n;', '    int have = g.plan_ai < g.plan_n;')], 'variants wait until every representative is taken'),
+    ('evict-alias-not-first', [('                if (pass == 0 && !g.v[i].rec.alias) continue;\n', '')], 'full list evicts the variant before any representative'),
     ('compute-warm-default-off', [('    int cs = nvn_plat_flag("nvk_compute_warm", 1);', '    int cs = nvn_plat_flag("nvk_compute_warm", 0);')], 'compute warm default includes and prioritizes compute program'),
 ]
 for name, edits, expect in cases:
@@ -69,6 +73,8 @@ prog, pipe = repo/'android/native/nvn/nvn_vk_prog_warm.c', repo/'android/native/
 OD = '    const int other_device = !bad && (memcmp(buf + 60, device_key, 32) || (int32_t)get_u32(buf + 48) != pc_abi);'
 cases = [
     ('no-reident', prog, [('        if (reident(dec, enc, blank, il, s.rec.stage_mask, pc_abi, closure, profile_sha, now_id)) { input_bad++; continue; }',
+                           # 只撤重算：解码与校验照留（后面还要读解码出的 dec），否则变体读未初始化的 dec，gcc -Werror 编不过
+                           '        if (s2a_input_identity_decode(blank, il, dec, NULL, 0) || !blank_check(&dec->id) || dec->id.stage_mask != s.rec.stage_mask) { input_bad++; continue; }\n'
                            '        memcpy(now_id, s.rec.identity, 32); (void)reident;')], '身份 = 本局直接编码的 SHA-256'),
     ('no-pipe-map', pipe, [('        if (nvk_prog_warm_remap && nvk_prog_warm_remap(e, ident) == 1) remapped++;\n        else memcpy(ident, e, 32);',
                             '        memcpy(ident, e, 32);')], '管线引用换成本局身份'),
@@ -131,7 +137,7 @@ cases = [
     ('uses-inverted', [(CMP, '        if (*best == UINT32_MAX || g.uses[i] > g.uses[*best] || (g.uses[i] == g.uses[*best] && g.seen[i] < g.seen[*best])) *best = i;\n')],
      ['aging thrash:']),                                                                  # 同一类里挑 uses 最大的
     ('seen-only', [(CMP, '        if (*best == UINT32_MAX || g.seen[i] < g.seen[*best]) *best = i;\n')], ['aging epoch:']),    # 只看最近序号，不看 uses
-    ('tag-touch-not-fresh', [(TAG, '        g.uses[slot1 - 1]++; g.seen[slot1 - 1] = (uint32_t)++g.clock; g.recs[slot1 - 1].uses = g.uses[slot1 - 1]; g.dirty = 1;\n        g.st.tag_hits++;\n')], ['不同']),   # 标签快路径不标碰过
+    ('tag-touch-not-fresh', [(TAG, '        g.uses[slot1 - 1]++; g.seen[slot1 - 1] = (uint32_t)++g.clock; g.recs[slot1 - 1].uses = g.uses[slot1 - 1]; g.heat_dirty = 1;\n        g.st.tag_hits++;\n')], ['不同']),   # 标签快路径不标碰过
 ]
 for name, edits, expects in cases:
     t = text

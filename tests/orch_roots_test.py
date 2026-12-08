@@ -110,6 +110,18 @@ class RootsTest(unittest.TestCase):
             cur = refresh.seed(self.store, '原创', src)
         self.assertEqual(((cur / 'icon.jpg').read_bytes(), (cur / 'ctl/control.nacp').read_bytes()), (b'i2', b'n2'))
 
+    def test_reseed_with_dlc_replaces_aoc(self):   # 12-05 D-CHH9：带追加内容的款第二次播种撞「原地改了共用数据 aoc/…」整单红；期望手写：第二次照常提交、aoc/ 是新解包的
+        from pack.orch import refresh
+        src = self.home / 'ex'; (src / 'exefs').mkdir(parents=True); (src / 'exefs/main').write_bytes(b'm')
+        (src / 'romfs').mkdir(); (src / 'romfs/a').write_bytes(b'r'); (src / 'aoc/1').mkdir(parents=True)
+        (src / 'aoc/1/dlc.nmeta').write_bytes(b'v1'); (src / 'unpack.tsv').write_text('title_id\t0100aaaa00000000\n')
+        with patch.dict(os.environ, {'S2A_DUAL': '0', 'S2A_SEED_AOC': '1'}):
+            first = refresh.seed(self.store, '原创', src)
+            roots.remove_owned(src / 'aoc'); (src / 'aoc/1').mkdir(parents=True); (src / 'aoc/1/dlc.nmeta').write_bytes(b'v2 longer')
+            cur = refresh.seed(self.store, '原创', src)
+        self.assertNotEqual(cur, first)
+        self.assertEqual(((cur / 'aoc/1/dlc.nmeta').read_bytes(), (first / 'aoc/1/dlc.nmeta').read_bytes()), (b'v2 longer', b'v1'))   # 旧版本那份不受影响
+
     def test_commit_abort_keeps_previous_and_reuses_store(self):
         first = self.seed()
         resource = (first / 'romfs').resolve()

@@ -27,6 +27,13 @@ static inline int pso_dual_source(const pso_key *k, int merged) {
     const blend_st *b = &k->blend[0];
     return pso_blend_src1(b->src_rgb) || pso_blend_src1(b->dst_rgb) || pso_blend_src1(b->src_a) || pso_blend_src1(b->dst_a);
 }
+// 附件 0 双源混合、同时还有别的颜色附件（D-94H2 / #2049：0400DDB020648000 角色外观界面 c0 + c2）：游戏这么用、NVN 不拦，Metal 的管线校验
+//   直接中止进程（"Dual source blending is used in combination with multiple render targets"）。这种管线的附件 0 走可编程混合（pso_pb_want），不用 Metal 的双源
+static inline int pso_dual_mrt(const pso_key *k, int merged) {
+    if (!pso_dual_source(k, merged)) return 0;
+    for (int i = 1; i < 8; i++) if (k->cfmt[i]) return 1;
+    return 0;
+}
 
 // Programmable blending (#674; also every target with an NVN advanced blend mode, any non-integer format): Maxwell's SET_BLEND_FLOAT_OPTION.ZERO_TIMES_ANYTHING_IS_ZERO, which the NVN driver sets at init, makes every factor × colour product in the blender 0 when
 //   either factor is 0 (0 × NaN / ±Inf = 0); Metal's fixed-function blender follows IEEE (0 × NaN = NaN). The targets a pipeline wants blended by the fragment shader instead: floating-point,
@@ -37,6 +44,7 @@ static inline uint32_t pso_pb_want(const pso_key *k, int merged) {
     if (merged || k->samples > 1) return 0;
     uint32_t m = 0;
     for (int i = 0; i < 8; i++) if (k->cfmt[i] && (k->blend_en >> i & 1) && (k->chmask >> (4 * i) & 15u) && (pso_pb_fmt(k->cfmt[i]) || k->blend[i].adv_mode)) m |= 1u << i;
+    if (pso_dual_mrt(k, merged) && (k->chmask & 15u)) m |= 1u;   // 双源 + 多目标：Metal 建不出（见 pso_dual_mrt），附件 0 改在片元里混合（第二源 = 输出 1，任何非整数格式都读得回）
     return m;
 }
 // NVN advanced blend (blend_st.adv_mode): computed in the fragment shader on any colour format it reads back as float (the framebuffer fetch gives normalized formats as [0, 1])

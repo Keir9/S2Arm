@@ -5,8 +5,10 @@
 #include "rp_shader.h"
 #include "rp_state.h"
 #include "rp_res.h"
+#include "replay_draw_only_fixture.h"
 #include "rp_exec.h"
 #include "replay_pass_barrier_fixture.h"
+#include "replay_single_layer_fixture.h"
 #include "nvn_unimpl.h"
 #include "direct/compile_request.h"
 #include "direct/source_store.h"
@@ -24,6 +26,7 @@ static char closure[128]; static int compile_calls;
 static const char *case_dir;
 static prog_t guest_program; static uint8_t guest_keys[6][8], guest_stages[6];
 static p_set_rt target; static tex_t target_tex; static nvn_gpu_view target_view;
+const char *nvn_plat_dir(int which) { (void)which; return NULL; }
 int g_s2a_logfd = 2; int s2a_nvn_rast_flip;
 uint64_t rp_cpu_write_gen;
 uint64_t nvn_ga2ca(uint64_t a) { return a; }
@@ -62,6 +65,7 @@ nvn_gpu_pool_table rp_pool_table(nvn_gpu_cmd c,int samp,int base,uint32_t n,uint
 nvn_gpu_samp rp_sampler_for_query(void) { return NULL; }
 nvn_gpu_samp rp_samp_by_id(int id) { (void)id; return NULL; }
 nvn_gpu_samp rp_samp_for_tex(int sid, int tid) { (void)tid; return rp_samp_by_id(sid); }   // #1072：替身不判过滤能力
+nvn_gpu_samp rp_samp_or_default(int sid, int tid) { return rp_samp_for_tex(sid, tid); }   // 同 rp_samp_for_tex：替身不给默认采样器（产品 rp_res.c 没登记的号绑默认采样器）
 nvn_gpu_samp rp_samp_for_const_handle(int sid, int tid, int pb, int pn) { (void)pb; (void)pn; return rp_samp_for_tex(sid, tid); }   // 同 rp_samp_for_tex：替身不给默认采样器
 uint32_t rp_fmt_caps(uint32_t f) { return nvn_gpu_format_caps(f); }
 int rp_tex_snap_by_id(int id, tex_t *t, view_t *v, int *h) { (void)id; (void)t; (void)v; (void)h; return 0; }

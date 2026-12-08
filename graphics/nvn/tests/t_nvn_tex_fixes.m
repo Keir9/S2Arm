@@ -509,14 +509,78 @@ static void test_eager_land(void) {
         NVNcopyRegion whole = {0, 0, 0, W, H, 1};
         const float c[4] = {90 / 255.0f, 90 / 255.0f, 90 / 255.0f, 90 / 255.0f};
         nvn_be_set_frame(1000 + 10 * (uint64_t)pass); begin_cmd(); API(nvnCommandBufferClearTexture)(&commands, &ta, NULL, &whole, c, 15); submit_cmd();   // GPU 渲染 A，做完
+        uint64_t an0 = g_land_async_n;
         nvn_be_set_frame(1001 + 10 * (uint64_t)pass); begin_cmd(); submit_cmd();   // 下一帧的提交起头
+        nvn_be_land_drain();   // 主动回写在后台做（#2583）：等它写完再数
         size_t n5a = 0;
         for (size_t i = 0; i < sz; i++) n5a += memory[off + i] == 0x5A;
         if (pass == 0) CHECK(n5a == 0, "⑪ 负对照（主动落回关）：游戏内存里 0x5A %zu 个（期望 0：只有上传前才落回）", n5a);
-        else CHECK(n5a == sz, "⑪ 写它的提交做完、下一帧起头：游戏内存里 0x5A %zu 个（期望 %zu）", n5a, sz);
+        else { CHECK(n5a == sz, "⑪ 写它的提交做完、下一帧起头：游戏内存里 0x5A %zu 个（期望 %zu）", n5a, sz);
+               CHECK(g_land_async_n > an0, "⑪ 这次主动落回不在提交线程上做（异步落回 %llu → %llu 次，期望增加）", (unsigned long long)an0, (unsigned long long)g_land_async_n); }
+        API(nvnTextureFinalize)(&ta);
+    }
+    // ⑫ 读回之后、写回之前这张贴图又被 GPU 写过（异步落回的竞态）：这份读回是旧的，不落、不清过期标记，留给下一轮。
+    //   做法：挂起后台落回队列，触发主动落回（读回照常排进 GPU）；在写回前把这张的最后写围栏改成更新的值（模拟又被写过），恢复、等落完。
+    //   期望手写：游戏内存仍全是 0（一个 0x5A 都没落）、跳过计数 +1；负对照不改围栏：16384 个全是 0x5A
+    for (int pass = 0; pass < 2; pass++) {
+        const size_t off = (size_t)(7 + pass) << 20;
+        g_eager_off = 0;
+        NVNtextureBuilder b; API(nvnTextureBuilderSetDefaults)(&b); API(nvnTextureBuilderSetDevice)(&b, &device);
+        API(nvnTextureBuilderSetTarget)(&b, NVN_TEXTURE_TARGET_2D); API(nvnTextureBuilderSetSize2D)(&b, 64, 64);
+        API(nvnTextureBuilderSetLevels)(&b, 1); API(nvnTextureBuilderSetFormat)(&b, NVN_FORMAT_RGBA8);
+        API(nvnTextureBuilderSetStorage)(&b, &pool, (ptrdiff_t)off);
+        REQUIRE(API(nvnTextureBuilderGetStorageSize)(&b) == 16384); memset(memory + off, 0, 16384);
+        NVNtexture ta = {0}; REQUIRE(API(nvnTextureInitialize)(&ta, &b));
+        NVNcopyRegion whole = {0, 0, 0, 64, 64, 1}; const float c5[4] = {90 / 255.0f, 90 / 255.0f, 90 / 255.0f, 90 / 255.0f};
+        nvn_be_set_frame(2000 + 10 * (uint64_t)pass); begin_cmd(); API(nvnCommandBufferClearTexture)(&commands, &ta, NULL, &whole, c5, 15); submit_cmd();   // GPU 渲染，做完
+        uint64_t sk0 = g_land_stale_skip;
+        dispatch_suspend(land_queue());
+        nvn_be_set_frame(2001 + 10 * (uint64_t)pass); begin_cmd(); submit_cmd();   // 主动落回：读回排进 GPU，写回卡在挂起的队列上
+        usleep(300000);   // 读回的命令缓冲做完、回调把写回排进（挂起的）队列
+        if (pass == 1) { pthread_mutex_lock(&g_smu);   // 改这张（这块池偏移上）的最后写围栏：又被 GPU 写过
+            for (uint32_t i = 0; i < g_alias_wrote.cap; i++) { if (!g_alias_wrote.vals[i]) continue; const alias_key *k = (const alias_key *)(g_alias_wrote.keys + (size_t)i * g_alias_wrote.klen);
+                if (k->off == (int64_t)off) g_alias_wrote.vals[i] = (void *)(uintptr_t)((uint64_t)(uintptr_t)g_alias_wrote.vals[i] + 1000); }
+            pthread_mutex_unlock(&g_smu); }
+        dispatch_resume(land_queue()); nvn_be_land_drain();
+        size_t n5a = 0; for (size_t i = 0; i < 16384; i++) n5a += memory[off + i] == 0x5A;
+        if (pass == 0) CHECK(n5a == 16384 && g_land_stale_skip == sk0, "⑫ 负对照（读回后没再写）：落回 0x5A %zu 个（期望 16384）、跳过 +%llu（期望 0）", n5a, (unsigned long long)(g_land_stale_skip - sk0));
+        else CHECK(n5a == 0 && g_land_stale_skip == sk0 + 1, "⑫ 读回后又被 GPU 写过：落回 0x5A %zu 个（期望 0）、跳过 +%llu（期望 1）", n5a, (unsigned long long)(g_land_stale_skip - sk0));
         API(nvnTextureFinalize)(&ta);
     }
     g_eager_off = 0;
+}
+
+static void test_eager_land_no_stale_cooldown(void) {
+    // ⑬ 静止贴图不再空查也不白烧 30 帧冷却：第 2001 帧首次落回 0x5A；隔 30 帧未再写（2031 帧）不应重复调 gpu_land；
+    //   紧接着第 2032 帧重新清成 0xA5，第 2033 帧起头应立即落回全部 16384 个 0xA5（改前 2031 帧空查重启 30 帧冷却，2033 帧拿不到 0xA5）
+    const int W = 64, H = 64;
+    const size_t off = 12 << 20;
+    g_eager_off = 0;
+    NVNtextureBuilder b; API(nvnTextureBuilderSetDefaults)(&b); API(nvnTextureBuilderSetDevice)(&b, &device);
+    API(nvnTextureBuilderSetTarget)(&b, NVN_TEXTURE_TARGET_2D);
+    API(nvnTextureBuilderSetSize2D)(&b, W, H);
+    API(nvnTextureBuilderSetLevels)(&b, 1);
+    API(nvnTextureBuilderSetFormat)(&b, NVN_FORMAT_RGBA8);
+    API(nvnTextureBuilderSetStorage)(&b, &pool, (ptrdiff_t)off);
+    size_t sz = API(nvnTextureBuilderGetStorageSize)(&b); REQUIRE(sz == 16384);
+    memset(memory + off, 0, sz);
+    NVNtexture ta = {0}; REQUIRE(API(nvnTextureInitialize)(&ta, &b));
+    NVNcopyRegion whole = {0, 0, 0, W, H, 1};
+    const float c5a[4] = {90 / 255.0f, 90 / 255.0f, 90 / 255.0f, 90 / 255.0f};
+    const float ca5[4] = {165 / 255.0f, 165 / 255.0f, 165 / 255.0f, 165 / 255.0f};
+    nvn_be_set_frame(2000); begin_cmd(); API(nvnCommandBufferClearTexture)(&commands, &ta, NULL, &whole, c5a, 15); submit_cmd();
+    nvn_be_set_frame(2001); begin_cmd(); submit_cmd(); nvn_be_land_drain();   // 主动回写在后台做（#2583）：等它写完再数
+    size_t n5a = 0; for (size_t i = 0; i < sz; i++) n5a += memory[off + i] == 0x5A;
+    uint64_t tex_before = g_eager_tex;
+    nvn_be_set_frame(2031); begin_cmd(); submit_cmd(); nvn_be_land_drain();
+    uint64_t tex_after = g_eager_tex;
+    nvn_be_set_frame(2032); begin_cmd(); API(nvnCommandBufferClearTexture)(&commands, &ta, NULL, &whole, ca5, 15); submit_cmd();
+    nvn_be_set_frame(2033); begin_cmd(); submit_cmd(); nvn_be_land_drain();
+    size_t na5 = 0; for (size_t i = 0; i < sz; i++) na5 += memory[off + i] == 0xA5;
+    CHECK(n5a == sz && tex_after == tex_before && na5 == sz,
+          "⑬ 静止不重查、不误锁冷却：首落 0x5A=%zu/%zu、隔30帧无新写查次增量=%llu（期望 0）、再写后下帧即落 0xA5=%zu/%zu",
+          n5a, sz, (unsigned long long)(tex_after - tex_before), na5, sz);
+    API(nvnTextureFinalize)(&ta);
 }
 
 int main(void) { @autoreleasepool {
@@ -546,6 +610,7 @@ int main(void) { @autoreleasepool {
     test_tbuf_atomic_and_ghost_view_reuse();
     test_overlap_gpu_content();
     test_eager_land();
+    test_eager_land_no_stale_cooldown();
 
     API(nvnCommandBufferFinalize)(&commands); API(nvnQueueFinalize)(&queue);
     API(nvnMemoryPoolFinalize)(&pool); API(nvnDeviceFinalize)(&device); free(memory);

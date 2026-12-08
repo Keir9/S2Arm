@@ -5,7 +5,12 @@
 //   ② 跨距 0（Metal 常量步进）与除数 1 / 2 / 3（逐实例步进）配起始实例 5：每个实例读到的元素与 Metal 的一致
 //   ③ 基址不是 4 的倍数（契约：宿主把基址低 2 位并进属性偏移，布局块里的基址 4 对齐）：读出与「把元素拷到对齐处再用 Metal 抓取」的一致
 //   ④ 端到端：同一支小顶点着色器的原样（[[stage_in]] + 顶点描述）与变体（布局块，槽 16），三种类型的输入、属性号 0 / 5 / 20、一个逐实例流，着色器写出的输入逐字相同
-//   打印「FMT <格式号>…」（vfmt 认得的全部格式）与各项 CHECK 行，末行「t_vs_pull_run: N checks, M failed」。用法：t_vs_pull_run <prelude.metal> <原样.metal> <变体.metal>
+//      （原样 main0 对变体 main0_d 深度位 0、原样 main0_z 对 main0_d 深度位 1）
+//   ⑤ 深度入口合一（给了后两个参数才跑）：同一支顶点着色器（VsDepth 形状：main0 每个 return 前 GL 深度变换、main0_z 原样）、同一组 24 个透视三角形，
+//      画进 64×64 的 RGBA8 + Depth32Float（深度测试 Less），原样 main0 对拉取 main0_d 深度位 0、原样 main0_z 对拉取 main0_d 深度位 1：颜色字节与深度位逐像素相同；
+//      期望来自原样入口的实际输出。另核两种深度位画出的深度确有不同（深度位真起作用），以及 Metal 侧 sizeof(dm_vlayout) = 392、depth_zero 在 384（与宿主 pull_layout 同）
+//   打印「FMT <格式号>…」（vfmt 认得的全部格式）与各项 CHECK 行，末行「t_vs_pull_run: N checks, M failed」。
+//   用法：t_vs_pull_run <prelude.metal> <原样.metal> <变体.metal> [<深度原样.metal> <深度变体.metal>]
 #import <Metal/Metal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -16,12 +21,13 @@ static int checks, failed;
 #define EXPECT(name, want, got) do { uint64_t w_ = (uint64_t)(want), g_ = (uint64_t)(got); checks++; if (w_ != g_) { fprintf(stderr, "%s: expected %llu, got %llu\n", name, (unsigned long long)w_, (unsigned long long)g_); failed++; } } while (0)
 
 typedef struct { uint64_t base; uint32_t stride, divisor; } dm_vstream_c;
-typedef struct { dm_vstream_c s[16]; uint32_t attr[32]; } dm_vlayout_c;   // Prelude 的 dm_vlayout（契约：16 × 16 字节流 + 32 个属性状态字 = 384 字节）
-_Static_assert(sizeof(dm_vlayout_c) == 384, "dm_vlayout");
+typedef struct { dm_vstream_c s[16]; uint32_t attr[32]; uint32_t depth_zero; } dm_vlayout_c;   // Prelude 的 dm_vlayout（契约：16 × 16 字节流 + 32 个属性状态字 + 深度位 + 4 字节填充 = 392 字节）
+_Static_assert(sizeof(dm_vlayout_c) == 392, "dm_vlayout");
 static uint32_t attr_word(uint32_t fmt, uint32_t off, uint32_t st) { return fmt | off << 8 | st << 27; }   // NVN 属性状态字：格式 8 位 | 偏移 19 位 | 流号 5 位
 
 static id<MTLDevice> dev; static id<MTLCommandQueue> q; static id<MTLTexture> rt; static id<MTLLibrary> lib;
 static NSString *k_test = @"\n"
+"vertex void lay_size(device uint4 *out [[buffer(1)]], constant uint &mode [[buffer(2)]]) { out[0] = uint4(sizeof(dm_vlayout), __builtin_offsetof(dm_vlayout, depth_zero), alignof(dm_vlayout), 0); }\n"
 "vertex void pull_test(constant dm_vlayout &L [[buffer(16)]], device uint4 *out [[buffer(1)]], constant uint &mode [[buffer(2)]], uint vid [[vertex_id]], uint iid [[instance_id]], uint bi [[base_instance]]) { out[mode ? iid : vid] = dm_fetch(L, 0, vid, iid, bi); }\n"
 "struct vinf { float4 a [[attribute(0)]]; }; struct vinu { uint4 a [[attribute(0)]]; }; struct vini { int4 a [[attribute(0)]]; };\n"
 "vertex void vd_f(vinf in [[stage_in]], device uint4 *out [[buffer(1)]], constant uint &mode [[buffer(2)]], uint vid [[vertex_id]], uint iid [[instance_id]]) { out[mode ? iid : vid] = as_type<uint4>(in.a); }\n"
@@ -99,6 +105,11 @@ int main(int argc, char **argv) { @autoreleasepool {
     enum { NV = 512 };
     id<MTLBuffer> out = [dev newBufferWithLength:NV * 16 options:MTLResourceStorageModeShared], lay = [dev newBufferWithLength:sizeof(dm_vlayout_c) options:MTLResourceStorageModeShared];
     id<MTLRenderPipelineState> pull = rp(lib, @"pull_test", nil, NO);
+    {   // 布局块的 Metal 侧大小与深度位偏移 = 宿主 pull_layout（nvn_hybrid.inc：392 / 384）
+        memset(out.contents, 0, 16); run(rp(lib, @"lay_size", nil, NO), nil, -1, nil, -1, nil, out, 0, 1, 1, 0); uint32_t *s = out.contents;
+        EXPECT("Metal sizeof(dm_vlayout)", 392, s[0]); EXPECT("Metal offsetof(dm_vlayout, depth_zero)", 384, s[1]); EXPECT("host dm_vlayout_c size", sizeof(dm_vlayout_c), s[0]);
+        printf("CHECK layout size %u, depth_zero at %u, align %u\n", s[0], s[1], s[2]);
+    }
     srand(12345);
     // ① 逐格式
     int nfmt = 0, nvd = 0, ni2f = 0;
@@ -222,14 +233,82 @@ int main(int argc, char **argv) { @autoreleasepool {
         for (int z = 0; z < 2; z++) {
             NSString *fn = z ? @"main0_z" : @"main0";
             uint32_t a[NI * N * 3][4], b[NI * N * 3][4];
+            L.depth_zero = (uint32_t)z; memcpy(lay.contents, &L, sizeof L);   // 原样 main0 / main0_z 对拉取 main0_d 深度位 0 / 1
             memset(out.contents, 0xcd, NV * 16); run(rp(lo, fn, vd, YES), v0, 21, v1, 22, nil, out, 0, N, NI, BI); memcpy(a, out.contents, sizeof a);
-            memset(out.contents, 0xab, NV * 16); run(rp(lv, fn, nil, YES), v0, -1, v1, -1, lay, out, 0, N, NI, BI); memcpy(b, out.contents, sizeof b);
+            memset(out.contents, 0xab, NV * 16); run(rp(lv, @"main0_d", nil, YES), v0, -1, v1, -1, lay, out, 0, N, NI, BI); memcpy(b, out.contents, sizeof b);
             int bad = 0; for (int i = 0; i < NI * N * 3; i++) for (int c = 0; c < 4; c++) if (a[i][c] != b[i][c]) { if (bad++ < 3) fprintf(stderr, "  %s word %d.%d: stage_in %08x, pulled %08x\n", fn.UTF8String, i, c, a[i][c], b[i][c]); }
             int unwritten = 0; for (int i = 0; i < NI * N * 3; i++) if (a[i][0] == 0xcdcdcdcdu && a[i][1] == 0xcdcdcdcdu) unwritten++;
             char name[96]; snprintf(name, sizeof name, "end to end %s: inputs written by the shader differ", fn.UTF8String); EXPECT(name, 0, bad);
             snprintf(name, sizeof name, "end to end %s: every vertex of every instance wrote its inputs", fn.UTF8String); EXPECT(name, 0, unwritten);
             printf("CHECK e2e %s %d words, %d differ\n", fn.UTF8String, NI * N * 3 * 4, bad);
         }
+    }
+    // ⑤ 深度入口合一：颜色与深度逐像素
+    if (argc >= 6) {
+        NSString *dorig = [NSString stringWithContentsOfFile:@(argv[4]) encoding:NSUTF8StringEncoding error:&err], *dvar = [NSString stringWithContentsOfFile:@(argv[5]) encoding:NSUTF8StringEncoding error:&err];
+        NSString *frag = @"\nstruct t_fin { float4 c [[user(locn0)]]; };\nfragment float4 t_dfrag(t_fin i [[stage_in]]) { return i.c; }\n";
+        id<MTLLibrary> lo = [dev newLibraryWithSource:[dorig stringByAppendingString:frag] options:opts() error:&err];
+        if (!lo) { fprintf(stderr, "depth original: %s\n", err.localizedDescription.UTF8String); return 1; }
+        id<MTLLibrary> lv = [dev newLibraryWithSource:[dvar stringByAppendingString:frag] options:opts() error:&err];
+        if (!lv) { fprintf(stderr, "depth variant: %s\n", err.localizedDescription.UTF8String); return 1; }
+        printf("CHECK depth variant functions %s\n", [[lv.functionNames sortedArrayUsingSelector:@selector(compare:)] componentsJoinedByString:@","].UTF8String);
+        enum { W = 64, NT = 24, NVX = NT * 3, ST = 32 };
+        id<MTLBuffer> vb = [dev newBufferWithLength:NVX * ST options:MTLResourceStorageModeShared]; float *fp = vb.contents;
+        srand(777);
+        for (int v = 0; v < NVX; v++) {   // 位置 (x, y, z, w)：w 0.5–2（透视）、x / y ±1.2w（含出画面被裁的）、z 0.05w–0.95w（两种约定都在深度范围内）；颜色 0–1
+            float w = 0.5f + 1.5f * (float)rand() / RAND_MAX, *e = fp + v * 8;
+            e[0] = (2.4f * (float)rand() / RAND_MAX - 1.2f) * w; e[1] = (2.4f * (float)rand() / RAND_MAX - 1.2f) * w; e[2] = (0.05f + 0.9f * (float)rand() / RAND_MAX) * w; e[3] = w;
+            for (int c = 4; c < 8; c++) e[c] = (float)rand() / RAND_MAX;
+        }
+        MTLVertexDescriptor *vd = [MTLVertexDescriptor vertexDescriptor];
+        vd.attributes[0].format = MTLVertexFormatFloat4; vd.attributes[0].offset = 0; vd.attributes[0].bufferIndex = 21;
+        vd.attributes[1].format = MTLVertexFormatFloat4; vd.attributes[1].offset = 16; vd.attributes[1].bufferIndex = 21;
+        vd.layouts[21].stride = ST; vd.layouts[21].stepFunction = MTLVertexStepFunctionPerVertex;
+        dm_vlayout_c L; memset(&L, 0, sizeof L); L.s[0].base = vb.gpuAddress; L.s[0].stride = ST; L.attr[0] = attr_word(0x2E, 0, 0); L.attr[1] = attr_word(0x2E, 16, 0);   // 0x2E：RGBA32F
+        MTLTextureDescriptor *cd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:W height:W mipmapped:NO]; cd.usage = MTLTextureUsageRenderTarget; cd.storageMode = MTLStorageModePrivate;
+        MTLTextureDescriptor *zd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float width:W height:W mipmapped:NO]; zd.usage = MTLTextureUsageRenderTarget; zd.storageMode = MTLStorageModePrivate;
+        id<MTLTexture> ct = [dev newTextureWithDescriptor:cd], zt = [dev newTextureWithDescriptor:zd];
+        MTLDepthStencilDescriptor *dsd = [MTLDepthStencilDescriptor new]; dsd.depthCompareFunction = MTLCompareFunctionLess; dsd.depthWriteEnabled = YES; id<MTLDepthStencilState> dss = [dev newDepthStencilStateWithDescriptor:dsd];
+        id<MTLBuffer> rb = [dev newBufferWithLength:W * W * 8 options:MTLResourceStorageModeShared];   // 前半颜色 RGBA8、后半深度 float
+        static uint32_t img[4][2][W * W];   // [原样 main0, 拉取 bit0, 原样 main0_z, 拉取 bit1][颜色 / 深度]
+        for (int r = 0; r < 4; r++) {
+            int pulled = r & 1, dz = r >> 1;
+            MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+            d.vertexFunction = [(pulled ? lv : lo) newFunctionWithName:pulled ? @"main0_d" : dz ? @"main0_z" : @"main0"]; d.fragmentFunction = [(pulled ? lv : lo) newFunctionWithName:@"t_dfrag"];
+            if (!d.vertexFunction || !d.fragmentFunction) { fprintf(stderr, "depth run %d: function missing\n", r); return 1; }
+            d.vertexDescriptor = pulled ? nil : vd; d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm; d.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+            id<MTLRenderPipelineState> ps = [dev newRenderPipelineStateWithDescriptor:d error:&err];
+            if (!ps) { fprintf(stderr, "depth pipeline %d: %s\n", r, err.localizedDescription.UTF8String); return 1; }
+            L.depth_zero = (uint32_t)dz; memcpy(lay.contents, &L, sizeof L);
+            MTLRenderPassDescriptor *p = [MTLRenderPassDescriptor new];
+            p.colorAttachments[0].texture = ct; p.colorAttachments[0].loadAction = MTLLoadActionClear; p.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0); p.colorAttachments[0].storeAction = MTLStoreActionStore;
+            p.depthAttachment.texture = zt; p.depthAttachment.loadAction = MTLLoadActionClear; p.depthAttachment.clearDepth = 1.0; p.depthAttachment.storeAction = MTLStoreActionStore;
+            id<MTLCommandBuffer> cb = [q commandBuffer]; id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:p];
+            [e setRenderPipelineState:ps]; [e setDepthStencilState:dss];
+            if (pulled) { [e setVertexBuffer:lay offset:0 atIndex:16]; [e useResource:vb usage:MTLResourceUsageRead stages:MTLRenderStageVertex]; } else [e setVertexBuffer:vb offset:0 atIndex:21];
+            [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:NVX];
+            [e endEncoding];
+            id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
+            [b copyFromTexture:ct sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(W, W, 1) toBuffer:rb destinationOffset:0 destinationBytesPerRow:W * 4 destinationBytesPerImage:W * W * 4];
+            [b copyFromTexture:zt sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(W, W, 1) toBuffer:rb destinationOffset:W * W * 4 destinationBytesPerRow:W * 4 destinationBytesPerImage:W * W * 4];
+            [b endEncoding]; [cb commit]; [cb waitUntilCompleted];
+            EXPECT("depth run: command buffer without error", 0, cb.error != nil);
+            memcpy(img[r][0], rb.contents, W * W * 4); memcpy(img[r][1], (uint8_t *)rb.contents + W * W * 4, W * W * 4);
+        }
+        const uint32_t one = 0x3f800000u;   // 清屏深度 1.0
+        for (int dz = 0; dz < 2; dz++) {
+            uint32_t *ca = img[2 * dz][0], *za = img[2 * dz][1], *cbp = img[2 * dz + 1][0], *zb = img[2 * dz + 1][1]; int cdiff = 0, zdiff = 0, cov = 0;
+            for (int i = 0; i < W * W; i++) { cov += za[i] != one; if (ca[i] != cbp[i]) { if (cdiff++ < 3) fprintf(stderr, "  depth bit %d pixel %d: color %08x stage_in, %08x pulled\n", dz, i, ca[i], cbp[i]); }
+                if (za[i] != zb[i]) { if (zdiff++ < 3) fprintf(stderr, "  depth bit %d pixel %d: depth %08x stage_in, %08x pulled\n", dz, i, za[i], zb[i]); } }
+            char name[128];
+            snprintf(name, sizeof name, "depth: main0_d bit %d vs %s, color pixels differing", dz, dz ? "main0_z" : "main0"); EXPECT(name, 0, cdiff);
+            snprintf(name, sizeof name, "depth: main0_d bit %d vs %s, depth pixels differing", dz, dz ? "main0_z" : "main0"); EXPECT(name, 0, zdiff);
+            snprintf(name, sizeof name, "depth: bit %d draws cover pixels", dz); EXPECT(name, 1, cov > W * W / 4);
+            printf("CHECK depth main0_d bit %d vs %s: %d pixels, %d covered, color differ %d, depth differ %d\n", dz, dz ? "main0_z" : "main0", W * W, cov, cdiff, zdiff);
+        }
+        int bitfx = 0; for (int i = 0; i < W * W; i++) bitfx += img[1][1][i] != img[3][1][i];
+        EXPECT("depth: bit 0 and bit 1 give different depths", 1, bitfx > 0);
+        printf("CHECK depth bit 0 vs bit 1: %d depth pixels differ\n", bitfx);
     }
     printf("t_vs_pull_run: %d checks, %d failed\n", checks, failed);
     return failed != 0;

@@ -105,7 +105,7 @@ class ExportApp(unittest.TestCase):
             return dict(gameId=g, s2armPath=str(out), resourcePath=str(img), resourceLinked=True, exported=True, signedWith=dict(mode="none"))
         with patch.object(install, "ios_pack", lambda c, g: self.t), patch.object(packer, "assemble", assemble), \
                 patch.object(packer, "program_locks", lambda c, g: contextlib.nullcontext()), patch.object(rewrite_refresh, "refresh_ios", lambda c, g: None), \
-                patch.object(sgrade_bf, "rechain_ios", lambda c, g: "skip"), patch.object(install, "export_s2arm", s2arm), \
+                patch.object(sgrade_bf, "rechain_ios", lambda c, g, mode="now": "skip"), patch.object(install, "export_s2arm", s2arm), \
                 patch.object(install, "export_sign_mode", lambda c: mode), patch.object(install, "app_meta", lambda c, g: (self.gdir, "Game One", "1.2.0")):
             return install.export_app(self.c, G1)
 

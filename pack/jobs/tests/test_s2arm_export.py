@@ -222,7 +222,7 @@ class S2armExport(unittest.TestCase):
         import sgrade_bf
         self.fixture()
         order = []
-        with patch.object(sgrade_bf, "rechain_ios", lambda c, g: order.append(("rechain", g)) or "done"), \
+        with patch.object(sgrade_bf, "rechain_ios", lambda c, g, mode="now": order.append(("rechain", g)) or "done"), \
                 patch.object(program_pack, "build", lambda c, g, **k: order.append(("build", g)) or self.pkg), \
                 patch.object(rewrite_refresh, "refresh_ios", lambda c, games, **k: order.append(("refresh", tuple(games))) or []), \
                 patch.object(install, "export_sign_mode", lambda c: "external"):

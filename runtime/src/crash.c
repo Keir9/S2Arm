@@ -145,6 +145,7 @@ void s2a_thread_dump(void);
 #include "../../graphics/track/s2a_track.h"
 // 切栈桩拷栈参数读到不可读页（xstack.c / entry.S xs_argcopy_ld，D-PNN6）：弱引用——只链 crash.c 的单测没有 xstack.c
 extern int sw_xstack_argcopy_cut(uint64_t *pc) __attribute__((weak));
+#include "fatal_pipe_ring.inc"   // 最近绑定的管线环（三端共用一份）：苹果接在崩溃原始现场第一行尾，安卓 / 鸿蒙接在致命行尾（crash_android_fatal.inc）
 #if (defined(__ANDROID__) || defined(__OHOS__))
 // The existing dispatcher remains the only owner. Managed/ART handlers may
 // subsequently chain to it, so readiness is proved by fault_probe after managed
@@ -331,7 +332,10 @@ static void crash_raw(int sig, siginfo_t *si, ucontext_t *uc, int other) {
     raw_line l = {.n = 0};
     raw_put(&l, other ? "[s2a] 【红】崩溃原始现场（另一条线程同时崩：只记这一段，等先崩的线程写完）" : "[s2a] 【红】崩溃原始现场");
     raw_hex(&l, " 信号", (uint64_t)sig); raw_hex(&l, " 地址", (uint64_t)(uintptr_t)si->si_addr);
-    raw_hex(&l, " pc", uc->uc_mcontext->__ss.__pc); raw_hex(&l, " lr", uc->uc_mcontext->__ss.__lr); raw_hex(&l, " sp", uc->uc_mcontext->__ss.__sp); raw_hex(&l, " fp", uc->uc_mcontext->__ss.__fp); raw_end(&l);
+    raw_hex(&l, " pc", uc->uc_mcontext->__ss.__pc); raw_hex(&l, " lr", uc->uc_mcontext->__ss.__lr); raw_hex(&l, " sp", uc->uc_mcontext->__ss.__sp); raw_hex(&l, " fp", uc->uc_mcontext->__ss.__fp);
+    // 最近绑定的管线（fatal_pipe_ring.inc）：崩在 Metal 驱动 / 编译等别的线程上时，行里仍有最近换过的游戏管线（新在前）；只先崩的那条打，另一条同环不重复
+    if (!other) { char r[S2A_FATAL_PIPE_TEXT]; if (s2a_fatal_pipe_recent(r, sizeof r)) raw_put(&l, r); }
+    raw_end(&l);
     for (int i = 0; i < 29; i += 4) { raw_put(&l, "[s2a]   x"); for (int j = i; j < i + 4 && j < 29; j++) raw_hex(&l, "", uc->uc_mcontext->__ss.__x[j]); raw_end(&l); }
     uint64_t lr[32]; int k = s2a_frames(uc->uc_mcontext->__ss.__fp, lr, 32);
     raw_put(&l, "[s2a]   帧链"); for (int i = 0; i < k; i++) raw_hex(&l, "", lr[i]); raw_end(&l);
@@ -363,6 +367,25 @@ static void reg_objects(ucontext_t *uc) {
         }
         if (any) LOG("崩溃时寄存器指向：%s", line);
     }
+}
+// 跳到空地址（pc < 0x10000）而 lr 还在宿主 / 调用方（D-CHDX / D-5CVP：宿主调 SDK 入口、经导入跳板进了游戏代码、再按空函数指针尾跳 br 到 0）：
+//   pc 读不到、帧链里也没有游戏帧，原报告只剩寄存器数字。补一行：x16 / x17（跳板用的两个寄存器：x16 = 导入槽地址、x17 = 槽里的值）各自在哪、x16 是哪个导入槽；
+//   x17 落在游戏模块时打它起 12 条指令（跳板进去的那个函数开头，离线反汇编即可读出空指针从哪读的）；x0–x15 落在游戏模块的地址一并换成「模块+偏移（导出名）」
+static void null_jump_note(ucontext_t *uc) {
+    uint64_t pc = uc->uc_mcontext->__ss.__pc; if (pc >= 0x10000) return;
+    const uint64_t *x = uc->uc_mcontext->__ss.__x; char at[160], b[400];
+    for (int r = 16; r <= 17; r++) {
+        if (!module_of((void *)(uintptr_t)x[r])) continue;
+        where(x[r], at, sizeof at); const char *nm = r == 16 ? s2a_import_name(x[r]) : NULL;
+        LOG("跳到空地址：x%d = %s%s%s", r, at, nm ? "，导入槽 " : "", nm ? nm : "");
+    }
+    if (module_of((void *)(uintptr_t)x[17])) { where(x[17], at, sizeof at); s2a_code_words(x[17] & ~3ull, 0, 11, b, sizeof b); LOG("跳到空地址：x17 处 %s 起 12 条指令：%s", at, b); }
+    char line[1024]; size_t o = 0; line[0] = 0;
+    for (int r = 0; r <= 15 && o < sizeof line - 200; r++) {
+        if (!module_of((void *)(uintptr_t)x[r])) continue;
+        where(x[r], at, sizeof at); o += (size_t)snprintf(line + o, sizeof line - o, " x%d=%s", r, at);
+    }
+    if (o) LOG("跳到空地址：落在游戏模块的寄存器%s", line);
 }
 // 出事那块内存（#523 / #815：游戏装完 NRO 后 SIGBUS 落在主程序 +0x579508，日志只有地址，定不了是只读还是没映射）：
 //   缺页类信号（SIGBUS / SIGSEGV）打一行——读还是写（ESR 的 WnR 位）、地址所在（或之后第一块）映射的起止、当前 / 最大权限、标签、共享方式，块起点换成「模块+偏移」。
@@ -666,6 +689,7 @@ static void on_crash(int sig, siginfo_t *si, void *ctx) {
     code_note(pc, lr, fp);
     fault_region_note(sig, si, uc);
     reg_objects(uc);
+    null_jump_note(uc);
     { uint64_t ht, hl, fs, fh; int fn; s2a_low_holes(&ht, &hl); s2a_fd_usage(&fn, &fs, &fh);   // 资源耗尽类崩溃先看这两样：低区地址 / 文件句柄
       LOG("崩溃时余量：低区空洞合计 %llu MB、最大一块 %llu MB；文件句柄已开 %d 个，软上限 %llu、硬上限 %llu", (unsigned long long)(ht >> 20), (unsigned long long)(hl >> 20), fn, (unsigned long long)fs, (unsigned long long)fh);
       uint64_t sp = s2a_window_span_crash(hl);   // 低区碰底死的局记下已碰到的跨度（vawin.c，#1143）

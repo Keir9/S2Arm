@@ -7,7 +7,11 @@
 // The game's window crop (x, y, w, h; w = h = 0 means the whole texture) against the source texture sw x sh.
 //   0  = use the crop as given (out = in; no crop gives out = 0,0,0,0)
 //   1  = the crop reaches past the source (S2Arm widen 10-28 Splatoon 3: the game sets a 2346-wide crop while the swap chain texture is still 1920 wide):
-//        out = the part of the crop inside the source, trimmed to 16:9 from the crop origin, so the frame is shown 16:9 with black bars instead of dropped
+//        out = the part of the crop inside the source, trimmed to 16:9 from the crop origin, so the frame is shown 16:9 with black bars instead of dropped.
+//        Exception (#2546): when that part is narrower than 16:9 but the source covers the crop's whole height, every row is kept: the game drew a
+//        narrower picture on purpose (adaptive full screen's narrow template in a portrait split view: 1158x1080 swap chain, crop still 1920x1080).
+//        Cutting it to 16:9 kept only the top 1158x651, so the prompt at the bottom of a title screen ("press L+R") never showed. The letterbox after
+//        this (pf_viewport) fits the picture's own aspect, so nothing is stretched
 //  -1  = invalid (negative origin, zero / negative size, or origin outside the source); out = in, the caller reports it as before
 static inline int pf_crop_fit(const int in[4], uint64_t sw, uint64_t sh, int out[4]) {
     out[0] = out[1] = out[2] = out[3] = 0;
@@ -18,8 +22,8 @@ static inline int pf_crop_fit(const int in[4], uint64_t sw, uint64_t sh, int out
     int64_t w = (int64_t)sw - in[0], h = (int64_t)sh - in[1];
     if (w > in[2]) w = in[2];
     if (h > in[3]) h = in[3];
-    if (w * 9 > h * 16) w = h * 16 / 9;        // wider than 16:9: keep the height
-    else if (w * 9 < h * 16) h = w * 9 / 16;   // narrower: keep the width
+    if (w * 9 > h * 16) w = h * 16 / 9;                     // wider than 16:9: keep the height
+    else if (w * 9 < h * 16 && h < in[3]) h = w * 9 / 16;   // narrower and the height was clipped too: keep the width (a full-height narrower part is kept whole, see above)
     if (w <= 0 || h <= 0) return -1;
     out[2] = (int)w; out[3] = (int)h;
     return 1;

@@ -36,6 +36,7 @@ typedef struct {
     uint64_t pad_us;
     uint8_t pad_raw[S2A_JC1_RAW];   // 最近一笔标准全报告的按键 / 摇杆原始字节（按设备读的一对拼成一份，s2a_joycon1_pair_decode）
     int pad_raw_known;
+    int devinfo_wait;         // #2697：报 0x2009、还在等设备信息（子命令 0x02）认机身；认出左 / 右就按一代 Joy-Con 读（s2a_hidg_devinfo_pid）
 } jc_dev;
 
 static IOHIDManagerRef g_mgr;
@@ -102,12 +103,13 @@ static void decode_imu(int slot, int product_id, const uint8_t *s, s2a_pad_motio
     float gx = rd16(s + 6) * 0.06103f;
     float gy = rd16(s + 8) * 0.06103f;
     float gz = rd16(s + 10) * 0.06103f;
-    // 同向竖握时，左右 Joy-Con 的原始 Y、Z 轴符号相反。按右手柄的轴向输出。
-    if (product_id == JC_PID_L) {
+    // 左 Joy-Con 与 Pro 的传感器同向；右 Joy-Con 原始 Y、Z 两轴反号（同 SDL hidapi_switch.c SendSensorUpdate「Right Joy-Con flips some axes」）。
+    //   #1671：原先反过来套（右用 Pro 的式子、左用翻转式），两只的长轴 Y 都对、X 与 Z 同时反号 = 绕长轴转 180°，玩家要按键朝下倒扣着拿方向才对
+    if (product_id == JC_PID_R) {
         out->acceleration_x = ay; out->acceleration_y = ax; out->acceleration_z = -az;
         out->gyro_x = gy; out->gyro_y = gx; out->gyro_z = -gz;
     } else {
-        // Joy-Con (R) / Pro
+        // Joy-Con (L) / Pro
         out->acceleration_x = -ay; out->acceleration_y = ax; out->acceleration_z = az;
         out->gyro_x = -gy; out->gyro_y = gx; out->gyro_z = gz;
     }
@@ -115,7 +117,9 @@ static void decode_imu(int slot, int product_id, const uint8_t *s, s2a_pad_motio
     out->host_timestamp_us = now_us();
 }
 
+static void devinfo_reply(jc_dev *d, IOHIDDeviceRef source, const uint8_t *report, CFIndex len);
 static void apply_report(jc_dev *d, IOHIDDeviceRef source, uint32_t report_id, const uint8_t *report, CFIndex len) {
+    if (d && report_id == 0x21) { devinfo_reply(d, source, report, len); return; }
     if (!d || (report_id != 0x30 && report_id != 0x3f)) return;
     pthread_mutex_lock(&g_mu);
     int pid = d->device && d->device == source ? d->product_id : 0, slot = d->slot;
@@ -211,6 +215,26 @@ static jc_dev *find_registry_locked(uint64_t registry_id) {
     return NULL;
 }
 
+// 设备信息回复（子命令 0x02，#2697）：报 0x2009 的认出是左 / 右 Joy-Con 就改按一代 Joy-Con 读——六轴轴向、按设备读按键、拆单只、HID 震动位都照它；
+//   系统传感器控制只给真 Pro，这只改为自己发子命令开六轴 / 全报告。真 Pro（回 3）与不回的照旧
+static void devinfo_reply(jc_dev *d, IOHIDDeviceRef source, const uint8_t *report, CFIndex len) {
+    CFIndex off = (len > 0 && report[0] == 0x21) ? 1 : 0;
+    int side = s2a_hidg_devinfo_side(report + off, (size_t)(len - off));
+    if (side < 0) return;
+    pthread_mutex_lock(&g_mu);
+    if (d->device != source || !d->devinfo_wait) { pthread_mutex_unlock(&g_mu); return; }
+    d->devinfo_wait = 0;
+    int pid = s2a_hidg_devinfo_pid(d->product_id, side);
+    int changed = pid != d->product_id;
+    if (changed) { d->product_id = pid; d->slot = side_for_pid(pid); d->gc_motion_control = 0; }
+    uint64_t generation = d->generation; char id[64]; memcpy(id, d->id, sizeof id);
+    pthread_mutex_unlock(&g_mu);
+    if (!changed) return;
+    fprintf(stderr, "[输入] 一代 Joy-Con HID：%s 报 Pro 产品号 0x2009，设备信息说是 Joy-Con (%s)：按一代 Joy-Con %s只读（#2697）\n", id, side ? "R" : "L", side ? "右" : "左");
+    send_attach_sub(d, source, generation, 0x40, 1);
+    send_attach_sub(d, source, generation, 0x03, 0x30);
+}
+
 static void attach_device(IOHIDDeviceRef device) {
     CFNumberRef pid_cf = IOHIDDeviceGetProperty(device, CFSTR(kIOHIDProductIDKey));
     int pid = 0;
@@ -268,7 +292,12 @@ static void attach_device(IOHIDDeviceRef device) {
     IOHIDDeviceRegisterInputReportCallback(device, d->report_buf, 0x200, report_cb, d);
     int want = atomic_load(&g_want), pad_want = atomic_load(&g_pad_want);
     uint64_t generation = d->generation;
+    // #2697：系统不认的 Pro 产品号先问设备信息——一对第三方分体手柄切到 Joy-Con 模式时两只都报 0x2009、GameController 不认，机身只在这里分得出
+    //   （回 3 = 真 Pro，照旧）；系统认得的真 Pro 归系统传感器控制，一笔原始命令都不发
+    uint8_t info[0x40]; int ask_info = 0;
+    if (raw_pid == JC_PID_PRO && !gc_motion_control) { d->devinfo_wait = 1; ask_info = prepare_sub_locked(d, 0x02, 0, info); }
     pthread_mutex_unlock(&g_mu);
+    if (ask_info) IOHIDDeviceSetReport(device, kIOHIDReportTypeOutput, 0x01, info, sizeof info);
     if (!want && pad_want) send_attach_sub(d, device, generation, 0x03, 0x30);   // D2：只要按键也要全报告
     if (want) {
         send_attach_sub(d, device, generation, 0x40, 1);     // enable IMU
@@ -276,6 +305,15 @@ static void attach_device(IOHIDDeviceRef device) {
         fprintf(stderr, "[输入] Joy-Con HID 六轴：已接通 %s（shared）\n",
                 pid == JC_PID_L ? "L" : (pid == JC_PID_PRO ? "Pro" : "R"));
     }
+}
+
+int s2a_joycon_half_entry(uint64_t registry_id) {
+    if (!registry_id) return 0;
+    pthread_mutex_lock(&g_mu);
+    jc_dev *d = find_registry_locked(registry_id);
+    int half = d && (d->product_id == JC_PID_L || d->product_id == JC_PID_R);
+    pthread_mutex_unlock(&g_mu);
+    return half;
 }
 
 static void detach_device(IOHIDDeviceRef device) {

@@ -223,7 +223,8 @@ static partial class Build   // 影响翻译产物的那段（包记录切片、
 
         if (Metal.Init(NoMac ? null : (MacMetal, MacRecord, "macosx"), IosLib ? (IosMetal, IosRecord, "iphoneos") : null, Work, NJ) is { } broken) { Say(broken); return 1; }
         Phase("读表 / 键摘要");
-        Translate(); GuestBuild(); Packs.Clear(); var res = Finish(); Phase("翻译与逐键收尾");   // 着色器包记录只在键摘要与翻译里读：翻完即放（审计 #1417 P1-77：原先留到进程结束）
+        Translate(); Phase("翻译与逐键收尾");   // 翻译段单独计时：GuestBuild 末尾自己打「客体输入」，原先放在它之后，翻译耗时全记到「客体输入」名下、这一段恒为 0（12-06 #2647 误读 4138 秒）
+        GuestBuild(); Packs.Clear(); var res = Finish();   // 着色器包记录只在键摘要与翻译里读：翻完即放（审计 #1417 P1-77：原先留到进程结束）
         bool flushed = Defer.Count > 0;
         var c1cb = Task.Run(C1CbFill);   // 两张表：编批库期间并发算（批库只往反射写库名，不动两张表读的 MSL / c1 / 绑定）
         if (flushed)
@@ -303,7 +304,7 @@ static partial class Build   // 影响翻译产物的那段（包记录切片、
     }
 
     // ---------------- 逐键收尾 ----------------
-    static readonly string[] VAR = { "_bv.metal", "_bv.json", "_bp.metal", "_bp.json", "_bf.metal", "_bf.json", "_ft.metal", "_ft.json" };
+    static readonly string[] VAR = { "_bv.metal", "_bv.json", "_bf.metal", "_bf.json", "_ft.metal", "_ft.json" };
     static PyDict Json(string text) => (PyDict)Py.FromJson(JsonNode.Parse(text));
     static PyDict BoJson(string key, string sfx) { var v = Json(BOM[key][sfx]); v.Remove("xfp"); return v; }
     internal static void PutJson(Side sd, string name, PyDict v) => sd.Put(name, U8.GetBytes(Py.Dumps(v)));
@@ -392,18 +393,18 @@ static partial class Build   // 影响翻译产物的那段（包记录切片、
         var srcB = have["_b.metal"]; var plain = have.GetValueOrDefault("_b.plain.metal");
         Defer[key] = plain;   // 库随它那一批编（UnityFlush）；编不过时退回逐键、再不行去掉额外入口
         MAC.Put(key + "_b.metal", U8.GetBytes(srcB));
-        return (key, "ok", "", Variants(key, refl));
+        return (key, "ok", "", Variants(key, refl, srcB));
     }
     static bool PyIn(string x, object c) => c switch { string s => s.Contains(x, StringComparison.Ordinal), PyDict d => d.ContainsKey(x), System.Collections.IList l => l.Cast<object>().Any(e => e is string es && es == x), _ => false };   // Python 的 x in c
     static bool Truthy(object v) => v switch { null => false, bool b => b, string s => s.Length > 0, PyNum n => n.Text != "0" && n.Text != "0.0", long l => l != 0, int i => i != 0, _ => true };
 
-    static PyDict Variants(string key, PyDict refl)
+    static PyDict Variants(string key, PyDict refl, string srcB)
     {
         var v = VarSrc.GetValueOrDefault(key) ?? new();
         foreach (var sfx in new[] { "_bv", "_bp", "_ft", "_bf" }) { MAC.Drop(key + sfx + ".metallib"); IOS?.Drop(key + sfx + ".metallib"); }
         refl.Remove("vin"); refl.Remove("pull"); refl.Remove("fetch");
         var st = (string)refl["stage"];
-        if (st == "vs") { VinBuild(key, refl, v); PullBuild(key, refl, v); }
+        if (st == "vs") { VinBuild(key, refl, v); PullBuild(key, refl, srcB); }
         if (st == "ps") { FtBuild(key, v); BfBuild(key, refl, v); }
         WriteRefl(key, refl);
         return refl;
@@ -423,20 +424,22 @@ static partial class Build   // 影响翻译产物的那段（包记录切片、
         Count("vin inputs", shadows.Count); Count("vin float only", shadows.Cast<object>().Count(s => !PyIn("sint", s) && !PyIn("uint", s)));
     }
     // 拉取式顶点输入库 <键>_bp（S2A.Dsh DshPull，照上游参考实现（MIT）dmsh_pull 的 pull_finish）：逐键编、与 _b 同编译参数；编过才写 refl["pull"]（宿主有它才建无顶点描述的管线）。
+    //   源码从这一键的 _b.metal（全部入口、压平后，翻译写出的原文）现生成，不进翻译缓存：它只依赖 _b.metal 与 Pull.cs，生成是几处正则改写、比翻译便宜得多；
+    //   Metal 库照旧按 MSL 内容寻址，_bp 没变就复用。12-06 前 _bp 随翻译存进缓存、Pull.cs 进翻译器指纹，改一次 Pull.cs 全部着色器重译（一款 19612 支、558 秒）。
     //   不读顶点属性的（"no stage input"）本来就没有顶点描述可变，不计；认不出形状的打 [RED]、照常出包（这支的管线一直按本笔顶点布局建）
-    static void PullBuild(string key, PyDict refl, Dictionary<string, string> v)
+    static void PullBuild(string key, PyDict refl, string srcB)
     {
-        if (!v.ContainsKey("_bp.metal"))
+        var (text, info) = DshPull.Variant(srcB);
+        if (text == null)
         {
-            var why = v.TryGetValue("_bp.json", out var pj) && Json(pj).TryGetValue("pull_fail", out var pf) ? pf as string : null;
-            if (!string.IsNullOrEmpty(why)) { Count("pull not generated"); Say($"[RED] {key}: no pulling library ({why}): its pipelines are always built for the draw's vertex layout"); }
+            if ((string)info != "no stage input") { Count("pull not generated"); Say($"[RED] {key}: no pulling library ({info}): its pipelines are always built for the draw's vertex layout"); }
             return;
         }
-        var e = VarLib(key, "_bp", v["_bp.metal"]);
+        var e = VarLib(key, "_bp", text);
         if (e != null) { Count("pull failed"); Say($"[RED] {key}: the pulling library does not compile ({Trunc(e, 120)}): its pipelines are always built for the draw's vertex layout"); return; }
-        var info = (PyDict)Json(v["_bp.json"])["pull"];
-        refl["pull"] = info;
-        Count("pull generated"); Count("pull inputs", ((System.Collections.IList)info["inputs"]).Count);
+        var pi = (PyDict)info;
+        refl["pull"] = pi;
+        Count("pull generated"); Count("pull inputs", ((System.Collections.IList)pi["inputs"]).Count);
     }
     static void FtBuild(string key, Dictionary<string, string> v)
     {
@@ -488,7 +491,12 @@ static partial class Build   // 影响翻译产物的那段（包记录切片、
         //   11-05 时之笛第十二版测试设备1：首帧前预热 259 支映射了 116 段批库 394 MB、Metal 内部 1529 MB，低区开局只剩 110 MB，进 3D 崩在分配失败
         long unityCap = Unity.VinBatchMax(Environment.GetEnvironmentVariable("DMSH_UNITY_BATCH_MB") ?? "0.5");
         IReadOnlyDictionary<string, string> vinSrc = VinSrc;   // 落盘的视图，取值才读（原先整份拷进字典）
-        var plan = Unity.MakePlan(new TextView(deferKeys, SrcB), Hot, UNITY, vinSrc, vinCap, unityCap: unityCap);
+        // 编批库正式计数之前的准备（逐键摘要、查批成员索引）单独计数（12-06 #2647 Windows 热缓存：这一段 15–30 分钟没有计数器，界面停在上一段「两张表」或「0/1」，玩家当卡住取消）
+        Unity.Plan plan;
+        using (var prep = new Ticker("直连库·编批库准备·摘要", deferKeys.Count))
+            plan = Unity.MakePlan(new TextView(deferKeys, k => { var b = SrcB(k); prep.Step(); return b; }), Hot, UNITY, vinSrc, vinCap, unityCap: unityCap);   // MakePlan 每键源码只取一次
+        var vinPickReps = plan.Reps.Where(vinSrc.ContainsKey).ToList();
+        using var look = new Ticker("直连库·编批库准备·查缓存", plan.Reps.Count + vinPickReps.Count);
         var dgMemo = new ConcurrentDictionary<string, string>(StringComparer.Ordinal);
         string Dg(string k) => dgMemo.GetOrAdd(k, x => Unity.Dg(Text(x)));   // 按当前源码；同一份只算一次（换源码时作废，见 srcOver 处）
         List<string> Group(string k) => plan.Same.TryGetValue(k, out var l) ? new[] { k }.Concat(l).ToList() : new List<string> { k };
@@ -497,7 +505,7 @@ static partial class Build   // 影响翻译产物的那段（包记录切片、
         //   翻译器改一条指令只动 3% 的支，现行切法下仍要重编约一半的批。这里先查每个代表键「上次编进了哪一批」（批成员索引，Unity.ReuseIndex），
         //   那一批的库还在、键在批里的那段源码与现在逐字节同、批里过半成员仍在用，就整批拿来（库里多出的已不用的函数无害：宿主按 fn_prefix 取函数）；
         //   其余键照原切法切批编译。判据只认输出字节（成员段摘要），不靠声明改了什么
-        var reuse = Unity.ReuseIndex.Pick(plan.Reps, tg.Select(x => x.T).ToList(), Metal.IdentHex, k => Dg(k), k => Text(k), "u");
+        var reuse = Unity.ReuseIndex.Pick(plan.Reps, tg.Select(x => x.T).ToList(), Metal.IdentHex, k => Dg(k), k => Text(k), "u", tick: () => look.Step());
         // 封顶时旧批只在索引记了整批源码量、且不超上限时拿来：没记的是封顶前编的大批，拿回来运行时照样整批建库
         if (unityCap > 0) foreach (var n in reuse.Where(kv => kv.Value.Size < 0 || kv.Value.Size > unityCap).Select(kv => kv.Key).ToList()) { reuse.Remove(n); Count("unity reuse over cap"); }
         var units = plan.Order;
@@ -513,7 +521,7 @@ static partial class Build   // 影响翻译产物的那段（包记录切片、
                 foreach (var n in clash) reuse.Remove(n);
             }
         }
-        var vinReuse = Unity.ReuseIndex.Pick(plan.Reps.Where(vinSrc.ContainsKey).ToList(), tg.Select(x => x.T).ToList(), Metal.IdentHex, k => Dg(k) + "_" + Unity.Sha256Hex(vinSrc[k])[..16], k => vinSrc[k], "v", k => Dg(k));
+        var vinReuse = Unity.ReuseIndex.Pick(vinPickReps, tg.Select(x => x.T).ToList(), Metal.IdentHex, k => Dg(k) + "_" + Unity.Sha256Hex(vinSrc[k])[..16], k => vinSrc[k], "v", k => Dg(k), () => look.Step());
         var vinCovered = new HashSet<string>(vinReuse.Values.SelectMany(r => r.Keys), StringComparer.Ordinal);
         var vinReps = plan.Reps.Where(k => !vinCovered.Contains(k)).ToList();
         var vinPlanOrder = vinCovered.Count == 0 ? plan.VinOrder : Unity.VinPlan(vinReps, Hot, UNITY, Dg, vinSrc, vinCap).Order;
@@ -607,16 +615,18 @@ static partial class Build   // 影响翻译产物的那段（包记录切片、
             Put(h.Keys, h.Name); Count("unity reused batches"); Count("unity reused keys", h.Keys.Count);
         }
         // 进度按待编源码 MB 计，不按批数：Metal 编译耗时与源码字节成正比（11-04 Spare-host 实测 0.14 → 7.6 → 24.5 秒 / 0.06 → 12 → 39 MB），批又是大的先编，
-        //   按批数外推把开头的大批当常态（Pokopia 2,696 批：头 105 批是批数的 4%、字节的 17%，编到这里报「还剩 11 小时」，按字节与实测吞吐折算约 2.2 小时）。拿来的批不编、不计
+        //   按批数外推把开头的大批当常态（Pokopia 2,696 批：头 105 批是批数的 4%、字节的 17%，编到这里报「还剩 11 小时」，按字节与实测吞吐折算约 2.2 小时）。
+        //   拿来的批不编，但照它的源码 MB 计进度（Tick）：原先不计，热缓存全拿来时计数停在「0/1」十几分钟（12-06 #2647 Windows，回填 1559 批 763 秒），玩家当卡住取消。Mb 仍只算要编的（决定放宽路数）
+        look.Dispose();   // 准备段到此结束（活动记录先报它结束，再由编批库计数接上）
         int Mb(long n) => (int)Math.Max(1, (n + (1 << 20) - 1) >> 20);
-        var jobs = reuse.Values.Select(h => (Run: (Action)(() => Reused(h, false)), Mb: 0, Name: "reused " + h.Name)).Concat(vinReuse.Values.Select(h => (Run: (Action)(() => Reused(h, true)), Mb: 0, Name: "reused vin " + h.Name)))
-            .Concat(units.Select(b => (Run: (Action)(() => OneBatch(b)), Mb: Mb(b.Sum(k => plan.Len[k])), Name: $"u{Dg(b[0])} ({b.Count} keys)"))).Concat(vinPlanOrder.Select(b => (Run: (Action)(() => VinOne(b)), Mb: Mb(b.Sum(k => Unity.PyLen(vinSrc[k]))), Name: $"vin {Dg(b[0])} ({b.Count} keys)"))).ToList();
+        var jobs = reuse.Values.Select(h => (Run: (Action)(() => Reused(h, false)), Mb: 0, Tick: Mb(h.Keys.Sum(k => plan.Len[k])), Name: "reused " + h.Name)).Concat(vinReuse.Values.Select(h => (Run: (Action)(() => Reused(h, true)), Mb: 0, Tick: Mb(h.Keys.Sum(k => Unity.PyLen(vinSrc[k]))), Name: "reused vin " + h.Name)))
+            .Concat(units.Select(b => (Run: (Action)(() => OneBatch(b)), Mb: Mb(b.Sum(k => plan.Len[k])), Tick: Mb(b.Sum(k => plan.Len[k])), Name: $"u{Dg(b[0])} ({b.Count} keys)"))).Concat(vinPlanOrder.Select(b => (Run: (Action)(() => VinOne(b)), Mb: Mb(b.Sum(k => Unity.PyLen(vinSrc[k]))), Tick: Mb(b.Sum(k => Unity.PyLen(vinSrc[k]))), Name: $"vin {Dg(b[0])} ({b.Count} keys)"))).ToList();
         int lanes = jobs.Any(j => j.Mb > 0) ? LiveLanes("编批库") : NJ; using var wide = Metal.Widen(lanes, jobs.Any(j => j.Mb > 0) ? "编批库" : null);   // 全拿缓存（没有要编的批）不读内存、不打行；先于 Ticker：活动记录报放宽后的路数
-        using var tk = new Ticker("直连库·编批库（MB）", jobs.Sum(j => j.Mb));
+        using var tk = new Ticker("直连库·编批库（MB）", jobs.Sum(j => j.Tick));
         // 一项编了很久当场记一行（0400A3A01EE4C000 Windows 出包：编批库一小时一批都没编完、被无进展看门狗停掉，日志里一行都没有，定不了是哪批）
         Parallel.ForEach(InOrder(jobs), new ParallelOptions { MaxDegreeOfParallelism = Pool(lanes) }, j =>
         {
-            var sw = Stopwatch.StartNew(); j.Run(); tk.Step(j.Mb);
+            var sw = Stopwatch.StartNew(); j.Run(); tk.Step(j.Tick);
             if (sw.Elapsed.TotalSeconds >= SlowJobS) Say($"[unity] slow: {j.Name}, {j.Mb} MB, {sw.Elapsed.TotalSeconds:F0} s");
         });   // 大的先编；拼源码与回填在多出的那些线程里做，Metal 不断粮
         var vinOrder = vinPlanOrder;
@@ -838,8 +848,11 @@ static partial class Build   // 影响翻译产物的那段（包记录切片、
         Count("se wanted", want.Count);
         var all = Keys.Where(k => MAC.Has(k + "_b.metal")).ToList();
         Count("se tried", all.Count);
-        // 进度：这一段在「编批库」计数满了之后才跑，没计数器时界面停在 100% 像卡住（0.6.0 实测 1 万多键单核十几分钟）。按键计：改写完一键不计，编完（成或败）才计
+        // 进度：这一段在「编批库」计数满了之后才跑，没计数器时界面停在 100% 像卡住（0.6.0 实测 1 万多键单核十几分钟）。
+        //   两个计数、总数都是真实键数（界面显示「已完成 / 总数」与「个 / 分钟」，不能虚报格数）：「…改写」改写完一键计一格（12-06 #2647：热缓存时改写要几分钟，原先不计、停在 1/N）；
+        //   「采样模拟变体」编完（成或败）或不用编才计
         int lanes = LiveLanes("采样模拟变体"); using var wide = Metal.Widen(lanes, "采样模拟变体");
+        using var tr = new Ticker("直连库·采样模拟变体改写", all.Count, 0, false);   // 只吃 CPU 的逐键改写，不写活动记录（路数是编译的）
         using var tk = new Ticker("直连库·采样模拟变体", all.Count);
         var vs = new VarTexts();   // 改写好的变体源码落盘（Spill），不常驻：D-3AYB 9.9 万键款全放内存要 50 多 GB
         Parallel.ForEach(InOrder(all), new ParallelOptions { MaxDegreeOfParallelism = Pool(lanes) }, k =>
@@ -853,7 +866,7 @@ static partial class Build   // 影响翻译产物的那段（包记录切片、
                 if (v == s0) { Count("se nothing to emulate"); return; }
                 vs.Set(k, v); done = false;
             }
-            finally { if (done) tk.Step(); }
+            finally { tr.Step(); if (done) tk.Step(); }
         });
         VarBatches("_se", "se", all, vs, lanes, tk, k => SeOk(k, want),
             (k, e2) => { Count("se failed"); Say($"[RED] {k}: the sampler-emulation variant does not compile ({Trunc(e2, 120)}): the device compiles it at first use"); });
@@ -919,7 +932,8 @@ static partial class Build   // 影响翻译产物的那段（包记录切片、
         Count("vp vertex shaders", vs.Count);
         if (union == 0) return;
         int lanes = LiveLanes("顶点补齐变体"); using var wide = Metal.Widen(lanes, "顶点补齐变体");
-        using var tk = new Ticker("直连库·顶点补齐变体", vs.Count);   // 进度：同 SeFinish，先逐键补齐（只吃 CPU），再按批合编（VarBatches），编完才计
+        using var tr = new Ticker("直连库·顶点补齐变体改写", vs.Count, 0, false);   // 进度：同 SeFinish，两个计数都按真实键数：逐键补齐（只吃 CPU）计「…改写」，按批合编（VarBatches）编完或不用编才计「顶点补齐变体」
+        using var tk = new Ticker("直连库·顶点补齐变体", vs.Count);
         var src = new VarTexts(); var masks = new ConcurrentDictionary<string, (uint Got, int N)>(StringComparer.Ordinal);
         Parallel.ForEach(InOrder(vs), new ParallelOptions { MaxDegreeOfParallelism = Pool(lanes) }, k =>
         {
@@ -936,7 +950,7 @@ static partial class Build   // 影响翻译产物的那段（包记录切片、
                 src.Set(k, v + $"\nvertex float4 dm_vp_mask_{got:x}() {{ return float4(0.0); }}\n");   // 掩码随库带：宿主从函数名读（nvn_mtl.m vp_pack；批库里是 s<键>_main0_vpmask_<十六进制>）
                 masks[k] = (got, added.Count); done = false;
             }
-            finally { if (done) tk.Step(); }
+            finally { tr.Step(); if (done) tk.Step(); }
         });
         VarBatches("_vp", "vp", vs, src, lanes, tk, k => { Count("vp built"); Count("vp padded outputs", masks[k].N); },
             (k, e) => { Count("vp failed"); Say($"[RED] {k}: the padded vertex variant (user(locn) mask {masks[k].Got:#x}) does not compile ({Trunc(e, 120)}): the device makes one per pair at first use"); });

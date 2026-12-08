@@ -17,7 +17,7 @@ def fetch(x, tid, target, cache, env=os.environ):
     import patches
     ns = types.SimpleNamespace(private=str(cache), r={})
     try:
-        dirs = patches.index_dirs(ns, {'id': tid}, str(Path(x) / 'exefs'), 'ios' if target == 'ios' else 'mac')
+        dirs = patches.index_dirs(ns, {'id': tid}, str(Path(x) / 'exefs'), target if target in patches.MOBILE else 'mac')   # 手机包（iOS / 安卓）同一过滤口径
     except Exception as e:   # 查库是附加：任何意外都不挡出包（同 patches.prepare）
         return {}, [f'【黄】社区补丁：取统一包出错，这次不带：{type(e).__name__}: {e}']
     out, say = {}, []

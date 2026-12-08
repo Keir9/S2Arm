@@ -23,12 +23,12 @@ import ShellUI
 
 // 每款签名状态（宿主 ios/app.m s2a_shell_game_sign_state，0.6.0：签名证书是游戏状态的一部分）：期望按 s2a_shell.h 的码手写——
 //   就绪、可玩：1 没证书 / 2 别的团队 / 3 证书已换 / 4 签名格式老 → 「需要签名证书」各带原因（主按钮直接导证书，不先显示可玩）；
-//   5 有证书仍被拒 → 需要在电脑上更新；6 App 团队读不出、导入的证书被拒 → 「需要签名证书」（不是装 App 的那张）；0 → 照清单可玩；资源包不在 → 仍是需要游戏数据（先缺数据）；约定号对不上 → 需要在电脑上更新（先于签名）
+//   5 有证书仍被拒 → 需要在电脑上更新；6 App 团队读不出、导入的证书被拒 → 「需要签名证书」（不是装 App 的那张）；7 重签被拒且包名与描述文件 App ID 不符 → 照实写原因（#2714）；0 → 照清单可玩；资源包不在 → 仍是需要游戏数据（先缺数据）；约定号对不上 → 需要在电脑上更新（先于签名）
 @MainActor @Test func signStateMarksOnlyPlayableGames() {
-    let ids = (1...9).map { String(format: "01000000000%d0000", $0) }
+    let ids = (1...9).map { String(format: "01000000000%d0000", $0) } + ["0100000000100000"]
     let cat = Catalogue.parse(Data(("{\"schema\":1,\"games\":[" + ids.map { "{\"title_id\":\"\($0)\",\"name\":\"x\"}" }.joined(separator: ",") + "]}").utf8),
                               baseDirectory: URL(fileURLWithPath: "/"))
-    let code: [String: Int32] = [ids[0]: 1, ids[1]: 2, ids[2]: 3, ids[3]: 4, ids[4]: 5, ids[5]: 0, ids[6]: 1, ids[7]: 1, ids[8]: 6]
+    let code: [String: Int32] = [ids[0]: 1, ids[1]: 2, ids[2]: 3, ids[3]: 4, ids[4]: 5, ids[5]: 0, ids[6]: 1, ids[7]: 1, ids[8]: 6, ids[9]: 7]
     let model = S2ArmShellHostModel(catalogue: cat, play: { _ in }, installState: { $0 == ids[6] ? 0 : 1 },
                                     needsHostUpdate: { $0 == ids[7] }, signState: { code[$0] ?? 0 })
     model.refreshGameData()
@@ -42,6 +42,8 @@ import ShellUI
     #expect(state[ids[6]] == .needsGameData, "资源包不在 → 仍是需要游戏数据")
     #expect(state[ids[7]] == .needsGameUpdate, "约定号对不上 → 需要在电脑上更新（先于签名）")
     #expect(state[ids[8]] == .needsCertificate(.notInstallerCertificate), "6 → 需要签名证书（不是装 App 的那张）")
+    guard case .broken(let reason, let detail, _) = state[ids[9]] else { Issue.record("7 → 照实写原因的卡片，实际 \(String(describing: state[ids[9]]))"); return }
+    #expect(reason == "Signing rejected: app ID mismatch" && detail.contains("wildcard (*)"), "7 → 原因：包名与描述文件 App ID 不符、办法：电脑重推或通配描述文件")
 }
 
 // 证书导好 → 宿主状态码变 0 → 下一次重判卡片自己回「可以玩」（不用杀 App）

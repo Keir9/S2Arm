@@ -106,7 +106,7 @@ class StageBudgetEnv(unittest.TestCase):
     def test_windows_direct_receives_explicit_cli_jobs(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
-            run = SimpleNamespace(out=root, step=lambda label, action: action(), sh=Mock(), say=Mock())
+            run = SimpleNamespace(out=root, step=lambda label, action: action(), sh=Mock(), say=Mock(), ev=Mock())   # 同真 Run：direct 没出直连库时记 direct_skipped
             (root / 'metal').mkdir(); (root / 'metal' / 'metal.exe').write_bytes(b'')
             with patch.object(oneclick_win, 'WIN', True), \
                  patch.object(oneclick_win, 'prebuilt', return_value=root / 'prebuilt'), \

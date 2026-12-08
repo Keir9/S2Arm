@@ -21,6 +21,7 @@ REW=$C "$PY" "$H/tests/rewrite_eh_hdr_test.py" || { echo "🔴 rewrite_eh_hdr_te
 REW=$C "$PY" "$H/tests/rewrite_as36_test.py" || { echo "🔴 rewrite_as36_test：36 位老 SDK 写死的可随机区 / 栈区没认出、认错或 TRAP 表头不符（#1503）"; rc=1; }
 REW=$C "$PY" "$H/tests/rewrite_sainit_test.py" || { echo "🔴 rewrite_sainit_test：分配器初始化闸（StandardAllocator 入口压小）的补丁岛编码或门表行不符"; rc=1; }
 REW=$C "$PY" "$H/tests/rewrite_vib_test.py" || { echo "🔴 rewrite_vib_test：震动句柄个数清零（GetVibrationDeviceHandles 外层，D-4Q6P）换字不符或形状不同时没跳过"; rc=1; }
+REW=$C "$PY" "$H/tests/rewrite_pac_test.py" || { echo "🔴 rewrite_pac_test：指针认证去密钥（pac_strip / 改写点 ldra，#2542 / #2612）换字或补丁岛编码不符"; rc=1; }
 DEPS=$("$PY" "$H/pack/rewriter.py" deps-path) || { echo "🔴 取不到 C 改写器固定依赖（pack/rewriter.py deps-path）"; exit 1; }
 AB="$H/build/rewriter-api-test"
 # 固定构建目录的缓存记着上次配置时的源码路径：同一棵树先后跑过不同目录布局的分支（源码搬了目录）时，CMake 拒绝配置

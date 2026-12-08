@@ -113,7 +113,7 @@ typedef struct {
     struct gl_vao default_vao;                            // 0 号顶点数组（GLES 缺省顶点数组）：每个上下文一个、不共享（GLES 3.2 §10.3.1 容器对象）
     uint32_t dirty;                                       // GLD_*：哪些状态变了、下一笔绘制要重取管线 / 重绑
 } gl_state;
-enum { GLE_CULL = 1, GLE_DEPTH = 2, GLE_STENCIL = 4, GLE_SCISSOR = 16, GLE_POLY_OFFSET = 32, GLE_COLOR_TABLE = 64, GLE_FB_SRGB = 128, GLE_DEBUG = 256, GLE_DEBUG_SYNC = 512 };   // gl_state.enable 的位；混合开关在 color[i].blend
+enum { GLE_CULL = 1, GLE_DEPTH = 2, GLE_STENCIL = 4, GLE_SCISSOR = 16, GLE_POLY_OFFSET = 32, GLE_COLOR_TABLE = 64, GLE_FB_SRGB = 128, GLE_DEBUG = 256, GLE_DEBUG_SYNC = 512, GLE_CLIP0 = 1024 /* … GLE_CLIP0 << 7：GL_CLIP_DISTANCE0..7 */ };   // gl_state.enable 的位；混合开关在 color[i].blend
 enum { GLD_PIPE = 1, GLD_DSS = 2, GLD_VP = 4, GLD_SC = 8, GLD_RES = 16, GLD_VB = 32 };
 extern __thread gl_state *gl_cur;   // 本线程的当前上下文状态（egl.m 在 MakeCurrent 时设；每个线程各绑各的，同 EGL 规范）
 void gl_set_error(GLenum e);      // 只记第一个（规范：多个错误时 glGetError 逐个取，这里只留第一个，够用到普查出现反例为止）
@@ -158,6 +158,7 @@ extern id<MTLDevice> gl_dev; extern id<MTLSharedEvent> gl_ev;
 
 // #272 纹理片导出：目标序号、逐笔绑定、指定级附件视图；未知目标回-1，无存储回nil。
 int gl_tex_slot(GLenum target);                          // 2D 0 / 立方体 1 / 2D 数组 2 / 3D 3
+GLenum gl_tex_target(GLuint name);                        // 纹理对象的目标（建出 / 第一次绑定时定）；没有这个名字或还没定 → 0（gl_fb.m 的 glNamedFramebufferTexture 用）
 int gl_tex_sampler_slot(const char *glsl_type);          // 采样器 GLSL 类型 → 同上的目标序号（阴影同非阴影；不认 = -1）
 int gl_tex_prepare(const struct gl_program *p);         // 本笔开渲染编码器前，GPU 组好采样需要的 mip / cube
 void gl_tex_context_drop(gl_state *st);                  // 释放默认纹理；宿主栈，上下文最终释放前调用

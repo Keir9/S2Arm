@@ -110,20 +110,40 @@ extension LauncherView {
         .controllerRingRadius(LauncherTheme.Focus.rowRadius)
     }
 
-    /// 游戏卡片右键菜单（游戏库结构 v3）：开始游戏、出包、启动设置、在访达中显示、移动到其他位置、清除缓存、删除
+    /// 游戏卡片右键菜单：项和灰的说明行都来自 model.cardMenuRows（0.7.3，离屏核对图 CardMenuPreview 用同一份），这里只接动作
     @ViewBuilder func cardMenu(_ game: GameSummary) -> some View {
-        let reachable = game.location.state != "offline" && game.location.state != "missing"
-        if game.playable && reachable {
-            Button { model.play(game, uiLanguage: uiLanguage) } label: { Label(loc.t("library.play"), systemImage: "play.fill") }
+        ForEach(model.cardMenuRows(game)) { row in
+            switch row.kind {
+            case .item(let enabled, let danger):
+                Button(role: danger ? .destructive : nil) { cardMenuAction(row.id, game) } label: { Label(cardMenuText(row.title), systemImage: row.symbol) }
+                    .disabled(!enabled)
+            case .note:
+                Text(cardMenuText(row.title))   // 不可点的一行：上面几项为什么灰
+            case .divider:
+                Divider()
+            }
         }
-        Button { model.exportFor = game.id } label: { Label(loc.t("s2arm.export.action"), systemImage: "shippingbox") }.disabled(!reachable)
-        Button { displayFor = game.id } label: { Label(txt("library.menu.launchSettings"), systemImage: "gearshape") }.disabled(!reachable)
-        Divider()
-        Button { model.reveal(game) } label: { Label(txt("library.menu.reveal"), systemImage: "folder") }.disabled(game.location.path.isEmpty)
-        Button { moveGame(game) } label: { Label(txt("library.menu.move"), systemImage: "arrow.right.doc.on.clipboard") }.disabled(!reachable || game.location.state == "none" || model.gameJobHeld(game.id))   // 这款被占着才灰（出别的款照常搬）
-        Button { model.clearCache(game) } label: { Label(txt("library.menu.clearCache"), systemImage: "sparkles") }.disabled(!reachable || model.busy)   // 整库口径（clearCache 注释）
-        Divider()
-        Button(role: .destructive) { deleteFor = game } label: { Label(txt("game.delete"), systemImage: "trash") }
+    }
+
+    private func cardMenuText(_ title: CardMenuRow.Title) -> String {
+        switch title {
+        case .mac(let key): return loc.t(key)
+        case .shared(let key): return txt(key)
+        case .busy: return model.busyHint(loc) ?? ""
+        }
+    }
+
+    private func cardMenuAction(_ id: String, _ game: GameSummary) {
+        switch id {
+        case "play": model.play(game, uiLanguage: uiLanguage)
+        case "export": model.exportFor = game.id
+        case "launchSettings": displayFor = game.id
+        case "reveal": model.reveal(game)
+        case "move": moveGame(game)
+        case "clearCache": model.clearCache(game)
+        case "delete": deleteFor = game
+        default: break
+        }
     }
 
     func moveGame(_ game: GameSummary) {
@@ -326,13 +346,17 @@ struct HeroUpdateButton: View {
                 .overlay(alignment: .bottom) { SGradeUpgradeBar(progress: p).padding(.horizontal, 16).padding(.bottom, 6) }
                 .controllerID("hero.update").accessibilityIdentifier("hero.update.running")
             } else if case .update = state {
-                Button { model.updateGame(game) } label: { Label(txt("update.hint.button"), systemImage: "arrow.triangle.2.circlepath") }
-                    .controllerButtonStyle(ConsolePlayButtonStyle()).disabled(model.mainHolds(game.id) || model.phoneHolds(game.id))
+                // 0.7.3：窄窗 / 长译文放不下整句收成图标（同「导出…」），不截成半句；让位优先于「导出…」（layoutPriority 1）
+                Button { model.updateGame(game) } label: { HeroFitLabel(title: txt("update.hint.button"), symbol: "arrow.triangle.2.circlepath") }
+                    .controllerButtonStyle(ConsolePlayButtonStyle()).layoutPriority(1).accessibilityLabel(txt("update.hint.button"))
+                    .disabled(model.entryBlockKey(game) != nil)
+                    .blockHint(model.entryBlockKey(game).map(txt))   // 0.7.3：灰时悬停说为什么（在玩 / 在出这款 / 在推这款）
                     .controllerID("hero.update").accessibilityIdentifier("hero.update")
                     .launcherTooltip(txt("update.hint.tail"), placement: .above)
             } else {
-                Button {} label: { Label(txt("update.hint.upToDate"), systemImage: "checkmark.circle") }
-                    .controllerButtonStyle(ConsolePillButtonStyle()).disabled(true)
+                Button {} label: { HeroFitLabel(title: txt("update.hint.upToDate"), symbol: "checkmark.circle") }
+                    .controllerButtonStyle(ConsolePillButtonStyle()).layoutPriority(1).disabled(true)
+                    .launcherTooltip(txt("update.hint.upToDate"), placement: .above).accessibilityLabel(txt("update.hint.upToDate"))
                     .controllerID("hero.update").accessibilityIdentifier("hero.update.upToDate")
             }
         }
@@ -358,12 +382,12 @@ struct HeroUpdateLines: View {
     @ViewBuilder var body: some View {
         let reasons = model.updateReasons(game).compactMap(S2ArmLauncherModel.updateReasonKey).reduce(into: [String]()) { if !$0.contains($1) { $0.append($1) } }   // libGen / shaderMiss 同着色器那句：只写一次
         let run = model.gameUpdate(game)
-        let incomplete = run.map { $0.running ? [] : $0.incomplete } ?? []
         let failure = run.flatMap { $0.running ? nil : $0.failure }
         // 更新只改电脑上这份：这款装到过设备的，做完说一句手机上那份要再导一次（不然玩家以为手机上已经是新的）
         let sendAgain = run.map { !$0.running && $0.failure == nil } == true && game.iphoneInstalledAt != nil
-        // #1961：要整款重新出包（宿主约定号变了、上一次更新回的就是要重出、或刚找回原件）→ 按钮下写建议 + 给「重新出包」，玩家点了才排
+        // #1961：要整款重新出包（宿主约定号变了、上一次更新回的就是要重出、或刚找回原件）→ 按钮下写按原因的建议 + 给「重新出包」，玩家点了才排
         let repackNote = model.repackNoteNeeded(game)
+        let incomplete = model.updateIncompleteLines(game)
         if game.iphoneReady, !reasons.isEmpty || !incomplete.isEmpty || failure != nil || sendAgain || repackNote || run?.running == true {
             VStack(alignment: .leading, spacing: 3) {
                 // 正在更新：当前这一段的计数、速度、还剩多久（重编着色器库一段可能几小时，只看整单百分比分不出卡没卡；11-21）
@@ -389,9 +413,9 @@ struct HeroUpdateLines: View {
                     Label(txt("update.relink.done"), systemImage: "checkmark.circle")
                         .font(.manrope(12, .medium)).foregroundStyle(.white.opacity(0.85)).fixedSize(horizontal: false, vertical: true)
                 }
-                // #1961：建议重新出包（不自动排）：说清为什么、时间较长、不点也照旧能玩；玩家点「重新出包」才排进整款重出（repackWholeGame）
+                // #1961：建议重新出包（不自动排）：按真实原因说清为什么（repackNoteKey）、时间较长；玩家点「重新出包」才排进整款重出（repackWholeGame）
                 if repackNote {
-                    Label(txt("update.repackNote"), systemImage: "shippingbox")
+                    Label(txt(model.repackNoteKey(game)), systemImage: "shippingbox")
                         .font(.manrope(12, .medium)).foregroundStyle(.white.opacity(0.85)).fixedSize(horizontal: false, vertical: true)
                         .accessibilityIdentifier("update.repackNote." + game.id)
                     if run?.running != true {
@@ -417,6 +441,75 @@ struct HeroUpdateLines: View {
             }
             .shadow(color: .black.opacity(0.45), radius: 6, y: 1)
             .accessibilityElement(children: .contain).accessibilityIdentifier("update.lines." + game.id)
+        }
+    }
+}
+
+/// 整句放得下就带字，放不下（窄窗、法语这类长译文）只留图标，不截成半句（同游戏卡「导出…」fitLabel；说明在悬停 / 读屏里）
+struct HeroFitLabel: View {
+    let title: String
+    let symbol: String
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            Label(title, systemImage: symbol).lineLimit(1).fixedSize()
+            Image(systemName: symbol)
+        }
+    }
+}
+
+/// 详情区安卓那一格（0.7.3，androidEntry）：iPhone 那排下面单独一行、固定一个位置，出过包前后只换文字和状态、不跳行——
+///   没出过 → 次按钮「出安卓包」；出过、catalog android.update 有项 → 主色「更新这款 · 安卓（Beta）」+ 下面橙色原因；空 → 灰「无需更新 · 安卓（Beta）」；
+///   安卓出包关着 → 不出。点了都走 exportAndroid（点下时现读手机列表，连着唯一一台就接着推）；同款被占着时置灰，悬停说原因（entryBlockKey）
+struct HeroAndroidButton: View {
+    @ObservedObject var model: S2ArmLauncherModel
+    @EnvironmentObject var loc: Localizer
+    let game: GameSummary
+    private func txt(_ id: String) -> String { BackendText.launcherText(id, language: loc.lang.sharedCode) }
+
+    @ViewBuilder var body: some View {
+        let android = txt("batch.android")
+        let block = model.entryBlockKey(game, queue: true, androidCheck: true)
+        switch model.androidEntry(game) {
+        case .firstPack:
+            Button { Task { await model.exportAndroid(game.id) } } label: { Label(txt("exportgame.android.start"), systemImage: "shippingbox").lineLimit(1).fixedSize() }
+                .controllerButtonStyle(ConsolePillButtonStyle())
+                .disabled(block != nil).blockHint(block.map(txt))
+                .controllerID("hero.android").accessibilityIdentifier("hero.androidFirstPack")
+        case .update:
+            Button { Task { await model.exportAndroid(game.id) } } label: { Label(txt("update.hint.button") + " · " + android, systemImage: "arrow.triangle.2.circlepath").lineLimit(1).fixedSize() }
+                .controllerButtonStyle(ConsolePlayButtonStyle())
+                .disabled(block != nil).blockHint(block.map(txt))
+                .controllerID("hero.android").accessibilityIdentifier("hero.androidUpdate")
+        case .upToDate:
+            Button {} label: { Label(txt("update.hint.upToDate") + " · " + android, systemImage: "checkmark.circle").lineLimit(1).fixedSize() }
+                .controllerButtonStyle(ConsolePillButtonStyle()).disabled(true)
+                .controllerID("hero.android").accessibilityIdentifier("hero.androidUpdate.upToDate")
+        case .hidden:
+            EmptyView()
+        }
+    }
+}
+
+/// 安卓「更新这款」下的橙色原因（同 HeroUpdateLines 的原因行）：android.update 有几样写几行，不认识的码不写
+struct HeroAndroidUpdateLines: View {
+    @ObservedObject var model: S2ArmLauncherModel
+    @EnvironmentObject var loc: Localizer
+    let game: GameSummary
+    private func txt(_ id: String) -> String { BackendText.launcherText(id, language: loc.lang.sharedCode) }
+
+    @ViewBuilder var body: some View {
+        if case .update(let codes) = model.androidUpdateButton(game) {
+            let keys = codes.compactMap(S2ArmLauncherModel.androidUpdateReasonKey)
+            if !keys.isEmpty {
+                VStack(alignment: .leading, spacing: 3) {
+                    ForEach(keys, id: \.self) { key in
+                        Label(txt(key), systemImage: "arrow.triangle.2.circlepath")
+                            .font(.manrope(12, .medium)).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .shadow(color: .black.opacity(0.45), radius: 6, y: 1)
+                .accessibilityElement(children: .contain).accessibilityIdentifier("android.update.lines." + game.id)
+            }
         }
     }
 }

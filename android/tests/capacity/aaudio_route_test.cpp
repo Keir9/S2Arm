@@ -31,15 +31,15 @@ int main() {
  fake_disconnect();s2a_aaudio_service(audio);assert(fake_count()==2);
  cpu_set_t after;assert(!sched_getaffinity(0,sizeof(after),&after));assert(CPU_EQUAL(&narrow,&after));
  s2a_aaudio_close(audio);fake_fail(1);audio=nullptr;
- assert(s2a_aaudio_open(1,48000,2,1000,&audio)==AAUDIO_ERROR_INTERNAL && audio==nullptr && fake_count()==3);
+ assert(s2a_aaudio_open(1,48000,2,1000,&audio)==AAUDIO_ERROR_INTERNAL && audio==nullptr && fake_count()==4);   // 省电一次 + 回退低延迟一次
  fake_fail(0);s2a_capacity_leave(0);
  // Legacy split still inherits the caller's mask, preserving its diagnostic arm.
  setenv("S2A_DEBUG_CAPACITY_AFFINITY","split",1);s2a_capacity_test_reset_mode();s2a_capacity_enter(0);
  assert(!sched_getaffinity(0,sizeof(narrow),&narrow));fake_expect(&narrow);audio=nullptr;
- assert(s2a_aaudio_open(1,48000,2,1000,&audio)==AAUDIO_OK && audio && fake_count()==4);
+ assert(s2a_aaudio_open(1,48000,2,1000,&audio)==AAUDIO_OK && audio && fake_count()==5);
  s2a_aaudio_close(audio);s2a_capacity_leave(0);
  // Off uses ordinary full calling context.
  setenv("S2A_DEBUG_CAPACITY_AFFINITY","0",1);fake_expect(&full);audio=nullptr;
- assert(s2a_aaudio_open(1,48000,2,1000,&audio)==AAUDIO_OK && audio && fake_count()==5);s2a_aaudio_close(audio);
+ assert(s2a_aaudio_open(1,48000,2,1000,&audio)==AAUDIO_OK && audio && fake_count()==6);s2a_aaudio_close(audio);
  return 0;
 }

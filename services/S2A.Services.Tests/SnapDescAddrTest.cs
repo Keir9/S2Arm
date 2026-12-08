@@ -30,7 +30,7 @@ namespace S2A.Services.Tests
             var saved = Ryujinx.HLE.S2AHooks.IpcAddr39;
             try
             {
-                List<S2A.Services.SnapLog.Desc> Parse() { fixed (byte* m = msg) return S2A.Services.SnapLog.ParseDescs(m, msg.Length); }
+                List<S2A.Services.SnapLog.Desc> Parse() { fixed (byte* m = msg) return S2A.Services.SnapLog.ParseDescs(m, msg.Length, new List<S2A.Services.SnapLog.Desc>()); }
                 Ryujinx.HLE.S2AHooks.IpcAddr39 = &FakeAddr36;
                 var d = Parse();
                 rows.Add(("① X 描述符补回高位", $"0x{X:x} / 0x40", d.Count > 0 ? $"0x{d[0].Addr:x} / 0x{d[0].Size:x}" : "没解出"));

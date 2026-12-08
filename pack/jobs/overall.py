@@ -11,8 +11,27 @@
 - 权重 = plan 事件里各里程碑的本机实测（source=history 且有样本的 expected；source=reuse 的按记录、缺了 0；pack/jobs/milestones.py），
   每步至少 1 秒；有任何一步没有实测 → 各步等权。
   与前端分段条的分段宽度同一口径（ExportSessionView / ExportPages.cs weights）。
-- 当前里程碑内部的完成度 = 本步已用时 ÷ 本步 expected，最多 STEP_CAP；没有历史时为 0（只在换步时前进，不编常数）。
-  计数器不参与：同一步里几个计数器先后出现、互不嵌套，任何一个都不代表整步。
+- 当前里程碑内部的完成度：
+  · 有历史（timed）：本步已用时 ÷ 本步 expected，最多 STEP_CAP。计数器不参与。
+  · 没有历史（untimed，各步等权）：本步自己的进度条，即这条 progress 事件的 done / total（前端本步小进度条显示的就是它：
+    Mac JobProgress.fraction、Windows MilestoneTrack.Fraction；阶段工具的事件里它是 core.stage_progress 选出的 main 计数），最多 STEP_CAP。
+    12-05：本机第一次出某种包（各步都没有历史），原先本步内一律 0、只在换步时跳，解包 79 秒整体一直 0%、本步小进度条却在走，玩家以为卡死。
+    两个旧坑正面处理：
+    ① 同一步里几个计数器先后出现、互不嵌套（11-11「91% 又跳回 40%」）→ 按这条事件的计数算出的值可能比上一条小，但整体取历史最大（下面），
+      所以不回退；步内封顶 STEP_CAP，本步没做完时不把整步算满。换步后按新一步的计数从 0 算（新一步的前面各步权重已整算进去）。
+      不另记「本步内最大值」：本步的前段权重固定，算出值随步内完成度单调，整体取最大已等价。
+    ② 小计数一报满就把整步算完（11-21「更新这款」一开头 1/1 → 50% 卡几小时）→ 只认总数 ≥ FINE_TOTAL（20）的计数：
+      与 core.stage_progress 的逐项计数（counters）同一个门槛；收尾各段 1/1、「刷新各阶段 k/10」「出包 6/5」这类步序计数都进不来。
+      counters 额外收的「直连库·」短计数（如拉取基础管线 12 项）这里也不认：短计数报满同样会把整步一下推到高位，与上面同理。
+      作业自己发的字节计数（core.progress，unit B）总数天然 ≥ 20，照认。
+    ③ 同一步里几个计数器同时在走（12-05 Windows 安卓直连步：直连抽取 5961 项与 S2Arm 抽取 5963 项并行，前者先满）：原先只看这条事件的主计数，
+      整体跟着跑得快的那个到 95% 后停住，另一个还要走十几秒。本步完成度改为本步里出现过的各个够格计数完成比例的平均（按名字记，跑完的按满算），
+      每条事件带上这一秒读到的全部计数（core.stage_progress 的 updates），不只主计数。新计数器刚出现时平均值会变小，整体取历史最大不回退，
+      平均值追上来以后接着走。没有名字的计数（作业自己的字节计数 core.progress）按同一个计数器算，与原先一致。
+    ④ 本步自己的步序计数：名字与本步标签（plan 的 label，如「准备资源」）相同的计数是编排层按本步各子阶段报的「已做完几段 / 共几段」，
+      天然覆盖整步，总数不足 FINE_TOTAL 也认（②防的是只覆盖一小段的短计数）。各子阶段是黑盒、没有更细的真实计数时，本步靠它走。
+    剩下的取舍：一步里前一个计数器跑满、后一个才从 0 开始（如直连步翻译与收尾满了、编批库才开编），平均值掉下去，整体停在高位直到后一个追上；
+    不按「第几个计数器」拼，因为一步里有几个计数器事先不知道，拼出来的数照样会回退。
 - overall = (前面各步权重和 + 本步权重 × 本步完成度) ÷ 权重总和，最多 RUN_CAP；只增不减（取历史最大）。
 - 成功的结果事件（state succeeded / completed）才到 1。失败、取消停在原处。
 - 没有 plan 的作业（装到手机、续签、删除、装回、更新手机上的 S2Arm…）：按「第几步 / 共几步」（core.begin 的 number / count）推，
@@ -26,6 +45,7 @@
 
 STEP_CAP = 0.95
 RUN_CAP = 0.99
+FINE_TOTAL = 20   # untimed 步内只认总数不少于它的计数（同 core.stage_progress 逐项计数的门槛）
 
 
 class Overall:
@@ -35,6 +55,8 @@ class Overall:
         self.timed = False       # 有没有历史（决定本步内部按时间推不推）
         self.current = None
         self.started = 0.0
+        self.labels = {}         # 里程碑 id → 标签（④ 本步自己的步序计数按它认）
+        self.counts = {}         # 本步里出现过的够格计数：名字 → 完成比例（③）
 
     def plan(self, milestones):
         def measured(m):   # 同前端 Milestone.measured（PackModels.cs / Milestones.swift）：复用的步按记录（缺了 0），有本机历史的取它，其余算没有
@@ -43,6 +65,7 @@ class Overall:
                 return float(e or 0)
             return float(e) if m.get("source") == "history" and (m.get("samples") or 0) > 0 and isinstance(e, (int, float)) else None
         rows = [(m.get("id"), measured(m)) for m in milestones or [] if m.get("id")]
+        self.labels = {m.get("id"): m.get("label") for m in milestones or [] if m.get("id") and m.get("label")}
         if not rows:
             return
         self.timed = all(e is not None for _, e in rows) and sum(e for _, e in rows) > 0
@@ -50,8 +73,9 @@ class Overall:
         if self.value is None or getattr(self, "stepped", False):   # plan 到之前按步算的值作废，从 0 按 plan 推（出包的 plan 在第一条 1/1 阶段之后马上到，那时还是 0）
             self.value, self.stepped = 0.0, False
 
-    def feed(self, kind, elapsed, milestone, state=None, step=None, steps=None, done=None, total=None, sub=False):
-        """一条事件 → 这条事件该带的 overall（None = 本作业没有整单进度）；sub = 阶段工具的子计数（不参与按步插值）"""
+    def feed(self, kind, elapsed, milestone, state=None, step=None, steps=None, done=None, total=None, sub=False, updates=None):
+        """一条事件 → 这条事件该带的 overall（None = 本作业没有整单进度）；sub = 阶段工具的子计数（只对没有 plan 的作业有意义：那里不参与按步插值；有 plan 的 untimed 步内照认，见文件头）；
+        updates = 这条事件读到的各个计数 [(名字, 已完成, 总数)]（core.stage_progress 一次读到的全部行，各取最新），没给就按 done / total 算一个无名计数"""
         if self.weights is None:
             return self._by_steps(kind, state, step, steps, None if sub else done, None if sub else total)
         if kind == "result":
@@ -61,11 +85,19 @@ class Overall:
         ids = [mid for mid, _ in self.weights]
         if milestone in ids:
             if milestone != self.current:
-                self.current, self.started = milestone, elapsed
+                self.current, self.started, self.counts = milestone, elapsed, {}
             k = ids.index(milestone)
             before = sum(w for _, w in self.weights[:k])
             w = self.weights[k][1]
-            inside = min(STEP_CAP, max(0.0, elapsed - self.started) / w) if self.timed and w > 0 else 0.0
+            if self.timed:
+                inside = min(STEP_CAP, max(0.0, elapsed - self.started) / w) if w > 0 else 0.0
+            else:   # 本步各个够格计数的平均完成比例（③ ④）；还没有够格计数时算 0，整体取历史最大不回退
+                rows = updates if updates is not None else [(None, done, total)] if kind == "progress" else []
+                own = self.labels.get(milestone)
+                for name, d, t in rows:
+                    if isinstance(d, (int, float)) and isinstance(t, (int, float)) and t > 0 and (t >= FINE_TOTAL or (own and name == own)):
+                        self.counts[name] = min(1.0, max(0.0, d / t))
+                inside = min(STEP_CAP, sum(self.counts.values()) / len(self.counts)) if self.counts else 0.0
             total = sum(w for _, w in self.weights)
             raw = min(RUN_CAP, (before + w * inside) / total) if total > 0 else 0.0
             self.value = max(self.value, raw)

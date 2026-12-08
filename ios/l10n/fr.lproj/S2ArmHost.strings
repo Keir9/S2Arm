@@ -255,6 +255,11 @@
 "vpad.menu.stickTuning.note" = "Zone morte / Saturation externe / Exposant de réponse";
 "vpad.menu.sticks" = "Sticks";
 "vpad.menu.title" = "Réglages du jeu";
+"vpad.warm.progress" = "Préparation des shaders %1$@/%2$@";
+"vpad.warm.title" = "Préparation des shaders";
+"vpad.warm.etaSeconds" = ", environ %ld s";
+"vpad.warm.etaMinutes" = ", environ %ld min";
+"vpad.warm.first" = " + %ld à la première utilisation";
 "vpad.rumble" = "Vibration du jeu";
 "vpad.rumble.level.0" = "Très faible";
 "vpad.rumble.level.1" = "Faible";

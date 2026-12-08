@@ -93,6 +93,9 @@ int s2a_guest_tick_from_host_ns(uint64_t host_ns, uint64_t *out) {
     abort();
 }
 int s2a_nvn_render_cond(void) { abort(); }
+uint64_t s2a_guest_tick_hz(void) { abort(); }
+// HLE 命令影子的隔离帧数：rp_exec.c 在游戏领先一帧时写它，本夹具不链 HLE 层
+int s2a_hle_cmdshadow_quar_frames;
 static void *record(uint32_t op, size_t payload) {
     size_t n = (sizeof(op_hdr) + payload + 7) & ~(size_t)7;
     REQUIRE(n <= sizeof commands.bytes - commands.size);

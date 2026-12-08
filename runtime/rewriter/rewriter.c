@@ -2235,6 +2235,7 @@ static const char* sys_differs(uint32_t w, char* buf, size_t n) {
   return buf;
 }
 static void scan(void);
+static int pac_word(uint32_t w, uint32_t* nw, const char** k);
 #define DATA_MIN_EXC 64   /* 至少这么多 hvc/smc/dcps（苹果和 Horizon 用户态都不会执行）才算「代码段里有数据」的证据 */
 static int in_code(A a) {
   size_t w = (size_t)a / 4;
@@ -2350,8 +2351,9 @@ static void scan(void) {
   for (A a = 0; a < hi; a += 4) {
     if (a >= 4 && a < hdr) continue;
     if (a < (A)g->text ? !in_code(a) : !cp_tail(a)) continue;   /* 代码段外只看社区补丁写进尾巴的字（#1628） */
-    uint32_t w = iw(a);
+    uint32_t w = iw(a), nw;
     const char* k = NULL;
+    const char* pk;
     int arg = 0;
     if ((w & 0xffe0001f) == 0xd4000001) {
       k = "svc";
@@ -2377,6 +2379,8 @@ static void scan(void) {
          同一进程内语义等价（同输入同输出、只占高 32 位） */
       k = "pacga";
       arg = (int)(w & 0x001f03ff);
+    } else if (pac_word(w, &nw, &pk) == 2) {   /* ldraa / ldrab 单条普通取数表达不了（pac_strip 留了原字）：进补丁岛算地址再取数 */
+      k = "ldra";
     } else if ((w & 0xffe0001f) == 0xd4200000 && ((w >> 5) & 65535) >= 0xb000 &&
                ((w >> 5) & 65535) <= 0xbfff) {
       gap(a, "brk", "brk #0x%x：macOS 内核截走 0xB000–0xBFFF，进程无声被杀", (w >> 5) & 65535);
@@ -3449,7 +3453,7 @@ static void gensite(Site* s) {
   int N = x.w & 31;
   /* 「恢复 sp 后还用 sp 以下数据」的函数里（sp_dynamic）：只有 x18 普通点走得通（plain → 挑死寄存器，不写 sp 以下）；
    *   别的生成器的块都会压 sp 以下，记缺口报红，不悄悄盖游戏数据（11-11 一款第一方动作游戏） */
-  if (!noredzone() && sp_danger(s->at)) {
+  if (!noredzone() && !eq(s->kind, "ldra") && sp_danger(s->at)) {   /* ldra 的块不碰栈 */
     int plainish = eq(s->kind, "x18") && !in(x.m, "br|blr|ret|b|bl") && !(eq(x.m, "ldr") && !strchr(operand_text(&x), '[')) &&
                    !pre(operand_text(&x), "sp, ") && !pre(operand_text(&x), "wsp, ");
     if (eq(s->kind, "x18") && in(x.m, "cbz|cbnz|tbz|tbnz")) {
@@ -3565,6 +3569,25 @@ static void gensite(Site* s) {
       emit(LDUR(tmp, 31, -24));
       emit(LDUR(T, 31, -16));
     }
+    emit(branch(here(), s->at + 4));
+    bump(s->kind);
+  } else if (eq(s->kind, "ldra")) {
+    /* ldraa / ldrab 去掉认证（见 pac_strip）、单条普通取数表达不了的两种：
+     *   不回写、偏移 < -256：sub Xt, Xn, #-off；ldr Xt, [Xt]（Xt 先当地址再收结果，Xt == Xn 也对）
+     *   回写、偏移超出 [-256, 255]：add / sub Xn, Xn, #|off|；ldr Xt, [Xn]（Xn = Xn + off 即前变址回写值）
+     *   偏移是 8 的倍数、|off| ≤ 4096；4096 用 #1, lsl #12。不压栈、不借寄存器 */
+    const uint32_t w = iw(s->at);
+    const int n = (w >> 5) & 31, t = w & 31, wb = (w >> 11) & 1;
+    int off = (int)(((w >> 12) & 0x1ff) | ((w >> 22) & 1) << 9);
+    off = (off & 0x200 ? off - 0x400 : off) * 8;
+    if (n == 18 || t == 18)
+      fail("RuntimeError: %" PRIx64 " %s %s：用到 x18 且偏移超出单条取数范围，块未实现", (uint64_t)s->at, x.m, operand_text(&x));
+    if (!wb && t == 31)   /* 目的 xzr：sub 的 31 号是 sp，不能当地址临时 */
+      fail("RuntimeError: %" PRIx64 " %s %s：目的 xzr 且偏移超出单条取数范围，块未实现", (uint64_t)s->at, x.m, operand_text(&x));
+    const int d = wb ? n : t, mag = off < 0 ? -off : off;
+    const uint32_t imm = mag == 4096 ? 1u : (uint32_t)mag, sh = mag == 4096 ? 1u : 0u;
+    emit(off < 0 ? SUBI((uint32_t)d, (uint32_t)n, imm, sh) : ADDI((uint32_t)d, (uint32_t)n, imm, sh));
+    emit(LDR((uint32_t)t, (uint32_t)d, 0u));
     emit(branch(here(), s->at + 4));
     bump(s->kind);
   } else if (eq(s->kind, "pacga")) {
@@ -5658,7 +5681,7 @@ static int outputs(void) {
             g->below ? (g->ohos ? "ohos-below-sp-v1" : "android-below-sp-v1")
                      : (g->ohos ? "ohos-sp-safe-v1" : "android-sp-safe-v1"));
   }
-  if (!noredzone() && g->bias)
+  if (!g->ohos && g->bias)
     fprintf(f, "# LOAD_BIAS\t0x%zx\n", g->bias);
   fprintf(f, "# PATCH_OFF\t");
   hex(f, g->po);
@@ -5861,9 +5884,9 @@ static void load(void) {
     g->po2 = (g->imagesize + 0xffff) & ~0xffffULL;   /* 后岛：键页后按 64 KB 对齐（只在双岛下用） */
     g->split = g->po2 / 2;
   } else {
-    /* 仅 Apple：data 起点落进 text 末尾所在的 16 KB 宿主页时，基址前移 bias 使「基址 + data」对齐宿主页；
+    /* Apple 与安卓（鸿蒙的签名模块映射不认，仍为 0）：data 起点落进 text 末尾所在的 16 KB 宿主页时，基址前移 bias 使「基址 + data」对齐宿主页；
      * 追加的键页、补丁区按同一网格对齐（同 patch_nso.py LOAD_BIAS / _al；不共页时 bias = 0，与原式相同） */
-    g->bias = !noredzone() && g->data < ((g->text + 0x3fff) & ~(size_t)0x3fff) ? (0x4000 - (g->data & 0x3fff)) & 0x3fff : 0;
+    g->bias = !g->ohos && g->data < ((g->text + 0x3fff) & ~(size_t)0x3fff) ? (0x4000 - (g->data & 0x3fff)) & 0x3fff : 0;
     size_t key0 = ((g->len + g->bias + 0x3fff) & ~0x3fffULL) - g->bias;   /* 不留空余时的键页：空余已够的模块布局与原先逐字节相同 */
     g->key = ((g->len + g->bias + KEY_TAIL_MIN + 0x3fff) & ~0x3fffULL) - g->bias;
     g->len += 0x4000 + (g->key - key0);   /* 键页后挪几页补丁区 po 跟着挪几页：po ≥ 键页末（key + 0x4000） */
@@ -5989,6 +6012,83 @@ static void rel_upgrade(void) {
   }
   if (n) msg("独占存补 release：共 %d 处%s\n", n, n > 16 ? "（上面只列前 16 处）" : "");
 }
+/* 指针认证一律按「不开密钥」改成确定性语义（#2542 / #2612；与 pacga 确定性化、ARMeilleure #854 同口径）：签名 / 认证 / 去签名不改寄存器，
+ *   带认证的返回 / 跳转 / 调用 / 取数同普通的。不能原生执行：
+ *   ① 没有 PAuth 的 CPU（ARMv8.2）上非提示空间的 retab / braa / blraa / ldraa / pacia / autia / xpaci 是未分配编码，执行即 SIGILL；
+ *   ② 有 PAuth 的宿主（苹果、安卓、鸿蒙）上签名与认证用宿主进程的密钥，密钥不跟游戏状态走：签名处与认证处密钥一不同就认证失败
+ *      （有 FEAT_FPAC 直接陷入，否则指针被破坏）。提示空间的 paciasp / autiasp 等在旧 CPU 上本是空操作，有 PAuth 的 CPU 上会真签、真认证，同样改。
+ *   为什么等价：签名全部去掉后游戏里不再有带签名的值，认证 / 去签名作用在未签名的规范地址（高位全 0）上原样返回，与「签了再认证」的结果相同。
+ *   所以必须整类一起改：只去签名不去认证（或反之）认证必然失败。pacga（通用校验值，不改指针）另走确定性实现的改写点，不在这里。
+ *   单字原地等长替换、分析前做（后面的函数边界、跳转目标、x18 分析看到的就是 ret / br / blr / ldr）。ldraa / ldrab 单条普通取数表达不了的
+ *   （不回写且偏移 < -256、回写且偏移超出 [-256, 255]）留原字，scan() 记改写点 ldra 进补丁岛（算地址 + 取数两条）。
+ *   eretaa / eretab 只在 EL1 以上可执行，用户态代码不会有，不改。orig（开自旋改写时才有）同步改。
+ * 回：0 不是指针认证指令；1 *nw 为等长替换字；2 要进补丁岛（ldra） */
+static int pac_word(uint32_t w, uint32_t* nw, const char** k) {
+  if ((w & 0xfffff01fu) == 0xd503201fu) {   /* 提示空间 hint #imm：7 xpaclri、8/10 pacia1716/pacib1716、12/14 autia1716/autib1716、24–31 paciaz…autibsp */
+    unsigned imm = (w >> 5) & 0x7f;
+    if (imm == 7 || imm == 8 || imm == 10 || imm == 12 || imm == 14 || (imm >= 24 && imm <= 31)) {
+      *nw = NOP;
+      *k = "pac_hint";
+      return 1;
+    }
+    return 0;
+  }
+  if ((w & 0xffff0000u) == 0xdac10000u) {   /* 数据处理（单源）64 位 opcode2 = 1：0–7 pacia…autdb（Rn 任意）、8–15 paciza…autdzb、16/17 xpaci/xpacd（Rn = 31） */
+    unsigned op = (w >> 10) & 0x3f;
+    if (op < 8 || (op < 18 && ((w >> 5) & 31) == 31)) {
+      *nw = NOP;
+      *k = op < 16 ? "pac_sign_auth" : "pac_xpac";
+      return 1;
+    }
+    return 0;
+  }
+  if ((w & 0xfffffbffu) == 0xd65f0bffu) {   /* retaa / retab → ret */
+    *nw = 0xd65f03c0u;
+    *k = "pac_ret";
+    return 1;
+  }
+  if ((w & 0xfffff81fu) == 0xd61f081fu || (w & 0xfffff800u) == 0xd71f0800u) {   /* braaz / brabz、braa / brab → br Xn */
+    *nw = 0xd61f0000u | (w & 0x3e0u);
+    *k = "pac_br";
+    return 1;
+  }
+  if ((w & 0xfffff81fu) == 0xd63f081fu || (w & 0xfffff800u) == 0xd73f0800u) {   /* blraaz / blrabz、blraa / blrab → blr Xn */
+    *nw = 0xd63f0000u | (w & 0x3e0u);
+    *k = "pac_blr";
+    return 1;
+  }
+  if ((w & 0xff200400u) == 0xf8200400u) {   /* ldraa / ldrab Xt, [Xn, #simm10 × 8]{!}：M = bit 23，S = bit 22，imm9 = [20:12]，W = bit 11 */
+    int off = (int)(((w >> 12) & 0x1ff) | ((w >> 22) & 1) << 9);
+    off = (off & 0x200 ? off - 0x400 : off) * 8;
+    uint32_t nt = w & 0x3ffu;   /* Rn、Rt 原位 */
+    *k = "pac_ldr";
+    if (!(w & 0x800u) && off >= 0)
+      *nw = LDR(0u, 0u, (uint32_t)off / 8) | nt;   /* ldr Xt, [Xn, #off]（无符号缩放立即数，0–4088） */
+    else if (!(w & 0x800u) && off >= -256)
+      *nw = LDUR(0u, 0u, off) | nt;                 /* ldur Xt, [Xn, #off] */
+    else if ((w & 0x800u) && off >= -256 && off <= 255)
+      *nw = 0xf8400c00u | (((uint32_t)off & 511) << 12) | nt;   /* ldr Xt, [Xn, #off]!（前变址） */
+    else {
+      *k = "pac_ldr_site";
+      return 2;
+    }
+    return 1;
+  }
+  return 0;
+}
+static void pac_strip(void) {
+  const A hdr = g->text >= 0x80 && !memcmp(g->img + 0x10, "NRO0", 4) ? 0x80 : 0;   /* NRO 头是数据，同 scan() */
+  for (A i = 0; i + 4 <= (A)g->text; i += 4) {
+    if (i >= 4 && i < hdr) continue;
+    uint32_t w = u32(g->img + i), nw;
+    const char* k;
+    int r = pac_word(w, &nw, &k);
+    if (r != 1) continue;   /* 2（ldra 进补丁岛）由 scan() 记改写点、计数 */
+    put(i, nw);
+    if (g->orig) wr32(g->orig + i, nw);
+    bump(k);
+  }
+}
 static int attempt(const s2a_rewrite_request* r, const s2a_rewrite_options* options, FILE* log, size_t* front, int* dual,
                    size_t* gaps0, Pair** carry, size_t* ncarry) {
   RW *prev = g, *ctx = calloc(1, sizeof(*ctx));
@@ -6027,6 +6127,7 @@ static int attempt(const s2a_rewrite_request* r, const s2a_rewrite_options* opti
     code_rows();
     acq_upgrade();
     rel_upgrade();
+    pac_strip();
     sdk_addr_cut();
     boundaries();
     scan();

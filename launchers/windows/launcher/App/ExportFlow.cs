@@ -33,8 +33,20 @@ public sealed partial class EnvironmentWindow
     private readonly Dictionary<string, string> gameRelink = new(StringComparer.OrdinalIgnoreCase);
     /// <summary>上一次「更新这款」回了要整款重出、原件在（#1961，诊断 facts.action = repack）：按钮下写建议 +「重新出包」按钮，不自动排（玩家点了才排）</summary>
     private readonly Dictionary<string, bool> gameRepack = new(StringComparer.OrdinalIgnoreCase);
+    /// <summary>上一次更新带 action 那条诊断的 facts.why（为什么要整款重出，建议句按它出）与那条黄字原句（画了建议句就不再重复列）</summary>
+    private readonly Dictionary<string, string> gameRepackWhy = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, string> gameActionLine = new(StringComparer.OrdinalIgnoreCase);
 
-    private ExportChoice.Update UpdateStateOf(LibraryGame game) => ExportChoice.UpdateState(game.IphoneReady, UpdateReasons(game));
+    /// <summary>更新按钮三态：要整款重新出包算「有事要做」——原因清空了也不出灰色「无需更新」和下方「建议重新出包」并存（同 Mac updateButton）</summary>
+    private ExportChoice.Update UpdateStateOf(LibraryGame game)
+    {
+        var state = ExportChoice.UpdateState(game.IphoneReady, UpdateReasons(game));
+        return state == ExportChoice.Update.UpToDate && RepackNoteNeeded(game) ? ExportChoice.Update.Suggested : state;
+    }
+
+    private bool RepackNoteNeeded(LibraryGame game) =>
+        UpdateRepack.NoteNeeded(UpdateReasons(game), gameRepack.GetValueOrDefault(game.Id),
+            gameRelink.TryGetValue(game.Id, out var relink) && relink == "done", relinkPending: gameRelink.ContainsKey(game.Id) && relink != "done");
 
     /// <summary>点「更新这款」：不二次确认，按钮当场变进度；做完拿结果里还剩的原因换掉提示（空 = 已是最新 → 灰色「无需更新」），再重拉一次 updateHints</summary>
     private async Task UpdateGameAsync(LibraryGame game)
@@ -42,6 +54,7 @@ public sealed partial class EnvironmentWindow
         if (GameUpdating(game.Id) || connectedFolder is null || libraryId is null) return;
         var front = BeginJob(JobKind.Update, game.Id);
         gameUpdating[game.Id] = (null, ""); gameUpdated.Remove(game.Id); gameRelink.Remove(game.Id); gameRepack.Remove(game.Id);
+        gameRepackWhy.Remove(game.Id); gameActionLine.Remove(game.Id);
         Render();
         try
         {
@@ -95,6 +108,8 @@ public sealed partial class EnvironmentWindow
         }
         gameUpdated[game.Id] = (report.Succeeded, report.Succeeded ? "" : report.Message.Length > 0 ? report.Message : report.State, warnings);
         gameRepack[game.Id] = UpdateRepack.Requested(report.Diagnostics);
+        if (UpdateRepack.Why(report.Diagnostics) is { } why) gameRepackWhy[game.Id] = why; else gameRepackWhy.Remove(game.Id);
+        if (UpdateRepack.ActionLine(report.Diagnostics) is { } actionLine) gameActionLine[game.Id] = actionLine; else gameActionLine.Remove(game.Id);
         Render();
     }
 
@@ -145,8 +160,12 @@ public sealed partial class EnvironmentWindow
             }
         }
         else if (state == ExportChoice.Update.Suggested)
-            button = Primary(T("update.hint.button"), () => _ = UpdateGameAsync(game),
-                !BusyFor(game) && game.LocationState is not ("missing" or "offline") && !SGradeUpgrading(game));
+        {
+            // 原判据 !BusyFor && 位置在 && !SGradeUpgrading；灰时悬停说原因（0.7.3）
+            var block = ExportChoice.BlockReasonKey(game.LocationState, SGradeUpgrading(game), BlockingJob(game));
+            button = Primary(T("update.hint.button"), () => _ = UpdateGameAsync(game), block is null);
+            BlockHint(button, block);
+        }
         else
         {
             button = Action("update.button.upToDate", () => { }, enabled: false);
@@ -155,6 +174,51 @@ public sealed partial class EnvironmentWindow
         AutomationId(button, "library.hero.update");
         return button;
     }
+
+    /// <summary>详情区安卓那一格（0.7.3，同 Mac HeroAndroidButton）：iPhone 那排下面单独一行、固定一个位置，出过包前后只换文字和状态、不跳行——
+    /// 没出过 → 次按钮「出安卓包」；出过、catalog android.update 有项 → 主色「更新这款 · 安卓（Beta）」+ 每项一行橙色原因；空 → 灰「无需更新 · 安卓（Beta）」；
+    /// 安卓出包关着 → 没有这一格。点了都走 ExportAndroidAsync（点下时现读手机列表，连着唯一一台就接着推）；置灰时悬停说原因（AndroidBlock）</summary>
+    private Control? AndroidUpdateBlock(LibraryGame game)
+    {
+        var first = ExportChoice.AndroidFirstPack(androidEnabled, game.AndroidReady);
+        var state = ExportChoice.AndroidUpdateState(androidEnabled, game.AndroidReady, game.AndroidUpdate);
+        if (!first && state == ExportChoice.Update.Hidden) return null;
+        var android = T("batch.android");
+        var box = new StackPanel { Spacing = 4, MaxWidth = 720, HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(0, 6, 0, 0) };
+        Button button;
+        if (first)
+        {
+            var block = AndroidBlock(game);
+            button = Action("exportgame.android.start", () => _ = ExportAndroidAsync(game), block is null);
+            AutomationId(button, "library.hero.androidFirstPack");
+            BlockHint(button, block);
+        }
+        else if (state == ExportChoice.Update.Suggested)
+        {
+            var block = AndroidBlock(game);
+            button = Primary(T("update.hint.button") + " · " + android, () => _ = ExportAndroidAsync(game), block is null);
+            AutomationId(button, "library.hero.androidUpdate");
+            BlockHint(button, block);
+        }
+        else
+        {
+            button = Action("update.button.upToDate", () => { }, enabled: false);   // 灰色同 iPhone「无需更新」
+            button.Content = T("update.button.upToDate") + " · " + android;
+            AutomationId(button, "library.hero.androidUpdate");
+        }
+        button.HorizontalAlignment = HorizontalAlignment.Left;
+        box.Children.Add(button);
+        if (!first && state == ExportChoice.Update.Suggested)
+            foreach (var key in (game.AndroidUpdate ?? []).Select(ExportChoice.AndroidReasonKey).OfType<string>())
+                box.Children.Add(new TextBlock { Text = "↻ " + T(key), Foreground = Brush.Parse("#FF9F0A"), FontSize = 13, TextWrapping = TextWrapping.Wrap });
+        AutomationId(box, "android.update");
+        return box;
+    }
+
+    /// <summary>安卓那一格的按钮为什么灰（0.7.3）：原判据 !PhoneBlockedFor && !BusyFor && 位置在 && !SGradeUpgrading && 没在现读手机；
+    /// BusyFor 的作业包含 PhoneBlockedFor 的作业，所以 job 看全部挡着这款的作业。null = 可点</summary>
+    private string? AndroidBlock(LibraryGame game) =>
+        ExportChoice.BlockReasonKey(game.LocationState, SGradeUpgrading(game), BlockingJob(game), PhoneQueued(game.Id), androidUpdating.Contains(game.Id));
 
     /// <summary>更新中这一段的计数：「3214 / 8191 MB · 1.2 MB/s · 还剩约 68 分钟」；没有计数 → 空</summary>
     private string UpdateCountText(string gameId)
@@ -183,15 +247,14 @@ public sealed partial class EnvironmentWindow
         return box;
     }
 
-    /// <summary>按钮下的建议重新出包（#1961）：原因含 hostAbi、上一次更新回了 repack、或刚找回原件 → T("update.repackNote") + 「重新出包」按钮。
-    /// 只建议、不自动排（整款重出要几小时）：玩家点了才走 RepackWholeGameAsync，不点旧包照旧能玩。
-    /// 不只在「建议更新」时写：那次更新后原因可能已清空、按钮变「无需更新」，这句照样要在。样式同 update.hint.tail 的说明小字</summary>
+    /// <summary>按钮下的建议重新出包（#1961）：原因含 hostAbi、上一次更新回了 repack、或刚找回原件 → 按真实原因的建议句（UpdateRepack.NoteKey）+ 「重新出包」按钮。
+    /// 只建议、不自动排（整款重出要几小时）：玩家点了才走 RepackWholeGameAsync。
+    /// 那次更新后原因可能已清空，这句照样要在（按钮同时按「有事要做」出主色「更新这款」，见 UpdateStateOf）。样式同 update.hint.tail 的说明小字</summary>
     private Control? UpdateRepackNote(LibraryGame game)
     {
-        if (!game.IphoneReady || GameUpdating(game.Id)) return null;
-        if (!UpdateRepack.NoteNeeded(UpdateReasons(game), gameRepack.GetValueOrDefault(game.Id),
-                gameRelink.TryGetValue(game.Id, out var relink) && relink == "done")) return null;
-        var line = new TextBlock { Text = T("update.repackNote"), Foreground = Brush.Parse("#A0A0A8"), FontSize = 12, TextWrapping = TextWrapping.Wrap };
+        if (!game.IphoneReady || GameUpdating(game.Id) || !RepackNoteNeeded(game)) return null;
+        var line = new TextBlock { Text = T(UpdateRepack.NoteKey(gameRepackWhy.GetValueOrDefault(game.Id), UpdateReasons(game))),
+            Foreground = Brush.Parse("#A0A0A8"), FontSize = 12, TextWrapping = TextWrapping.Wrap };
         AutomationId(line, "update.repackNote");
         var box = new StackPanel { Spacing = 4, MaxWidth = 720, HorizontalAlignment = HorizontalAlignment.Left };
         box.Children.Add(line);
@@ -207,7 +270,9 @@ public sealed partial class EnvironmentWindow
         // 做好了：说清只换了电脑上这份，设备上要换新版走「导出…」（走查：按钮变灰「无需更新」后，玩家以为手机上也更新了）
         if (done.Ok) box.Children.Add(new TextBlock { Text = "✓ " + T("update.done.next"), Foreground = Brush.Parse("#30D158"), FontSize = 13, TextWrapping = TextWrapping.Wrap });
         if (!done.Ok) box.Children.Add(new TextBlock { Text = "✕ " + B(done.Message), Foreground = Brush.Parse("#FF9F0A"), FontSize = 13, TextWrapping = TextWrapping.Wrap });
-        foreach (var w in done.Warnings)
+        // 画了按原因的建议句：带 action 的那条黄字不再重复列（建议句已说清为什么、「重新出包」按钮就在那里）
+        var actionLine = RepackNoteNeeded(game) ? gameActionLine.GetValueOrDefault(game.Id) : null;
+        foreach (var w in done.Warnings.Where(w => w != actionLine))
             box.Children.Add(new TextBlock { Text = "⚠ " + B(w), Foreground = Brush.Parse("#FFD60A"), FontSize = 13, TextWrapping = TextWrapping.Wrap });
         // #1961：原料和原件都不在 → 黄字下补原件；找回后指去出包页重新出包；选错了写作业层原句
         if (gameRelink.TryGetValue(game.Id, out var relink))
@@ -535,6 +600,22 @@ public sealed partial class EnvironmentWindow
         AutomationId(start, "exportgame.start");
         Grid.SetColumn(start, 2); bar.Children.Add(start);
         body.Children.Add(Card(bar, 18));
+        if (androidEnabled) body.Children.Add(ExportStep("exportgame.android.title", AndroidExportForm(game), "exportgame.android"));
+    }
+
+    /// <summary>导出确认页的安卓（Beta）一组：签名、出法只管 iPhone，安卓用不到；推到哪台安卓手机（可选，不选只出两个文件）+「出安卓包」，
+    /// 起一单只出安卓（StartAndroidExport → export inline platforms=['android'] + androidSerial；作业层判两件套没变就只推不重出）</summary>
+    private Control AndroidExportForm(LibraryGame game)
+    {
+        if (!androidProbed) { androidProbed = true; _ = LoadAndroidPhonesAsync(); }
+        var box = new StackPanel { Spacing = 10 };
+        box.Children.Add(Muted(T("exportgame.android.note"), 13));
+        box.Children.Add(AndroidPhoneRow(game));
+        var go = Action("exportgame.android.start", () => _ = ExportAndroidAsync(game),   // 同详情区「更新这款」：点下时现读手机列表再定推不推
+            !PhoneBlockedFor(game) && game.LocationState is not ("missing" or "offline") && !SGradeUpgrading(game) && !androidUpdating.Contains(game.Id));
+        AutomationId(go, "exportgame.android.start");
+        box.Children.Add(go);
+        return box;
     }
 
     private void RenderExportRun(StackPanel body, LibraryGame game, ExportRun run)

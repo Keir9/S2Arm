@@ -8,7 +8,8 @@ trap 'for q in $PIDS; do kill -KILL "$q" 2> /dev/null; done; rm -rf "$T"' EXIT
 ck() { if eval "$2"; then echo "通 $1"; else echo "不通 $1"; bad=1; fi; }
 mk() { mkdir -p "$T/$1/tools" "$T/$1/build"; git init -q "$T/$1"; printf '#!/bin/bash\necho $$ > .git/s2a_gate.pid; trap "exit 143" TERM\nsleep 300 & echo $! > build/child.pid; wait\n' > "$T/$1/tools/gate.sh"
   (cd "$T/$1" && exec bash tools/gate.sh) & PIDS="$PIDS $!"
-  for _ in $(seq 50); do [ -s "$T/$1/build/child.pid" ] && break; sleep 0.1; done; }
+  # 等假门禁写出子进程 pid（按事件等，12-05：原先最多等 5 秒，满载时假门禁起得慢就假红；120 秒只是兜底，事件一到就走）
+  for _ in $(seq 1200); do [ -s "$T/$1/build/child.pid" ] && break; sleep 0.1; done; }
 mk A; mk B
 ga=$(cat $T/A/.git/s2a_gate.pid); ca=$(cat $T/A/build/child.pid); gb=$(cat $T/B/.git/s2a_gate.pid); cb=$(cat $T/B/build/child.pid)
 o=$(GATE_STOP_WAIT_S=3 bash "$H/tools/gate_stop.sh" "$T/A"); r=$?

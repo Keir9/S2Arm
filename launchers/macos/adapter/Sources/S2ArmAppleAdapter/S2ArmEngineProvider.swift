@@ -258,8 +258,10 @@ public final class S2ArmEngineProvider: EngineProvider {
 
     /// 打 iPhone 包的目标设备探测（targetDevice 作业）：connected / models / osChoices；quick 只给静态机型表、不读设备。
     /// 已连接的安卓手机（androidDevices 作业，adb devices -l）→ {enabled, adb, devices: [{serial, state, model}]}；enabled = 安卓出包开没开。
-    public func androidDevices() async throws -> [String: Any] {
-        try await client.perform("androidDevices").result
+    /// 安卓出包开没开 + adb 列出的手机（pack/jobs/android_export.devices_job；本机没有 adb 时作业层会先下载）。games: true = 每台再列手机上装了哪些游戏
+    ///   （devices[].games = [{gameId, name, packedBy, matchesLibrary}]，另有 appInstalled / appVersion；只总控台要），认不得这个开关的旧作业层不回 games
+    public func androidDevices(games: Bool = false) async throws -> [String: Any] {
+        try await client.perform("androidDevices", extra: games ? ["games": true] : [:]).result
     }
 
     public func targetDevices(quick: Bool = false) async throws -> [String: Any] {
@@ -405,8 +407,12 @@ public struct UpdateGameResult: Equatable {
     public let relinkSource: Bool
     /// 黄字说要整款重出、原件还在（诊断 facts.action = repack，#1961）：前端接着从原件整款重出
     public let repack: Bool
-    public init(reasons: [String], incomplete: [String], relinkSource: Bool = false, repack: Bool = false) {
-        self.reasons = reasons; self.incomplete = incomplete; self.relinkSource = relinkSource; self.repack = repack
+    /// 为什么要整款重出（带 action 那条诊断的 facts.why）：hostAbi = 运行环境的约定变了；shaderSource = 重编着色器库的原料不在。前端按它出建议句
+    public let why: String?
+    /// 带 action 的那条黄字原句：前端画了按原因的建议句时不再重复列它（同一件事只说一句、只一处叫玩家点「重新出包」）
+    public let actionLine: String?
+    public init(reasons: [String], incomplete: [String], relinkSource: Bool = false, repack: Bool = false, why: String? = nil, actionLine: String? = nil) {
+        self.reasons = reasons; self.incomplete = incomplete; self.relinkSource = relinkSource; self.repack = repack; self.why = why; self.actionLine = actionLine
     }
     public init(outcome r: [String: Any], diagnostics: [[String: Any]]) {
         reasons = r["reasons"] as? [String] ?? []
@@ -416,6 +422,9 @@ public struct UpdateGameResult: Equatable {
         }
         relinkSource = hasAction("relinkSource")
         repack = hasAction("repack")
+        let action = diagnostics.first { $0["code"] as? String == "update_incomplete" && ["repack", "relinkSource"].contains(($0["facts"] as? [String: Any])?["action"] as? String) }
+        why = (action?["facts"] as? [String: Any])?["why"] as? String
+        actionLine = (action?["summary"] as? String).flatMap { $0.isEmpty ? nil : $0 }
         // 玩家句在诊断的 summary（作业层 c.diagnostic 的形状，没有 message 字段；#1961）；suggestion 是通用句，不拼进来（整句才能按翻译表译）
         incomplete = diagnostics.filter { $0["code"] as? String == "update_incomplete" }.compactMap { ($0["summary"] as? String).flatMap { $0.isEmpty ? nil : $0 } }
     }

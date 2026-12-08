@@ -23,6 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
 from progress import Ticker   # 出包进度（tools/progress.py，不进阶段键）
 
 BLOCK = 64 * 1024
+SHARED = os.environ.get('S2A_CONSUME') == '1'   # 一键出包 --consume：产物根里不可变输入可以是软链（见 inventory）；没设照旧拒绝软链
 SCHEMA = 2
 HELPER_SHA = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 
@@ -76,6 +77,11 @@ def inventory(root):
                 raise child.lstat_error
             info = child.lstat
             name = relative + '/' + child.rel
+            if stat.S_ISLNK(info.st_mode) and SHARED and image is None:
+                # 一键出包 --consume：产物根 aoc/ 里是指向解包那一份的绝对软链（clonedir --link）——按它指向的普通文件算（签名、字节都取目标）
+                info = os.stat(child.path)
+                if not stat.S_ISREG(info.st_mode):
+                    raise ValueError('shared resource link does not point to a regular file')
             if stat.S_ISDIR(info.st_mode):
                 continue
             elif stat.S_ISREG(info.st_mode):
@@ -201,7 +207,7 @@ def read_digest(path, expected, full, image=None):
     h = hashlib.sha256()
     if image is None:
         opened, now = path.open('rb'), lambda stream: signature(os.fstat(stream.fileno()))
-        settled = lambda: signature(path.lstat())
+        settled = lambda: signature(path.stat())   # 跟随软链（--consume 的共享输入）；普通文件与 lstat 相同
     else:
         opened, now = romfs_list.open_file(path), lambda stream: image_signature(image, romfs_list.file_size(path))
         settled = lambda: image_signature(image, romfs_list.file_size(path))
@@ -275,7 +281,7 @@ def resource_key(root):
             except OSError as e:
                 if 'resource changed' not in str(e):
                     raise
-                new = image_signature(image, romfs_list.file_size(root / name)) if image else signature((root / name).lstat())
+                new = image_signature(image, romfs_list.file_size(root / name)) if image else signature((root / name).stat())
                 notes.append(f'{name}（{sig_diff(sig, new)}）'); sig = new
         return name, {'signature': sig, 'digest': read_current(root / name, full, image)}
     entries = {name: old[name] for name, sig in current.items() if name in old and old[name]['signature'] == sig}

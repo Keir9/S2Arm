@@ -30,8 +30,11 @@ namespace S2A.Services.Tests
         private sealed class VirtualClock : AudioProcessor.IS2AClock
         {
             private long _now = 1_000_000_000L;
+            private long _sleepCalls;
             public long NowNs() => Interlocked.Read(ref _now);
-            public void SleepUntilNs(long untilNs) { long cur; while ((cur = Interlocked.Read(ref _now)) < untilNs && Interlocked.CompareExchange(ref _now, untilNs, cur) != cur) { } }
+            public long SleepCalls => Interlocked.Read(ref _sleepCalls);
+            public void ResetSleepCalls() => Interlocked.Exchange(ref _sleepCalls, 0);
+            public void SleepUntilNs(long untilNs) { Interlocked.Increment(ref _sleepCalls); long cur; while ((cur = Interlocked.Read(ref _now)) < untilNs && Interlocked.CompareExchange(ref _now, untilNs, cur) != cur) { } }
             public void Advance(long ns) => Interlocked.Add(ref _now, ns);
         }
 
@@ -41,13 +44,21 @@ namespace S2A.Services.Tests
         {
             private readonly bool _dropAll;
             private readonly double _speed;   // 设备时钟比墙钟快多少倍（④ 1.01 = 快 1%，#1957 设备钟快于墙钟）
+            private readonly long _quantum;   // > 1 时按离散步长消费（模拟 Apple AudioQueue 每拍交还整块）
             private readonly long _t0 = Clock.NowNs();
             private long _given;
 
-            public FakeSession(bool dropAll, double speed = 1.0) : base(null, SampleFormat.PcmInt16, Rate, 2)
+            public FakeSession(bool dropAll, double speed = 1.0, long quantum = 1) : base(null, SampleFormat.PcmInt16, Rate, 2)
             {
                 _dropAll = dropAll;
                 _speed = speed;
+                _quantum = quantum;
+            }
+
+            private long PlayedFrames()
+            {
+                long played = (long)((Clock.NowNs() - _t0) * _speed * Rate / 1_000_000_000L);
+                return _quantum > 1 ? (played / _quantum) * _quantum : played;
             }
 
             public long S2ABufferedFrames
@@ -59,7 +70,7 @@ namespace S2A.Services.Tests
                         return 0;
                     }
 
-                    long played = (long)((Clock.NowNs() - _t0) * _speed * Rate / 1_000_000_000L);
+                    long played = PlayedFrames();
 
                     lock (this)
                     {
@@ -71,7 +82,7 @@ namespace S2A.Services.Tests
 
             public override void QueueBuffer(AudioBuffer buffer)
             {
-                long played = (long)((Clock.NowNs() - _t0) * _speed * Rate / 1_000_000_000L);
+                long played = PlayedFrames();
 
                 lock (this)
                 {
@@ -81,7 +92,7 @@ namespace S2A.Services.Tests
 
             public void InjectBacklog(long frames)
             {
-                long played = (long)((Clock.NowNs() - _t0) * _speed * Rate / 1_000_000_000L);
+                long played = PlayedFrames();
 
                 lock (this)
                 {
@@ -92,7 +103,7 @@ namespace S2A.Services.Tests
             // 假设备不分「已交设备」与「排着没交」：在途全部当没交，丢到只剩 keep 帧
             public long S2ADropQueuedBeyond(long keepFrames)
             {
-                long played = (long)((Clock.NowNs() - _t0) * _speed * Rate / 1_000_000_000L);
+                long played = PlayedFrames();
 
                 lock (this)
                 {
@@ -119,7 +130,7 @@ namespace S2A.Services.Tests
             public override bool WasBufferFullyConsumed(AudioBuffer buffer) => true;
         }
 
-        private sealed class FakeDriver(bool dropAll, double speed = 1.0) : IHardwareDeviceDriver
+        private sealed class FakeDriver(bool dropAll, double speed = 1.0, long quantum = 1) : IHardwareDeviceDriver
         {
             private readonly ManualResetEvent _update = new(false), _pause = new(true);
             public float Volume { get; set; } = 1f;
@@ -128,7 +139,7 @@ namespace S2A.Services.Tests
 
             public IHardwareDeviceSession OpenDeviceSession(IHardwareDeviceDriver.Direction direction, IVirtualMemoryManager memoryManager, SampleFormat sampleFormat, uint sampleRate, uint channelCount)
             {
-                var s = new FakeSession(dropAll, speed);
+                var s = new FakeSession(dropAll, speed, quantum);
                 Session0 ??= s;
                 return s;
             }
@@ -283,6 +294,27 @@ namespace S2A.Services.Tests
             Row("⑥ 设备停排时每拍交完的在途最大值（有界）", "≤ 2160", $"{d6[^1]}", d6[^1] <= 2160);
             p6.Stop();
             chain6.Dispose();
+
+            // ⑦ 离散交还（输出后端按整块扣在途帧，不按单样本递减）：buffered == 1440 且仍早于虚拟钟时，旧版只睡 (1440-1440+1)/48k = 20.8 µs，
+            //   在途要等下一整块交还才变，期间按单样本粒度空转；加半拍（increment / 2）下限后 40 拍 ≤ 80 次。
+            //   步长取 1440 帧（= 目标深度）：虚拟钟下 240 / 480 帧步长的稳态碰不到「恰等于目标深度且早于虚拟钟」，撤掉下限也只睡 20 次，测不出改动；
+            //   1440 帧步长撤掉下限 1214 次、有下限 29 次
+            var drv7 = new FakeDriver(false, 1.0, quantum: 1440);
+            var p7 = new AudioProcessor();
+            IHardwareDeviceDriver chain7 = Chain(drv7);
+            p7.Start(chain7);
+            RenderN(p7, 10, drv7.Session0);
+            Clock.ResetSleepCalls();
+            var d7 = new System.Collections.Generic.List<long>();
+            double ms7 = RenderN(p7, 40, drv7.Session0, d7);
+            long sleeps7 = Clock.SleepCalls;
+            d7.Sort();
+            long m7 = d7.Count > 0 ? d7[d7.Count / 2] : -1;
+            Row("⑦ 离散整拍交还稳态 40 拍唤醒次数（无 20.8 us 紧循环）", "≤ 80", sleeps7.ToString(), sleeps7 <= 80);
+            Row("⑦ 离散整拍交还稳态 40 拍用时", "≥ 160 ms", $"{ms7:F1} ms", ms7 >= 160);
+            Row("⑦ 离散整拍交还稳态在途中位数", "960–1920", $"{m7}（最小 {d7[0]}、最大 {d7[^1]}）", m7 >= 960 && m7 <= 1920);
+            p7.Stop();
+            chain7.Dispose();
 
             AudioProcessor.S2ATestClock = null;
             return bad == 0 ? 0 : 1;

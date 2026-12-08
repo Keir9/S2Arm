@@ -71,6 +71,8 @@ public struct PhoneOverview: Equatable {
         public var apps: [App] = []
         /// 设备类型（作业 kind，0.6.4）：「iPhone」/「iPad」；读不到为 nil，界面写「设备」，不写死 iPhone
         public var kind: String? = nil
+        /// 别的工具装的这份其实是同一个 Apple ID 在另一台电脑上用启动器装的（作业 sameAccount，#2461）：作业照给「更新 S2Arm」（updateShell），这台更新是原地覆盖
+        public var sameAccount: Bool = false
         /// 手机上的 S2Arm 导入了签名证书没有（作业 certImported）；作业不带为 nil，导出确认页再看候选里同包名那一个的 certImported
         public var certImported: Bool? = nil
         /// 宿主探测失败的实际原因；不能将暂时无法读取当成未安装。
@@ -118,6 +120,7 @@ public struct PhoneOverview: Equatable {
             phone.apps = apps
             phone.kind = (p["kind"] as? String).flatMap { $0.isEmpty ? nil : $0 }
             phone.certImported = p["certImported"] as? Bool
+            phone.sameAccount = p["sameAccount"] as? Bool == true
             phone.liveContainerProbeError = p["liveContainerProbeError"] as? String
             return phone
         }

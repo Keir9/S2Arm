@@ -89,6 +89,10 @@ public struct GameSummary: Identifiable, Equatable {
     public var iphoneExpires: Double? = nil
     /// Apple TV 版已出好（catalog appleTvReady：image/tvos 的容器件 + 资源包都在）：出包页给「装到 Apple TV」
     public var appleTvReady = false
+    /// 出过安卓两件套、还在（catalog androidReady，pack/jobs/android_export.py catalog_status）：游戏库卡片出「安卓（Beta）」角标；旧作业层没这字段 → false
+    public var androidReady = false
+    /// 安卓包和上次出包比变了的输入（catalog android.update：game / launcher / engine；空 = 不用重出）：详情区安卓「更新这款」；没出过 / 旧作业层 → []
+    public var androidUpdate: [String] = []
     /// 「导出自签包」能直接导出：iPhone 包就绪且是单一 IMG 资源包（catalog iphoneExportable）；不能就先重出 iPhone 包再导出
     public var iphoneExportable = false
     /// 设备记录里装在某台手机上（catalog onPhone）：删除确认框多写一句「下次往这台手机装游戏时，手机上的这款会打不开」
@@ -144,6 +148,8 @@ public struct GameSummary: Identifiable, Equatable {
         self.iphoneExpires = ((g["iphoneInstall"] as? [String: Any])?["expires"] as? NSNumber)?.doubleValue
         self.iphoneExportable = g["iphoneExportable"] as? Bool ?? false
         self.appleTvReady = g["appleTvReady"] as? Bool ?? false
+        self.androidReady = g["androidReady"] as? Bool ?? false
+        self.androidUpdate = (g["android"] as? [String: Any])?["update"] as? [String] ?? []
         self.onPhone = g["onPhone"] as? Bool ?? false
         self.sgrade = g["sgrade"] as? Bool ?? false
         self.sgradeIncomplete = g["sgradeIncomplete"] as? Bool ?? false

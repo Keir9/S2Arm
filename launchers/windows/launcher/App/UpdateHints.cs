@@ -25,6 +25,9 @@ public sealed partial class EnvironmentWindow
         updateHintsFor = libraryId;
         _ = RefreshUpdateHintsAsync();
         _ = RefreshPhoneOverviewAsync();   // 总控台（PhoneConsole.cs）：只读设备记录，秒回；选中首位卡时再探 USB
+        // adb 认出的安卓手机：总控台有 iPhone 或安卓手机任一就出。只在本机已有 adb 时问——没有 adb 时作业层会去下载，只用 iPhone 的玩家
+        //   一开启动器就下东西不行；没问就不记 androidProbed，等玩家进出包页 / 批量页的安卓再按原流程拿 adb
+        if (!androidProbed && adbPresent()) { androidProbed = true; _ = LoadAndroidPhonesAsync(games: true); }
     }
 
     /// <summary>出包 / 手机作业（出包、装机、删除、装回、更新 S2Arm）做完：game.json 的产物记录和设备记录才会变，

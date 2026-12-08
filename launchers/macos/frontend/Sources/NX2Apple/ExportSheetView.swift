@@ -141,6 +141,19 @@ struct ExportSheetView: View {
                     .font(.manrope(13, .medium)).foregroundStyle(LauncherPalette.building).fixedSize(horizontal: false, vertical: true)
                     .accessibilityIdentifier("exportsheet.prepare")
             }
+            if model.androidEnabled {   // 安卓（Beta）：签名、出法只管 iPhone；选手机（可选）+「出安卓包」起一单只出安卓（exportAndroidOnly）
+                section(t("exportgame.android.title")) {
+                    Text(t("exportgame.android.note")).font(LauncherTheme.TypeStyle.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    AndroidPhoneRow(model: model, language: loc.lang.sharedCode, id: "exportsheet.android.phone")
+                    Button(t("exportgame.android.start")) {
+                        Task { await model.exportAndroid(id) }   // 同游戏页「更新这款」：点下时现读手机列表再定推不推
+                        dismiss()
+                    }
+                    .controllerButtonStyle(LauncherSecondaryButtonStyle()).controllerID("exportsheet.android.start").disabled(model.androidUpdating.contains(id))
+                }
+                .accessibilityIdentifier("exportsheet.android")
+                .onAppear { model.loadAndroidPhones() }
+            }
         }
     }
 

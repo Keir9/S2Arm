@@ -174,12 +174,16 @@ READER_RECIPE = "aot1"  # 读取器发布方式（NativeAOT 单文件）的配�
 def reader_key(c):
     c.require_source()
     return hashlib.sha256(
-        (tree_hash(c.engine, ["pack/nx_unpack", "compat/packages"]) + READER_RECIPE).encode()
+        (tree_hash(c.engine, ["pack/nx_unpack", "compat/packages", "Directory.Build.props"]) + READER_RECIPE).encode()
     ).hexdigest()[:24]
 
 
 def reader(c):
-    if os.name == "nt":   # Windows 发版只带预编件（launchers/windows/bundle_prepare_win.py）：引擎 Binaries/Prepare/nx_unpack，源码身份同 oneclick_win 才用
+    linux = sys.platform.startswith("linux")
+    exe = c.engine / "Binaries/Prepare/nx_unpack" / ("nx_unpack.exe" if os.name == "nt" else "nx_unpack")
+    # Windows / Linux 发版只带预编件（launchers/windows/bundle_prepare_win.py、launchers/linux/bundle_prepare_linux.py）：引擎 Binaries/Prepare/nx_unpack，源码身份同 oneclick_win 才用。
+    #   Linux 引擎里没有它（源码树开发）就照 Mac 源码树往下现编
+    if os.name == "nt" or (linux and exe.is_file()):
         sys.path.insert(0, str(c.engine))
         from pack.orch import oneclick_win
         d = c.engine / "Binaries/Prepare/nx_unpack"
@@ -189,10 +193,10 @@ def reader(c):
             same = False
         # nx_unpack.exe 是 NativeAOT 单文件（v0.5.0 Windows 去 .NET，bundle_prepare_win.py），调用方直接执行，作业环境不带 .NET
         #   维护者 11-17：校验不过不再整个拒绝——源码身份对不上但读取工具在，就黄字提示后照常用（读取器只读原件、只产出这款的产物）；工具根本不在才停
-        if (d / "nx_unpack.exe").is_file():
+        if exe.is_file():
             if not same:
                 c.diagnostic("S2Arm 读取工具与引擎版本不符，这次照常使用；解包出错时请重新安装完整的 S2Arm。", code="reader_unavailable", severity="warning")
-            return d / "nx_unpack.exe"
+            return exe
         # D-9G73（windows/0.6.7）：安装包里一定带着它，装好后不见了就是杀毒软件当木马隔离了（玩家原话「被防火墙拦截，提示特洛伊木马」）；
         #   归 app_control_blocked，与随包预编件缺（errors.missing_prebuilt）同一归因，玩家拿到「去保护历史还原 / 放行」而不是「重新安装」
         raise Failure("S2Arm 自带的读取工具 nx_unpack.exe 不见了：是杀毒软件把它当成病毒隔离了。到「Windows 安全中心 → 保护历史记录」里把它还原并允许，"

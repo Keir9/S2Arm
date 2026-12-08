@@ -61,6 +61,12 @@
 //   glTexImage2D(4×4 RGBA8, data = 偏移 16) 后纹理当附件读回 (1,1)、(3,3) 都是红；映射偏移 80 起 16 字节写 4 个绿像素，glTexSubImage2D(2×2 于 (0,0), data = 偏移 80) 后
 //   (0,0)、(1,1) 绿、(3,3) 仍红；偏移 40 上传 4×4（40 + 64 > 96）、缓冲映射着（非持久）上传 → INVALID_OPERATION 且纹理不变；解绑后 glTexSubImage2D 照旧读客户端内存（(0,0) 变蓝）
 // V 命名统一块反射（#2283）：t_gl_ubo.inc 文件头写了期望怎么算；本文件用离线库里的 api_ubo.*（gl_shaders.py 出的 m: 字段）
+// W 直接状态访问（DSA，D-3G2E / D-KZ5B Yoku's Island Express：GL 4.5 这一族全部空实现回 0，有声黑屏）。期望按 GL 4.5 §6.1 / §8 / §9：
+//   glCreateBuffers 建出不同名字、不绑定就是缓冲对象；glNamedBufferData 后 ARRAY_BUFFER 绑定不变、绑上映射读到写进去的 8 字节；
+//   只 Gen 没绑过 / 不存在的名字 → INVALID_OPERATION。glCreateTextures(2D) + TextureStorage2D(RGBA8 4×4) + TextureSubImage2D(全绿) + Parameteri(MIN_FILTER NEAREST) + fv(边框色)
+//   全程 2D 绑定不变、绑上查 MIN_FILTER = NEAREST；glCreateFramebuffers 后没附件 → INCOMPLETE_MISSING_ATTACHMENT 0x8CD7，按名字挂上 → COMPLETE 0x8CD5，
+//   读 / 画帧缓冲绑定都不变；绑上它读 (1,1) = 上传的绿 0 255 0 255，清成红后读 = 255 0 0 255（附件真是这张纹理）；
+//   BC1 4×4 按名字建存储、按名字上传一块 8 字节，绑上压缩读回原样；不存在的纹理名 / 0 号帧缓冲挂附件 / 挂立方体（分层附件没实现）→ INVALID_OPERATION，查状态坏目标 → INVALID_ENUM。
 #include "../../gfx/gl/gl_int.h"
 #include <pthread.h>
 #include <dispatch/dispatch.h>
@@ -939,6 +945,12 @@ static void t_core_stub(void) {
     for (int k = 0; k < 2; k++) { GLenum cap = k ? 0x8242 : 0x92E0;   // GL_DEBUG_OUTPUT / _SYNCHRONOUS：只记开关、不报错（小丑牌 glDisable(GL_DEBUG_OUTPUT)）
         dis(cap); GLboolean x = isen(cap); GLenum f0 = glGetError(); en(cap); GLboolean y = isen(cap); GLenum f1 = glGetError(); dis(cap); GLenum f2 = glGetError();
         CHECK(!x && y && !f0 && !f1 && !f2, "%s：关后查得关 / 开后查得开，全程无错（%d %d，错 %#x %#x %#x）", k ? "GL_DEBUG_OUTPUT_SYNCHRONOUS" : "GL_DEBUG_OUTPUT", x, y, f0, f1, f2); }
+    // GL_CLIP_DISTANCE0 / 7（#2575）：缺省关、开后查得开且不连带别的平面、关后查得关，全程无错；0x3008 不是开关仍置 0x500
+    for (int k = 0; k < 2; k++) { GLenum cap = k ? 0x3007 : 0x3000, other = k ? 0x3000 : 0x3007;
+        GLboolean x = isen(cap); GLenum f0 = glGetError(); en(cap); GLboolean y = isen(cap), z = isen(other); GLenum f1 = glGetError(); dis(cap); GLboolean w = isen(cap); GLenum f2 = glGetError();
+        CHECK(!x && y && !z && !w && !f0 && !f1 && !f2, "GL_CLIP_DISTANCE%d：缺省关 / 开后查得开、另一平面仍关 / 关后查得关，全程无错（%d %d %d %d，错 %#x %#x %#x）", k ? 7 : 0, x, y, z, w, f0, f1, f2); }
+    en(0x3008); GLenum f3 = glGetError();
+    CHECK(f3 == 0x500, "0x3008 不是开关：glEnable 置 GL_INVALID_ENUM（错 %#x）", f3);
 }
 // LÖVE 11 起局 createDefaultTexture：3D 与 2D 数组各建 1×1 不可变存储、子图写一个白像素（小丑牌 v0.2.7 崩在这里：glTexStorage3D 以前回空）
 static void t_tex_storage3d(void) {
@@ -1042,6 +1054,64 @@ static void t_precision(void) {
     }
 }
 #include "t_gl_ubo.inc"
+// ---------- W 直接状态访问（DSA）----------
+static void t_dsa(void) {
+    printf("W 直接状态访问\n");
+    G(glCreateBuffers, void, GLsizei, GLuint *) G(glNamedBufferData, void, GLuint, GLsizeiptr, const void *, GLenum) G(glIsBuffer, GLboolean, GLuint)
+    G(glMapBuffer, void *, GLenum, GLenum) G(glUnmapBuffer, GLboolean, GLenum) G(glCreateTextures, void, GLenum, GLsizei, GLuint *)
+    G(glTextureStorage2D, void, GLuint, GLsizei, GLenum, GLsizei, GLsizei) G(glTextureSubImage2D, void, GLuint, GLint, GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, const void *)
+    G(glCompressedTextureSubImage2D, void, GLuint, GLint, GLint, GLint, GLsizei, GLsizei, GLenum, GLsizei, const void *)
+    G(glTextureParameteri, void, GLuint, GLenum, GLint) G(glTextureParameterfv, void, GLuint, GLenum, const GLfloat *) G(glGetTexParameteriv, void, GLenum, GLenum, GLint *)
+    G(glCreateFramebuffers, void, GLsizei, GLuint *) G(glNamedFramebufferTexture, void, GLuint, GLenum, GLuint, GLint) G(glCheckNamedFramebufferStatus, GLenum, GLuint, GLenum)
+    G(glGetCompressedTexImage, void, GLenum, GLint, void *)
+    while (glGetError()) {}
+    // 缓冲
+    GLuint keepb = 0; glGenBuffers(1, &keepb); glBindBuffer(0x8892, keepb);
+    GLuint b[2] = {0, 0}; glCreateBuffers(2, b);
+    CHECK(b[0] && b[1] && b[0] != b[1] && glIsBuffer(b[0]) && glIsBuffer(b[1]) && !glGetError(), "glCreateBuffers 建出两个不同名字、不绑定就是缓冲对象");
+    const uint8_t bytes[8] = {1, 2, 3, 4, 250, 251, 252, 253};
+    glNamedBufferData(b[0], 8, bytes, 0x88E4); GLenum e0 = glGetError(); GLint ab = -1; glGetIntegerv(0x8894, &ab);
+    CHECK(!e0 && ab == (GLint)keepb, "glNamedBufferData 无错、ARRAY_BUFFER 绑定仍是 %u（实际 %d）", keepb, ab);
+    glBindBuffer(0x8892, b[0]); const uint8_t *m = glMapBuffer(0x8892, 0x88B8); int same = m && !memcmp(m, bytes, 8); glUnmapBuffer(0x8892); glBindBuffer(0x8892, keepb);
+    CHECK(same, "按名字写的 8 字节绑上映射原样读到");
+    GLuint gen = 0; glGenBuffers(1, &gen); glNamedBufferData(gen, 4, bytes, 0x88E4); GLenum e1 = glGetError(); glNamedBufferData(987654, 4, bytes, 0x88E4); GLenum e2 = glGetError();
+    CHECK(e1 == INVALID_OPERATION && e2 == INVALID_OPERATION, "只 Gen 没绑过 / 不存在的名字 → INVALID_OPERATION（%#x %#x）", e1, e2);
+    // 纹理
+    GLint tb0 = -1; glGetIntegerv(0x8069, &tb0);
+    GLuint t = 0; glCreateTextures(0x0DE1, 1, &t); glTextureStorage2D(t, 1, 0x8058, 4, 4);
+    uint8_t green[64]; for (int i = 0; i < 16; i++) { green[4 * i] = 0; green[4 * i + 1] = 255; green[4 * i + 2] = 0; green[4 * i + 3] = 255; }
+    glTextureSubImage2D(t, 0, 0, 0, 4, 4, 0x1908, 0x1401, green); glTextureParameteri(t, 0x2801, 0x2600);
+    const GLfloat border[4] = {0.25f, 0.5f, 0.75f, 1}; glTextureParameterfv(t, 0x1004, border); GLenum e3 = glGetError();
+    GLint tb1 = -1; glGetIntegerv(0x8069, &tb1);
+    CHECK(t && !e3 && tb1 == tb0, "按名字建存储 / 上传 / 设参数无错、2D 纹理绑定不变（%d → %d）", tb0, tb1);
+    glBindTexture(0x0DE1, t); GLint mf = 0; glGetTexParameteriv(0x0DE1, 0x2801, &mf); glBindTexture(0x0DE1, (GLuint)tb0);
+    CHECK(mf == 0x2600, "按名字设的 MIN_FILTER 绑上查到 NEAREST（实际 %#x）", mf);
+    // 帧缓冲
+    GLint fd0 = -1, fr0 = -1; glGetIntegerv(0x8CA6, &fd0); glGetIntegerv(0x8CAA, &fr0);
+    GLuint f = 0; glCreateFramebuffers(1, &f); GLenum st0 = glCheckNamedFramebufferStatus(f, 0x8D40);
+    glNamedFramebufferTexture(f, 0x8CE0, t, 0); GLenum st1 = glCheckNamedFramebufferStatus(f, 0x8D40), e4 = glGetError();
+    GLint fd1 = -1, fr1 = -1; glGetIntegerv(0x8CA6, &fd1); glGetIntegerv(0x8CAA, &fr1);
+    CHECK(st0 == 0x8CD7 && st1 == 0x8CD5 && !e4 && fd1 == fd0 && fr1 == fr0, "没附件 0x8CD7 → 按名字挂上 0x8CD5（实际 %#x → %#x）、读 / 画绑定不变", st0, st1);
+    glBindFramebuffer(0x8D40, f); uint8_t p1[4], p2[4]; rpx(1, 1, p1);
+    glClearColor(1, 0, 0, 1); glClear(0x4000); glFinish(); rpx(1, 1, p2); glBindFramebuffer(0x8D40, (GLuint)fd0);
+    CHECK(p1[0] == 0 && p1[1] == 255 && p1[2] == 0 && p1[3] == 255 && p2[0] == 255 && p2[1] == 0 && p2[2] == 0 && p2[3] == 255,
+          "挂上的就是这张纹理：先读到上传的绿（%u %u %u %u），清红后读到红（%u %u %u %u）", p1[0], p1[1], p1[2], p1[3], p2[0], p2[1], p2[2], p2[3]);
+    // 压缩
+    GLuint tc = 0; glCreateTextures(0x0DE1, 1, &tc); glTextureStorage2D(tc, 1, 0x83F1, 4, 4);
+    const uint8_t bc1[8] = {0x00, 0xF8, 0xE0, 0x07, 0x1B, 0x6C, 0xB1, 0xC6}; uint8_t cb[8] = {0};
+    glCompressedTextureSubImage2D(tc, 0, 0, 0, 4, 4, 0x83F1, 8, bc1); GLenum e5 = glGetError();
+    glBindTexture(0x0DE1, tc); glGetCompressedTexImage(0x0DE1, 0, cb); glBindTexture(0x0DE1, (GLuint)tb0);
+    CHECK(!e5 && !memcmp(cb, bc1, 8) && !glGetError(), "BC1 按名字建存储、上传一块 8 字节，压缩读回原样");
+    // 错误
+    glTextureParameteri(987654, 0x2801, 0x2600); GLenum e6 = glGetError();
+    glNamedFramebufferTexture(0, 0x8CE0, t, 0); GLenum e7 = glGetError();
+    GLuint tcube = 0; glCreateTextures(0x8513, 1, &tcube); glNamedFramebufferTexture(f, 0x8CE0, tcube, 0); GLenum e8 = glGetError();
+    glCheckNamedFramebufferStatus(f, 0x1234); GLenum e9 = glGetError();
+    CHECK(e6 == INVALID_OPERATION && e7 == INVALID_OPERATION && e8 == INVALID_OPERATION && e9 == INVALID_ENUM,
+          "不存在的纹理名 / 0 号帧缓冲挂附件 / 挂立方体 → INVALID_OPERATION，查状态坏目标 → INVALID_ENUM（%#x %#x %#x %#x）", e6, e7, e8, e9);
+    glDeleteFramebuffers(1, &f); GLuint dt[3] = {t, tc, tcube}; glDeleteTextures(3, dt);
+}
+
 int main(void) { alarm(120); @autoreleasepool {
 #define LOAD(name, ret, ...) name = (ret (*)(__VA_ARGS__))gpa(#name); if (!name) { printf("✗ 取不到已有入口 %s\n", #name); return 1; }
     BASE(LOAD)
@@ -1055,6 +1125,6 @@ int main(void) { alarm(120); @autoreleasepool {
     g_sf = eglCreateWindowSurface(g_dpy, cfg, NULL, NULL); EGLContext ctx = eglCreateContext(g_dpy, cfg, NULL, ctx_attr);
     if (!eglMakeCurrent(g_dpy, g_sf, g_sf, ctx)) { printf("✗ 建上下文失败\n"); return 1; }
     g_tri = program("tri"); glGenVertexArrays(1, &g_tri_vao); glGenBuffers(1, &g_tri_vbo);
-    t_queries(); t_sync(); t_readback(); t_fb_query(); t_volume(); t_msaa(); t_map(); t_instanced(); t_packed_attr(); t_raster_read(); t_uniforms(); t_names_programs(); t_threads(); t_frame_storage(); t_precision(); t_core_stub(); t_rb_sync_query(); t_tex_storage3d(); t_tex_swizzle(); t_bool_uniform(); t_api_version(); t_egl_current(); t_map_range(); t_pack_buffer(); t_unpack_buffer(); t_es300(); t_desk120(); t_sampler_array(); t_shader_iv(); t_love(); t_ubo_reflect(program("api_ubo"));
+    t_queries(); t_sync(); t_readback(); t_fb_query(); t_volume(); t_msaa(); t_map(); t_instanced(); t_packed_attr(); t_raster_read(); t_uniforms(); t_names_programs(); t_threads(); t_frame_storage(); t_precision(); t_core_stub(); t_rb_sync_query(); t_tex_storage3d(); t_tex_swizzle(); t_bool_uniform(); t_api_version(); t_egl_current(); t_map_range(); t_pack_buffer(); t_unpack_buffer(); t_es300(); t_desk120(); t_sampler_array(); t_shader_iv(); t_love(); t_ubo_reflect(program("api_ubo")); t_dsa();
     printf("%s t_gl_api：%d 项，失败 %d\n", fails ? "✗" : "✓", checks, fails); return fails != 0;
 }}

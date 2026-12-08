@@ -64,6 +64,20 @@ int main(void) {
             VERIFY(r5 != 0 && strstr(err, "array of 33"), "采样器数组 33 项 → 拒（%s）", err);
         }
 
+        // D-8B28：绑定式取样读 c2 分离采样器表里的一个字（Dsh.cs SampTableTex）→ 单个 tex_c2a / samp_c2a。期望手写：texture2d + off 0x568 → TEXA、n 1、off 0x568；
+        //   sampler + off 0x5b8 → SAMPA、n 1、off 0x5b8；数组照旧按长度（array<texture2d<float>, 4> → n 4）。反证：同一单测编改前的 nvn_refl.m，单个的报「array of 0」
+        {
+            NSDictionary *cs[3] = { @{ @"kind": @"tex_c2a", @"off": @0x568, @"msl_name": @"fp_t_tcb_15A", @"msl_type": @"texture2d<float>" },
+                                    @{ @"kind": @"samp_c2a", @"off": @0x5b8, @"msl_name": @"fp_t_tcb_16ESmplr", @"msl_type": @"sampler" },
+                                    @{ @"kind": @"tex_c2a", @"off": @0x168, @"msl_name": @"fp_t2d_cb2_5A", @"msl_type": @"array<texture2d<float>, 4>" } };
+            int rc2[3]; NvShader *c2s[3]; char ce[3][256];
+            for (int i = 0; i < 3; i++) { NSMutableDictionary *b = [cs[i] mutableCopy]; b[@"arg_id"] = @0;
+                c2s[i] = [NvShader new]; ce[i][0] = 0; rc2[i] = nvn_refl_from_json(@{ @"route": @"B", @"bindings": @[b] }, &c2s[i]->rf, ce[i], sizeof ce[i]); }
+            VERIFY(rc2[0] == 0 && c2s[0]->rf.b[0].kind == NVN_RB_TEXA && c2s[0]->rf.b[0].n == 1 && c2s[0]->rf.b[0].off == 0x568, "单个 tex_c2a 0x568 → TEXA n 1（rc %d %s）", rc2[0], ce[0]);
+            VERIFY(rc2[1] == 0 && c2s[1]->rf.b[0].kind == NVN_RB_SAMPA && c2s[1]->rf.b[0].n == 1 && c2s[1]->rf.b[0].off == 0x5b8, "单个 samp_c2a 0x5b8 → SAMPA n 1（rc %d %s）", rc2[1], ce[1]);
+            VERIFY(rc2[2] == 0 && c2s[2]->rf.b[0].kind == NVN_RB_TEXA && c2s[2]->rf.b[0].n == 4, "数组 tex_c2a 照旧 n 4（rc %d %s）", rc2[2], ce[2]);
+        }
+
         // #798 前导项配对（11-16 回归：几何变体的拓扑缓冲 trb_data 在反射里是几何辅助缓冲，原先整支判「no texel buffer of that name」、几何核编不出）。期望手写：
         //   ① 前导项指向几何辅助缓冲 → 解析成功、两边都不配对（tbl 0，has_tbl 0：前导数按 0 走）；② 指向纹素缓冲 → 照常互指（#798 原行为）；
         //   ③ 名字找不到 → 照旧报错；④ 指向别的种类（常量缓冲）→ 照旧报错。反证：同一单测编改前的 nvn_refl.m，① 红

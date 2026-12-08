@@ -36,6 +36,18 @@ namespace S2A.DirectCompiler
         //   几何保留（关掉后翻译慢 2.4 倍，首遇现编更卡）；计算走 ShaderCache.DecodeComputeShader，内部带 DebugMode，不经这里。
         //   原先三段都沿用 Ryujinx ShaderCache.DefaultFlags（= DebugMode），是出库链 11-07 改口径时没跟上的遗留。
         internal static TranslationFlags GraphicsFlags(string stage) => stage == "gs" ? ShaderCache.DefaultFlags : ShaderCache.DefaultFlags & ~TranslationFlags.DebugMode;
+        // Switch 2（NVN2）阶段加 Ampere：翻译器走 Ampere 前端（0x80 字节 SPH、128 位指令、DecoderAmpere / InstEmitAmpere），同出库链 dmsh_xlate（job arch sm86）
+        private static TranslationFlags StageFlags(DirectStage stage) => GraphicsFlags(stage.Stage) | (stage.Ampere ? TranslationFlags.Ampere : 0);
+
+        // 计算阶段：Switch 1 照旧 ShaderCache.DecodeComputeShader（它的标志写死、不带 Ampere）。NVN2 用同一组标志加 Ampere、同一条选项构造
+        //   （ShaderCache.CreateTranslationOptions：本访问器不提供计算翻译配置时 = Vulkan 上按 GraphicsConfig 选 SPIR-V / GLSL）直接建上下文
+        private static TranslatorContext DecodeCompute(DirectStage cs, DirectGpuAccessor accessor)
+        {
+            if (!cs.Ampere) return ShaderCache.DecodeComputeShader(accessor, TargetApi.Vulkan, 0);
+            TargetLanguage language = GraphicsConfig.EnableSpirvCompilationOnVulkan ? TargetLanguage.Spirv : TargetLanguage.Glsl;
+            var flags = ShaderCache.DefaultFlags | TranslationFlags.Compute | TranslationFlags.Ampere;
+            return Translator.CreateContext(0, accessor, new TranslationOptions(language, TargetApi.Vulkan, flags));
+        }
 
         public static byte[] Compile(byte[] requestUtf8)
         {
@@ -117,7 +129,7 @@ namespace S2A.DirectCompiler
                     ValidateComputeControl(cs, program.Compute);
                     var accessor = new DirectGpuAccessor(profile, program, cs, 0, allocator, queries);
                     accessors.Add(accessor);
-                    ShaderProgram shader = ShaderCache.DecodeComputeShader(accessor, TargetApi.Vulkan, 0).Translate();
+                    ShaderProgram shader = DecodeCompute(cs, accessor).Translate();
                     int limit = profile.Caps.MaximumComputeSharedMemorySize;
                     if (shader.BinaryCode != null && program.Compute.SharedMemoryBytes > limit)
                     {
@@ -152,7 +164,7 @@ namespace S2A.DirectCompiler
                         // 只用来认形状：单独的分配器 / 查询表，不进本程序的绑定、查询与内容
                         var gsAccessor = new DirectGpuAccessor(profile, program, program.StageOf("gs"), 4,
                             new DirectAllocator(profile) { RequestKey = requestId }, new List<DirectQuery>(), linked);
-                        TranslatorContext gsContext = ShaderCache.DecodeGraphicsShader(gsAccessor, TargetApi.Vulkan, GraphicsFlags("gs"), 0);
+                        TranslatorContext gsContext = ShaderCache.DecodeGraphicsShader(gsAccessor, TargetApi.Vulkan, StageFlags(program.StageOf("gs")), 0);
                         if (program.StageOf("fs") == null)
                             throw new DirectCompileException("UNSUPPORTED_PROGRAM", "geometryShader is not enabled in the profile and the geometry stage cannot be folded: no fragment stage");
                         if (!gsContext.S2AGeometryLayerSelect(out int selLocation, out int selComponent, out string why))
@@ -165,7 +177,7 @@ namespace S2A.DirectCompiler
                         if (stage == null || (layerSelect != null && item.name == "gs")) continue;
                         var accessor = new DirectGpuAccessor(profile, program, stage, item.index, allocator, queries, linked);
                         accessors.Add(accessor);
-                        contexts.Add((stage, accessor, ShaderCache.DecodeGraphicsShader(accessor, TargetApi.Vulkan, GraphicsFlags(item.name), 0)));
+                        contexts.Add((stage, accessor, ShaderCache.DecodeGraphicsShader(accessor, TargetApi.Vulkan, StageFlags(stage), 0)));
                     }
                     if (layerSelect is (int loc, int comp) &&
                         !contexts.First(c => c.stage.Stage == "fs").context.S2ASetLayerSelect(loc, comp, out string selWhy))
@@ -225,14 +237,20 @@ namespace S2A.DirectCompiler
 
         // 与 runtime/direct/control.c、merge_extract.py:cs_facts 同口径：+0x748 三组、+0x754 shared，
         // shared 按 16 对齐；computeState 必须与控制段一致，缺字段/越界/不一致都拒绝，不补 1x1x1。
+        //   Switch 2（NVN2）控制段只有 0xd8 / 0xe0 字节：线程组 +0x58 三组、共享内存 +0x64（Nvn2Control.Compute，同 nvn_ctl.h nvn_ctl_cs）
         private static void ValidateComputeControl(DirectStage stage, DirectComputeFacts facts)
         {
-            if (stage.Control.Length < 0x758)
-                throw new DirectCompileException("MISSING_FACT", stage.Stage + ": control segment is shorter than 0x758");
-            uint x = BitConverter.ToUInt32(stage.Control, 0x748);
-            uint y = BitConverter.ToUInt32(stage.Control, 0x74C);
-            uint z = BitConverter.ToUInt32(stage.Control, 0x750);
-            uint shared = BitConverter.ToUInt32(stage.Control, 0x754);
+            uint x, y, z, shared;
+            if (stage.Ampere) (x, y, z, shared) = S2A.Direct.Nvn2Control.Compute(stage.Control);
+            else
+            {
+                if (stage.Control.Length < 0x758)
+                    throw new DirectCompileException("MISSING_FACT", stage.Stage + ": control segment is shorter than 0x758");
+                x = BitConverter.ToUInt32(stage.Control, 0x748);
+                y = BitConverter.ToUInt32(stage.Control, 0x74C);
+                z = BitConverter.ToUInt32(stage.Control, 0x750);
+                shared = BitConverter.ToUInt32(stage.Control, 0x754);
+            }
             if (x == 0 || y == 0 || z == 0)
                 throw new DirectCompileException("CONTROL_INVALID", stage.Stage + ": control local size contains zero");
             if ((ulong)x * y * z > 1024)
@@ -597,6 +615,9 @@ namespace S2A.DirectCompiler
         }
 
         // Same address provenance rules as dmsh_build.py, without guessing from allocation order.
+        // NVN2 推常量槽：常量库 c[24 + k]、8 槽（nvn2_cmd.h NVN2_PUSH_BANK / NVN2_PUSH_SLOTS）
+        private const int PushFirstCbuf = 24, PushSlots = 8;
+
         private static void ApplyStorageDescriptor(DirectBinding binding, BufferDescriptor descriptor)
         {
             binding.CbSlot = descriptor.SbCbSlot;
@@ -619,6 +640,11 @@ namespace S2A.DirectCompiler
             };
             if (binding.CbSlot == 0 && binding.Stage == "cs" && off >= 0x210 && off < 0x310 && (off - 0x210) % 16 == 0)
                 binding.UboPtr = (off - 0x210) / 16;
+            else if (binding.CbSlot >= PushFirstCbuf && binding.CbSlot < PushFirstCbuf + PushSlots)
+            {
+                // NVN2：地址在推常量槽 k = c[24 + k] 的 cbOffset 处（{8 字节地址, 4 字节大小}，同 Dsh.cs sbuf_push / iOS nvn_refl.h SBUFQ）。
+                //   不是用户 UBO：原先落进下一支成 uboSlot 21..28，安卓按 UBO 槽 < 16 具名拒。结果里写 pushSlot / pushOffset（见 WriteContent）
+            }
             else if (binding.CbSlot >= 3)
             {
                 binding.UboSlot = binding.CbSlot - 3;
@@ -828,6 +854,11 @@ namespace S2A.DirectCompiler
                         {
                             writer.WriteNumber("uboSlot", binding.UboSlot);
                             writer.WriteNumber("uboOffset", binding.UboOffset);
+                        }
+                        else if (binding.CbSlot >= PushFirstCbuf && binding.CbSlot < PushFirstCbuf + PushSlots)
+                        {
+                            writer.WriteNumber("pushSlot", binding.CbSlot - PushFirstCbuf);
+                            writer.WriteNumber("pushOffset", binding.CbOffset);
                         }
                     }
                     writer.WriteEndObject();

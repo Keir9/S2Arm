@@ -26,6 +26,13 @@ import ctypes, errno, os, re, shutil, stat, sys, tempfile, time
 
 REPORT = len(sys.argv) > 1 and sys.argv[1] == '--report'   # --report：最后一行打出克隆走了哪条路（同卷 APFS clonefile / 跨卷或卷不支持克隆的普通拷贝），调用方记进日志
 if REPORT: del sys.argv[1]
+# --link <名>（可多次，* = 全部）：源目录顶层这些项是不可变的游戏输入（追加内容 aoc/<序号>/）。一键出包 --consume（S2A_CONSUME=1：输出目录用完即弃，
+#   源都在里面、交付完整个删）下其中的普通文件不拷，建指向源真实路径的绝对软链——手机盘没有块克隆，安卓 App 又建不了硬链接（SELinux 拒 app_data_file 的
+#   link，12-06 vivo 实测 Permission denied），原先每份产物根都整份实拷一遍。没设 S2A_CONSUME 照常克隆 / 拷贝，不看它
+LINK = set()
+SHARE = os.environ.get('S2A_CONSUME') == '1'
+while len(sys.argv) > 2 and sys.argv[1] == '--link':
+    LINK.add(sys.argv[2]); del sys.argv[1:3]
 ROUTE = {'clone': 0, 'copy': 0}
 src, dst, skip = sys.argv[1], sys.argv[2], set(sys.argv[3:])
 src = os.path.realpath(src)
@@ -162,6 +169,9 @@ def copy_one(source_root_fd, source_name, target_root_fd, target_name, _depth, f
                             if appledouble(entry) or entry in skip: continue
                             stack.append(('copy', source_parts + (entry,), target_parts + (entry,), None))
                     else:
+                        if SHARE and ('*' in LINK or source_parts[0] in LINK):   # 见文件头 --link（上级各段 O_NOFOLLOW 打开，不会经软链拐走）
+                            os.symlink(os.path.realpath(os.path.join(src, *source_parts)), dest, dir_fd=target_parent)
+                            continue
                         out = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=target_parent)
                         try:
                             with os.fdopen(os.dup(inp), 'rb') as f, os.fdopen(os.dup(out), 'wb') as g:

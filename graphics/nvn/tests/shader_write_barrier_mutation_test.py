@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from mut_red import red_exit   # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[3]
 OUT = ROOT / 'build/shader-write-barrier-mutations'
@@ -23,7 +24,7 @@ BARRIER = 'if (P.open && P.sw_pend && ' + MASK + ') P.sw_split = 1;'
 CUT = 'if (P.open && P.sw_split) { rp_perf_add(RP_PERF_P_CUT_BAR, 1); rp_pass_end(c); }'
 RESET = 'P.ndraw = 0; P.sw_pend = P.sw_split = 0;'
 NOTE = 'if (note & RP_NOTE_SHADER_WRITE) P.sw_pend = 1;'
-KINDS = '(e->src_kind == NVN_RB_IMG || e->src_kind == NVN_RB_IMGU || e->src_kind == NVN_RB_IMGA || e->src_kind == NVN_RB_SBUFP || e->src_kind == NVN_RB_GMEM)'
+KINDS = '(e->src_kind == NVN_RB_IMG || e->src_kind == NVN_RB_IMGU || e->src_kind == NVN_RB_IMGA || e->src_kind == NVN_RB_SBUFP || e->src_kind == NVN_RB_GMEM || e->src_kind == NVN_RB_SBUFQ)'
 WACC = '(e->access & NVN_GPU_ACC_W) && ' + KINDS
 CALL = '(prog_shader_writes(g_prog) ? RP_NOTE_SHADER_WRITE : 0)'
 
@@ -113,7 +114,7 @@ def main():
         base_objs[rel] = compile_one(d, rel, src[rel], True)
     pos = run('positive', PASS, src[PASS], base_objs)
     if pos.returncode:
-        raise SystemExit('正对照没过\n' + pos.stdout[-2000:] + pos.stderr[-1000:])
+        red_exit('正对照没过', pos)
     print('正对照：', [l for l in pos.stdout.splitlines() if '项检查' in l][-1:], flush=True)
     for i, (name, rel, edits, want) in enumerate(mutations):
         code = src[rel]

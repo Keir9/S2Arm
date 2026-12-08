@@ -22,6 +22,7 @@ import tempfile
 import threading
 import time
 from unittest import mock
+import urllib.request
 import zipfile
 
 from jobcase import JobCase
@@ -59,6 +60,10 @@ class DiagUploadTests(JobCase):
         self.addCleanup(lambda: shutil.rmtree(private, ignore_errors=True))
         patcher = mock.patch.object(tempfile, "tempdir", private)
         patcher.start(); self.addCleanup(patcher.stop)
+        # 回环假服务不能走宿主代理（12-07：门禁机系统代理 127.0.0.1:8118 连回环也转发，连 127.0.0.1:9 回 502 而不是「连不上」）：
+        #   no_proxy=* 让环境 / 系统代理都绕开；清掉进程里已建好的全局 opener，按本用例的环境重建
+        for p in (mock.patch.dict(os.environ, {"no_proxy": "*", "NO_PROXY": "*"}), mock.patch.object(urllib.request, "_opener", None)):
+            p.start(); self.addCleanup(p.stop)
 
     def failed_record(self):
         self.c.report_failure(Failure("synthetic failure"))

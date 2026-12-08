@@ -132,6 +132,17 @@ int main(void) { @autoreleasepool {
           left_pose.acceleration_z == right_pose.acceleration_z, "same Joy-Con pose yields matching acceleration axes");
     CHECK(left_pose.gyro_x == right_pose.gyro_x && left_pose.gyro_y == right_pose.gyro_y && left_pose.gyro_z == right_pose.gyro_z,
           "same Joy-Con rotation yields matching gyro axes");
+    // #1671 绝对方向（期望按 SDL hidapi_switch.c SendSensorUpdate 手算：左 Joy-Con 与 Pro 同向，右 Joy-Con 原始 Y、Z 反号；Switch 坐标 = 右手系、平放朝上 z = +1 g）。
+    //   同一姿态：加速度 x = 0.5 g、z = 0.8 g，绕竖直轴 +61.03 度/秒 → 左原始 ay = -2048、az = +3277、gz = +1000；右原始 ay = +2048、az = -3277、gz = -1000。
+    //   两只都应得 x ≈ 0.4997、z ≈ 0.7996、gyro_z ≈ 61.03。修前左右式子对调：x、z 两轴同时反号（玩家要倒扣着拿），两只都红
+    const uint8_t left_abs[] = {0, 0, 0x00, 0xf8, 0xcd, 0x0c, 0, 0, 0, 0, 0xe8, 0x03};
+    const uint8_t right_abs[] = {0, 0, 0x00, 0x08, 0x33, 0xf3, 0, 0, 0, 0, 0x18, 0xfc};
+    s2a_pad_motion la = {0}, ra = {0};
+    decode_imu(0, JC_PID_L, left_abs, &la); decode_imu(1, JC_PID_R, right_abs, &ra);
+    CHECK(la.acceleration_x > .49f && la.acceleration_x < .51f && la.acceleration_z > .79f && la.acceleration_z < .81f && la.gyro_z > 61.f && la.gyro_z < 61.1f,
+          "left Joy-Con: x 0.5 g / z 0.8 g / yaw +61 deg/s come out with the Switch signs (same as Pro)");
+    CHECK(ra.acceleration_x > .49f && ra.acceleration_x < .51f && ra.acceleration_z > .79f && ra.acceleration_z < .81f && ra.gyro_z > 61.f && ra.gyro_z < 61.1f,
+          "right Joy-Con: raw Y / Z flipped back, same pose gives the same Switch signs (not upside down)");
 
     g_started = 1;   // Never enumerate/open real controllers in this test.
     attach_device(dev(2)); CHECK(opens == 0, "vendor interface lacking Nintendo report IDs is not opened");
@@ -168,8 +179,9 @@ int main(void) { @autoreleasepool {
           "temporary absence of a selected public profile does not switch the chosen HID backend");
     before = writes; TestController *third = controller(YES); update(@[third],YES);
     CHECK(third.motion.sensorsActive && writes == before, "handoff to native control never sends raw disable after public enable");
-    attach_device(dev(4)); CHECK(writes==before+2 && output_dev[before]==4 && output_cmd[before]==0x40 && output_arg[before]==1 && output_cmd[before+1]==3,
-          "unmanaged Pro retains raw initialization even while another Pro uses native control");
+    // #2697：系统不认的 0x2009 先发一笔子命令 0x02 问机身（第三方分体手柄两半都报 0x2009），再照旧开六轴 / 全报告
+    attach_device(dev(4)); CHECK(writes==before+3 && output_dev[before]==4 && output_cmd[before]==0x02 && output_cmd[before+1]==0x40 && output_arg[before+1]==1 && output_cmd[before+2]==3,
+          "unmanaged Pro asks device info, then retains raw initialization even while another Pro uses native control");
     before=writes; attach_device(dev(3)); CHECK(writes==before+2 && output_pid[before]==0x2006, "legacy Joy-Con raw initialization remains independent of Pro ownership");
     before = writes; s2a_joycon_imu_set_enabled(0); update(@[third],NO);
     BOOL only_legacy=writes==before+4;

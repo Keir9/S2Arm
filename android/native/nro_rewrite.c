@@ -142,7 +142,7 @@ int s2a_nro_rt_read(const uint8_t sha[32], const char *suffix, struct s2a_loader
     return 0;
 }
 
-// 产物的 fixups 表头：TARGET android、REWRITE_ABI 安全栈约定各恰好一行，没有非零 LOAD_BIAS（装载器遇到会整进程中止，这里先拒）
+// 产物的 fixups 表头：TARGET android、REWRITE_ABI 安全栈约定各恰好一行（LOAD_BIAS 由映射器 android/native/module.c 认、校验）
 static int fixups_ok(const uint8_t *p, size_t n) {
     int target = 0, abi = 0; size_t at = 0;
     while (at < n) {
@@ -151,8 +151,7 @@ static int fixups_ok(const uint8_t *p, size_t n) {
             if (!strcmp(l, "# TARGET\tandroid")) target++;
             else if (!strncmp(l, "# TARGET\t", 9)) return 0;
             else if (!strcmp(l, "# REWRITE_ABI\t" RT_ABI)) abi++;
-            else if (!strncmp(l, "# REWRITE_ABI\t", 14)) return 0;
-            else if (!strncmp(l, "# LOAD_BIAS\t", 12) && strtoull(l + 12, NULL, 16)) return 0; }
+            else if (!strncmp(l, "# REWRITE_ABI\t", 14)) return 0; }
         at += len + 1;
     }
     return target == 1 && abi == 1;

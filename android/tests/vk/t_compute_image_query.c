@@ -32,6 +32,33 @@ static VKAPI_ATTR VkBool32 VKAPI_CALL validation(VkDebugUtilsMessageSeverityFlag
 static void done(void *user, const nvn_gpu_done *d) { (void)user; (void)d; }
 static nvn_gpu_buf buffer(size_t n, const void *data) { nvn_gpu_buf b = NULL; GPU(nvn_gpu_buf_create(n, NVN_GPU_MEM_SHARED, data, &b, &err)); return b; }
 
+static void check_decoded_cube(void) {
+    nvn_gpu_tex_desc td = {0};
+    td.d.target = NVN_TEXTURE_TARGET_2D_ARRAY;
+    td.d.format = NVN_FORMAT_RGBA_DXT1_SRGB;
+    td.d.width = td.d.height = 128;
+    td.d.depth = 6;
+    td.d.samples = 1;
+    td.d.levels = 8;
+    td.usage = NVN_GPU_TEX_SAMPLED | NVN_GPU_TEX_VIEW_FMT | NVN_GPU_TEX_BC1_OPAQUE;
+    view_t requested = {.set_target = 1, .target = NVN_TEXTURE_TARGET_CUBEMAP,
+                        .set_layers = 1, .nlayers = 6};
+    nvn_gpu_tex tex = NULL;
+    nvn_gpu_view view = NULL;
+    GPU(nvn_gpu_tex_create(&td, &tex, &err));
+    GPU(nvn_gpu_view_create(tex, &requested, &view, &err));
+    nvn_gpu_view_release(view);
+    nvn_gpu_tex_release(tex);
+
+    td.d.height = 64;
+    tex = NULL;
+    view = NULL;
+    GPU(nvn_gpu_tex_create(&td, &tex, &err));
+    CHECK(!nvn_gpu_ok(nvn_gpu_view_create(tex, &requested, &view, &err)) && !view);
+    nvn_gpu_tex_release(tex);
+    puts("PASS: decoded BC1 six-layer cube view and non-square rejection");
+}
+
 int main(void) {
     char why[256] = "";
     uint32_t layer_count = 0; CHECK(vkEnumerateInstanceLayerProperties(&layer_count, NULL) == VK_SUCCESS);
@@ -48,7 +75,9 @@ int main(void) {
         .messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT,
         .pfnUserCallback = validation};
     CHECK(create(device.instance, &mi, NULL, &messenger) == VK_SUCCESS);
+    device.bc_decode_mask |= 1u << (NVN_FORMAT_RGBA_DXT1_SRGB - 0x41);
     nvn_gpu_open_desc od = {0}; od.host_device = &device; od.app_label = "compute-image-query"; GPU(nvn_gpu_open(&od, &err));
+    check_decoded_cube();
     const nvn_gpu_layout_ent ent[] = {
         {.set = 1, .binding = 0, .count = 1, .stages = 1u << NVN_GPU_SH_CS, .cls = NVN_GPU_RES_SSBO, .access = NVN_GPU_ACC_RW},
         {.set = 2, .binding = 0, .count = 1, .stages = 1u << NVN_GPU_SH_CS, .cls = NVN_GPU_RES_TEX_SAMP, .access = NVN_GPU_ACC_R},
@@ -70,14 +99,16 @@ int main(void) {
         nvn_gpu_tex_desc td = {0};
         td.d.target = NVN_TEXTURE_TARGET_2D;
         td.d.format = NVN_FORMAT_RGBA8;
-        td.d.width = getenv("S2A_IMAGE_QUERY_WRONG_VIEW") ? width + 1 : width;
+        td.d.width = (width + (getenv("S2A_IMAGE_QUERY_WRONG_VIEW") != NULL)) << round;
         td.d.height = 11;
         td.d.depth = td.d.samples = td.d.levels = 1;
+        td.d.levels += round;
         td.usage = NVN_GPU_TEX_SAMPLED;
         nvn_gpu_tex tex = NULL;
         nvn_gpu_view view = NULL;
         GPU(nvn_gpu_tex_create(&td, &tex, &err));
-        GPU(nvn_gpu_view_create(tex, NULL, &view, &err));
+        view_t requested = {.set_levels = 1, .base_level = round, .nlevels = 2};
+        GPU(nvn_gpu_view_create(tex, round ? &requested : NULL, &view, &err));
         const nvn_gpu_binding bindings[] = {
             {.ent = 0, .cls = NVN_GPU_RES_SSBO, .u.b = {.buf = output, .len = sizeof sentinel}},
             {.ent = 1, .cls = NVN_GPU_RES_TEX_SAMP, .u.ts = {.view = view, .samp = samp}},

@@ -36,6 +36,8 @@ ALLOW = {
         "误判：列的是 RomFS 旁边的 glslc_capture/、ue_shaders/ 与输出目录（路径由 RomFS 路径的上一级拼出），不是 RomFS；RomFS 本身经 romfs_list.walk",
     ("pack/stage_uilayout.sh", "$T/romfs"):
         "误判：$T/romfs 是界面布局生成器刚写出的覆盖层（只含改过的几个包），不是游戏 RomFS",
+    ("android/builder/prebuilt_tools.sh", "$OUT/romfs"):
+        "误判：$OUT/romfs 是预编工具包自带的系统数据目录（编出来刚 mv 到位），du 只为打印大小，不是游戏 RomFS",
     ("pack/stage_uilayout.sh", "$OV/romfs"):
         "误判：$OV/romfs 是界面布局覆盖包（只含改过的几个包），列出来进键，不是游戏 RomFS",
     ("tools/clonedir.py", "mac_snapshot:walk"):
@@ -49,7 +51,7 @@ ALLOW = {
         "运行期（宿主服务）：设备上读游戏数据目录，不是出包步骤",
     ("pack/jobs/mods.py", "_find:rglob"):
         "误判：导入 / 列出的是玩家给的 mod 压缩包或文件夹（只有 mod 自己的几个文件），不是游戏 RomFS；不进出包流程",
-    ("launchers/linux/bundle_prepare_linux.py", "bundle:rglob"):
+    ("launchers/linux/bundle_prepare_ios.py", "bundle:rglob"):
         "误判：rglob 的是刚编好的 Prepare 工具目录（给 prepare.json 记大小 / SHA-256），不是游戏 RomFS；包里只是有个叫 romfs_index 的工具",
     ("services/S2A.Services/RomFsMods.cs", "*"):
         "运行期（起局）：列的是玩家放进 <文档根>/mods/ 的 mod 文件夹（只有 mod 自己的几个文件），不是游戏 RomFS；游戏 RomFS 经 LibHac 文件表读，不遍历目录",

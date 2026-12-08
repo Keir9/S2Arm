@@ -186,6 +186,13 @@ def bundle(target):
     shutil.copy2(cli, tools / "spvc/cli/bin" / spvc_inproc.CLI)
     shutil.copy2(cli.parent.parent / "versions.json", tools / "spvc/cli/versions.json")   # dmsh_chain.spirv_cross_identity 按它认版本
     stamp(tools / "spvc", spvc_inproc.prebuilt_id())
+    # 发版件自检：预编 dsh_batch 在线程池线程上翻一支嵌套 3000 层的合成着色器（tests/spvc_deep_stack_test.sh 同一夹具，那条只测源码现编）。
+    #   Windows NativeAOT 线程栈靠 dsh_batch.csproj 的 IlcDefaultStackSize，丢了它玩家出包会在编着色器库时栈溢出 0xC00000FD（D-K8NM）
+    deep = stage / "deep3000.spv"
+    subprocess.run([sys.executable, ROOT / "tests/spvc_deep_nest.py", "3000", deep], check=True)
+    p = subprocess.run([str(tools / "dsh_batch/dsh_batch.exe"), "--spvc-file", str(tools / "spvc" / spvc_inproc.LIB), str(deep)], capture_output=True, text=True)
+    if p.returncode or not p.stdout.startswith("msl "):
+        raise SystemExit(f"【红】预编 dsh_batch 翻嵌套 3000 层的着色器失败（退出码 0x{p.returncode & 0xFFFFFFFF:08X}）：线程栈不够，检查 dsh_batch.csproj 的 IlcDefaultStackSize")
 
     exe = rewriter.c_path()   # 要 S2A_REWRITER_DEPS（Capstone / LZ4 固定依赖）与 cmake
     (tools / "rewriter").mkdir()

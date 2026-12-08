@@ -310,53 +310,31 @@ class SpaceMeasured(JobCase):
         # 同一块盘：合成一项，需求 = 两份之和（同原来）
         self.assertEqual(self.budget(c, self.game(16 * 10**9))["needBytes"], 17_600_000_000 + 15_000_000_000)
 
-    def test_direct_cache_follows_game_volume(self):
-        # 11-10 网友：存放位置设到外接盘，系统盘仍被写满。直连缓存（含编译中的翻译中间产物）跟着游戏的存放位置走：
-        #   同一块盘 → 工具缓存下（同原来）；游戏在另一块盘 → 这款文件夹第一层 direct-cache/；还没有游戏文件夹 → 工具缓存
+    def test_direct_cache_follows_game_library(self):
+        # 11-10 网友：存放位置设到外接盘，系统盘仍被写满；#2660：默认位置在系统盘、游戏在大盘的另一个库里，编库中间文件照样写系统盘。
+        #   口径（12-06 定）：直连缓存在这款所在库的工具缓存下（c.tool_root(这款)），只这一条规则（期望手写）
         c = self.context("ipa")
-        tool = c.work_root / "run" / "s2arm" / "cache" / "direct" / GID
-        game_dir = Path(self.root) / "ext" / "games" / GID
-        class St:
-            def __init__(self, dev): self.st_dev = dev
-        def existing(dev_of_game):
-            return lambda p: type("V", (), {"stat": lambda self: St(dev_of_game if Path(p) == game_dir else 1)})()
-        with patch.object(library.layout, "find_game", return_value=game_dir), patch.object(library, "_existing", side_effect=existing(1)):
-            self.assertEqual(library.direct_cache_dir(c, GID), tool)
-        with patch.object(library.layout, "find_game", return_value=game_dir), patch.object(library, "_existing", side_effect=existing(2)):
-            self.assertEqual(library.direct_cache_dir(c, GID), game_dir / "direct-cache")
-        with patch.object(library.layout, "find_game", return_value=None):
-            self.assertEqual(library.direct_cache_dir(c, GID), tool)
+        lib2 = Path(self.root) / "大盘" / "S2Arm" / "tool-cache"
+        with patch.object(c, "tool_root", side_effect=lambda gid=None: lib2 if gid == GID else c.work_root):
+            self.assertEqual(library.direct_cache_dir(c, GID), lib2 / "run" / "s2arm" / "cache" / "direct" / GID)
 
-    def test_scratch_follows_game_volume(self):
-        # D-NDV5（Windows 0.6.1）：游戏库设在别的盘，「更新」几款时重编着色器库的临时活写到系统盘。临时目录同直连缓存跟着游戏走（期望手写）：
-        #   同一块盘 → 工具缓存 tmp/；游戏在另一块盘 → 这款文件夹第一层 .work-tmp/；目录当场建好
+    def test_scratch_follows_game_library(self):
+        # D-NDV5（Windows 0.6.1）：游戏库设在别的盘，「更新」几款时重编着色器库的临时活写到系统盘。临时目录 = 这款所在库的工具缓存 tmp/，当场建好（期望手写）
         c = self.context("installUpdate")
-        game_dir = Path(self.root) / "ext" / "games" / GID
-        with patch.object(library, "direct_cache_dir", return_value=c.work_root / "run" / "s2arm" / "cache" / "direct" / GID):
-            self.assertEqual(library.scratch_root(c, GID), c.work_root / "tmp")
-        with patch.object(library, "direct_cache_dir", return_value=game_dir / "direct-cache"):
+        lib2 = Path(self.root) / "大盘" / "S2Arm" / "tool-cache"
+        with patch.object(c, "tool_root", side_effect=lambda gid=None: lib2 if gid == GID else c.work_root):
             got = library.scratch_root(c, GID)
-        self.assertEqual(got, game_dir / ".work-tmp")
+        self.assertEqual(got, lib2 / "tmp")
         self.assertTrue(got.is_dir())
 
-    def test_aoc_cache_follows_game_volume(self):
-        # #1725（诊断 D-K82N）：游戏库在外接盘，DLC 解到工具缓存（系统盘）写满。追加内容缓存同直连缓存跟着游戏走：
-        #   同一块盘 → 工具缓存下的 cache/aoc（同原来）；游戏在另一块盘 → 这款文件夹第一层 aoc-cache/；还没有游戏文件夹 → 工具缓存；出包环境把它交给 S2A_AOC_CACHE
+    def test_aoc_cache_follows_game_library(self):
+        # #1725（诊断 D-K82N）：游戏库在外接盘，DLC 解到工具缓存（系统盘）写满。追加内容缓存 = 这款所在库的工具缓存下 run/s2arm/cache/aoc（期望手写）
         c = self.context("ipa")
-        tool = c.work_root / "run" / "s2arm" / "cache" / "aoc"
-        game_dir = Path(self.root) / "ext" / "games" / GID
-        class St:
-            def __init__(self, dev): self.st_dev = dev
-        def existing(dev_of_game):
-            return lambda p: type("V", (), {"stat": lambda self: St(dev_of_game if Path(p) == game_dir else 1)})()
-        with patch.object(library.layout, "find_game", return_value=game_dir), patch.object(library, "_existing", side_effect=existing(1)):
-            self.assertEqual(library.aoc_cache_dir(c, GID), tool)
-        with patch.object(library.layout, "find_game", return_value=game_dir), patch.object(library, "_existing", side_effect=existing(2)):
-            self.assertEqual(library.aoc_cache_dir(c, GID), game_dir / "aoc-cache")
-        with patch.object(library.layout, "find_game", return_value=None):
-            self.assertEqual(library.aoc_cache_dir(c, GID), tool)
+        lib2 = Path(self.root) / "大盘" / "S2Arm" / "tool-cache"
+        with patch.object(c, "tool_root", side_effect=lambda gid=None: lib2 if gid == GID else c.work_root):
+            self.assertEqual(library.aoc_cache_dir(c, GID), lib2 / "run" / "s2arm" / "cache" / "aoc")
         import sizes
-        self.assertIn("aoc-cache", sizes.CACHE_NAMES, "空间页把它算进这款的缓存（清缓存能清掉）")
+        self.assertIn("aoc-cache", sizes.CACHE_NAMES, "#2660 前留在这款文件夹里没挪走的旧缓存，空间页照样算进这款的缓存（清缓存能清掉）")
 
     def test_ledger_does_not_change_budget(self):
         c = self.context("ipa")

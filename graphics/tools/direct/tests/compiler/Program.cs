@@ -1066,6 +1066,129 @@ internal static unsafe class Program
                   "real compile: FMNMX emits GLSL NMin / NMax, no FMin / FMax (GLSL ops " + string.Join(",", ops) + ")");
         }
 
+        // Switch 2（NVN2）程序：控制段是 NVN2 的（魔数 0x98761234、版本 0xc9、0xd8 字节）时现编器开 Ampere 前端，答三个 Ampere 查询、计算阶段按 NVN2 控制段核线程组。
+        //   机器码按公开编码手写（同 tests/ampere_isa/cases.py：NAK sm70_encode.rs 字段，128 位指令），期望值不跑被测实现就能写出：
+        //   片元四条 MOV 立即数写出的位型必须作为常量出现在片元 SPIR-V 里；计算阶段读 c[0] 驱动常量时 c0 布局按控制段字节逐项手算。
+        //   负对照：改动前的编译器把这些字节当 Maxwell 解（片元 / 顶点翻不过）、计算阶段按 Switch 1 控制段要 ≥ 0x758 字节（MISSING_FACT）
+        {
+            static byte[] A(params UInt128[] ins)
+            {
+                var b = new List<byte>();
+                foreach (UInt128 i in ins) { var w = new byte[16]; BinaryPrimitives.WriteUInt128LittleEndian(w, i); b.AddRange(w); }
+                return b.ToArray();
+            }
+            // 守卫 PT（12..15）、停 1 拍、不设读写屏障（同 cases.py inst）
+            static UInt128 Ins(uint op12, params (int lo, ulong val)[] f)
+            {
+                UInt128 v = (UInt128)op12 | (UInt128)7u << 12 | (UInt128)1u << 105 | (UInt128)7u << 110 | (UInt128)7u << 113;
+                foreach (var (lo, val) in f) v |= (UInt128)val << lo;
+                return v;
+            }
+            static UInt128 Movi(int rd, uint imm) => Ins(0x002 | 4u << 9, (16, (ulong)rd), (24, 255), (32, imm), (72, 0xf));                  // MOV Rd, imm32
+            static UInt128 MovC(int rd, int bank, int word) => Ins(0x002 | 5u << 9, (16, (ulong)rd), (24, 255), (38, (ulong)(4 * word)), (54, (ulong)bank), (72, 0xf));   // MOV Rd, c[bank][4·word]
+            UInt128 exit = Ins(0x94d, (87, 7));
+            // 代码区 = [SPH 0x80（图形阶段）] + 指令 + EXIT，补齐到 0x80 的倍数；后面接 0x40 字节 c1（+0x40 / +0x44 指它），现编器只能把前 +0x38 字节交翻译器
+            static (byte[] code, byte[] ctl, byte[] c1) Nvn2(byte[] sph, byte[] ins, int stage, Action<byte[]> more = null)
+            {
+                var body = new List<byte>(sph ?? Array.Empty<byte>()); body.AddRange(ins);
+                while (body.Count % 0x80 != 0) body.Add(0);
+                int ilen = body.Count;
+                byte[] c1 = Enumerable.Range(0, 0x40).Select(i => (byte)(0xc0 + i)).ToArray();
+                body.AddRange(c1);
+                byte[] ctl = new byte[0xd8];
+                BinaryPrimitives.WriteUInt32LittleEndian(ctl, 0x98761234u); BinaryPrimitives.WriteUInt32LittleEndian(ctl.AsSpan(4), 0xc9u);
+                BinaryPrimitives.WriteUInt32LittleEndian(ctl.AsSpan(0x38), (uint)ilen);
+                BinaryPrimitives.WriteUInt32LittleEndian(ctl.AsSpan(0x40), (uint)ilen); BinaryPrimitives.WriteUInt32LittleEndian(ctl.AsSpan(0x44), (uint)(ilen + c1.Length));
+                ctl[0x56] = (byte)stage;
+                more?.Invoke(ctl);
+                return (body.ToArray(), ctl, c1);
+            }
+            static byte[] Sph(uint word0, bool fragment)
+            {
+                byte[] h = new byte[0x80]; BinaryPrimitives.WriteUInt32LittleEndian(h, word0);
+                if (fragment) BinaryPrimitives.WriteUInt32LittleEndian(h.AsSpan(18 * 4), 0xf);   // 目标 0 的 RGBA 输出
+                return h;
+            }
+            static byte[] Patch(byte[] request, params (int index, byte[] code, byte[] ctl, byte[] c1)[] stages)
+            {
+                var root = System.Text.Json.Nodes.JsonNode.Parse(request);
+                foreach (var (index, code, ctl, c1) in stages)
+                {
+                    var st = root["program"]["stages"][index];
+                    st["code"] = Convert.ToBase64String(code); st["control"] = Convert.ToBase64String(ctl); st["c1"] = Convert.ToBase64String(c1);
+                }
+                return Encoding.UTF8.GetBytes(root.ToJsonString());
+            }
+            static string Fail(byte[] request) { try { DirectShaderCompiler.Compile(request); return null; } catch (DirectCompileException e) { return e.Code + ": " + e.Message; } }
+
+            uint[] colors = { 0x3e800000u, 0x3f000000u, 0x3f400000u, 0x3f800000u };   // 0.25 / 0.5 / 0.75 / 1.0
+            var vs2 = Nvn2(Sph(1u | 3u << 5 | 1u << 10, false), A(exit), 0);
+            var fs2 = Nvn2(Sph(2u | 3u << 5 | 5u << 10, true), A(Movi(0, colors[0]), Movi(1, colors[1]), Movi(2, colors[2]), Movi(3, colors[3]), exit), 1);
+            byte[] gfxReq = Patch(RequestJson(profile, "graphics", 1, 1, "nvn2-graphics", vs, fs), (0, vs2.code, vs2.ctl, vs2.c1), (1, fs2.code, fs2.ctl, fs2.c1));
+            string gfxFail = Fail(gfxReq);
+            Check(gfxFail == null, "NVN2 vs + fs compiles through the Ampere frontend" + (gfxFail == null ? "" : ": " + gfxFail));
+            if (gfxFail == null)
+            {
+                using JsonDocument doc = ParseResult(DirectShaderCompiler.Compile(gfxReq));
+                byte[] spv = doc.RootElement.GetProperty("content").GetProperty("stages")[1].GetProperty("spirv").GetBytesFromBase64();
+                var consts = new HashSet<uint>();
+                for (int i = 5; i < spv.Length / 4;)
+                {
+                    uint head = BinaryPrimitives.ReadUInt32LittleEndian(spv.AsSpan(i * 4)); int n = (int)(head >> 16); if (n == 0) break;
+                    if ((head & 0xffff) == 43 && n == 4) consts.Add(BinaryPrimitives.ReadUInt32LittleEndian(spv.AsSpan((i + 3) * 4)));   // OpConstant 的值
+                    i += n;
+                }
+                Check(colors.All(consts.Contains), "NVN2 fs: the four MOV immediates reach the fragment SPIR-V as constants (" + string.Join(",", colors.Where(c => !consts.Contains(c)).Select(c => c.ToString("x"))) + " missing)");
+            }
+
+            // 推常量：片元读 c[26][4]（NVN2 推常量槽 2 = 常量库 24 + 2，nvn2_cmd.h）→ 结果里片元要有一条 uniform 绑定、slot = 26（安卓布局按它映到 NVN_RB_PUSH 槽 2，nvk_shader.c layout_ent）
+            {
+                var fsPush = Nvn2(Sph(2u | 3u << 5 | 5u << 10, true), A(MovC(0, 26, 1), MovC(1, 26, 1), MovC(2, 26, 1), MovC(3, 26, 1), exit), 1);
+                byte[] pushReq = Patch(RequestJson(profile, "graphics", 1, 1, "nvn2-push", vs, fs), (0, vs2.code, vs2.ctl, vs2.c1), (1, fsPush.code, fsPush.ctl, fsPush.c1));
+                string pushFail = Fail(pushReq);
+                Check(pushFail == null, "NVN2 fs reading push slot 2 (c[26]) compiles" + (pushFail == null ? "" : ": " + pushFail));
+                if (pushFail == null)
+                {
+                    using JsonDocument doc = ParseResult(DirectShaderCompiler.Compile(pushReq));
+                    var slots = doc.RootElement.GetProperty("content").GetProperty("bindings").EnumerateArray()
+                        .Where(b => b.GetProperty("kind").GetString() == "uniform" && b.TryGetProperty("slot", out _))
+                        .Select(b => b.GetProperty("stage").GetString() + ":" + b.GetProperty("slot").GetInt32()).ToList();
+                    Check(slots.Contains("fs:26"), "NVN2 fs push read: a uniform binding with slot 26 (got " + string.Join(",", slots) + ")");
+                }
+            }
+
+            // 计算：c[0][0x10] 读驱动常量 → 翻译器问 c0 布局。控制段 +0xb1/+0xb2/+0xb3 = 1/2/3、+0xba = 0x100、+0xa9 = 4（×4 = 16）、+0xb4/+0xb5 = 5/6、+0xaa = 2（×4 = 8）
+            //   → 期望 "1,2,3,256,16,5,6,8"（Dsh.cs Nvn2Job nvn2_cs 的同一顺序）；线程组 +0x58 = 64、共享 +0x64 = 0x100
+            Action<byte[]> csFacts = c =>
+            {
+                BinaryPrimitives.WriteUInt32LittleEndian(c.AsSpan(0x58), 64); BinaryPrimitives.WriteUInt32LittleEndian(c.AsSpan(0x5c), 1);
+                BinaryPrimitives.WriteUInt32LittleEndian(c.AsSpan(0x60), 1); BinaryPrimitives.WriteUInt32LittleEndian(c.AsSpan(0x64), 0x100);
+                c[0xb1] = 1; c[0xb2] = 2; c[0xb3] = 3; BinaryPrimitives.WriteUInt16LittleEndian(c.AsSpan(0xba), 0x100); c[0xa9] = 4; c[0xb4] = 5; c[0xb5] = 6; c[0xaa] = 2;
+            };
+            var cs2 = Nvn2(null, A(MovC(0, 0, 4), exit), 5, csFacts);
+            byte[] csReq = Patch(RequestJson(profile, "compute", 2, 1, "nvn2-compute", cs: cs, localSize: 64, sharedBytes: 0x100), (0, cs2.code, cs2.ctl, cs2.c1));
+            string csFail = Fail(csReq);
+            Check(csFail == null, "NVN2 compute compiles (control 0xd8 bytes, thread group from +0x58)" + (csFail == null ? "" : ": " + csFail));
+            if (csFail == null)
+            {
+                using JsonDocument doc = ParseResult(DirectShaderCompiler.Compile(csReq));
+                var layout = doc.RootElement.GetProperty("content").GetProperty("dependencies").EnumerateArray()
+                    .Where(d => d.GetProperty("method").GetString() == "QueryAmpereComputeC0Layout").Select(d => d.GetProperty("value").GetString()).ToArray();
+                Check(layout.Length >= 1 && layout.All(v => v == "1,2,3,256,16,5,6,8"), "NVN2 compute c0 layout read from its control (" + string.Join(" | ", layout) + ")");
+            }
+            // 控制段 +0x58 是 64、请求说 32：按 NVN2 控制段核出不一致（读的是 +0x58，不是 Switch 1 的 +0x748）
+            string mismatch = Fail(Patch(RequestJson(profile, "compute", 2, 1, "nvn2-compute-mismatch", cs: cs, localSize: 32, sharedBytes: 0x100), (0, cs2.code, cs2.ctl, cs2.c1)));
+            Check(mismatch != null && mismatch.StartsWith("CONTROL_MISMATCH") && mismatch.Contains("control 64x1x1 shared 256"), "NVN2 compute control facts come from +0x58 / +0x64: " + mismatch);
+            // 指令区越过代码区：具名拒绝，不翻半截
+            byte[] badCtl = (byte[])cs2.ctl.Clone(); BinaryPrimitives.WriteUInt32LittleEndian(badCtl.AsSpan(0x38), (uint)cs2.code.Length + 0x80);
+            string tooLong = Fail(Patch(RequestJson(profile, "compute", 2, 1, "nvn2-compute-ilen", cs: cs, localSize: 64, sharedBytes: 0x100), (0, cs2.code, badCtl, cs2.c1)));
+            Check(tooLong != null && tooLong.StartsWith("CONTROL_INVALID"), "NVN2 instruction bytes past the code area are rejected: " + tooLong);
+            // 版本字不是 0xc9 = 不是 NVN2：照 Switch 1 控制段要 ≥ 0x758 字节（行为不变）
+            byte[] notNvn2 = (byte[])cs2.ctl.Clone(); notNvn2[4] = 1;
+            string v1 = Fail(Patch(RequestJson(profile, "compute", 2, 1, "nvn2-compute-v1", cs: cs, localSize: 64, sharedBytes: 0x100), (0, cs2.code, notNvn2, cs2.c1)));
+            Check(v1 != null && v1.Contains("control segment is shorter than 0x758"), "a non-NVN2 short control keeps the Switch 1 rule: " + v1);
+        }
+
         if (args.Length == 1 && args[0] == "--legacy-artifact")
         {
             byte[] request = RequestJson(profile, "graphics", 1, 1, "legacy-artifact", vs, FsTwoTextures(), textureFacts: TwoTextureFacts);
@@ -1232,6 +1355,31 @@ internal static unsafe class Program
                 Console.Error.WriteLine("vertex viewport index rejected: " + ex.Code + " " + ex.Message);
                 Check(false, "vertex viewport index write compiles on a single-viewport backend");
             }
+        }
+
+        // 顶点阶段写 a[0x5C]（Switch 2 编译器加的未知输出，Maxwell 属性表没有）：丢写入、整条管线照常出（12-06 安卓整屏黑）。
+        //   期望手写：顶点写 0x5C 编译成功并记一条具名依赖；片元读 0x5C 仍按诊断拒（只放顶点前段的写）
+        {
+            ulong ast5c = (Ast(0) & ~(0x7ffUL << 20)) | (0x5CUL << 20);
+            byte[] vs5c = Guest(false, new[] { Ald4(0), Ast4Pos(0), Fadd32i(1, 1.0f), ast5c | 1UL });
+            byte[] fsRed5c = Guest(true, new[] { Fadd32i(0, 1.0f), Fadd32i(1, 0.0f), Fadd32i(2, 0.0f), Fadd32i(3, 1.0f) });
+            try
+            {
+                using JsonDocument doc = ParseResult(DirectShaderCompiler.Compile(RequestJson(profile, "graphics", 1, 1, "vs-attr-5c",
+                    vs5c, fsRed5c)));
+                bool named = doc.RootElement.GetProperty("content").GetProperty("dependencies").EnumerateArray().Any(d =>
+                    d.GetProperty("method").GetString() == "Log" && (d.GetProperty("value").GetString() ?? "") == "Attribute offset 0x5C is not valid.");
+                Check(named, "vertex a[0x5C] write drop is recorded as a named dependency");
+            }
+            catch (DirectCompileException ex)
+            {
+                Console.Error.WriteLine("vertex a[0x5C] rejected: " + ex.Code + " " + ex.Message);
+                Check(false, "vertex a[0x5C] write compiles");
+            }
+            ulong ald5c = (Ald(0) & ~(0x7ffUL << 20)) | (0x5CUL << 20);
+            byte[] fsRead5c = Guest(true, new[] { ald5c, Fadd32i(1, 0.0f), Fadd32i(2, 0.0f), Fadd32i(3, 1.0f) });
+            Throws("TRANSLATION_DIAGNOSTIC", () => DirectShaderCompiler.Compile(RequestJson(profile, "graphics", 1, 1, "fs-attr-5c",
+                Guest(false, new[] { Ald4(0), Ast4Pos(0) }), fsRead5c)), "fragment a[0x5C] read stays a fatal diagnostic");
         }
 
         // A large pool must not prevent a program with constant texture handles from compiling.
@@ -2585,7 +2733,11 @@ internal static unsafe class Program
             (Cb:0, Off:0x410, Nvn:-1, Ptr:-1, Ubo:-1, Uoff:-1),
             (Cb:1, Off:0x310, Nvn:-1, Ptr:-1, Ubo:-1, Uoff:-1),
             (Cb:3, Off:0x38, Nvn:-1, Ptr:-1, Ubo:0, Uoff:0x38),
-            (Cb:5, Off:0x40, Nvn:-1, Ptr:-1, Ubo:2, Uoff:0x40) })
+            (Cb:5, Off:0x40, Nvn:-1, Ptr:-1, Ubo:2, Uoff:0x40),
+            // NVN2 推常量槽 c[24 + k] 里的地址（SBUFQ）：不是用户 UBO，不映 uboSlot（原先成 21..28、安卓按 < 16 拒）；结果按 cbSlot / cbOffset 写 pushSlot / pushOffset
+            (Cb:25, Off:0x10, Nvn:-1, Ptr:-1, Ubo:-1, Uoff:-1),
+            (Cb:31, Off:0xf0, Nvn:-1, Ptr:-1, Ubo:-1, Uoff:-1),
+            (Cb:18, Off:0x20, Nvn:-1, Ptr:-1, Ubo:15, Uoff:0x20) })
         {
             var binding = new DirectBinding("cs", "storage", "guestSSBO[7]", 1, 2, 1, 7);
             mapStorage.Invoke(null, new object[] { binding, new BufferDescriptor(1, 2, 7, v.Cb, v.Off / 4, BufferUsageFlags.None) });

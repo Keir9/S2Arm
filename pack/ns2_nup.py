@@ -395,7 +395,8 @@ def _share(src, dst):
         return
     try:
         os.link(src, dst)
-    except OSError:
+    except OSError as e:   # 不静默：整份多占一遍盘，点名哪份、为什么（失败不许悄悄退回整拷）
+        print(f'【黄】{os.path.basename(src)} 建不了硬链接（{e.strerror or e}），整份复制一份（{os.path.getsize(src) / 1e9:.2f} GB）', file=sys.stderr, flush=True)
         shutil.copy2(src, dst)
 
 

@@ -11,26 +11,52 @@ import java.nio.file.StandardCopyOption;
 /**
  * The player's own touch layout, one F01 file per game (iOS keeps one "mine" layout per game too).
  * No Android types: the directory comes from the Activity, so host tests can use a temp folder.
- * A missing file means the built-in layout; a damaged one is reported, never half-applied.
+ * A missing file means the game's built-in preset if it has one (APK assets touch-layouts/TITLE.json,
+ * same F01 format), else the built-in layout; a damaged one is reported, never half-applied.
  */
 final class TouchLayoutStore {
     static final int MAX_IMPORT_BYTES = 65536;
     static final String MINE = "mine";
-    private final File file;
+    static final String PRESET_DIR = "touch-layouts/";
 
-    /** title: the game's 16-digit title id; anything else (diagnostic app) shares one "app" file. */
-    TouchLayoutStore(File directory, String title) {
-        String key = title != null && title.matches("[0-9A-Fa-f]{16}") ? title.toUpperCase(java.util.Locale.ROOT) : "app";
+    /** Opens a preset by asset path; FileNotFoundException means the game has none. */
+    interface Presets { java.io.InputStream open(String path) throws IOException; }
+
+    private final File file;
+    private final String preset;   // asset path, null for the shared "app" file
+    private final Presets presets;
+
+    /** title: the game's 16-digit title id; anything else (diagnostic app) shares one "app" file. No presets. */
+    TouchLayoutStore(File directory, String title) { this(directory, title, null); }
+
+    TouchLayoutStore(File directory, String title, Presets presets) {
+        boolean game = title != null && title.matches("[0-9A-Fa-f]{16}");
+        String key = game ? title.toUpperCase(java.util.Locale.ROOT) : "app";
         file = new File(directory, key + ".json");
+        preset = game && presets != null ? PRESET_DIR + key + ".json" : null;
+        this.presets = presets;
     }
 
     File file() { return file; }
 
-    /** The saved layout, or null when none is saved. IllegalArgumentException: the file is not valid F01. */
+    /**
+     * The player's saved layout, else the game's preset, else null (built-in layout).
+     * IllegalArgumentException: the file or preset is not valid F01.
+     */
     TouchLayout load() throws IOException {
-        if (!file.isFile()) return null;
+        if (!file.isFile()) return loadPreset();
         if (file.length() > 65536) throw new IllegalArgumentException("F01: layout must be at most 64 KiB");
         return TouchLayout.read(Files.readAllBytes(file.toPath()));
+    }
+
+    /** The game's built-in preset, or null when it has none. */
+    TouchLayout loadPreset() throws IOException {
+        if (preset == null) return null;
+        try (java.io.InputStream input = presets.open(preset)) {
+            return TouchLayout.read(readImport(input));
+        } catch (java.io.FileNotFoundException none) {
+            return null;
+        }
     }
 
     /** Write-then-rename, so a crash leaves the old layout or the new one, never a torn file. */
@@ -71,7 +97,7 @@ final class TouchLayoutStore {
         return layout;
     }
 
-    /** Export the saved document or the current viewport's generated built-in layout. */
+    /** Export the saved document, the game's preset, or the current viewport's generated built-in layout. */
     byte[] exportBytes(TouchLayout builtIn) throws IOException {
         TouchLayout layout = load();
         if (layout == null) layout = builtIn;
@@ -84,7 +110,7 @@ final class TouchLayoutStore {
         return TouchLayout.read(data).identifier + ".json";
     }
 
-    /** Back to the built-in layout. */
+    /** Back to the game's preset, or the built-in layout when it has none. */
     void reset() throws IOException {
         Files.deleteIfExists(file.toPath());
     }

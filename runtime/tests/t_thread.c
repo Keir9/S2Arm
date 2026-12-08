@@ -11,6 +11,7 @@
 // ⑥ 线程名：主线程登记后名为「nx-<GetThreadId 返回的 id>」（能耗 / sample 拆账按线程名对上线程表）。
 #define S2A_LOGCAP_IMPL   // 本单测给 s2a_log_out 强定义：照常写出，另把现场导出的「同步调用」行截下来判（㉙）
 #include "../src/native.h"
+void s2a_thread_set_npdm(int def_core, int main_prio);   // thread.c（D-X7FR 例设缺省核）
 #include <string.h>
 #include <stdatomic.h>
 static char g_cap[65536]; static size_t g_capn; static _Atomic int g_cap_on;
@@ -104,6 +105,20 @@ static void hr_target(uint64_t arg) {
     pthread_setspecific(g_hr_key, NULL); atomic_store(&g_hr_back, 1);
     s2a_guest_return();                                // = entry.S xs_entry 里 blr 之后、ret 回游戏代码之前：暂停在这里自己停
     atomic_store(&g_hr_after, 1);
+    uint64_t e[31] = {0}; svc_thread(0x0A, e);
+}
+// ── 门里停（#2253 D-J8E3 PICO PARK 2）：目标按计数器忙等——一直在门里（读计数器门、s2a_tick_wait 睡），不在游戏原代码、不在系统调用、
+//   不在切栈宿主调用里。暂停方 Mach 挂起永远撞不上原代码（0.7.1 iPad：重试 74035 次后 2 秒判死）；门返回前的停靠点 s2a_gate_stop 自己停。
+//   假门帧：x0..x28 = 0x1000 + i；[100] = 游戏 sp G，G[4] / G[5] = 门块借走的 x29 / x30 原值（同 entry.S 布局），原指令地址 GS_ORIG
+enum { GS_ORIG = 0x7240001234 };
+static uint64_t g_gs_frame[128], g_gs_gstk[8]; static _Atomic int g_gs_ready, g_gs_stop; static _Atomic uint64_t g_gs_n;
+void s2a_gate_stop(uint64_t *regs, uint64_t orig);
+static void gs_target(uint64_t arg) {
+    (void)arg;
+    for (int i = 0; i < 29; i++) g_gs_frame[i] = 0x1000 + (uint64_t)i;
+    g_gs_gstk[4] = 0x2929; g_gs_gstk[5] = 0x3030; g_gs_frame[100] = (uint64_t)(uintptr_t)g_gs_gstk;
+    atomic_store(&g_gs_ready, 1);
+    while (!atomic_load(&g_gs_stop)) { atomic_fetch_add(&g_gs_n, 1); s2a_gate_stop(g_gs_frame, GS_ORIG); }   // = 读计数器门：每次门返回前过停靠点
     uint64_t e[31] = {0}; svc_thread(0x0A, e);
 }
 static module_t g_fake_mod;
@@ -1100,6 +1115,18 @@ int main(void) {
         uint64_t q4[31] = {0, 0, a[1]}; svc_thread(0x0E, q4);
         CHECK(s6[0] == 0xE801 && (int32_t)q4[1] == -1 && q4[2] == 0x2, "-3、原理想核 -1 → InvalidCombination 0xE801 且不改：rc %#llx、读回核 %d 掩码 %#llx",
               (unsigned long long)s6[0], (int32_t)q4[1], (unsigned long long)q4[2]);
+        // D-X7FR：建线程给理想核 -2（进程缺省核）→ 建时就换成 NPDM 缺省核（本例设成 1）；随后（-3, 0x7）缺省核在掩码里 → 成功。期望按 Horizon / Ryujinx 手写，
+        //   修前存 -2、读回 -2，（-3, 0x7）拿 -2 查第 62 位 → 0xE801（玩家起局即 Break）
+        s2a_thread_set_npdm(1, 44);   // 缺省核设成 1（不是 0，读回 0 分得出是不是换了）
+        uint64_t d[31] = {0, (uint64_t)reader, 0, 0, 44, (uint64_t)(int64_t)-2}; svc_thread(0x08, d);
+        uint64_t q5[31] = {0, 0, d[1]}; svc_thread(0x0E, q5);
+        uint64_t s7[31] = {d[1], (uint64_t)(int64_t)-3, 0x7}; svc_thread(0x0F, s7);
+        CHECK(d[0] == 0 && (int32_t)q5[1] == 1 && s7[0] == 0, "建线程理想核 -2 → 读回缺省核 1（实得 %d）、随后（-3, 0x7）成功（rc %#llx）",
+              (int32_t)q5[1], (unsigned long long)s7[0]);
+        uint64_t s8[31] = {b[1], (uint64_t)(int64_t)-2, 0x7}; svc_thread(0x0F, s8);
+        uint64_t q6[31] = {0, 0, b[1]}; svc_thread(0x0E, q6);
+        CHECK(s8[0] == 0 && (int32_t)q6[1] == 1, "SetThreadCoreMask 理想核 -2 → 理想核改成缺省核 1（实得 %d，rc %#llx）", (int32_t)q6[1], (unsigned long long)s8[0]);
+        { uint64_t c[31] = {d[1]}; svc_thread(0x16, c); } s2a_thread_set_npdm(0, 44);
         { uint64_t c[31] = {a[1]}; svc_thread(0x16, c); } { uint64_t c[31] = {b[1]}; svc_thread(0x16, c); }   // 没启动，关掉
         g_case = "① 条件变量";
     }
@@ -1278,6 +1305,27 @@ int main(void) {
     }
 #endif
 #if defined(__APPLE__)
+    {   // 门里停（#2253 D-J8E3）：期望按 Horizon 语义手写——暂停 rc 0（不判死）；停住 1；暂停期间门循环不再走（前后计数相等）；
+        //   上下文：pc = 原指令 + 4（门返回后接着执行处）、x0 = 0x1000、x28 = 0x101c、fp / lr = 门借走的原值 0x2929 / 0x3030；恢复 rc 0、恢复后接着走
+        //   反证：gate.c / 本测试不调 s2a_gate_stop 时，目标不在原代码也不在系统调用，暂停 2 秒后判死（进程中止）
+        g_case = "门里停";
+        void s2a_core_leave(void);
+        uint32_t h; spawn(gs_target, 0, &h); s2a_core_leave();
+        CHECK(wait_flag(&g_gs_ready, WAIT_LONG), "门里停：目标没起来");
+        uint64_t pr[31] = {h, 1}; svc_thread(0x32, pr); s2a_core_leave();
+        int parked = s2a_test_parked(h); uint64_t n0 = atomic_load(&g_gs_n); usleep(50000); uint64_t n1 = atomic_load(&g_gs_n);
+        uint8_t ctx[0x320]; memset(ctx, 0xA5, sizeof ctx);
+        uint64_t cr[31] = {(uint64_t)(uintptr_t)ctx, h}; svc_thread(0x33, cr); s2a_core_leave();
+        uint64_t x0, x28, fp, lr, pc; memcpy(&x0, ctx, 8); memcpy(&x28, ctx + 28 * 8, 8); memcpy(&fp, ctx + 0xE8, 8); memcpy(&lr, ctx + 0xF0, 8); memcpy(&pc, ctx + 0x100, 8);
+        uint64_t ur[31] = {h, 0}; svc_thread(0x32, ur); s2a_core_leave();
+        for (int i = 0; i < WAIT_LONG && atomic_load(&g_gs_n) == n1; i++) usleep(1000);
+        uint64_t n2 = atomic_load(&g_gs_n); atomic_store(&g_gs_stop, 1);
+        CHECK(pr[0] == 0 && parked && n0 == n1 && cr[0] == 0 && pc == GS_ORIG + 4 && x0 == 0x1000 && x28 == 0x101c && fp == 0x2929 && lr == 0x3030 && ur[0] == 0 && n2 > n1,
+              "门里停 期望 暂停 rc 0、停住 1、暂停中计数不变、取上下文 rc 0、pc %#llx、x0 0x1000、x28 0x101c、fp 0x2929、lr 0x3030、恢复 rc 0、恢复后接着走 → "
+              "实 %#llx、%d、%llu→%llu、%#llx、%#llx、%#llx、%#llx、%#llx、%#llx、%#llx、%llu→%llu",
+              (unsigned long long)GS_ORIG + 4, (unsigned long long)pr[0], parked, (unsigned long long)n0, (unsigned long long)n1, (unsigned long long)cr[0], (unsigned long long)pc,
+              (unsigned long long)x0, (unsigned long long)x28, (unsigned long long)fp, (unsigned long long)lr, (unsigned long long)ur[0], (unsigned long long)n1, (unsigned long long)n2);
+    }
     {   // P1-49 ①
         g_case = "P1-49 ① C# 系统调用里被暂停";
         void s2a_core_leave(void);

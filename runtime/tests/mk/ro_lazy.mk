@@ -17,5 +17,7 @@ native-test-ro_lazy: $(BUILD)/tests/t_ro_lazy
 	$(BUILD)/tests/t_ro_lazy $(BUILD)/tests/ro_lazy_oob
 	python3 runtime/tests/ro_lazy/prepare.py $(BUILD)/tests/ro_lazy_ambig ambig   # 两个不同偏移：拒认、入口字段留 0
 	$(BUILD)/tests/t_ro_lazy $(BUILD)/tests/ro_lazy_ambig
+	python3 runtime/tests/ro_lazy/prepare.py $(BUILD)/tests/ro_lazy_nosize nosize   # cb 形态、符号不记长度：不停在改写后的早退 ret 上
+	$(BUILD)/tests/t_ro_lazy $(BUILD)/tests/ro_lazy_nosize
 TEST_TARGETS += native-test-ro_lazy
 endif

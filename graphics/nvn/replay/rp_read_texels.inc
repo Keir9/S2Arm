@@ -12,6 +12,11 @@ void nvn_hle_submit_lock(void) __attribute__((weak));
 void nvn_hle_submit_unlock(void) __attribute__((weak));
 static uint64_t rt_now(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec; }
 // 读数（照 iOS 的口径：第 1、10、100 次及之后每 1000 次一行）：次数、等之前的活共多久 / 最长、读回本身共多久
+// 调用方已经持着提交锁（帧录在 nvn_frec_present 里：hle_nvn.c 持提交锁调它）时置 1：读回不再拿这把不可重入的锁（再拿会自锁，11-30 play12 录制卡死、帧数归 0）
+static _Thread_local int g_rt_lock_held;
+void rp_read_texels_lock_held(int held) { g_rt_lock_held = held; }
+static void rt_lock(void) { if (!g_rt_lock_held) nvn_hle_submit_lock(); }
+static void rt_unlock(void) { if (!g_rt_lock_held) nvn_hle_submit_unlock(); }
 static _Atomic uint64_t g_rt_n, g_rt_wait_ns, g_rt_wait_max, g_rt_copy_ns;
 static void rt_note(uint64_t wait, uint64_t copy, int w, int h) {
     const uint64_t k = atomic_fetch_add(&g_rt_n, 1) + 1, tw = atomic_fetch_add(&g_rt_wait_ns, wait) + wait, tc = atomic_fetch_add(&g_rt_copy_ns, copy) + copy;
@@ -38,27 +43,29 @@ static void rt_gpu(const tex_t *t, unsigned level, uint32_t first, uint32_t nz, 
     // 共享缓冲：每层 / 片紧排（一行 wb 字节），片与片之间按 16 字节对齐（后端要求偏移 4 字节对齐且是块字节数的倍数）
     uint64_t slice = wb * hb, ss = (slice + 15) & ~(uint64_t)15, total = 0;
     if (!slice || __builtin_mul_overflow(ss, (uint64_t)nz, &total)) { nvn_unimpl("be", "read_texels_bad_stride", t); return; }
-    nvn_hle_submit_lock();
+    rt_lock();
     const uint64_t t0 = rt_now();
     nvn_gpu_err err = {0};
     const uint64_t prior = nvn_be_last_fence();
-    if (prior && !nvn_gpu_ok(nvn_gpu_fence_wait(prior, 5000000000ull, &err))) { nvn_hle_submit_unlock(); nvn_unimpl("be", "read_texels_gpu_wait", t); return; }
+    if (prior && !nvn_gpu_ok(nvn_gpu_fence_wait(prior, 5000000000ull, &err))) { rt_unlock(); nvn_unimpl("be", "read_texels_gpu_wait", t); return; }
     const uint64_t t1 = rt_now();
     nvn_gpu_buf buf = NULL;
     if (!nvn_gpu_ok(nvn_gpu_buf_create(total, NVN_GPU_MEM_SHARED, NULL, &buf, &err)) || !buf || !nvn_gpu_buf_cpu(buf)) {
-        nvn_hle_submit_unlock(); nvn_gpu_buf_release(buf, NULL, NULL); nvn_unimpl("limit", "read_texels_gpu_staging", t); return;
+        rt_unlock(); nvn_gpu_buf_release(buf, NULL, NULL); nvn_unimpl("limit", "read_texels_gpu_staging", t); return;
     }
     nvn_gpu_cmd c = rp_side_begin("ReadTexels");
+    if (c) rp_tex_hold_begin();   // 持提交锁、不在提交里：没有别的窗口开着。g 到本段交出为止不许被别的线程的销毁拆掉
     nvn_gpu_tex g = c ? rp_tex_resolve(t, c) : NULL;
     if (!g) {   // 开不了段（已记账）/ 宿主贴图建不出来（已记账）：开着的段交掉（空段也要占一格时间线，不能丢弃别人可能等的值）
-        if (c) rp_side_commit(c);
-        nvn_hle_submit_unlock(); nvn_gpu_buf_release(buf, NULL, NULL); nvn_unimpl("be", "read_texels_gpu_no_storage", t); return;
+        if (c) { rp_side_commit(c); rp_tex_hold_end(); }
+        rt_unlock(); nvn_gpu_buf_release(buf, NULL, NULL); nvn_unimpl("be", "read_texels_gpu_no_storage", t); return;
     }
     NVNcopyRegion rr = *r; rr.zoffset = 0; rr.depth = 1;
     for (uint32_t z = 0; z < nz; z++) nvn_gpu_copy_tex_buf(c, g, level, first + z, &rr, buf, (uint64_t)z * ss, wb, slice);
     const uint64_t f = rp_side_commit(c);
+    rp_tex_hold_end();
     const int ok = f && nvn_gpu_ok(nvn_gpu_fence_wait(f, 5000000000ull, &err));
-    nvn_hle_submit_unlock();
+    rt_unlock();
     if (!ok) { nvn_gpu_buf_release(buf, NULL, NULL); nvn_unimpl("be", "read_texels_gpu_wait", t); return; }
     const uint8_t *src = nvn_gpu_buf_cpu(buf);
     for (uint32_t z = 0; z < nz; z++) for (uint64_t y = 0; y < hb; y++) memcpy(dst + (size_t)z * img + (size_t)y * row, src + (size_t)z * ss + (size_t)(y * wb), (size_t)wb);

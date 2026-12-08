@@ -107,10 +107,12 @@ def _win_profile(c, root):
     py(eng / "pack/direct_profile_stage.py", root, "--selected")
 
 
+# WIN_DIRECT 先调 ow.work_temp(work)：编库临时文件（dsh_batch 的 spill / side，大款几十 GB）跟工作目录走、不落系统盘 %TEMP%（#2590：只有一键出包的 main 设过，「更新这款」这条入口漏了）
 WIN_DIRECT = """import os, sys
 from pathlib import Path
 from pack.orch import oneclick_win as ow
 root, work, tid = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
+ow.work_temp(work)
 out = ow.direct(ow.Run(work), root, "ios", os.cpu_count() or 4, tid)
 (work / "direct_result.txt").write_text(str(out) if out else "", encoding="utf-8")
 """
@@ -419,13 +421,105 @@ def upgrade_ios(c, gid):
     return "updated" if rels else "none"
 
 
-def rechain_ios(c, gid):
+# 只有这几条原因时，资源包里现有的库照样能开局：手机按库目录 b-<链> 找库（graphics/nvn/gfx/nvn/nvn_mtl.m g_msl_dir），包内库的翻译器指纹和本版不同照常加载
+#   （指纹只挡设备上的兜底目录 fb_json_current；旧翻译器出的计算核另由 cps_retrans 后台重译）。链号变了（shader）库目录对不上、
+#   库代数旧了（libGen）缺设备要用的内容：这两条推旧库开不了局或画面错，照旧推前重编
+BG_REASONS = frozenset(("xlateFix", "shaderMiss", "shaderGap"))
+CACHE = "direct-lib-cache"   # 私有目录下：<游戏号>/key + <游戏号>/direct/（重编出的 shaders/direct），每款只留最近一份
+
+
+def _cache_dir(c, gid):
+    return Path(c.private) / CACHE / gid.upper()
+
+
+def engine_lib_id(c, gid):
+    """本引擎会给这款出什么样的库：印章那三项（translator/dmsh_chain.py：翻译器指纹 tree_xfp、工具锁摘要 lock_fp、这款配置的输入摘要 inputs，
+    同 stamp_mismatch 认「这份库是谁出的」）。按款的配置跑引擎里的 dmsh_chain（约 1 秒）；没有这款的配置 → 输入记 -；算不出 → None（不进缓存，照常重编）"""
+    code = ("import sys; sys.path.insert(0, sys.argv[1]); import dmsh_chain as d\n"
+            "try: i = d.inputs(d.load_game())\n"
+            "except SystemExit: i = '-'\n"
+            "print(d.tree_xfp(), d.lock_fp(), i)")
+    try:
+        r = subprocess.run([sys.executable, "-I", "-X", "utf8", "-B", "-c", code, str(Path(c.engine) / "translator")], capture_output=True, text=True,
+                           env=dict(c.env(), DM_GAME=gid.upper()), timeout=120)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    out = r.stdout.split()
+    return " ".join(out) if r.returncode == 0 and len(out) == 3 else None
+
+
+def cache_key(c, gid, direct, want):
+    """重编结果的键：同链同代数、引擎出库的印章三项相同（engine_lib_id）、同一份原库（印章 inputs.tsv + 键表 keys.tsv，认游戏内容）重编出的库相同。
+    不认提交号：换一棵引擎树、翻译器与配置没动，缓存照用（测试链每局一棵树）。引擎三项算不出 → None"""
+    import host_update
+    eid = engine_lib_id(c, gid)
+    if eid is None:
+        return None
+    h = hashlib.sha256(json.dumps([gid.upper(), eid, (want or {}).get("dmshChain"), host_update.LIB_GEN, BF_GEN]).encode())
+    lib = lib_dir(direct)
+    for p in ((lib / "inputs.tsv") if lib else None, Path(direct) / "keys.tsv"):
+        h.update(b"\0" + (p.read_bytes() if p is not None and p.is_file() else b""))
+    return h.hexdigest()[:32]
+
+
+def _cache_get(c, gid, key):
+    d = _cache_dir(c, gid)
+    try:
+        return d / "direct" if (d / "key").read_text(encoding="utf-8").strip() == key and lib_dir(d / "direct") else None
+    except OSError:
+        return None
+
+
+def _cache_put(c, gid, key, new):
+    """新库目录 new 挪进缓存（同卷改名、跨卷拷）→ 缓存里的库目录；这款原有的一份换掉"""
+    d = _cache_dir(c, gid); tmp, old = d.with_name(d.name + ".new"), d.with_name(d.name + ".old")
+    for p in (tmp, old):
+        shutil.rmtree(p, ignore_errors=True)
+    make_dirs(tmp)
+    shutil.move(str(new), str(tmp / "direct"))
+    (tmp / "key").write_text(key, encoding="utf-8")
+    if d.exists():
+        os.replace(d, old)
+    os.replace(tmp, d)
+    shutil.rmtree(old, ignore_errors=True)
+    return d / "direct"
+
+
+def _install_lib(c, gid, side, want, new):
+    """库目录 new 整份换掉资源包里的 shaders/direct（克隆，new 留着），改资源包清单，记新链号 / 代数 / builtBy / 翻译器指纹"""
+    import host_update
+    pack = Path(layout.ios_pack(c, gid))
+    direct = pack / "shaders/direct"
+    staged, old = pack / "shaders/.direct-new", pack / "shaders/.direct-old"
+    for d in (staged, old):
+        shutil.rmtree(d, ignore_errors=True)
+    shutil.copytree(new, staged, copy_function=_clone_file)   # 同卷克隆、跨卷拷；缓存那份留着，下次重导同一份原包还要用
+    os.replace(direct, old)
+    os.replace(staged, direct)
+    shutil.rmtree(old, ignore_errors=True)
+    rels = [p.relative_to(pack).as_posix() for p in sorted(direct.rglob("*")) if p.is_file()]
+    pid = add_to_pack(pack, "shaders/direct/", rels)
+    rec = {**side, "dmshChain": want["dmshChain"], "bfGen": BF_GEN, "libGen": host_update.LIB_GEN, "pack": pid, "builtBy": host_update.built_by(c)}
+    rec.pop("xlateFp", None)   # 出这份新库的翻译器指纹（翻译器修复清单按它定位置）：读得到才记，旧值不留
+    fp = __import__("xlate_affected").lib_xfp(direct)
+    if fp:
+        rec["xlateFp"] = fp
+    layout.update_info(c, gid, ios=rec)
+
+
+def rechain_ios(c, gid, mode="now"):
     """0.6.0 通用壳（11-17 维护者定）：着色器链（直连库链号，game.json ios.dmshChain）和本引擎不同、或库内容代数（ios.libGen）旧了 → 只重编这款的着色器库，不重出整款。
     原料同 upgrade_ios（ios_inputs：游戏库里的 game.img；没有就借同款 Mac 运行版本；都没有才要原件），按出包同一套阶段重出（rebuild），
     新库（b-<新链>）整份换掉资源包里的 shaders/direct，改资源包清单（add_to_pack），记新链号与本代 _bf（整份重出已含）。
-    资源包号随之变，推送按机上清单只推变了的文件。由玩家对这一款「推到 iPhone」时前台调（install.push_game），不进后台。
+    资源包号随之变，推送按机上清单只推变了的文件。
+    重编结果进持久缓存（私有目录 direct-lib-cache/<号>，键 cache_key）：同一版引擎再遇到同一份原库（测试链每局重导原包、玩家重新添加同一个包）直接换上，不再重编。
+    mode：now = 调用方拿着程序锁、当场重编（「更新这款」、导出）；
+          push = 「推到 iPhone」（install.push_game）：原因都在 BG_REASONS 里（包里的库照样开局）就不等，起后台进程重编（lib_rebuild_bg.py）、
+                 这次照推包里的库，编好后台换库再推一次变了的文件；链号 / 代数变了照旧当场重编；
+          bg = 后台进程：重编时不拿程序锁（推送、别的作业照常），换库那一下才拿。
     → 'skip'（链号已是本引擎的 / 读不到本引擎链号 / 不是直连包）| 'no_source'（游戏库里没有重编的原料，也没有 Mac 版可借）|
-      'no_tools'（这台电脑没装 Metal 开发工具）| 'kept'（重编出空库、旧库对当前链仍有效：不换，D-P744）| 'updated'。做不了的两种调用方分开说（#1961：前者要重新出包 / 重新添加原件，后者要装工具），都不挡推送"""
+      'no_tools'（这台电脑没装 Metal 开发工具）| 'kept'（重编出空库、旧库对当前链仍有效：不换，D-P744）| 'cached'（缓存里的换上了）|
+      'background'（交给后台进程了）| 'updated'。做不了的两种调用方分开说（#1961：前者要重新出包 / 重新添加原件，后者要装工具），都不挡推送"""
     import host_update
     import tempfile
     want = host_update.engine_compat(c)
@@ -433,47 +527,97 @@ def rechain_ios(c, gid):
     # 库内容代数（host_update.LIB_GEN）旧了也重编：链号没变、库里却缺了设备要用的内容（0.5.x 出的库不带客体输入，同链号）
     # 手机上现场翻译过包里没有的着色器、库又是旧版启动器出的（「建议更新」原因 shaderMiss）也重编：同链号同代数，本版出包能多覆盖；
     #   原先只认链号 / 代数，玩家点「更新这款」推完提示照旧（#1756）。重编后记本版 builtBy，这条原因随之消掉
-    if not host_update.ios_lib_reasons(c, gid, side, want):
+    why = host_update.ios_lib_reasons(c, gid, side, want)
+    if not why:
         return "skip"   # 「建议更新」不会为这款的 iPhone 着色器库标原因（链号 / 代数都对、没漏、或不是直连包）：同一个判据，判定和更新不各算各的
     pack = Path(layout.ios_pack(c, gid))
     direct = pack / "shaders/direct"
-    with tempfile.TemporaryDirectory(dir=_scratch(c, gid)) as tmp:
-        src, where = ios_inputs(c, gid, Path(tmp))
-        if src is None:
-            c.emit("message", f"{gid}：着色器链更新了，但游戏库里没有 game.img 或散文件形态的资源、也没有 Mac 版可借：这次没重编着色器库")  # 非玩家句
-            return "no_source"
-        c.emit("message", f"{gid}：着色器链更新了，正在用{where}重编这款的着色器库（不重出整款；首次要几分钟到几十分钟）")  # 非玩家句
-        new = rebuild(c, gid, src, "ios", Path(tmp) / "w")
-        if new is None:   # Windows 没装 Metal 开发工具（同 Windows 出包不带着色器库）：照推旧库，游戏里首次遇到的画面现编
-            c.emit("message", f"{gid}：着色器链更新了，但这台电脑没装 Metal 开发工具：这次没重编着色器库（在「准备这台电脑」装好后再推一次就换上新库）")  # 非玩家句
-            return "no_tools"
-        if lib_dir(new) is None:
-            raise Failure("重编的直连着色器库不完整")  # 非玩家句
-        from core import pkg_srcs
-        if pkg_srcs().keep_previous(new, direct):
-            # D-P744（12-02）：重编出的是空库（离线 0 支），资源包里的旧库对当前链仍有效 → 不换（换了手机解包会把旧库当旧文件清掉、之后全部现编）。
-            #   记本版 builtBy：同一原因不再每次推送都重编一遍（下一版引擎 builtBy 变旧，会再试）；链号 / 代数照旧（库没换）
-            why = ((new / "runtime_only.txt").read_text(encoding="utf-8", errors="replace").strip().splitlines() or [""])[0][:300]
-            c.diagnostic("这次没能更新着色器库，沿用手机上已有的" + (f"（{why}）" if why else ""), code="direct_kept_previous", severity="warning")  # 非玩家句
-            layout.update_info(c, gid, ios={**side, "builtBy": host_update.built_by(c)})
-            return "kept"
-        staged, old = pack / "shaders/.direct-new", pack / "shaders/.direct-old"
-        for d in (staged, old):
-            shutil.rmtree(d, ignore_errors=True)
-        shutil.copytree(new, staged)
-        os.replace(direct, old)
-        os.replace(staged, direct)
-        shutil.rmtree(old, ignore_errors=True)
-        rels = [p.relative_to(pack).as_posix() for p in sorted(direct.rglob("*")) if p.is_file()]
-        pid = add_to_pack(pack, "shaders/direct/", rels)
-    rec = {**side, "dmshChain": want["dmshChain"], "bfGen": BF_GEN, "libGen": host_update.LIB_GEN, "pack": pid, "builtBy": host_update.built_by(c)}
-    rec.pop("xlateFp", None)   # 出这份新库的翻译器指纹（翻译器修复清单按它定位置）：读得到才记，旧值不留
-    fp = __import__("xlate_affected").lib_xfp(direct)
-    if fp:
-        rec["xlateFp"] = fp
-    layout.update_info(c, gid, ios=rec)
+    # 键要读原库印章与键表：缓存里有这款才算（推送不为没缓存过的款多读文件）；后台进程总要算，换库前比对资源包期间换没换
+    key = cache_key(c, gid, direct, want) if mode == "bg" or (_cache_dir(c, gid) / "key").is_file() else None
+    hit = _cache_get(c, gid, key) if key else None
+    if hit is not None and mode != "bg":
+        c.emit("message", f"{gid}：用这一版引擎上次重编好的着色器库，不再重编")  # 非玩家句
+        _install_lib(c, gid, side, want, hit)
+        return "cached"
+    if mode == "push" and set(why) <= BG_REASONS:
+        rebuild_background(c, gid)
+        c.emit("message", f"{gid}：先推包里现有的着色器库开局（{'、'.join(why)}），新库在后台重编，编好再推一次变了的文件")  # 非玩家句
+        return "background"
+    if hit is None:
+        with tempfile.TemporaryDirectory(dir=_scratch(c, gid)) as tmp:
+            src, where = ios_inputs(c, gid, Path(tmp))
+            if src is None:
+                c.emit("message", f"{gid}：着色器链更新了，但游戏库里没有 game.img 或散文件形态的资源、也没有 Mac 版可借：这次没重编着色器库")  # 非玩家句
+                return "no_source"
+            c.emit("message", f"{gid}：着色器链更新了，正在用{where}重编这款的着色器库（不重出整款；首次要几分钟到几十分钟）")  # 非玩家句
+            new = rebuild(c, gid, src, "ios", Path(tmp) / "w")
+            if new is None:   # Windows 没装 Metal 开发工具（同 Windows 出包不带着色器库）：照推旧库，游戏里首次遇到的画面现编
+                c.emit("message", f"{gid}：着色器链更新了，但这台电脑没装 Metal 开发工具：这次没重编着色器库（在「准备这台电脑」装好后再推一次就换上新库）")  # 非玩家句
+                return "no_tools"
+            if lib_dir(new) is None:
+                raise Failure("重编的直连着色器库不完整")  # 非玩家句
+            from core import pkg_srcs
+            if pkg_srcs().keep_previous(new, direct):
+                # D-P744（12-02）：重编出的是空库（离线 0 支），资源包里的旧库对当前链仍有效 → 不换（换了手机解包会把旧库当旧文件清掉、之后全部现编）。
+                #   记本版 builtBy：同一原因不再每次推送都重编一遍（下一版引擎 builtBy 变旧，会再试）；链号 / 代数照旧（库没换）
+                why = ((new / "runtime_only.txt").read_text(encoding="utf-8", errors="replace").strip().splitlines() or [""])[0][:300]
+                c.diagnostic("这次没能更新着色器库，沿用手机上已有的" + (f"（{why}）" if why else ""), code="direct_kept_previous", severity="warning")  # 非玩家句
+                with _install_lock(c, gid, mode):
+                    layout.update_info(c, gid, ios={**(layout.game_info(c, gid).get("ios") or {}), "builtBy": host_update.built_by(c)})
+                return "kept"
+            key = key or cache_key(c, gid, direct, want)
+            if key is None:   # 引擎三项算不出：不进缓存，直接换上这次重编的
+                with _install_lock(c, gid, mode):
+                    _install_lib(c, gid, layout.game_info(c, gid).get("ios") or {}, want, new)
+                return "updated"
+            hit = _cache_put(c, gid, key, new)
+    with _install_lock(c, gid, mode):
+        side = layout.game_info(c, gid).get("ios") or {}
+        if mode == "bg" and cache_key(c, gid, direct, want) != key:   # 后台重编期间资源包换了（重新出包 / 重导）：这份不是它的，留在缓存里不换
+            return "skip"
+        _install_lib(c, gid, side, want, hit)
     return "updated"
 
+
+def _install_lock(c, gid, mode):
+    """换库那一下的程序锁：now / push 调用方已拿着；后台进程这时才拿"""
+    import contextlib
+    if mode != "bg":
+        return contextlib.nullcontext()
+    import ipa
+    return ipa.program_locks(c, [gid])
+
+
+BG_SCRIPT = "lib_rebuild_bg.py"
+BG_FIELDS = ("schema", "privateRoot", "library", "libraryId", "engineDir", "engineBundle", "shellDir", "uiLanguage", "device")
+
+
+def rebuild_background(c, gid):
+    """起脱离本作业的后台进程（lib_rebuild_bg.py，同 library.store_meta_background 的起法）：重编这款的 iPhone 着色器库进缓存、换进资源包，
+    再按本作业的设备推一次（作业 install，只推变了的文件）。同一款同一时刻只跑一个（进程里拿 direct-lib-cache/<号>.lock，拿不到就退）。
+    起不来（系统拒绝）→ False：这次照推包里的库，下次推送再试"""
+    import subprocess
+    gid = gid.upper()
+    root = Path(c.private) / CACHE
+    make_dirs(root)
+    req = {k: c.r[k] for k in BG_FIELDS if c.r.get(k) is not None}
+    req.update(schema=req.get("schema", 1), privateRoot=str(c.private), library=str(c.library), engineDir=str(c.engine), gameId=gid)
+    rp = root / f"{gid}.request.json"
+    rp.write_text(json.dumps(req, ensure_ascii=False), encoding="utf-8")
+    args = [sys.executable, "-I", "-X", "utf8", "-B", str(Path(__file__).with_name(BG_SCRIPT)), str(rp)]
+    common = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True)
+    try:
+        if WIN:
+            flags = 0x00000200 | 0x08000000   # CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
+            try:
+                subprocess.Popen(args, creationflags=flags | 0x01000000, **common)   # CREATE_BREAKAWAY_FROM_JOB：作业结束不带走它
+            except OSError:
+                subprocess.Popen(args, creationflags=flags, **common)
+        else:
+            subprocess.Popen(args, start_new_session=True, **common)
+        return True
+    except OSError:
+        return False
 
 def due(c, gid):
     """iPhone 款要不要补 _bf（install.sgrade_pending 用）：代数低于本引擎、这一代没因缺原料试过、资源包是直连包"""

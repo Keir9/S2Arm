@@ -3,19 +3,20 @@
 // 同一次绘制读写附件：GENERAL 不是像素级反馈保证。照 iOS fb_prepare，
 // 在 draw 前把采样范围存成独立图像；同一逻辑通道下一笔重新取快照。
 // 此处在 nvn_gpu_* 契约之下，使用真实 VkImage / 子资源范围与段完成寿命。
-static int feedback_overlap(struct nvn_gpu_view_s *v, struct nvn_gpu_view_s *a) {
+static int feedback_overlap(struct nvn_gpu_view_s *v, struct nvn_gpu_view_s *a, uint32_t pass_layers) {
     if (!v || !a || !v->tex || !a->tex || v->tex->image != a->tex->image ||
         !(v->aspect & a->tex->aspect) || a->base_level < v->base_level ||
         (uint64_t)a->base_level >= (uint64_t)v->base_level + v->levels) return 0;
-    // view_attachment 挂的是一级一层的 2D 形态；3D 采样形态覆盖该级全部 z。
+    // view_attachment 挂一级，从附件首层起覆盖 framebuffer 的 pass_layers 层。3D 采样覆盖该级全部 z。
     if (v->type == VK_IMAGE_VIEW_TYPE_3D) return 1;
     uint32_t layer = a->tex->target == NVN_TEXTURE_TARGET_3D && a->tex->depth > 1 ? a->att_layer : a->base_layer;
-    return layer >= v->base_layer && (uint64_t)layer < (uint64_t)v->base_layer + v->layers;
+    return (uint64_t)layer < (uint64_t)v->base_layer + v->layers &&
+           (uint64_t)v->base_layer < (uint64_t)layer + pass_layers;
 }
 static int feedback_attached(struct nvn_gpu_cmd_s *c, struct nvn_gpu_view_s *v) {
     const nvn_gpu_pass_desc *d = &c->pass_desc;
-    for (uint32_t i = 0; i < d->ncolor && i < 8; i++) if (feedback_overlap(v, d->color[i].view)) return 1;
-    return feedback_overlap(v, d->depth.view) || feedback_overlap(v, d->stencil.view);
+    for (uint32_t i = 0; i < d->ncolor && i < 8; i++) if (feedback_overlap(v, d->color[i].view, c->pass_layers)) return 1;
+    return feedback_overlap(v, d->depth.view, c->pass_layers) || feedback_overlap(v, d->stencil.view, c->pass_layers);
 }
 // 采用实际建管线的写状态，不把「本笔没有产生像素」猜成只读。
 // 深度模板两面共享一个物理附件；任一面可能写，都不能用 NONE 豁免另一面。
@@ -80,8 +81,8 @@ static int feedback_add(struct nvn_gpu_cmd_s *c, struct nvn_gpu_view_s *v, uint3
     uint16_t attached = 0;
     const nvn_gpu_pass_desc *d = &c->pass_desc;
     for (uint32_t i = 0; i < d->ncolor && i < 8; i++)
-        if (feedback_overlap(v, d->color[i].view)) attached |= 1u << i;
-    if (feedback_overlap(v, d->depth.view) || feedback_overlap(v, d->stencil.view)) attached |= 1u << 8;
+        if (feedback_overlap(v, d->color[i].view, c->pass_layers)) attached |= 1u << i;
+    if (feedback_overlap(v, d->depth.view, c->pass_layers) || feedback_overlap(v, d->stencil.view, c->pass_layers)) attached |= 1u << 8;
     if (!attached) return 1;
     if (from_pool && (attached & writes)) { feedback_pool_skip_note(c, v); *skipped = 1; return 1; }
     if (c->feedback_read_on && !(attached & writes)) {
@@ -251,28 +252,36 @@ static int fb_same_view(const struct feedback_copy *a, const struct feedback_cop
     return a->id.img == b->id.img && a->id.type == b->id.type && a->id.format == b->id.format && a->id.aspect == b->id.aspect &&
            a->id.bl == b->id.bl && a->id.nl == b->id.nl && a->id.by == b->id.by && a->id.ny == b->id.ny && !memcmp(&a->id.comp, &b->id.comp, sizeof a->id.comp);
 }
-static int fb_borrow_why(const struct nvn_gpu_cmd_s *c, const struct feedback_copy *f, const struct feedback_copy **out) {   // 0 = 可借（*out 为被借的那一条），否则重拍原因
-    const struct feedback_copy *o = c->feedback_stop;
-    while (o && !fb_same_view(o, f)) o = o->next;
+static int fb_borrow_why_locked(const struct nvn_gpu_cmd_s *c, const struct feedback_copy *o) {
     if (!o || !o->view || !o->snap) return FBB_FIRST;
     if (o->epoch != c->fb_epoch) return FBB_BARRIER;
     if (o->epoch_cs != c->fb_epoch_cs) return FBB_COMPUTE;
-    if (fb_img_written_since(o->id.img, o->wseq) || fb_img_written_since(o->snap->image, o->wseq)) return FBB_DIRTY;
-    *out = o; return 0;
+    if (fb_img_written_since_locked(o->id.img, o->wseq) ||
+        fb_img_written_since_locked(o->snap->image, o->wseq)) return FBB_DIRTY;
+    return 0;
 }
 static int feedback_borrow(struct nvn_gpu_cmd_s *c) {
+    // 链表属于当前命令缓冲。可能较长的视图查找放在全局写账锁外。
     for (struct feedback_copy *f = c->feedback; f != c->feedback_stop; f = f->next) {
-        const struct feedback_copy *o = NULL; const int why = fb_borrow_why(c, f, &o);
-        if (why) {   // 这一笔照旧重拍：按本笔第一份重拍的原因记账
+        const struct feedback_copy *o = c->feedback_stop;
+        while (o && !fb_same_view(o, f)) o = o->next;
+        f->candidate = o;
+    }
+    fbw_lock();
+    for (struct feedback_copy *f = c->feedback; f != c->feedback_stop; f = f->next) {
+        const int why = fb_borrow_why_locked(c, f->candidate);
+        if (why) {
+            pthread_spin_unlock(&g_fbw_lk);
             for (struct feedback_copy *g = c->feedback; g != c->feedback_stop; g = g->next) __atomic_fetch_add(&g_fbbar[why], 1, __ATOMIC_RELAXED);
             return 0;
         }
     }
     for (struct feedback_copy *f = c->feedback; f != c->feedback_stop; f = f->next) {
-        const struct feedback_copy *o = NULL; (void)fb_borrow_why(c, f, &o);
+        const struct feedback_copy *o = f->candidate;
         f->view = o->view; f->snap = o->snap; f->snap_src = o->snap_src; f->epoch = o->epoch; f->epoch_cs = o->epoch_cs; f->pass_serial = o->pass_serial; f->wseq = o->wseq; f->borrowed = 1;
         __atomic_fetch_add(&g_fbbar[o->pass_serial == c->fb_pass_serial ? FBB_BORROW_SAME : FBB_BORROW_CROSS], 1, __ATOMIC_RELAXED);
     }
+    pthread_spin_unlock(&g_fbw_lk);
     return 1;
 }
 static int feedback_restart(struct nvn_gpu_cmd_s *c, uint16_t read_mask, int copy) {
@@ -280,10 +289,12 @@ static int feedback_restart(struct nvn_gpu_cmd_s *c, uint16_t read_mask, int cop
     // 读回时并回原槽（occl_spare_*），样本数连续。不截断查询后假报成功：续段槽要不到（保险丝到顶 / 分配或建池失败）时，
     // 只这一个查询续不下去（occl_spare_reserve 已记下，它的读数按未完成处理），拆通道照做、整段不失败。
     // occl_spare_reserve 只在主机侧预留、不录命令，所以放在拆通道之前。
+    const int pending = c->pending_pass.renderPass != VK_NULL_HANDLE;
+    const int reuse = pending && c->feedback_read_mask == read_mask;
     const int32_t occ = c->q_active;
     struct occl_cont cont = {0};
-    const int cont_ok = occ >= 0 && occl_spare_reserve(c, occ, &cont);
-    if (g_draw_tm) __atomic_fetch_add(&g_feedback_stats[2], 1, __ATOMIC_RELAXED);
+    const int cont_ok = !pending && occ >= 0 && occl_spare_reserve(c, occ, &cont);
+    if (!pending && g_draw_tm) __atomic_fetch_add(&g_feedback_stats[2], 1, __ATOMIC_RELAXED);
     nvn_gpu_pass_desc d = c->pass_desc;
     d.area_w = d.area_h = 0;
     for (uint32_t i = 0; i < d.ncolor && i < 8; i++) if (d.color[i].view) {
@@ -291,12 +302,28 @@ static int feedback_restart(struct nvn_gpu_cmd_s *c, uint16_t read_mask, int cop
     }
     if (d.depth.view) d.depth.load = NVN_GPU_LOAD_LOAD;
     if (d.stencil.view) d.stencil.load = NVN_GPU_LOAD_LOAD;
-    nvn_gpu_pass_end(c); // CLEAR / 前面几笔写已落地；只读的新物理通道从 LOAD 开始（活动的遮挡查询在这里结束）
+    if (reuse) pass_prefix_dependency(c);
+    else nvn_gpu_pass_end(c); // CLEAR / 前面几笔写已落地；只读的新物理通道从 LOAD 开始（活动的遮挡查询在这里结束）
     if (cont_ok) occl_spare_reset(c, &cont);   // 通道外：新要的续段块整块重置（重置只能在通道外）
     if (copy) for (struct feedback_copy *f = c->feedback; f != c->feedback_stop; f = f->next)
         if (!feedback_make(c, f)) return 0;
+    // 当前绘制已要求重开，趁通道外发布附件写，避免同一笔为顶点采样再拆一次。
+    if (copy && c->pipe->pd_prefrag) {
+        const uint32_t pend = pd_get(c->cb);
+        if (pend && !(pend & ~(uint32_t)NVK_PD_W_IMG_ONLY)) c->pd_reopen_bar = 1;
+    }
     c->feedback_read_mask = read_mask;
-    nvn_gpu_pass_begin(c, &d);
+    if (reuse) {
+        // 仍是同一组附件与 LOAD/STORE。快照拷贝已把源恢复为 GENERAL，首绘使用原先保活的 framebuffer。
+        c->pending_pass.renderArea = (VkRect2D){{0, 0}, {d.w, d.h}};
+        c->pass_desc.area_w = c->pass_desc.area_h = 0;
+    } else {
+        pass_begin_held(c, &d, 1);
+        if (pending && occ >= 0 && rc_is(c->sticky, NVN_GPU_OK)) {
+            c->q_active = occ;   // 原声明槽尚未开过，不占续段槽
+            pass_begin_query(c);
+        }
+    }
     if (copy) {   // 本笔新拍的快照记下通道序号（读数）
         int n = 0;
         for (struct feedback_copy *f = c->feedback; f != c->feedback_stop; f = f->next) { f->pass_serial = c->fb_pass_serial; n++; }

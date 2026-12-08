@@ -109,6 +109,18 @@ int main(void) {
     CHECK(s2a_hidg_jc_body_pid(0x2006, "Joy-Con (L)") == 0x2006 && s2a_hidg_jc_body_pid(0x2007, "Joy-Con (R)") == 0x2007 && s2a_hidg_jc_body_pid(0x2006, NULL) == 0x2006 &&
           s2a_hidg_jc_body_pid(0x2006, "Joy-Con Pro Controller Grip") == 0x2006 && s2a_hidg_jc_body_pid(0x2009, "Pro Controller") == 0x2009, "真 Joy-Con / 没名字 / 真 Pro：照产品号");
 
+    {   // #2697 设备信息回复（0x21 报告去掉报告号）：[12] 应答 0x82、[13] 子命令 0x02、[14..15] 固件、[16] 机身类型
+        uint8_t r[20] = {0}; r[12] = 0x82; r[13] = 0x02; r[14] = 0x04; r[15] = 0x33;
+        r[16] = 1; CHECK(s2a_hidg_devinfo_side(r, sizeof r) == 0, "设备信息机身 1 → 左 Joy-Con");
+        r[16] = 2; CHECK(s2a_hidg_devinfo_side(r, sizeof r) == 1, "设备信息机身 2 → 右 Joy-Con");
+        r[16] = 3; CHECK(s2a_hidg_devinfo_side(r, sizeof r) == 2, "设备信息机身 3 → Pro");
+        r[16] = 1; r[13] = 0x03; CHECK(s2a_hidg_devinfo_side(r, sizeof r) == -1, "别的子命令的回复不认");
+        r[13] = 0x02; r[12] = 0x02; CHECK(s2a_hidg_devinfo_side(r, sizeof r) == -1, "应答最高位 0（失败）不认");
+        r[12] = 0x82; CHECK(s2a_hidg_devinfo_side(r, 16) == -1 && s2a_hidg_devinfo_side(NULL, 20) == -1, "太短 / 空不认");
+        CHECK(s2a_hidg_devinfo_pid(0x2009, 0) == 0x2006 && s2a_hidg_devinfo_pid(0x2009, 1) == 0x2007, "报 0x2009 的左 / 右半只按一代 Joy-Con 认");
+        CHECK(s2a_hidg_devinfo_pid(0x2009, 2) == 0x2009 && s2a_hidg_devinfo_pid(0x2009, -1) == 0x2009, "真 Pro / 没回设备信息：照 0x2009");
+        CHECK(s2a_hidg_devinfo_pid(0x2006, 1) == 0x2006 && s2a_hidg_devinfo_pid(0x2007, 0) == 0x2007, "本来就报 Joy-Con 产品号的不改");
+    }
     // 首次按键才占位：没按过 + 没按 = 不占；按过一次之后松开也一直占；Pro 那一支接上就占
     CHECK(!s2a_hidg_joined(0, 0, 0), "没按过不占位（键盘接收器）");
     CHECK(s2a_hidg_joined(0, 0, B) && s2a_hidg_joined(1, 0, 0), "按一下就占，松开照占");

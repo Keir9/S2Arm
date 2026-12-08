@@ -47,8 +47,8 @@ for f in "$M"/*; do [ -f "$f" ] && { cp -c "$f" "$MC/" 2> /dev/null || cp "$f" "
 valid_mods "$MC" || { rm -rf "$MC"; echo "期望 iOS 编译链接通过 → 真结果 改写产物克隆不完整：${MODS_ERROR}（$M 克隆到 ${MC}，起步时共享根可能已被换掉）"; exit 1; }
 MN=$(basename "$M"); M=$MC; trap 'rm -rf "$MC"' EXIT
 S=${GATE_IOS_SRC:-$GI/src}; mkdir -p "$B" "$S"; touch "$GI"; echo "$R" > "$GI/tree"; q0=$SECONDS
-until mkdir "$S.lock" 2> /dev/null; do p=$(cat "$S.lock/pid" 2> /dev/null); [ -n "$p" ] && ! kill -0 "$p" 2> /dev/null && rm -rf "$S.lock"; sleep 1; done
-echo $$ > "$S.lock/pid"; trap 'rm -rf "$S.lock" "$MC"' EXIT; t0=$SECONDS
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/plock.sh"; plock_take "$S.flock" - || { echo "【红】iOS 门禁：取不到镜像锁（$S.flock）" >&2; exit 1; }   # 内核文件锁（tools/plock.sh）：持锁者退出（含 kill -9）内核即放锁；原 mkdir 锁在「建了锁目录、还没写 pid」时被杀会让后来者永远干等
+trap 'rm -rf "$MC"' EXIT; t0=$SECONDS
 # 排队不算挂死（10-21 测试出包线：四五条线同时跑门禁时排镜像锁 10 分钟以上，门禁 600 秒上限把排队也算进去、整步判超时红）：
 #   拿到锁后干活限 GATE_IOS_WORK_S（缺省 900）秒，排队另报；门禁给本步的总上限放宽（tools/gate.sh 的 GATE_IOS_S，缺省 3600）
 # 只同步受版本控制的源码面：仓库根 build/、.git、各处 dotnet 的 obj/ bin/ 留在镜像里（增量）；--delete 让镜像 = 本次提交

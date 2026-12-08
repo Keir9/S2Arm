@@ -24,10 +24,14 @@ GHX=${GATE_HARD_X:-4}   # 墙钟保底 = GT × GHX：只兜一直吃 CPU 的死�
 #   graphics_session / nvn_red / nvn_vppack 正常推进只是变慢，被当超时判红；这几条单测本身没有墙钟判据。判据只问输出对不对，负载不造成假红
 has_file() { [ -f "runtime/tests/t_$1.c" ] || [ -f "runtime/tests/t_$1.m" ] || [ -f "graphics/nvn/tests/t_$1.c" ] || [ -f "graphics/nvn/tests/t_$1.m" ]; }
 # 子项键也认只有构建分片、没有单测源文件的组（runtime/tests/mk/<键>.mk：touch_compat、ns2pro 这类打自己通过行的目标；11-14 新门禁按组拆步要能单跑它们）
-is_key() { has_file "$1" || [ -f "runtime/tests/mk/$1.mk" ]; }
-for k in ${GATE_SKIP:-} ${GATE_ONLY:-}; do is_key "$k" || { echo "原生层：子项键 $k 在 runtime/tests 或 graphics/nvn/tests 下没有对应的 C / Objective-C 单测 → 红"; exit 1; }; done
+# 还认 make 里有 native-test-<键> 目标、却没有同名源文件 / 分片的组（如 nvn_replay.mk 里的 nvn_rscale_vk：源文件 t_nvn_rscale.c 与 Metal 版同名，目标改了名）：
+#   全量跑本来就按 make 目标列组（下面的 TG），只跑 / 跳过时认键要同一口径，不然路由点名这类组就 0 秒判红（12-05 fix/snap-read-alias 两次退回）。
+#   先看文件（便宜），对不上才取一次 make 数据库
+is_target() { [ -n "${MPK:-}" ] || MPK=" $(make -pn 2> /dev/null | grep -oE '^native-test-[a-z_0-9]+' | sed 's/^native-test-//' | sort -u | tr '\n' ' ') "; case $MPK in *" $1 "*) return 0;; esac; return 1; }
+is_key() { has_file "$1" || [ -f "runtime/tests/mk/$1.mk" ] || is_target "$1"; }
+for k in ${GATE_SKIP:-} ${GATE_ONLY:-}; do is_key "$k" || { echo "原生层：子项键 $k 在 runtime/tests 或 graphics/nvn/tests 下没有对应的 C / Objective-C 单测，make 里也没有 native-test-$k 目标 → 红"; exit 1; }; done
 # 跑一组并判：绿 → G+1；红 → R+1、记「键 原因」进 WHY、把细节行攒进 DET
-G=0; R=0; WHY=; DET=; TM=; BON=0
+G=0; R=0; WHY=; DET=; TM=; BON=0; TC=
 # 组并行（10-28 质量线门禁提速：100 组逐个跑本机 212 秒、gate-host 276 秒，单组最慢 13 秒，瓶颈是串行）：每组一个 make 进后台，同时至多 NATIVE_GATE_J 组
 #   （缺省核数一半），各组输出进临时目录，跑完按原顺序判。NVN 组共用的前置（宿主对象 / libnvn / 宽屏核心）先由 native-test-prereq 建一次，
 #   各组带 NVN_TEST_PREBUILT=1 不再各自 FORCE 重入（并行时会同时写同一个库）。对负载 / 计时敏感、偶发过的组（SER）放最后串行跑
@@ -49,6 +53,21 @@ TF=${S2A_NATIVE_GATE_TIMES:-${S2A_RUN_ROOT:-$HOME/.s2arm/run}/s2arm/cache/native
 #   读写都落到软链最终指向的真路径（最多跟 8 层），临时文件建在同一目录，mv 照旧原子；软链本身不动
 _n=0; while [ -n "$TF" ] && [ -L "$TF" ] && [ $_n -lt 8 ]; do _l=$(readlink "$TF"); case $_l in /*) TF=$_l;; *) TF=${TF%/*}/$_l;; esac; _n=$((_n + 1)); done
 [ -z "$TF" ] || mkdir -p "${TF%/*}" 2> /dev/null || TF=
+# 每组核秒账（12-06 门禁负担账：gate2 只记整步核秒，看不出哪组贵；钩子输出只有末行进门禁日志，「最慢 5 组」那行也到不了）：
+#   组前后各记一次本 shell 的 times（第二行 = 已回收子进程的用户 + 内核），差 = 本组核秒。times 必须在当前 shell 里跑、输出进文件（$( ) 是新子进程，读到它自己的 0）。
+#   每次运行追加进 ${TF}.cpu.tsv（与耗时表同处、同样透过软链落到门禁共享那份）：<时刻>\t<提交>\t<组>\t<墙钟秒>\t<核秒>\t<退出码>；
+#   _host / _prereq 两行是宿主构建与 NVN 共用前置。超 32 MB 留最后 30 万行（临时文件 + mv，并发追加时可能丢几行账，不影响判红绿）
+LG=${S2A_NATIVE_GATE_CPU:-${TF:+$TF.cpu.tsv}}
+cpu_of() { awk 'NR == 2 { s = 0; for (i = 1; i <= 2; i++) { n = split($i, a, "m"); s += (n > 1 ? a[1] * 60 + a[2] : a[1]) } printf "%.1f", s }' "$1" 2> /dev/null; }
+cpu_delta() { awk -v a="$(cpu_of "$1")" -v b="$(cpu_of "$2")" 'BEGIN { d = b - a; printf "%.1f", (d < 0 ? 0 : d) }'; }
+ledger() {
+  [ -n "$LG" ] && [ -n "$TC" ] || return 0
+  local hs hc h; [ -f "$OUT/_host.rc" ] && read -r _ hs hc < "$OUT/_host.rc" 2> /dev/null && TC="${TC}_host	${hs:-}	${hc:-}	-"$'\n'
+  h=$(git rev-parse --short=10 HEAD 2> /dev/null) || h=-
+  printf '%s' "$TC" | awk -v t="$(date +%s)" -v h="$h" -F '\t' 'NF { print t "\t" h "\t" $0 }' > "$OUT/_ledger" 2> /dev/null && cat "$OUT/_ledger" >> "$LG" 2> /dev/null
+  [ "$(wc -c < "$LG" 2> /dev/null | tr -d ' ')" -gt 33554432 ] 2> /dev/null && tail -n 300000 "$LG" > "$LG.tmp.$$" 2> /dev/null && mv -f "$LG.tmp.$$" "$LG"
+  return 0
+}
 # 编译缓存（tools/cc_cache.sh）：门禁入口（tools/gate.sh）已开就不动；单独跑本钩子时这里开。一步编链的单测也经它逐源缓存（tools/ccshim/shim split_link）
 [ -n "${S2A_CCACHE_BIN:-}" ] || { [ -f tools/cc_cache.sh ] && { source tools/cc_cache.sh; s2a_ccache_on "$PWD"; }; }
 # 工具链目录解析一次传给每组的 make（11-14 门禁提速：没设时顶层 Makefile 每次解析都起 bash 跑 tools/toolchain.sh，350 组各一次）。
@@ -58,20 +77,22 @@ MP=; { [ -z "${GATE_ONLY:-}" ] || [ "${GATE_BUILD_ONLY:-}" = 1 ]; } && MP=$(make
 [ -n "${S2A_DEVELOPER_DIR:-}${DEVELOPER_DIR:-}" ] || [ -z "$MP" ] || { d=$(sed -n 's/^DEVELOPER_DIR := //p' <<< "$MP" | head -1); [ -n "$d" ] && export DEVELOPER_DIR=$d; }
 exec_group() {   # exec_group <键>：跑一组，输出 / 退出码 / 秒数写进 $OUT
   local k=$1 t0=$SECONDS rc
-  date +%s > "$OUT/$k.start"
+  export GATE2_ITEM_TAG="rtgrp:$k"   # gate2 实读按组归（12-06 补学分组）：本组 make 及其子进程的 Python 读带组标签
+  date +%s > "$OUT/$k.start"; times > "$OUT/$k.c0"
   if [ "${GATE_BUILD_ONLY:-}" = 1 ]; then   # 只编：规则照常编 / 链，「运行单测程序」那一行由 tools/build_only_shell.sh 跳过（多数组在规则里才编，没有先决目标可单独构建）
     NVN_TEST_PREBUILT=${NVN_TEST_PREBUILT:-} timeout -k 15 "$((GT * GHX))" make -s "native-test-$k" SHELL="$PWD/tools/build_only_shell.sh" > "$OUT/$k.out" 2>&1; rc=$?
-    echo "$rc $((SECONDS - t0))" > "$OUT/$k.rc"; return; fi
+    times > "$OUT/$k.c1"; echo "$rc $((SECONDS - t0)) $(cpu_delta "$OUT/$k.c0" "$OUT/$k.c1")" > "$OUT/$k.rc"; return; fi
   # -k 15：到时限先 TERM、15 秒后还没退就 KILL（单测进程收不掉时不拖到门禁看门狗把整步停了）
   if [ -f tools/nostall.py ]; then   # 无进展看门狗（门禁步一级早已在用，tools/gate.sh）；每组一个取证目录：挂死时 nostall 在这里留各进程调用栈
     mkdir -p "$OUT/$k.ns"; NVN_TEST_PREBUILT=${NVN_TEST_PREBUILT:-} timeout -k 15 "$((GT * GHX))" "${S2A_PY:-python3}" tools/nostall.py --watch "$OUT/$k.ns" "$GT" -- make -s "native-test-$k" > "$OUT/$k.out" 2>&1; rc=$?
   else NVN_TEST_PREBUILT=${NVN_TEST_PREBUILT:-} timeout -k 15 "$GT" make -s "native-test-$k" > "$OUT/$k.out" 2>&1; rc=$?; fi   # 缺 nostall.py（单测假仓库）= 旧行为
-  echo "$rc $((SECONDS - t0))" > "$OUT/$k.rc"
+  times > "$OUT/$k.c1"; echo "$rc $((SECONDS - t0)) $(cpu_delta "$OUT/$k.c0" "$OUT/$k.c1")" > "$OUT/$k.rc"
 }
 judge() {   # judge <键>：按 $OUT 里这一组的结果判，绿 G+1 / 红 R+1 并记原因与细节
   local k=$1 o rc sec why=
-  o=$(cat "$OUT/$k.out" 2> /dev/null); read -r rc sec < "$OUT/$k.rc" 2> /dev/null || { rc=1; sec=0; o="（没有结果：这一组没跑起来）"; }
+  o=$(cat "$OUT/$k.out" 2> /dev/null); cpu=; read -r rc sec cpu < "$OUT/$k.rc" 2> /dev/null || { rc=1; sec=0; o="（没有结果：这一组没跑起来）"; }
   TM="${TM}${sec} ${k}"$'\n'   # 每组墙钟（10-28 梳理：原先只判红绿、不知道慢在哪组）
+  TC="${TC}${k}	${sec}	${cpu}	${rc}"$'\n'   # 每组核秒账（见 ledger）
   if [ "${GATE_BUILD_ONLY:-}" = 1 ]; then   # 只编：编过 = 绿；只编不了单列；其余 = 构建失败（列报错行）
     [ "$rc" = 0 ] && { G=$((G + 1)); return; }
     # 退出非 0 但没有编译 / 链接报错（规则里别的步骤失败、运行行没认出被跑了）：只编判不了，不算红（只编只证编不编得过，不当运行判据用）
@@ -129,11 +150,13 @@ run_groups() {   # run_groups <键…>：前置建一次 → 非 SER 组按上�
   # 前置没建成 = 用它的组都建不成：直接记红点名前置的报错，这些组记「没跑」，其余组照常并行
   #   （11-01 #1184 / #1299：原先退成串行、每组再各自 FORCE 重建同一个库，976 秒才红，前置失败原因不报）
   if [ $pre = 1 ]; then
+    local pt0=$SECONDS; times > "$OUT/_prereq.c0"
     if make -s native-test-prereq > "$OUT/_prereq.out" 2>&1; then export NVN_TEST_PREBUILT=1
     else pf=1; R=$((R + 1)); WHY="${WHY}、NVN 共用前置构建失败"
       k=$(grep -aE ': (fatal )?error:|^clang: error:|^ld: |^Undefined symbols' "$OUT/_prereq.out" | head -10); [ -n "$k" ] || k=$(tail -10 "$OUT/_prereq.out")
       DET="${DET}✗ NVN 共用前置（make native-test-prereq）构建失败，用到它的组没跑："$'\n'"$k"$'\n'
     fi
+    times > "$OUT/_prereq.c1"; TC="${TC}_prereq	$((SECONDS - pt0))	$(cpu_delta "$OUT/_prereq.c0" "$OUT/_prereq.c1")	${pf:-0}"$'\n'
   fi
   for k in "$@"; do [ -n "$pf" ] && uses_pre "$k" && { echo "125 0" > "$OUT/$k.rc"; : > "$OUT/$k.out"; }; done
   q=$(printf '%s\n' "$@"); [ -s "$TF" ] && q=$(awk 'NR == FNR { t[$2] = $1; next } { print (($1 in t) ? t[$1] : 99999), FNR, $1 }' "$TF" - <<< "$q" | sort -k1,1nr -k2,2n | awk '{ print $3 }')
@@ -156,6 +179,7 @@ depskip() {   # depskip <键…>：可跳过的组（空格分隔）；不跳就
   #   都可能改编译结果、又不在源文件清单里，一改就全跑。GATE_CHANGED 是列车 / 守望给的「改动 ∩ 本钩子输入」，不是全部改动
   for f in $GATE_CHANGED; do case $f in
     *.c|*.m|*.mm|*.cpp|*.cc|*.S|*.s) c+=("$f");;
+    # 闭包脚本是钩子自己的规划（扫整棵 C 树），不是哪组的输入：S2A_GATE_STEP=0，gate2 实读采集不记它（12-06：它的 2156 个读被补学进键，改到其中任一文件 runtime 就全跑）
     # 头文件也收窄（只编 11-24、完整门禁 11-27）：按 #include / #import 静态闭包（tools/include_closure.py）求出受影响的源文件，并进 c，
     #   组按「源文件清单里有没有这些源」判跑不跑——改 .inc / .h 不再整钩子 478 组全跑（11-27 diag/tess-stage-dropped 只改 dsh_miss.inc 跑满 908 秒）
     *.h|*.inc|*.hpp|*.hh|*.def) h+=("$f");;
@@ -164,8 +188,8 @@ depskip() {   # depskip <键…>：可跳过的组（空格分隔）；不跳就
   # 闭包算不出（脚本出错）→ 全跑：先收进变量再判退出码（原写法 `done < <(…) || return 0` 只看 while 的退出码，脚本失败时头文件被静默丢掉、同批的源照常收窄 = 假绿）
   #   完整门禁逐个头文件算：哪一个没有源 include 它（可能是脚本 / 数据在读、或用宏拼的 include）→ 全跑；只编一起算（没有源用到 = 不影响编译）
   if [ ${#h[@]} -gt 0 ]; then local x hs y
-    if [ -n "$bo" ]; then hs=$(python3 -B tools/include_closure.py "${h[@]}" 2> /dev/null) || return 0
-    else hs=; for y in "${h[@]}"; do x=$(python3 -B tools/include_closure.py "$y" 2> /dev/null) && [ -n "$x" ] || return 0; hs="$hs"$'\n'"$x"; done; fi
+    if [ -n "$bo" ]; then hs=$(S2A_GATE_STEP=0 python3 -B tools/include_closure.py "${h[@]}" 2> /dev/null) || return 0
+    else hs=; for y in "${h[@]}"; do x=$(S2A_GATE_STEP=0 python3 -B tools/include_closure.py "$y" 2> /dev/null) && [ -n "$x" ] || return 0; hs="$hs"$'\n'"$x"; done; fi
     while IFS= read -r x; do [ -n "$x" ] && c+=("$x"); done <<< "$hs"; fi
   [ ${#c[@]} -gt 0 ] || { [ -n "$bo" ] && [ ${#h[@]} -gt 0 ] && echo "$*"; return 0; }   # 只编：改的头文件没有源用到 → 一组都不用编
   st=${S2A_RUN_ROOT:-$HOME/.s2arm/run}/s2arm/gate_depskip; day=$(date +%Y%m%d); mkdir -p "$st" 2> /dev/null || return 0
@@ -192,7 +216,7 @@ summary() { local b=; [ "$BON" -gt 0 ] && b="；只编判不了 $BON 组"; [ $R 
 BOT=; [ "${GATE_BUILD_ONLY:-}" = 1 ] && BOT="（只编）"
 slowest() { printf '%s' "$TM" | sort -rn | head -5 | awk '{printf "%s%s %s 秒", (NR > 1 ? "、" : ""), $2, $1}'; }
 # 最慢 5 组单独一行，打在末行之前（末行格式 tools/gate.sh 要解析，不动）
-timing() { [ -n "$TM" ] && echo "原生层单测最慢 5 组：$(slowest)；宿主构建 ${HB:-0} 秒"; }
+timing() { ledger; [ -n "$TM" ] && echo "原生层单测最慢 5 组：$(slowest)；宿主构建 ${HB:-0} 秒"; }
 if [ -n "${GATE_ONLY:-}" ]; then
   n=0; for k in $GATE_ONLY; do n=$((n + 1)); done; run_groups $GATE_ONLY
   [ $R = 0 ] || { printf '%s' "$DET"; timing; echo "原生层单测${BOT}（只跑 ${GATE_ONLY}）期望 $n 组全绿 → $(summary)"; exit 1; }
@@ -200,7 +224,7 @@ if [ -n "${GATE_ONLY:-}" ]; then
 fi
 # 宿主构建与单测组并行（11-14 门禁提速：原先先串行编完宿主再开组）：只编宿主、不跑它，组不用它的产物；两边都要的地址护栏库先建好，免得同时写同一个文件
 [ "$(uname -s)" = Darwin ] && make -s "${BUILD:-build}/tests/libs2a_vaguard.dylib" > /dev/null 2>&1
-{ t0=$SECONDS; make -s host > "$OUT/_host.out" 2>&1; echo "$? $((SECONDS - t0))" > "$OUT/_host.rc"; } &
+{ t0=$SECONDS; times > "$OUT/_host.c0"; make -s host > "$OUT/_host.out" 2>&1; r=$?; times > "$OUT/_host.c1"; echo "$r $((SECONDS - t0)) $(cpu_delta "$OUT/_host.c0" "$OUT/_host.c1")" > "$OUT/_host.rc"; } &
 # 组 = build.mk 登记的 native-test-* 目标 ∪ 单测文件（graphics/nvn/tests 的单测如 t_dsh_stats 也登记在 runtime/build.mk），减去 GATE_SKIP
 SK=" ${GATE_SKIP:-} "; TG=" $(grep -oE '^native-test-[a-z_0-9]+' <<< "$MP" | sed 's/^native-test-//' | sort -u | tr '\n' ' ') "
 case $TG in (*[![:space:]]*) ;; (*) echo "原生层单测目标列表为空 → 红"; exit 1;; esac
@@ -214,7 +238,7 @@ NDS=$(depskip "${RUN[@]}") || NDS=
 if [ -n "$NDS" ]; then KEEP=(); SKN=0; for k in "${RUN[@]}"; do case " $NDS " in *" $k "*) SKN=$((SKN + 1));; *) KEEP+=("$k");; esac; done
   RUN=("${KEEP[@]}"); n=$((n - SKN)); fi
 [ ${#RUN[@]} -gt 0 ] && run_groups "${RUN[@]}"
-wait; read -r hrc HB < "$OUT/_host.rc" 2> /dev/null || { hrc=1; HB=0; }
+wait; read -r hrc HB _ < "$OUT/_host.rc" 2> /dev/null || { hrc=1; HB=0; }
 [ "$hrc" = 0 ] || { tail -20 "$OUT/_host.out"; echo "宿主构建 期望 成功 → 失败"; exit 1; }
 for f in runtime/tests/t_*.c runtime/tests/t_*.m graphics/nvn/tests/t_*.c; do
   [ -f "$f" ] || continue; k=${f##*/t_}; k=${k%.*}

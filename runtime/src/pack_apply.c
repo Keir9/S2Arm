@@ -74,7 +74,8 @@ static int toc_path_ok(const uint8_t *p, uint32_t pl) {
 }
 static int rel_cmp(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
 static int toc_has_dup(char **rels, size_t n) {   // 有重复路径 → 1
-    if (n < 2) return 0; char **v = malloc(n * sizeof *v); if (!v) return 0; memcpy(v, rels, n * sizeof *v); qsort(v, n, sizeof *v, rel_cmp);
+    if (n < 2) return 0;
+    char **v = malloc(n * sizeof *v); if (!v) return 0; memcpy(v, rels, n * sizeof *v); qsort(v, n, sizeof *v, rel_cmp);
     int dup = 0; for (size_t i = 1; i < n && !dup; i++) dup = !strcmp(v[i - 1], v[i]); free(v); return dup;
 }
 
@@ -146,6 +147,10 @@ int s2a_untar(const char *tar, const char *root, unsigned *nf, uint64_t *nb) {
 
 #include <stdarg.h>
 #include <ftw.h>
+// 给人看的失败说明 / 提示句（库界面、日志）：超长按缓冲截断是本意，路径不靠它拼。经 vsnprintf 走，格式照样受 -Wformat 检查
+__attribute__((format(printf, 3, 4))) static void msgf(char *b, size_t n, const char *fmt, ...) {
+    va_list ap; va_start(ap, fmt); vsnprintf(b, n, fmt, ap); va_end(ap);
+}
 static void log_line(const char *logp, const char *fmt, ...) {
     time_t now = time(NULL); char ts[32]; strftime(ts, sizeof ts, "%m-%d %H:%M:%S", localtime(&now));
     char b[1024]; va_list ap; va_start(ap, fmt); vsnprintf(b, sizeof b, fmt, ap); va_end(ap);
@@ -181,7 +186,8 @@ static int img_toc_file(const char *p, img_ent **out, size_t *n) {   // 同上�
         uint32_t po, pl; memcpy(&e[k].off, s + 8, 8); memcpy(&e[k].len, s + 16, 8); memcpy(&po, s + 24, 4); memcpy(&pl, s + 28, 4);
         if (pbase + po + pl > tl || e[k].off + e[k].len > total || !toc_path_ok(t + pbase + po, pl)) {
             if (pbase + po + pl <= tl) untar_err("IMG 目录表路径不对（本体被改坏）", (const char *)t + pbase + po, EINVAL);
-            for (size_t j = 0; j < k; j++) free(e[j].rel); free(e); free(t); goto out; }
+            for (size_t j = 0; j < k; j++) free(e[j].rel);
+            free(e); free(t); goto out; }
         e[k].rel = strndup((const char *)t + pbase + po, pl);
         if (!strcmp(e[k].rel, "romfs.list")) { free(e[k].rel); continue; }
         k++; }
@@ -357,7 +363,8 @@ static int prune(const char *root, unsigned *nd, uint64_t *db) {
     g_rootlen = strlen(root); g_nd = nd; g_db = db;
     nftw(root, prune_one, 32, FTW_PHYS);
     nftw(root, prune_dir, 32, FTW_PHYS | FTW_DEPTH);
-    for (size_t i = 0; i < g_nkeep; i++) free(g_keep[i]); free(g_keep);
+    for (size_t i = 0; i < g_nkeep; i++) free(g_keep[i]);
+    free(g_keep);
     return 0;
 }
 
@@ -563,7 +570,7 @@ static int pack_apply_locked(const char *docs) {
     unsigned partial = 0; char pex[2200] = "";
     if (!rc) { char ex[2200]; unsigned core = 0, miss = index_check_core(root, ex, sizeof ex, 1, &core);
         if (miss && !core) { partial = miss; snprintf(pex, sizeof pex, "%s", ex); }   // v0.3.1 缺件照玩：只缺非核心文件 → 记部分可玩（.partial），不记已应用，执行器下次照样补推
-        else if (miss) { rc = -8; snprintf(what, sizeof what, "核对：index.tsv 里 %u 个文件机上缺或大小不符（例：%s），不记已应用，执行器下次按旧的已应用索引补推", miss, ex); } }   // 核对在清旧文件之前：核不过不删任何文件
+        else if (miss) { rc = -8; msgf(what, sizeof what, "核对：index.tsv 里 %u 个文件机上缺或大小不符（例：%s），不记已应用，执行器下次按旧的已应用索引补推", miss, ex); } }   // 核对在清旧文件之前：核不过不删任何文件
     // 程序描述 exefs/main.npdm 不在 / 是空的：物理上起不来，游戏库就绪判据（applied_ready / partial_ready）也要它。原先只按 index.tsv 核，清单里没列它时照报「解开了」，
     //   库却一直判「等解开」、每秒重解一次、失败原因为空（#1059 D-PB7S：installing → failed(reason nil) 循环、Play 被拒）。两边判据合成一条：这里核不过就按缺文件失败、说清缺的是它
     if (!rc) { char np[2100]; struct stat ns; snprintf(np, sizeof np, "%s/exefs/main.npdm", root);
@@ -725,10 +732,10 @@ int s2a_pack_migrate_one(const char *docs) {
             // 三步改名（同 repair_tree；审计 P1-169：原先先删新位置再改名，改名失败或删到一半被杀，已经能玩的新位置就缺了文件）：
             //   ① 新位置改名挪开留作退路 ② 旧位置改名进来 ③ 成功后才删挪开的那份；② 失败就把 ① 改回原名，两处都不丢
             char keep[2300]; snprintf(keep, sizeof keep, "%s.s2a-old-%llu", neu, (unsigned long long)now_ns());
-            if (rename(neu, keep)) { snprintf(g_migrate_why, sizeof g_migrate_why, "把新位置 %s 挪开（换成旧位置的新推送前）：%s", neu, strerror(errno)); LOG("【红】资源包迁移：%s", g_migrate_why); return -2; }
+            if (rename(neu, keep)) { msgf(g_migrate_why, sizeof g_migrate_why, "把新位置 %s 挪开（换成旧位置的新推送前）：%s", neu, strerror(errno)); LOG("【红】资源包迁移：%s", g_migrate_why); return -2; }
             if (rename(old, neu)) {
                 int e = errno, back = rename(keep, neu);
-                snprintf(g_migrate_why, sizeof g_migrate_why, "把旧位置的新推送 %s 换到 %s：%s%s", old, neu, strerror(e),
+                msgf(g_migrate_why, sizeof g_migrate_why, "把旧位置的新推送 %s 换到 %s：%s%s", old, neu, strerror(e),
                          back ? "；新位置原来那份也没能改回原名（在 .s2a-old-* 里，文件都在）" : "；新位置原来那份已改回原名");
                 LOG("【红】资源包迁移：%s", g_migrate_why); return -2;
             }
@@ -742,9 +749,9 @@ int s2a_pack_migrate_one(const char *docs) {
         return 1;
     }
     char parent[2200]; snprintf(parent, sizeof parent, "%s", neu);
-    if (mkdirs(parent)) { snprintf(g_migrate_why, sizeof g_migrate_why, "建 %s 的上级目录失败：%s", neu, g_untar_err); LOG("【红】资源包迁移：%s", g_migrate_why); return -2; }   // 只建到上一级：rename 要目标本身不存在
+    if (mkdirs(parent)) { msgf(g_migrate_why, sizeof g_migrate_why, "建 %s 的上级目录失败：%s", neu, g_untar_err); LOG("【红】资源包迁移：%s", g_migrate_why); return -2; }   // 只建到上一级：rename 要目标本身不存在
     uint64_t t0 = now_ns();
-    if (rename(old, neu)) { snprintf(g_migrate_why, sizeof g_migrate_why, "把 %s 改名到 %s：%s", old, neu, strerror(errno)); LOG("【红】资源包迁移：%s", g_migrate_why); return -2; }
+    if (rename(old, neu)) { msgf(g_migrate_why, sizeof g_migrate_why, "把 %s 改名到 %s：%s", old, neu, strerror(errno)); LOG("【红】资源包迁移：%s", g_migrate_why); return -2; }
     LOG("资源包迁移：%s → %s（同盘改名 %.1f ms）", old, neu, (now_ns() - t0) / 1e6);
     return 1;
 }
@@ -755,7 +762,7 @@ int s2a_pack_migrate(const char *proc_docs, int *failed) {
     int moved = 0; struct dirent *e;
     while ((e = readdir(d))) {
         if (e->d_name[0] == '.') continue;
-        char docs[2300]; snprintf(docs, sizeof docs, "%s/%s", games, e->d_name);
+        char docs[2300]; if (snprintf(docs, sizeof docs, "%s/%s", games, e->d_name) >= (int)sizeof docs) { LOG("【黄】资源包迁移：路径太长，跳过 %s/%s", games, e->d_name); continue; }
         int r = s2a_pack_migrate_one(docs);
         if (r > 0) moved++; else if (r == -2 && failed) (*failed)++;
     }
@@ -795,7 +802,8 @@ static int idx_img_pid(const char *path, char *out, size_t n) {   // index.tsv �
 }
 static int img_hdr_pid(const char *path, char *out, size_t n) {   // game.img 头里的资源包号；头里没写的（老工具）按长度给，同 img_place
     int fd = open(path, O_RDONLY); if (fd < 0) return -1; uint8_t h[136]; int ok = pread(fd, h, sizeof h, 0) == (ssize_t)sizeof h && !memcmp(h, "S2AIMG01", 8); close(fd);
-    if (!ok) return -1; char pid[65]; memcpy(pid, h + 32, 64); pid[64] = 0; uint64_t total; memcpy(&total, h + 128, 8);
+    if (!ok) return -1;
+    char pid[65]; memcpy(pid, h + 32, 64); pid[64] = 0; uint64_t total; memcpy(&total, h + 128, 8);
     if (!pid[0]) snprintf(pid, sizeof pid, "img-%llx", (unsigned long long)total);
     snprintf(out, n, "%s", pid); return 0;
 }
@@ -876,7 +884,8 @@ static int64_t upd_strip_base(const char *base) {
     if (ntotal < total && ftruncate(fd, (off_t)ntotal)) goto out;
     rc = (int64_t)ntotal;
 out:
-    if (e) upd_free(e, n); close(fd); return rc;
+    if (e) upd_free(e, n);
+    close(fd); return rc;
 }
 // 玩家导入的完整 IMG（导出格式：派生件追加在本体尾部、进了目录表，pack/img.py export）解完小文件后，截掉本体里那份重复的派生件（0.6.0，体系文档 B / C：
 //   着色器库原先在手机上占两份——本体尾部一份、解出来的文件一份）：
@@ -1026,7 +1035,8 @@ static int img_update(const char *proc_docs, const char *path, const uint8_t *h,
         char dst[2400], tmp[2500]; snprintf(dst, sizeof dst, "%s/%s", root, ue[i].rel); snprintf(tmp, sizeof tmp, "%s.upd.tmp", dst);
         if (rc) { unlink(tmp); continue; }   // 前面失败：临时件全删
         if (!strcmp(ue[i].rel, "game.imgmap") && ue[i].len >= 16) { int o = open(tmp, O_WRONLY); int64_t t64 = nt;   // 偏移表头里记的是整个 game.img 的长度（RomFsIndex.OpenImg 核它）
-            if (o < 0 || pwrite(o, &t64, 8, 8) != 8) rc = -4; if (o >= 0) close(o); }
+            if (o < 0 || pwrite(o, &t64, 8, 8) != 8) rc = -4;
+            if (o >= 0) close(o); }
         if (!rc && tx_swap(tx, tmp, dst, NULL)) rc = -4;
         if (rc) { snprintf(g_img_err, sizeof g_img_err, "写 %s 失败：%s", ue[i].rel, strerror(errno)); unlink(tmp); } }
     if (!rc) {   // index.tsv：game.img 一行（新整长）+ 更新包里的派生件；原有的其余行照留，旧派生件行去掉
@@ -1101,7 +1111,7 @@ static int romfs_claim(const char *proc_docs, const char *path, const struct sta
         if (pack_in_bundle(root, "认领 romfs 镜像")) { snprintf(g_img_err, sizeof g_img_err, "%s：这款的资源包在 App 包内，不能换", path); rc = -4; }
         else { char gi[2500]; snprintf(gi, sizeof gi, "%s/game.img", root); unlink(gi);   // 换成 romfs.img 布局：别的布局留下的本体不能再被解包当成这份的
             if (rename(path, dst)) { snprintf(g_img_err, sizeof g_img_err, "把 %s 挪进资源包失败：%s", path, strerror(errno)); rc = -4; }
-            else if (write_atomic(root, "manifest.json", mf)) { int er = errno; rename(dst, path); errno = er; snprintf(g_img_err, sizeof g_img_err, "写 %s/manifest.json 失败：%s", root, strerror(er)); rc = -4; }
+            else if (write_atomic(root, "manifest.json", mf)) { int er = errno; rename(dst, path); errno = er; msgf(g_img_err, sizeof g_img_err, "写 %s/manifest.json 失败：%s", root, strerror(er)); rc = -4; }
             else { unlink(mk); rc = 0; LOG("资源导入：%s → %s（%llu MB），等游戏库解开", strrchr(path, '/') ? strrchr(path, '/') + 1 : path, dst, want >> 20); } }
         free(m);
     }
@@ -1118,8 +1128,8 @@ static int aoc_lost(const char *root, const char *img, char *ex, size_t exn) {
     if (img_toc_file(img, &te, &tn)) { closedir(dp); return 0; }
     struct dirent *e; while ((e = readdir(dp))) {
         if (e->d_name[0] == '.') continue;
-        char id[64]; snprintf(id, sizeof id, "%s", e->d_name); char *dot = strstr(id, ".std"); if (dot && !dot[4]) *dot = 0;
-        char pre[80], std[80]; snprintf(pre, sizeof pre, "aoc/%s/", id); snprintf(std, sizeof std, "aoc/%s.std", id);
+        char id[sizeof e->d_name]; snprintf(id, sizeof id, "%s", e->d_name); char *dot = strstr(id, ".std"); if (dot && !dot[4]) *dot = 0;
+        char pre[sizeof id + 8], std[sizeof id + 8]; snprintf(pre, sizeof pre, "aoc/%s/", id); snprintf(std, sizeof std, "aoc/%s.std", id);
         int in = 0; for (size_t i = 0; i < tn && !in; i++) in = !strncmp(te[i].rel, pre, strlen(pre)) || !strcmp(te[i].rel, std);
         if (in) continue;
         size_t l = strlen(ex); if (l + strlen(id) + 2 < exn) snprintf(ex + l, exn - l, "%s%s", l ? "、" : "", id);
@@ -1149,7 +1159,7 @@ static int img_place(const char *proc_docs, const char *path, int pass) {   // 0
     if (!pid[0]) snprintf(pid, sizeof pid, "img-%llx", (unsigned long long)total);   // 没写资源包号的（老工具）：按长度给一个，至少换了文件能触发重新应用
     char root[1400], p[2400], old[2400], gdocs[1200]; snprintf(gdocs, sizeof gdocs, "%s/games/%s", proc_docs, gid); s2a_pack_root(root, sizeof root, gdocs);
     if (pack_in_bundle(root, "认领 IMG")) { snprintf(g_img_err, sizeof g_img_err, "%s：这款的资源包在 App 包内，不能换", path); return -4; }
-    snprintf(p, sizeof p, "%s/game.img", root); if (mkdirs(p)) { snprintf(g_img_err, sizeof g_img_err, "建 %s 失败：%s", root, g_untar_err); return -4; }
+    snprintf(p, sizeof p, "%s/game.img", root); if (mkdirs(p)) { msgf(g_img_err, sizeof g_img_err, "建 %s 失败：%s", root, g_untar_err); return -4; }
     { char ex[256]; s2a_img_aoc_lost = aoc_lost(root, path, ex, sizeof ex);
       if (s2a_img_aoc_lost) LOG("【黄】资源导入：这款原先装的资源包带着 %d 份追加内容的数据（序号 %s），新资源包没带，解开时会删掉；游戏要用这些追加内容就得在电脑上连同追加内容一起重新出包", s2a_img_aoc_lost, ex); }
     (void)old; tx_t *tx = calloc(1, sizeof *tx); if (!tx) { snprintf(g_img_err, sizeof g_img_err, "内存不够"); return -4; }
@@ -1218,7 +1228,8 @@ static unsigned long long s2arm_json_u64(const char *j, const char *key) {   // 
 static int s2arm_safe(const char *rel) {   // 条目路径不出目标目录：非空、不以 / 开头、没有 .. 段、没有反斜杠
     if (!*rel || *rel == '/' || strchr(rel, '\\')) return 0;
     for (const char *s = rel; *s; ) { const char *e = strchr(s, '/'); size_t l = e ? (size_t)(e - s) : strlen(s);
-        if (!l || (l == 2 && s[0] == '.' && s[1] == '.') || (l == 1 && s[0] == '.')) return 0; s += l + (e ? 1 : 0); if (!e) break; }
+        if (!l || (l == 2 && s[0] == '.' && s[1] == '.') || (l == 1 && s[0] == '.')) return 0;
+        s += l + (e ? 1 : 0); if (!e) break; }
     return 1;
 }
 static int s2arm_rm_one(const char *f, const struct stat *st, int flag, struct FTW *w) { (void)st; (void)w; return flag == FTW_DP ? rmdir(f) : unlink(f); }
@@ -1388,7 +1399,7 @@ typedef struct {
     uint8_t h[512]; size_t hn;             // 正在攒的条目头
     uint64_t left, pad, off;               // 当前条目还剩的内容 / 填充字节；已收的 tar 字节（报截短位置）
     int in_entry, first, ended, ofd;       // ofd：当前条目写到的临时文件（-1 = 这条不落盘）
-    char dst[2600], tmp[2600];
+    char dst[2600], tmp[2600 + 32];      // tmp = dst + 「.<进程号>.part」
     char *json; size_t jn;                 // 第一个条目 s2arm.json 攒在内存（≤ 64 KB）
     unsigned nprog, npack;
 } s2arm_sx;
@@ -1568,7 +1579,7 @@ static int img_scan_dir(const char *proc_docs, const char *dir, int depth, int p
             else if (S_ISREG(st.st_mode) && pass == 0 && ends_with(names[i], ".s2arm")) { char g[17]; int r = s2a_s2arm_import(proc_docs, p, g, sizeof g);
                 // 导好就删（同 IMG 认领后挪走）；失败原样留着，码与原因都交给库界面（原先只给码、原因空 → 库上不弹，失败没有一点声音）
                 if (!r) { unlink(p); (*placed)++; }
-                else if (r < 0) { snprintf(g_img_code, sizeof g_img_code, "%s", g_s2arm_code); snprintf(g_img_err, sizeof g_img_err, "%s：%s", names[i], g_s2arm_err[0] ? g_s2arm_err : g_s2arm_code);
+                else if (r < 0) { snprintf(g_img_code, sizeof g_img_code, "%s", g_s2arm_code); msgf(g_img_err, sizeof g_img_err, "%s：%s", names[i], g_s2arm_err[0] ? g_s2arm_err : g_s2arm_code);
                     if (!strstr(g_img_code, "space")) scan_failed_note(p, &st);   // 空间不够：腾出来后同一个文件要能再导，不记
                     LOG("【红】资源导入（%s）：%s", g_img_code, g_img_err); } }
             else if (S_ISREG(st.st_mode) && st.st_size >= 4096) { int r = img_place(proc_docs, p, pass); if (!r) (*placed)++; else if (r < 0) { int e = errno; if (r != -13 && e != ENOSPC && e != EDQUOT) scan_failed_note(p, &st);   // 更新包等本体（-13）、空间不够：条件变了同一个文件要再试，不记
@@ -1603,7 +1614,8 @@ int s2a_img_link(const char *proc_docs, const char *path, const char *srcid, con
     uint64_t total; uint32_t fmt; memcpy(&total, h + 128, 8); memcpy(&fmt, h + 8, 4);
     if (fmt != 1 || total != (uint64_t)st.st_size) return 1;   // 更新包 / 还在拷
     { img_ent *te; size_t tn; int has = 0; if (img_toc_file(path, &te, &tn)) return 1;
-      for (size_t i = 0; i < tn && !has; i++) has = !strcmp(te[i].rel, "exefs/main.npdm"); img_free(te, tn); if (!has) return 1; }
+      for (size_t i = 0; i < tn && !has; i++) has = !strcmp(te[i].rel, "exefs/main.npdm");
+      img_free(te, tn); if (!has) return 1; }
     char gid[17], pid[65]; memcpy(gid, h + 16, 16); gid[16] = 0; memcpy(pid, h + 32, 64); pid[64] = 0;
     for (int i = 0; i < 16; i++) if (!((gid[i] >= '0' && gid[i] <= '9') || (gid[i] >= 'A' && gid[i] <= 'F'))) { snprintf(g_img_err, sizeof g_img_err, "%s 头里的游戏号不对", path); return -10; }
     if (!pid[0]) snprintf(pid, sizeof pid, "img-%llx", (unsigned long long)total);
@@ -1634,7 +1646,7 @@ int s2a_img_link(const char *proc_docs, const char *path, const char *srcid, con
               int same = t1 && (size_t)(t1 - old) == strlen(srcid) && !strncmp(old, srcid, strlen(srcid));
               if (ok2 && (!same || st_mtime_ns(&cs) >= st_mtime_ns(&st))) return 1; } }
     }
-    if (mkdirs(gp)) { snprintf(g_img_err, sizeof g_img_err, "建 %s 失败：%s", root, g_untar_err); return -4; }
+    if (mkdirs(gp)) { msgf(g_img_err, sizeof g_img_err, "建 %s 失败：%s", root, g_untar_err); return -4; }
     mf_aside(root, 0);   // 先作废（留退路）：链到一半断了不会判成就绪
     char tl[2500]; snprintf(tl, sizeof tl, "%s.lnk.tmp", gp); unlink(tl);
     if (symlink(path, tl) || rename(tl, gp)) { int e = errno; unlink(tl); mf_aside(root, 1); snprintf(g_img_err, sizeof g_img_err, "给 %s 建软链接失败：%s", gid, strerror(e)); return -4; }

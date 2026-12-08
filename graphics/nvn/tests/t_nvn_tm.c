@@ -4,7 +4,7 @@
 // 覆盖：
 //   ① 开关：缺省每 32 帧计 1 帧；nvk_tm_stride 可改并夹到 1..1024；nvk_tm_full=1 压过它；读一次后不再变，会话重开（rp_draw_reset）才重读。
 //   ② 帧边界：rp_tm_frame_end 每调一次算一帧；采样帧 = 第 N、2N、3N… 帧（从 0 起数），RP_PERF_TM_FRAMES 数得对。
-//   ③（Linux，假时钟）非采样帧里绘制 / 开通道 / 贴图解析一次时钟都不取、各步读数为 0；采样帧里照旧取、读数大于 0。
+//   ③（Linux，假时钟）非采样帧里绘制 / 开通道 / 换目标 / 计算派发 / 贴图解析一次时钟都不取、各步读数为 0；采样帧里照旧取、读数大于 0。
 //   ④（Linux，假时钟）同一批帧：抽样（每 4 帧计 1 帧）与全量（每帧都计）打出的三行读数（绘制各步 / 开通道与取管线细分 / 贴图解析）逐字相同，
 //      「计时抽样」说明行写着间隔与本窗口计了几帧。
 // 期望值都由用例自己写下的输入直接得出，不经被测实现计算。
@@ -191,11 +191,37 @@ static void t_tm_gating(void) {
     quiet_sum = 0; for (size_t i = 0; i < sizeof steps / sizeof *steps; i++) quiet_sum += pf[steps[i]];
     CHECK(quiet_sum == 0);
     CHECK(g_gdraws >= 3 * 20 + 20 * TM_STRESS_STREAMS + 2 * TM_STRESS_STREAMS * TM_STRESS_PASSES);   // 压力帧的绘制真的画了（不是被当成坏记录丢掉后「安静」）
-    // 多 20 个通道、24 次换管线：非采样帧里只允许多出「收通道前后各取一次时钟」（rp_pass_set_rt 的 SETRT_END_NS，没纳入抽样：世界稳态每帧约 240 次，占取时钟总数 1%）：每次切目标 2 次。
-    CHECK(quiet_s <= quiet_ref + 2 * (TM_STRESS_STREAMS * TM_STRESS_PASSES) + 2);
+    // 多 20 个通道、24 次换管线：换目标前后的那对时钟也纳入抽样（D2b），非采样帧里不再随通道 / 换目标数增长；
+    // 对照组同 exec 次数、同绘制数，取时钟次数应当持平（留 2 次余量）。
+    CHECK(quiet_s <= quiet_ref + 2);
     CHECK(loud_s >= quiet_s + 24 * 4);                 // 采样帧里这些步骤照旧计时（每个通道至少 4 次、每次换管线 2 次，这里只卡下限）
-    if (getenv("T_NVN_TM_VERBOSE")) printf("  [数据] 非采样帧取时钟 %llu 次，采样帧 %llu 次；4 次 exec 对照组非采样 %llu 次；压力帧：非采样 %llu 次，采样 %llu 次；g_gdraws=%d\n",
-                                           (unsigned long long)quiet, (unsigned long long)loud, (unsigned long long)quiet_ref, (unsigned long long)quiet_s, (unsigned long long)loud_s, (int)g_gdraws);
+    // 派发帧：一条流里 24 次计算派发（没有绑定项的最小计算程序）。rp_dispatch 的各段计时（取程序 / 取资源 / 收通道 / 间接 / 绑定 / 整段）同样只在采样帧里做：
+    // 非采样帧取时钟的次数与只有空流的帧持平（留 2 次余量）；任何一处漏了门控就多出 24 次或更多。
+    stream sd = {0}, se = {0};
+    for (int i = 0; i < 24; i++) { p_dispatch *dp = put(&sd, OP_DISPATCH, sizeof *dp); dp->x = dp->y = dp->z = 1; }
+    end(&sd); end(&se);
+    memset(&g_cprog, 0, sizeof g_cprog); g_cprog.is_compute = 1; g_cprog.sh[0] = &g_fsh[0]; g_cresolve_rc = 0;
+    const stream *const ssd[1] = {&sd}, *const sse[1] = {&se};
+    rp_tm_frame_end();                                 // → 第 6 帧：采样帧，派发帧第一次跑（建计算管线）
+    CHECK(rp_tm() == 1);
+    const int nd0 = g_ndisp;
+    const uint64_t loud_d = tm_frame_streams(ssd, 1);
+    CHECK(g_ndisp - nd0 == 24);                        // 24 次派发真的发到了后端
+    rp_tm_frame_end();                                 // → 第 7 帧：非采样帧，空流（对照组）
+    CHECK(rp_tm() == 0);
+    const uint64_t quiet_e = tm_frame_streams(sse, 1);
+    rp_tm_frame_end(); CHECK(rp_tm() == 1); (void)tm_frame_streams(sse, 1);   // 第 8 帧：采样帧，空流（只为翻到下一个非采样帧）
+    rp_tm_frame_end();                                 // → 第 9 帧：非采样帧，派发帧
+    CHECK(rp_tm() == 0);
+    const int nd1 = g_ndisp;
+    const uint64_t quiet_d = tm_frame_streams(ssd, 1);
+    CHECK(g_ndisp - nd1 == 24);
+    rp_perf_take(pf);
+    CHECK(quiet_d <= quiet_e + 2);
+    CHECK(loud_d >= quiet_d + 24 * 2);                 // 采样帧里派发照旧计时（每次至少整段一对，这里只卡下限）
+    if (getenv("T_NVN_TM_VERBOSE")) printf("  [数据] 非采样帧取时钟 %llu 次，采样帧 %llu 次；4 次 exec 对照组非采样 %llu 次；压力帧：非采样 %llu 次，采样 %llu 次；派发帧：非采样 %llu 次、采样 %llu 次，空流 %llu 次；g_gdraws=%d\n",
+                                           (unsigned long long)quiet, (unsigned long long)loud, (unsigned long long)quiet_ref, (unsigned long long)quiet_s, (unsigned long long)loud_s,
+                                           (unsigned long long)quiet_d, (unsigned long long)loud_d, (unsigned long long)quiet_e, (int)g_gdraws);
     clk_end();
     tm_scene_close();
     set_tm(INT_MIN, 0);

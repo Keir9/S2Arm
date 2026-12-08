@@ -19,6 +19,7 @@
 #include <stdatomic.h>
 #include <sys/mman.h>
 #include "s2a_docs.h"
+#include "../../platform/plat.h"   // plat_mem_read32（FPSLocker 条件锁帧读条件字节）
 #include "loader.h"   // s2a_loader_source（安卓起局的验签读面，s2a_cheats_seed_source）
 #define CP_SLOT 2046
 // 开关槽所在模块（即时存档恢复前后保持 / 重写用，见 s2a_cpatch_snap_hold）：v = 恢复写回前本进程槽里的值
@@ -42,6 +43,50 @@ static _Atomic int g_nfps;   // 设置页可与会话装载 / 释放并发查询
 static int g_fps_target;   // 当前选中档的目标帧率（fps_pick 定；s2a_cpatch_fps_follow → fps_link 按它定出图上限与节拍）
 static int g_itv_cap;   // 交给直连层的出图间隔上限（0 = 不封；选中的帧率补丁改在 sdk 模块时 1、是 FPSLocker 配置时按目标锁，见 s2a_cpatch_fps_follow）
 int s2a_cpatch_itv_cap(void) { return g_itv_cap; }
+// FPSLocker 条件锁帧（#2580 01007EF00011E000 1.9.0：上游 ALL_FPS 里「cutscene_state == 0 时 refresh_rate 30」，30 帧预录影片才按原速放）：
+//   pack/fpslocker.py 转成 present_cap（条件地址出包时已换成 [MAIN, 偏移]），服务层 FpsLocker.cs 按选中那份登记主程序偏移（选中变了先清再登）。直连层每次算交帧间隔时问一次
+//   （graphics/nvn/gfx/nvn/hle_nvn.c game_itv）：选中的是 FPSLocker 配置、按目标锁着时，任一条件成立 → 交帧间隔按那条的帧率（60 Hz 节拍下 60 / 帧率）。
+//   读：主程序模块在宿主的映像（FPSLocker 那份补丁的模块，同 data_writes 写的那份）+ 偏移，对齐的 4 字节安全读（plat_mem_read32，地址无效回非 0、不崩）
+//   再取那几字节，1 / 2 / 4 字节值，不跨页。按偏移登记、宿主自己加基址：安卓上客体地址与宿主映像地址不同，不能直接拿服务层解析出的客体地址读
+// 平台层安全读的弱缺省：宿主链了平台层（苹果 platform/apple/plat_apple.c、安卓 android/native/fps_provider.c）就用强定义；
+//   没链的构建（只链 cpatch.c 的单测、安卓宿主侧闭包测试）照样能链，读一律算失败、条件不成立，并报红一次说明条件锁帧不起作用
+__attribute__((weak)) int plat_mem_read32(uint64_t addr, uint32_t *value) {
+    (void)addr; (void)value; static _Atomic int said;
+    if (!atomic_exchange(&said, 1)) LOG("【红】社区补丁：FPSLocker 条件锁帧没有平台层安全读（plat_mem_read32 没链），条件一律不成立");
+    return 5;   // EIO
+}
+enum { NCOND = 8 };
+static struct { uint64_t addr; int size, sgn, op, itv; int64_t val; } g_cond[NCOND];
+static _Atomic int g_ncond, g_fl_on;   // g_fl_on：选中的是 FPSLocker 配置且按目标锁着（s2a_cpatch_fps_follow 定）
+void s2a_cpatch_fps_cond_clear(void) { atomic_store(&g_ncond, 0); }
+// off：主程序内偏移；op：0 ==、1 !=、2 <、3 <=、4 >、5 >=；fps：条件成立时的帧率（1–59）。→ 0 登记了；-1 参数不收 / 没有 FPSLocker 那份的模块
+int s2a_cpatch_fps_cond_add(uint64_t off, int size, int sgn, int op, int64_t val, int fps) {
+    module_t *m = NULL; for (int i = 0; i < g_nfu && !m; i++) if (g_fu[i].fl) m = g_fu[i].m;
+    int n = atomic_load(&g_ncond);
+    if (!m || n >= NCOND || (size != 1 && size != 2 && size != 4) || (off & (uint64_t)(size - 1)) || off + (uint64_t)size > m->size ||
+        op < 0 || op > 5 || fps <= 0 || fps >= 60) return -1;
+    uint64_t addr = (uint64_t)(uintptr_t)m->base + off;
+    g_cond[n].addr = addr; g_cond[n].size = size; g_cond[n].sgn = sgn; g_cond[n].op = op; g_cond[n].val = val; g_cond[n].itv = 60 / fps;
+    atomic_store(&g_ncond, n + 1);   // 先填后发布：直连层只读到已填好的那几条
+    LOG("社区补丁：FPSLocker 条件锁帧：%s+%#llx（%d 字节）%s %lld 时按 %d 帧交帧（间隔 %d）", m->name, (unsigned long long)off, size,
+        (const char *[]){"==", "!=", "<", "<=", ">", ">="}[op], (long long)val, fps, 60 / fps);
+    return 0;
+}
+int s2a_cpatch_itv_cond(void) {
+    if (!atomic_load_explicit(&g_fl_on, memory_order_relaxed)) return 0;
+    int n = atomic_load(&g_ncond), itv = 0;
+    for (int i = 0; i < n; i++) {
+        uint32_t w; if (plat_mem_read32(g_cond[i].addr & ~3ull, &w)) continue;   // 地址无效 / 不可读：这条这一帧不算
+        int sh = (int)(g_cond[i].addr & 3) * 8; uint64_t raw = (w >> sh) & (g_cond[i].size == 4 ? 0xffffffffull : (1ull << (8 * g_cond[i].size)) - 1);
+        int64_t v = g_cond[i].sgn ? (g_cond[i].size == 1 ? (int8_t)raw : g_cond[i].size == 2 ? (int16_t)raw : (int32_t)raw) : (int64_t)raw, c = g_cond[i].val;
+        int hit = g_cond[i].op == 0 ? v == c : g_cond[i].op == 1 ? v != c : g_cond[i].op == 2 ? v < c : g_cond[i].op == 3 ? v <= c : g_cond[i].op == 4 ? v > c : v >= c;
+        if (hit && g_cond[i].itv > itv) itv = g_cond[i].itv;
+    }
+    static _Atomic int last, said;   // 条件翻转记一行（前 64 次）：玩家日志里能直接看到过场有没有按条件帧率交
+    if (atomic_exchange_explicit(&last, itv, memory_order_relaxed) != itv && atomic_fetch_add_explicit(&said, 1, memory_order_relaxed) < 64)
+        LOG("社区补丁：FPSLocker 条件锁帧%s", itv ? "成立，按条件帧率交帧" : "不成立，恢复按目标交帧");
+    return itv;
+}
 static int g_fps_on = -1, g_fps_want;   // 跟随开关的最近状态（-1 = 还没跟随过）；玩家选的档（0 = 没选：默认取不超过屏幕最高刷新率的最高一档）
 // 金手指（编号 cheat:，pack/cpatch.py scan_cheats；11-12）：缺省全关、不看 S2A_CPATCH_ON，由服务层金手指线程（services/S2A.Services/Cheats.cs）按玩家开关逐条调 s2a_cpatch_cheat。
 //   「位」列是逗号表（共享挂钩按「共用这条改动的条目集合」分位，见 cpatch.py）或「-」（只写填充 / 数据、不占位）。
@@ -78,6 +123,8 @@ static struct cp_fx *g_fx; static int g_nfx, g_cfx;
 static double g_fx_aspect;   // 开着那份的画幅；0 = 没有开着的（g_ad_lock 保护）
 // 界面把一款的几份定画幅变体并成一项「满屏补丁（按屏幕比例自动选）」，开关写这个总编号（ios/cpatch_model.m）；单份编号照旧认。状态也按它记一行
 #define CP_FX_ALL "widescreen:auto"
+// 补丁优先（s2a_cpatch_ws_enabled）在 APK 读面起局时的结论：装模块前按读面里的 cpatch.tsv 扫好（s2a_cpatch_ws_source）；-1 = 本局还没交过读面的表
+static int g_src_ws = -1, g_src_ws_docked;
 
 // FPS controls and their writer must already be stopped. Only release host
 // registrations; the loader restores the next session's pristine module data.
@@ -96,6 +143,7 @@ void s2a_cpatch_session_reset(void) {
     for (int i = 0; i < g_nfu; i++) free(g_fu[i].spec);
     memset(g_fu, 0, sizeof g_fu); g_nfu = g_nfud = 0; atomic_store(&g_nfps, 0); atomic_store(&g_tier_ok, 0); g_fps_target = 0; g_fps_on = -1; g_fps_want = 0;
     memset(g_slotm, 0, sizeof g_slotm); g_nslotm = 0; g_fl30 = 0;
+    g_src_ws = -1; g_src_ws_docked = 0;
 }
 
 static int in_list(const char *list, const char *id) {
@@ -490,6 +538,9 @@ static void cpatch_load_stream(module_t *m, FILE *f) {
 #if defined(__APPLE__) && TARGET_OS_IPHONE
         int s2a_ios_screen_h(void); double s2a_ios_screen_aspect(void);   // widen.c：当前屏宽高比（口径见那里）
         if (!(A > 0) && s2a_ios_screen_h() > 0) A = s2a_ios_screen_aspect();
+#elif defined(__ANDROID__) || defined(__OHOS__)
+        double s2a_android_screen_aspect(void);   // widen.c：同 iOS 口径的真屏宽高比；起局前宿主已核过 Surface 尺寸（bridge.cpp 起局要它），没有回 0
+        if (!(A > 0)) A = s2a_android_screen_aspect();
 #endif
         s2a_cpatch_aspect(A > 0 ? A : g_aspect);
     }
@@ -575,6 +626,30 @@ double s2a_cpatch_present_aspect(void) {
 static int ws_scan(const char *dir, int need_docked);
 int s2a_cpatch_ws_enabled(const char *dir) { return ws_scan(dir, 0); }
 int s2a_cpatch_ws_needs_docked(const char *dir) { return ws_scan(dir, 1); }
+// APK 读面起局（安卓 / 鸿蒙）没有表目录：答装模块前按读面里同一张表扫好的结论（s2a_cpatch_ws_source）；本局还没交过读面的表回 -1（不知道）
+int s2a_cpatch_ws_source_enabled(void) { return g_src_ws; }
+int s2a_cpatch_ws_source_needs_docked(void) { return g_src_ws < 0 ? -1 : g_src_ws_docked; }   // 同 s2a_cpatch_ws_needs_docked 口径（同一个 ws_scan_file），读面那张表的结论
+// 运行模式跟社区宽屏补丁（11-13 实机：宽屏补丁是给模拟器写的、只改主机档渲染宽高；掌机档下渲染目标按掌机 1280×720 分配、视口却按补丁的主机宽高算，
+//   每遍只画进左上一块，整局画面放大错位）：needs = 本款开着只改主机档的满屏补丁（苹果按模块目录 s2a_cpatch_ws_needs_docked、安卓按读面 s2a_cpatch_ws_source_needs_docked），
+//   S2A_DOCKED 不是 1 时切成 1。要在档位梯子、服务层、宽屏装表读 S2A_DOCKED 之前调（苹果 host_main.c、安卓 loader.c 装模块前）。切了回 1
+int s2a_cpatch_docked_follow(int needs) {
+    const char *dk = getenv("S2A_DOCKED");
+    if (needs != 1 || (dk && !strcmp(dk, "1"))) return 0;
+    char was[16]; snprintf(was, sizeof was, "%s", dk ? dk : "未设");
+    if (setenv("S2A_DOCKED", "1", 1)) die("运行模式：设置 S2A_DOCKED 失败");
+    LOG("运行模式：开着社区宽屏补丁，按主机模式跑（补丁只改主机档渲染宽高；原 S2A_DOCKED=%s）", was);
+    return 1;
+}
+static void ws_scan_file(FILE *f, int *any_out, int *docked_out);
+// loader.c load_modules_from_source 读到 cpatch.tsv 后、装第一个模块前调（没有这张表的包交 NULL）：屏幕宽在装模块时就读，补丁优先要先判好
+void s2a_cpatch_ws_source(const void *bytes, size_t length) {
+    g_src_ws = g_src_ws_docked = 0;
+    const char *on = getenv("S2A_CPATCH_ON");
+    if (!bytes || !length || (on && !strcmp(on, "none"))) return;
+    FILE *f = fmemopen((void *)(uintptr_t)bytes, length, "r");   // 只读打开，不写回调用方的租约内存
+    if (!f) die("APK 社区补丁表无法读取 errno=%d", errno);
+    ws_scan_file(f, &g_src_ws, &g_src_ws_docked);
+}
 // need_docked：开着的满屏补丁里有没有「只改主机档渲染宽高」的（定画幅变体 widescreen:、或出包没补齐掌机档的自适应一族 模式 docked）。
 //   有开着的、两档都补齐的自适应一族（模式 both）时，定画幅变体按 fx_select 让位、用不上，不算（11-15 #1152：iPhone 15 Pro 被强制主机档、渲染 2344×1080，
 //   是掌机档的 2.75 倍像素，GPU 受限只有个位数帧；自适应本身带掌机档参数，按玩家选的模式跑就行）
@@ -583,6 +658,12 @@ static int ws_scan(const char *dir, int need_docked) {
     const char *on = getenv("S2A_CPATCH_ON");
     if (on && !strcmp(on, "none")) return 0;
     char p[1100]; snprintf(p, sizeof p, "%s/cpatch.tsv", dir); FILE *f = fopen(p, "r"); if (!f) return 0;
+    int any, docked; ws_scan_file(f, &any, &docked);
+    return need_docked ? docked : any;
+}
+// 一张表扫出两项（读完关掉 f）：any = 有开着的满屏补丁；docked = 其中有只改主机档渲染尺寸的（口径见上 ws_scan）
+static void ws_scan_file(FILE *f, int *any_out, int *docked_out) {
+    const char *on = getenv("S2A_CPATCH_ON");
     char *line = NULL; size_t cap = 0; int any = 0, fixed = 0, ad_docked = 0, ad_both = 0;   // 同 cpatch_load_stream：行按需变长，超长行不被拆成两行误读
     while (getline(&line, &cap, f) >= 0) {
         char *c[12] = {0}; char *s = line; for (int i = 0; i < 12 && s; i++) { c[i] = s; s = strchr(s, '\t'); if (s) *s++ = 0; }
@@ -595,7 +676,7 @@ static int ws_scan(const char *dir, int need_docked) {
         if (!ad) fixed = 1; else if (c[11] && !strncmp(c[11], "docked", 6)) ad_docked = 1; else ad_both = 1;
     }
     free(line); fclose(f);
-    return need_docked ? ad_docked || (fixed && !ad_both) : any;
+    *any_out = any; *docked_out = ad_docked || (fixed && !ad_both);
 }
 // 60 帧开关（fps.c 起局一次、运行中每次切换调）：帧率类各位一起置开 / 关；它们的数据写入写补丁值 / 写回原值（原值在装载时核过）
 // 补丁优先（11-13 维护者：有 120 帧补丁就盖过我们的 60 帧，有 60 帧补丁就盖过我们自己的 60 帧，满屏同理）：帧率补丁开着、目标高于 60 时，
@@ -741,6 +822,7 @@ void s2a_cpatch_fps_follow(int on) {
         if (g_fu[i].fl) fl = 1;
     }
     g_itv_cap = sdk ? 1 : fl && pick > 0 ? (pick >= 60 ? 1 : 60 / pick) : g_fl30 ? 2 : 0;   // 局中关、FPSLocker 保持：按 30 帧档封到 2
+    atomic_store(&g_fl_on, !sdk && fl && pick > 0);   // 条件锁帧只在 FPSLocker 配置按目标锁着时起作用（局中关按 30 跑时本来就是 30）
     void (*itv_cap)(int) = (void (*)(int))dlsym(RTLD_DEFAULT, "nvn_present_itv_cap");
     if (itv_cap) itv_cap(g_itv_cap);
     // 60 帧开关开着、包里却没有可用的帧率补丁（11-15 #934：日志「本局 60 帧开」只说明开关，玩家据此以为在 60 帧）：写明实际怎么跑

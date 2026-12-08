@@ -61,15 +61,30 @@ def pins():
     return [l.strip() for l in req if "==" in l and not l.startswith("#")]
 
 
+def module_paths(d):
+    """嵌入版 python 目录 d 里定死模块路径的两个文件（发版组装和 Windows 实机实测共用这一份）；返回 site-packages 目录"""
+    # 嵌入版的 ._pth 留着、按下面重写：有它时随包 Python 自己定死模块路径，不看 PYTHON* 环境变量和注册表，-I 与否都一样
+    #   （CPython 3.12 Modules/getpath.py：找到 ._pth 即 use_environment=0；注册表 PythonCore\<版本>\PythonPath 只在 use_environment 时读，
+    #   其子键连设了 PYTHONHOME 也照读）。11-06 曾删掉 ._pth、改靠 s2arm_env.cmd 设 PYTHONHOME：D-JSCG 子进程环境滤掉它，混载玩家另装 3.12 的
+    #   _ctypes.pyd 崩；12-06 Windows 实机假注册表实测，经 s2arm_env.cmd 起的也载入了注册表子键指向的模块。
+    #   Lib\site-packages 写进 ._pth：随包轮子排在用户 site（%APPDATA%\Python\Python312）之前。用户 site 只有 -s / -I / PYTHONNOUSERSITE 关得掉
+    #   （._pth 的隔离在算路径时才置位，用户 site 开关此前已定；site 是冻结模块，同名文件盖不住），所以 s2arm_env.cmd 仍设 PYTHONNOUSERSITE。
+    #   ._pth 不加「被运行脚本所在目录」（11-06 删它的原因：spvc_inproc.py 找不到同目录的 xlock），由下面 s2arm_engine.pth 补回
+    stdlib = next(d.glob("python3*.zip"))   # 嵌入版标准库 pythonXY.zip；._pth 与它同名（解释器按 pythonXY.dll 找 pythonXY._pth）
+    (d / f"{stdlib.stem}._pth").write_text(f"{stdlib.name}\n.\nLib\\site-packages\nimport site\n", encoding="ascii")
+    site = d / "Lib/site-packages"; site.mkdir(parents=True, exist_ok=True)
+    # 引擎根（启动器设 S2A_ENGINE=<引擎目录>：python -m pack.… 不依赖当前目录），再把 CPython 缺省的 sys.path[0] 插到最前（._pth 下解释器不加）：
+    #   跑脚本 → 脚本所在目录，-m → 当前目录，-c / 交互 → ''（site 执行 .pth 时 sys.argv 已就位）
+    (site / "s2arm_engine.pth").write_text(
+        "import os, sys; p = os.environ.get('S2A_ENGINE'); p and sys.path.insert(0, p); a = (getattr(sys, 'argv', None) or [''])[0]; "
+        "sys.path.insert(0, os.getcwd() if a == '-m' else '' if a in ('', '-', '-c') else os.path.dirname(os.path.abspath(a)))\n", encoding="utf-8")
+    return site
+
+
 def python(rt, versions):
     d = rt / "python"; d.mkdir()
     zipfile.ZipFile(runtime_cache.fetch_file(f"python-{PY_VER}-embed-amd64.zip")).extractall(d)
-    # 去掉嵌入版的 ._pth：它固定模块路径、连「被运行脚本所在目录」都不加（仓库里大量 python <目录>/x.py 导入同目录兄弟模块，11-06 验收
-    #   spvc_inproc.py 找不到 xlock）。改由 s2arm_env.cmd 设 PYTHONHOME=<本目录>（不读注册表里机器另装的 Python）+ PYTHONNOUSERSITE=1（不读用户 site-packages）
-    for pth in d.glob("python3*._pth"): pth.unlink()
-    site = d / "Lib/site-packages"; site.mkdir(parents=True)
-    # 按环境变量 S2A_ENGINE（启动器设成引擎目录）把引擎根插到模块路径最前：python -m pack.… 不依赖当前目录
-    (site / "s2arm_engine.pth").write_text("import os, sys; p = os.environ.get('S2A_ENGINE'); p and sys.path.insert(0, p)\n", encoding="utf-8")
+    site = module_paths(d)
     # 本机 pip 按目标平台取官方二进制轮子：先进缓存核哈希，再从缓存离线装进 site-packages（不编译）
     target = ["--only-binary=:all:", "--platform", "win_amd64", "--python-version", "3.12", "--implementation", "cp", "--no-deps"]
     wheels = runtime_cache.wheelhouse(pins(), "win_amd64", lambda folder, missing: subprocess.run(
@@ -194,7 +209,7 @@ def env_cmd(rt):
         'if not defined S2A_USER_PATH set "S2A_USER_PATH=%PATH%"',
         'set "PATH=%S2A_RT%python;%S2A_RT%python\\Scripts;%S2A_RT%git\\usr\\bin;%S2A_RT%zstd;%SystemRoot%\\system32;%SystemRoot%;%SystemRoot%\\System32\\WindowsPowerShell\\v1.0"',
         'set "S2A_BASH=%S2A_RT%git\\usr\\bin\\bash.exe"', 'set "PYTHONUTF8=1"', 'set "LC_ALL=C.UTF-8"', 'set "PYTHONDONTWRITEBYTECODE=1"',
-        'set "PYTHONHOME=%S2A_RT%python"', 'set "PYTHONNOUSERSITE=1"', 'set "PYTHONPATH="', ""]) ).encode("ascii"))
+        'set "PYTHONNOUSERSITE=1"', ""]) ).encode("ascii"))
 
 
 def smoke(rt):   # 每件跑一下：Python 带四个库、bash 跑管道、zstd 版本
@@ -203,11 +218,13 @@ def smoke(rt):   # 每件跑一下：Python 带四个库、bash 跑管道、zstd
               ([str(rt / "git/usr/bin/bash.exe"), "-c", "printf 'b\\na\\n' | sort | head -1 | awk '{print \"bash \" $1}'"], "bash a"),
               ([str(rt / "zstd/zstd.exe"), "--version"], "v1.5.7"),
               ([str(rt / "python/python.exe"), "-B", "-c", "import ctypes, os, sys; [ctypes.WinDLL(os.path.join(sys.argv[1], n)) for n in sys.argv[2:]]; print('vcrt ok')", str(rt / "vcrt"), *sorted(VC_RUNTIME)], "vcrt ok")]
-    env.update(PYTHONHOME=str(rt / "python"), PYTHONNOUSERSITE="1"); env.pop("PYTHONPATH", None)
-    with tempfile.TemporaryDirectory() as t:   # 脚本能导入同目录兄弟模块；模块路径只含随包 python 目录（不混机器上另装的 Python / 用户 site-packages）
+    env["PYTHONNOUSERSITE"] = "1"
+    with tempfile.TemporaryDirectory() as t:   # 脚本能导入同目录兄弟模块；模块路径只含随包 python 目录：PYTHONHOME / PYTHONPATH 指到别处也不理（._pth），带不带 -I 一样
+        env.update(PYTHONHOME=str(Path(t, "nope")), PYTHONPATH=str(Path(t, "nope")))
         Path(t, "sib.py").write_text("X = 1\n", encoding="utf-8")
         Path(t, "main.py").write_text("import sys, sib\nbad = [p for p in sys.path[1:] if p and not p.lower().startswith(sys.argv[1].lower())]\nprint('pathok' if not bad else 'bad ' + repr(bad))\n", encoding="utf-8")
         checks.append(([str(rt / "python/python.exe"), str(Path(t, "main.py")), str(rt / "python")], "pathok"))
+        checks.append(([str(rt / "python/python.exe"), "-I", str(Path(t, "main.py")), str(rt / "python")], "pathok"))
         for cmd, want in checks:
             p = subprocess.run(cmd, capture_output=True, text=True, env=env)
             if want not in p.stdout: raise SystemExit(f"【红】自检不过：{' '.join(cmd)[:120]} → {(p.stdout + p.stderr).strip()[-300:]}")

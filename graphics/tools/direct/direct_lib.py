@@ -242,14 +242,18 @@ def free_gb(d):
 
 
 def rc127_note(rc, log, dirs, win=WIN):
-    """出库退出码 127 怎么说（只在 Windows 说）：Windows 进程退出码 0xC000007F（STATUS_DISK_FULL）的低 8 位是 127，出库程序自己异常退出 127 也是 127
+    """出库失败的盘满说明：build.log 有盘满原文 → 任何退出码都说盘满（带余量）；否则退出码 127 怎么说（只在 Windows 说）：Windows 进程退出码 0xC000007F（STATUS_DISK_FULL）的低 8 位是 127，出库程序自己异常退出 127 也是 127
     （11-09 维护方测试树诊断替换写错，被一律译成盘满，照着提示误删 37 GB 缓存）。判据：build.log 里有盘满原文 → 盘满；否则看临时目录 / 缓存所在盘余量，
     任一 < 2 GB 才说多半是盘满；余量都够 → 明说不是盘满、看 build.log 末尾；有盘量不出余量 → 两种都说、不下结论。
     原生进程拿到的是完整退出码（不再经 Git Bash 截成低 8 位），0xC000007F 与 127 同样按这条判"""
-    if not win or rc & 0xFF != 127: return ''
+    if not rc: return ''
     try: hit = DISK_FULL_TEXT.search(read_text(log))
     except OSError: hit = None
-    if hit: return f'；127 = 盘满（build.log 里有盘满原文，STATUS_DISK_FULL），看 {" ".join(dirs)} 所在盘'
+    # build.log 里有盘满原文：不论退出码都按盘满说（#2590 / D-N5HQ：dsh_batch 写临时目录 IOException「磁盘空间不足」包在 AggregateException 里未捕获，
+    #   退出码 -1 = 4294967295，原先只看 127，报成不明的「出库失败」）。带上临时目录 / 缓存所在盘各剩多少，作业层按「磁盘空间不足」归 disk_full
+    if hit and win and rc & 0xFF == 127: return f'；127 = 盘满（build.log 里有盘满原文，STATUS_DISK_FULL），看 {" ".join(dirs)} 所在盘'
+    if hit: return '；磁盘空间不足（build.log 里有盘满原文「' + hit.group(0) + '」）：' + '、'.join(f'{d} 剩 {free_gb(d) or "?"} GB' for d in dirs) + '，腾出空间后重试'
+    if not win or rc & 0xFF != 127: return ''
     gs, low, unk = '', False, False
     for d in dirs:
         g = free_gb(d)
@@ -389,15 +393,16 @@ class Lib:
         self.cleanup = []   # 退出时按序做
         self.ticker = None; self.ps = 0
 
-    # 进度：出包进度协议（tools/progress.py Ticker，写 S2A_PROGRESS）：阶段「直连库」= 第几步 / 5 步；日志里每步另打一行「[直连库] 第 k/5 步 …」给人看
+    # 进度：出包进度协议（tools/progress.py Ticker，写 S2A_PROGRESS）：步序计数「编译着色器库」= 第几步 / 5 步；日志里每步另打一行「[直连库] 第 k/5 步 …」给人看。
+    #   名字同出包里程碑这一步的标签（pack/jobs/milestones.py direct）：整单只认总数 ≥ 20 的计数，名字与本步标签相同的步序计数例外（12-05：原名「直连库」，安卓编库那几秒整单不认、界面停在 74%）
     def prog(self, msg):
         self.ps += 1
         say(f'第 {self.ps}/5 步 {msg}')
-        if self.ticker is None: self.ticker = Ticker('直连库', 5, every=0)
+        if self.ticker is None: self.ticker = Ticker('编译着色器库', 5, every=0)
         else: self.ticker.step()
 
     def prog_done(self):
-        if self.ticker is None: self.ticker = Ticker('直连库', 5, every=0)
+        if self.ticker is None: self.ticker = Ticker('编译着色器库', 5, every=0)
         self.ticker.step(5)
 
     def deg(self, cls, n, hint, note):
@@ -810,7 +815,7 @@ class Lib:
         if BTX: st['btx'].append(BTX)
         os.makedirs(BT, exist_ok=True)
         log = W + '/build.log'
-        bcmd = [PY, self.TR + '/dsh_batch.py', 'build', *BA]; brc = self.nostall([MS, OUT], bcmd, log, env=dict(os.environ, TMPDIR=BT))
+        bcmd = [PY, self.TR + '/dsh_batch.py', 'build', *BA]; brc = self.nostall([MS, OUT], bcmd, log, env=dict(os.environ, TMPDIR=BT, TMP=BT, TEMP=BT))   # Windows 上 .NET 的 Path.GetTempPath 认 TMP / TEMP、不认 TMPDIR（#2660）
         DF = rc127_note(brc, log, [BT, C])
         if brc != 0:
             un = all_untranslatable(log) if brc == 1 else None

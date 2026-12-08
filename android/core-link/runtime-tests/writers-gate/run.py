@@ -217,7 +217,7 @@ def main():
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(ROOT / path, target)
     path = private / "runtime/src/svc_mem.c"
-    before = "    int fast = num == 0x2C && physical_growth_empty(regs[0], regs[1]);"
+    before = "    int fast = (num == 0x2C && physical_growth_empty(regs[0], regs[1])) || (num == 0x2D && physical_release_unshared(regs[0], regs[1]));"
     text = path.read_text()
     if text.count(before) != 1:
         raise RuntimeError("fast/full negative control target changed")
@@ -226,7 +226,7 @@ def main():
     compile_source(private, Path("runtime/src/svc_mem.c"), mutant_obj)
     mutant = link([*objects[:svc_index], mutant_obj, *objects[svc_index + 1:]], "negative-fast-full")
     run([mutant, "callback-map"], "negative-fast-full", 134, "宿主writer协调失败 errno=110")
-    # 负控：把 0x2D 也错改成只串行 → callback-unmap 的“释放前不完成”断言必须失败。
+    # 负控：段会合并的平台（安卓，解除改 PROT_NONE）把 0x2D 也错改成只串行 → callback-unmap 的“释放前不完成”断言必须失败。
     private = out / "negative-unmap-fast-source"
     for path in files:
         target = private / path

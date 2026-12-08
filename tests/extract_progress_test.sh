@@ -43,5 +43,23 @@ r = subprocess.run([sys.executable, os.path.join(H, 'graphics', 'tools', 'shbake
 g2 = lines(pf2, '抽取·S2Arm')
 ck(f'② 端到端：退 0（真 {r.returncode}）、「抽取·S2Arm」最后一行 = 30/30（真 {g2[-1] if g2 else "无"}）', r.returncode == 0 and g2 and g2[-1] == (30, 30))
 if r.returncode: print(r.stderr[-1500:])
+# ③ 开跑就报 0（12-05：Windows 首次出包，直连抽取跑满后 S2Arm 抽取的计数要等盘点 / 探字典 / 读文件头做完才第一次出现，整单进度停 33 秒）：
+#    两个抽取器起跑先按资源文件总数（这里 30）写一行 0、名字同后面的计数。S2Arm：同一局 ② 里「抽取·S2Arm」第一行 = 0/30、且 0 行有两条（开跑一条 + 最后那段计数起头一条；
+#    改前只有后一条）。直连抽取：借仓里一份配置档、给一个不是 NSO 的 main，解析 main 前就该写出「直连库·直连抽取」0/30（改前计数在解析 main 之后，这里一行没有）
+z2 = [x for x in g2 if x[0] == 0]
+ck(f'③ S2Arm 开跑就报 0：第一行 = 0/30（真 {g2[0] if g2 else "无"}）、0 行 2 条（真 {len(z2)}）', bool(g2) and g2[0] == (0, 30) and len(z2) == 2)
+M = os.path.join(T, 'main'); open(M, 'wb').write(b'not an nso')
+pf3 = os.path.join(T, 'p3.tsv'); open(pf3, 'w').close()
+r3 = subprocess.run([sys.executable, os.path.join(H, 'translator', 'shader_split.py'), R, M, os.path.join(T, 'pkg3'), *(os.path.join(T, n) for n in ('m.tsv', 'f.tsv', 'p.tsv'))],
+                    env=dict(os.environ, S2A_PROGRESS=pf3, J='2', DM_GAME='01002B30028F6000'), capture_output=True, text=True)
+g3 = lines(pf3, '直连库·直连抽取')
+ck(f'③ 直连抽取开跑就报 0：第一行 = 0/30（真 {g3[0] if g3 else "无"}；本局退 {r3.returncode}）', bool(g3) and g3[0] == (0, 30))
+# ④ 直连库的步序计数（12-05）：名字 = 出包里程碑这一步的标签「编译着色器库」（整单只对同名步序计数放宽「总数 ≥ 20」），第一步写 0/5、第二步 1/5
+sys.path.insert(0, os.path.join(H, 'graphics', 'tools', 'direct')); import direct_lib
+G = os.path.join(T, 'g'); os.makedirs(os.path.join(G, 'romfs')); os.makedirs(os.path.join(G, 'exefs')); open(os.path.join(G, 'exefs', 'main'), 'wb').close()
+pf4 = os.path.join(T, 'p4.tsv'); os.environ['S2A_PROGRESS'] = pf4
+lb = direct_lib.Lib([G, os.path.join(T, 'o4')]); lb.prog('一'); lb.prog('二')
+g4 = lines(pf4, '编译着色器库')
+ck(f'④ 直连库步序计数名「编译着色器库」：0/5、1/5（真 {g4}）', g4 == [(0, 5), (1, 5)])
 print('抽取按文件进度单测全过' if not bad else '抽取按文件进度单测有不通'); sys.exit(1 if bad else 0)
 PY

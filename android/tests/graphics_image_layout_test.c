@@ -86,6 +86,41 @@ static const char *img_binding(char *out, size_t cap, int b, int slot, int count
     return out;
 }
 
+// 一个 vs 阶段存储缓冲绑定（字段原文交给调用方：NVN 槽 / uboSlot+uboOffset / uboPtr）
+static int map_sb(const char *fields, nvn_gpu_layout_ent *e, char *why, size_t cap, int *parsed) {
+    char json[4096];
+    int n = snprintf(json, sizeof json,
+        "{\"schema\":\"s2a-direct-program-v2\",\"content\":{\"contract\":\"s2a-direct-program-content-v2\","
+        "\"stages\":[{\"stage\":\"vs\",\"spirv\":\"%s\"},{\"stage\":\"fs\",\"spirv\":\"%s\"}],"
+        "\"bindings\":[{\"stage\":\"vs\",\"kind\":\"storage\",\"set\":1,\"binding\":0,\"count\":1,%s}]}}",
+        S2A_TEST_VERT_1, S2A_TEST_FRAG_1, fields);
+    struct fd_program p; memset(&p, 0, sizeof p); memset(e, 0, sizeof *e); why[0] = 0;
+    if (parsed) *parsed = 0;
+    if (n <= 0 || (size_t)n >= sizeof json) return 0;
+    int rc = nvn_vk_program_parse_graphics((const uint8_t *)json, (size_t)n, &p, why, cap);
+    if (parsed) *parsed = !rc && p.binding_count == 1;
+    int ok = 0;
+    if (!rc && p.binding_count == 1) ok = layout_ent(&p.bindings[0], e);
+    nvn_vk_program_free(&p);
+    return ok;
+}
+
+// 一个 fs 阶段 uniform 绑定（slot = 现编器给的常量库号）：真实解析 + 生产 layout_ent
+static int map_ub(int slot, nvn_gpu_layout_ent *e, char *why, size_t cap) {
+    char json[4096];
+    int n = snprintf(json, sizeof json,
+        "{\"schema\":\"s2a-direct-program-v2\",\"content\":{\"contract\":\"s2a-direct-program-content-v2\","
+        "\"stages\":[{\"stage\":\"vs\",\"spirv\":\"%s\"},{\"stage\":\"fs\",\"spirv\":\"%s\"}],"
+        "\"bindings\":[{\"stage\":\"fs\",\"kind\":\"uniform\",\"set\":0,\"binding\":1,\"count\":1,\"slot\":%d}]}}",
+        S2A_TEST_VERT_1, S2A_TEST_FRAG_1, slot);
+    struct fd_program p; memset(&p, 0, sizeof p); memset(e, 0, sizeof *e); why[0] = 0;
+    if (n <= 0 || (size_t)n >= sizeof json) return 0;
+    int rc = nvn_vk_program_parse_graphics((const uint8_t *)json, (size_t)n, &p, why, cap);
+    int ok = !rc && p.binding_count == 1 && layout_ent(&p.bindings[0], e);
+    nvn_vk_program_free(&p);
+    return ok;
+}
+
 // 真实解析 + 生产布局映射（不经 build）。返回 1 = 解析并映射成功；*tex = 解析器给的 tex_slot
 static int map_img(int slot, int count, const char *extra, uint32_t dim, nvn_gpu_layout_ent *e, int *tex, char *why, size_t cap) {
     const struct img_decl d[1] = {{1, dim, 33}};
@@ -161,6 +196,37 @@ int main(int argc, char **argv) {
         int ok = map_img(76, 1, "\"source\":\"buffer-image\"", 5, &e, &tex, why, sizeof why);
         CHECK(ok && tex == 2 && e.cls == NVN_GPU_RES_IMAGE_TBUF && e.src_kind == NVN_RB_IMG && e.src_reg == 2, "buffer image maps to IMAGE_TBUF on image slot 2");
     }
+    // NVN2 推常量槽 k = 常量库 c[24 + k]（nvn2_cmd.h NVN2_PUSH_BANK = 24、8 槽）：uniform slot 24..31 → NVN_RB_PUSH、src_reg = k；
+    //   用户常量缓冲 3..18 照旧 CBUF（slot 3 → reg 0）；19..23 与 32 不在任何一张表里，照旧具名拒（程序整份失败，不猜）
+    for (int k = 0; k < 8; k++) {
+        char what[sizeof why + 128];   // 前缀约 80 字节 + why 整串，放得下不截断
+        int ok = map_ub(24 + k, &e, why, sizeof why);
+        snprintf(what, sizeof what, "push slot %d maps to NVN_RB_PUSH reg %d (ok=%d kind=%d reg=%d why=%s)", 24 + k, k, ok, e.src_kind, e.src_reg, why);
+        CHECK(ok && e.cls == NVN_GPU_RES_UBO && e.src_kind == NVN_RB_PUSH && e.src_reg == k && e.count == 1 && e.access == NVN_GPU_ACC_R, what);
+    }
+    CHECK(map_ub(3, &e, why, sizeof why) && e.src_kind == NVN_RB_CBUF && e.src_reg == 0, "uniform slot 3 stays NVN_RB_CBUF reg 0");
+    // 存储缓冲的地址在 NVN2 推常量槽 k 内（c[24 + k]，现编器写 pushSlot / pushOffset）→ NVN_RB_SBUFQ、src_reg = k、src_off = 偏移；rw 带写位。
+    //   cbSlot / cbOffset 对不上、地址伸出 256 字节槽、槽 8、只给一半：解析整份拒（不猜）
+    {
+        int parsed = 0;
+        int ok = map_sb("\"rw\":false,\"cbSlot\":25,\"cbOffset\":16,\"pushSlot\":1,\"pushOffset\":16", &e, why, sizeof why, &parsed);
+        CHECK(ok && e.cls == NVN_GPU_RES_SSBO && e.src_kind == NVN_RB_SBUFQ && e.src_reg == 1 && e.src_off == 16 && e.access == NVN_GPU_ACC_R,
+              "push slot 1 + 16 storage maps to NVN_RB_SBUFQ reg 1 off 16 (read-only)");
+        ok = map_sb("\"rw\":true,\"cbSlot\":31,\"cbOffset\":240,\"pushSlot\":7,\"pushOffset\":240", &e, why, sizeof why, &parsed);
+        CHECK(ok && e.src_kind == NVN_RB_SBUFQ && e.src_reg == 7 && e.src_off == 240 && e.access == (NVN_GPU_ACC_R | NVN_GPU_ACC_W),
+              "push slot 7 + 240 writable storage maps to NVN_RB_SBUFQ with the write bit");
+        static const char *const badq[] = {
+            "\"rw\":false,\"cbSlot\":26,\"cbOffset\":16,\"pushSlot\":1,\"pushOffset\":16",
+            "\"rw\":false,\"cbSlot\":25,\"cbOffset\":20,\"pushSlot\":1,\"pushOffset\":16",
+            "\"rw\":false,\"cbSlot\":25,\"cbOffset\":252,\"pushSlot\":1,\"pushOffset\":252",
+            "\"rw\":false,\"cbSlot\":32,\"cbOffset\":16,\"pushSlot\":8,\"pushOffset\":16",
+            "\"rw\":false,\"cbSlot\":25,\"cbOffset\":16,\"pushSlot\":1" };
+        for (unsigned k = 0; k < sizeof badq / sizeof badq[0]; k++) {
+            char what[96]; snprintf(what, sizeof what, "push storage source %u is refused at parse", k);
+            CHECK(!map_sb(badq[k], &e, why, sizeof why, &parsed) && !parsed, what);
+        }
+    }
+    { static const int off[] = {19, 23, 32}; for (unsigned k = 0; k < 3; k++) { char what[96]; snprintf(what, sizeof what, "uniform slot %d is refused", off[k]); CHECK(!map_ub(off[k], &e, why, sizeof why), what); } }
     // 2) 表达不了的不猜槽位：tex_slot 保持 -1，layout_ent 具名拒（程序整份失败，不是静默绑到别的槽）
     static const struct { int slot, count; const char *what; } bad[] = {
         {73, 1, "odd word 73"}, {71, 1, "word 71 below the image table"}, {88, 1, "word 88 above the image table"},
@@ -206,7 +272,7 @@ int main(int argc, char **argv) {
             strcat(bind, one);
         }
         int n = make_json(json, sizeof json, d, 4, bind);
-        struct s2a_source_entry_view views[3]; memset(views, 0, sizeof views);
+        struct s2a_source_entry_view views[RP_PROG_STAGES]; memset(views, 0, sizeof views);   // build() 的形参按 RP_PROG_STAGES 声明
         uint8_t identity[32]; memset(identity, 7, sizeof identity);
         g_loads = 0; memset(g_got_nent, 0, sizeof g_got_nent);
         struct entry *en = build((const uint8_t *)json, (size_t)n, views, 3u, identity, 0);
@@ -237,7 +303,7 @@ int main(int argc, char **argv) {
         static const struct img_decl d[1] = {{1, 1, 33}};
         char json[8192], bind[256];
         int n = make_json(json, sizeof json, d, 1, img_binding(bind, sizeof bind, 0, bb[k].slot, bb[k].count, ""));
-        struct s2a_source_entry_view views[3]; memset(views, 0, sizeof views);
+        struct s2a_source_entry_view views[RP_PROG_STAGES]; memset(views, 0, sizeof views);   // build() 的形参按 RP_PROG_STAGES 声明
         uint8_t identity[32]; memset(identity, 9, sizeof identity);
         struct entry *en = build((const uint8_t *)json, (size_t)n, views, 3u, identity, 0);
         char what[320];
@@ -251,7 +317,7 @@ int main(int argc, char **argv) {
         for (int k = 0; k < 2; k++) {
             char json[8192], bind[256];
             int n = make_json(json, sizeof json, d, 1, img_binding(bind, sizeof bind, nums[k], 72, 1, ""));
-            struct s2a_source_entry_view views[3]; memset(views, 0, sizeof views);
+            struct s2a_source_entry_view views[RP_PROG_STAGES]; memset(views, 0, sizeof views);   // build() 的形参按 RP_PROG_STAGES 声明
             uint8_t identity[32]; memset(identity, 11, sizeof identity);
             g_last_red[0] = 0;
             struct entry *en = build((const uint8_t *)json, (size_t)n, views, 3u, identity, 0);
@@ -265,6 +331,45 @@ int main(int argc, char **argv) {
                 CHECK(!strstr(g_last_red, "binding_kind"), "the over-16-bit refusal is not reported as an unsupported binding kind");
             }
         }
+    }
+
+    // 7) 图形阶段存储缓冲的 UBO 来源（#698 图形半边）：uboSlot/uboOffset → UBOA（逐笔读 8 字节 guest 裸指针）；
+    //    uboPtr → UBOP（别名该 UBO 槽本体）；NVN 槽口径不变；越界 / 不对齐不猜，由 layout_ent 具名拒
+    {
+        int ok = map_sb("\"rw\":false,\"cbSlot\":5,\"cbOffset\":160,\"uboSlot\":2,\"uboOffset\":160", &e, why, sizeof why, NULL);
+        CHECK(ok && e.cls == NVN_GPU_RES_SSBO && e.src_kind == NVN_RB_UBOA && e.src_reg == 2 && e.src_off == 160 &&
+              e.count == 1 && e.access == NVN_GPU_ACC_R, "UBO slot/offset storage maps to NVN_RB_UBOA");
+        ok = map_sb("\"rw\":true,\"cbSlot\":0,\"cbOffset\":800,\"uboPtr\":7", &e, why, sizeof why, NULL);
+        CHECK(ok && e.cls == NVN_GPU_RES_SSBO && e.src_kind == NVN_RB_UBOP && e.src_reg == 7 && e.count == 1 &&
+              e.access == (NVN_GPU_ACC_R | NVN_GPU_ACC_W), "uboPtr storage maps to NVN_RB_UBOP");
+        ok = map_sb("\"rw\":false,\"cbSlot\":3,\"cbOffset\":64,\"nvnSlot\":3", &e, why, sizeof why, NULL);
+        CHECK(ok && e.cls == NVN_GPU_RES_SSBO && e.src_kind == NVN_RB_SBUFP && e.src_reg == 3 && e.count == 1 &&
+              e.access == NVN_GPU_ACC_R, "NVN storage slot keeps NVN_RB_SBUFP");
+        int parsed = -1;
+        ok = map_sb("\"rw\":false,\"cbSlot\":5,\"cbOffset\":161,\"uboSlot\":2,\"uboOffset\":161", &e, why, sizeof why, &parsed);
+        CHECK(!ok && parsed == 1, "a misaligned uboOffset is refused by layout_ent, not guessed");
+        parsed = -1;
+        ok = map_sb("\"rw\":false,\"cbSlot\":0,\"cbOffset\":800,\"uboPtr\":20", &e, why, sizeof why, &parsed);
+        CHECK(!ok && parsed == 1, "a uboPtr outside 0..15 is refused, not guessed");
+        parsed = -1;
+        ok = map_sb("\"rw\":false,\"cbSlot\":0,\"cbOffset\":0,\"uboSlot\":16,\"uboOffset\":0", &e, why, sizeof why, &parsed);
+        CHECK(!ok && parsed == 0, "a uboSlot outside 0..15 fails the parse");
+    }
+    // 8) 生产 build：同一条 UBO 来源到达后端布局（不是只在 layout_ent 单测里成立）
+    {
+        char json[4096];
+        int n = snprintf(json, sizeof json,
+            "{\"schema\":\"s2a-direct-program-v2\",\"content\":{\"contract\":\"s2a-direct-program-content-v2\","
+            "\"stages\":[{\"stage\":\"vs\",\"spirv\":\"%s\"},{\"stage\":\"fs\",\"spirv\":\"%s\"}],"
+            "\"bindings\":[{\"stage\":\"vs\",\"kind\":\"storage\",\"set\":1,\"binding\":0,\"count\":1,\"rw\":false,\"cbSlot\":5,\"cbOffset\":160,\"uboSlot\":2,\"uboOffset\":160}]}}",
+            S2A_TEST_VERT_1, S2A_TEST_FRAG_1);
+        struct s2a_source_entry_view views[RP_PROG_STAGES]; memset(views, 0, sizeof views);   // build() 的形参按 RP_PROG_STAGES 声明
+        uint8_t identity[32]; memset(identity, 13, sizeof identity);
+        g_got_nent[0] = 0;
+        struct entry *en = build((const uint8_t *)json, (size_t)n, views, 3u, identity, 0);
+        CHECK(en && !en->failed && g_got_nent[0] == 1 && g_got_ent[0][0].cls == NVN_GPU_RES_SSBO &&
+              g_got_ent[0][0].src_kind == NVN_RB_UBOA && g_got_ent[0][0].src_reg == 2 && g_got_ent[0][0].src_off == 160,
+              "production build ships the UBO-slot storage entry to the backend layout");
     }
 
     if (fails) { fprintf(stderr, "graphics image layout: %d FAILED\n", fails); return 1; }

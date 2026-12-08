@@ -9,7 +9,7 @@
 //   --seed-pairs：抽样时，样本里顶点着色器的配对片元不在样本里的，先把离线那份 _b.metal 拷进输出目录（vs_pad 读它）
 //   --abi-only：只比 json 的 bindings 与各入口名（内置 SPIRV-Cross 后端版本不同，MSL 可以不逐字同）；--mtl-list 写「.metal 路径<TAB>入口,…」给 Metal 校验器
 //   --shd <目录>（要 --capi）：设备 DM_NVN_SHDUMP 转存的 <键>.ctl / <键>.code 逐个过导出入口（阶段同宿主 dsh_miss.inc dsh_stage：NVN 头 78563412 时 SPH 字 0 第 10..13 位
-//     1 顶点 4 几何 5 像素，其余计算），--keys file:<清单> 只跑清单里的；每键打一行「shd <键> <阶段> <ms> ms <分配 MB> MB rc=<rc>」（本线程托管分配，量现编吃多少内存）
+//     1 顶点 4 几何 5 像素 2 / 3 曲面外壳 / 域，其余计算），--keys file:<清单> 只跑清单里的；每键打一行「shd <键> <阶段> <ms> ms <分配 MB> MB rc=<rc>」（本线程托管分配，量现编吃多少内存）
 //   --capi：走导出入口 s2a_dsh_compile 的本体（S2A_GAME_DATA 指向临时目录，表链过去）；不给 --ref 时只出不比，产物留在 --out（与设备首遇现编写进兜底目录 DM_MSL_FALLBACK 的同一份）
 //   --cover（不给 --ref）：覆盖率度量（11-04 Switch 2 接口面全量补齐）：每键照出包（PackOut）出一遍、不比不落盘，--report 每行
 //     键 / 阶段 / ok|bad / 原因 / 静态扫到的未登记 Ampere 操作码（NVN2 键：指令区逐条查 AmpereTable，不被第一处失败遮住）/ 各产物 sha256 前 16 位（名=值，按名排序）；
@@ -86,15 +86,27 @@ static unsafe class DshCmp
                 if (only != null && !only.Contains(key)) continue;
                 byte[] ctl = File.ReadAllBytes(cp), code = File.ReadAllBytes(Path.ChangeExtension(cp, ".code"));
                 int st = 2;
-                if (code.Length >= 0x34 && BitConverter.ToUInt32(code, 0) == 0x12345678)
+                if (ctl.Length >= 0x57 && BitConverter.ToUInt32(ctl, 0) == 0x98761234u && BitConverter.ToUInt32(ctl, 4) == 0xc9u)
+                {
+                    // NVN2 控制段（同宿主 dsh_miss.inc dsh_stage_raw）：阶段在 +0x56（0 顶点 1 像素 2 几何 5 计算 6 任务 7 网格）；图形阶段的代码不以 SPH 起头的按计算。
+                    //   原先只认旧格式 NVN1 的 SPH 魔数，NVN2 的顶点 / 像素 / 任务 / 网格全按计算翻、全失败，受影响键清单（xlate_affected_gen.py）只比到计算着色器
+                    int b = ctl[0x56];
+                    st = b == 0 ? 0 : b == 1 ? 1 : b == 2 ? 3 : b == 6 ? 4 : b == 7 ? 5 : 2;
+                    if ((st == 0 || st == 1 || st == 3) && code.Length >= 4)
+                    {
+                        uint w0 = BitConverter.ToUInt32(code, 0), ty = w0 & 0x1f, sg = w0 >> 10 & 0xf;
+                        if ((ty != 1 && ty != 2) || sg < 1 || sg > 5) st = 2;
+                    }
+                }
+                else if (code.Length >= 0x34 && BitConverter.ToUInt32(code, 0) == 0x12345678)
                 {
                     uint kind = BitConverter.ToUInt32(code, 0x30) >> 10 & 15;
-                    st = kind == 1 ? 0 : kind == 4 ? 3 : kind == 5 ? 1 : (BitConverter.ToUInt32(code, 0x30) == 0x61 ? 0 : 2);
+                    st = kind == 1 ? 0 : kind == 4 ? 3 : kind == 5 ? 1 : kind == 2 ? 6 : kind == 3 ? 7 : (BitConverter.ToUInt32(code, 0x30) == 0x61 ? 0 : 2);   // 6 / 7 曲面外壳 / 域（D-KZH5 起设备现编）
                 }
                 byte[] k8 = Encoding.UTF8.GetBytes(key + "\0"), o8 = Encoding.UTF8.GetBytes(outDir + "\0");
                 long a0 = GC.GetAllocatedBytesForCurrentThread(); var t0 = Stopwatch.StartNew(); int rc;
                 fixed (byte* kp = k8, cpp = code, tp = ctl, op = o8) rc = DshCApi.CompileCore(kp, st, cpp, (nuint)code.Length, tp, (nuint)ctl.Length, op, xc);
-                Console.WriteLine($"shd {key} {new[] { "vs", "ps", "cs", "gs" }[st]} {t0.Elapsed.TotalMilliseconds:F1} ms {(GC.GetAllocatedBytesForCurrentThread() - a0) / 1048576.0:F1} MB rc={rc}");
+                Console.WriteLine($"shd {key} {DshCompiler.StageName(st)} {t0.Elapsed.TotalMilliseconds:F1} ms {(GC.GetAllocatedBytesForCurrentThread() - a0) / 1048576.0:F1} MB rc={rc}");
                 if (rc != 0) bad++;
             }
             return bad == 0 ? 0 : 1;

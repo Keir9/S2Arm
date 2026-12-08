@@ -121,9 +121,7 @@ int s2a_module_layout_mem(const char *text, size_t len, const char *what, struct
             continue;
         }
 #endif
-        if (!strcmp(key, "LOAD_BIAS")) {
-            if (strtoull(v, NULL, 16)) return fail(err, n, ENOEXEC, "%s: Android mapper does not support nonzero LOAD_BIAS", path);
-        }
+        if (!strcmp(key, "LOAD_BIAS")) l->load_bias = strtoull(v, NULL, 16);
         else if (!strcmp(key, "PATCH_OFF")) l->patch_off = strtoll(v, NULL, 16);
         else if (!strcmp(key, "PATCH2_OFF")) l->patch2_off = strtoll(v, NULL, 16);
         else if (!strcmp(key, "PATCH2_LEN")) l->patch2_len = strtoull(v, NULL, 16);
@@ -154,7 +152,10 @@ int s2a_module_layout_mem(const char *text, size_t len, const char *what, struct
     if (!tsdoff) return fail(err, n, ENOEXEC, "%s: missing KEY_TSDOFF_IDX", path);
     if (fps_abi != fps_sha) return fail(err, n, ENOEXEC, "%s: incomplete FPS ABI/digest binding", path);
 #endif
-    if (!l->patch_off || l->patch_off == INT64_MIN || l->key_page_off > SIZE_MAX - PAGE16 || l->key_page_off % PAGE16 || l->key_page_size != PAGE16 || seen != (1u << S2A_KEY_N) - 1
+    // 装载偏置（同 runtime/src/loader.c 苹果近布局）：只给近布局，4 KB 的整数倍、小于一页；键页、补丁区按「基址 − 偏置」的宿主页网格对齐
+    if (l->load_bias % 0x1000 || l->load_bias >= PAGE16 || (l->load_bias && l->patch_off < 0))
+        return fail(err, n, EINVAL, "%s: invalid LOAD_BIAS", path);
+    if (!l->patch_off || l->patch_off == INT64_MIN || l->key_page_off > SIZE_MAX - PAGE16 || (l->key_page_off + l->load_bias) % PAGE16 || l->key_page_size != PAGE16 || seen != (1u << S2A_KEY_N) - 1
         || !l->text_end || l->text_end > l->key_page_off || !has_data_off || l->data_off < l->text_end)
         return fail(err, n, EINVAL, "%s: incomplete header (PATCH_OFF / key page / four keys / TEXT_END / DATA_OFF)", path);
     for (unsigned k = 0; k < S2A_KEY_N; k++)
@@ -167,7 +168,7 @@ int s2a_module_layout_mem(const char *text, size_t len, const char *what, struct
         return fail(err, n, EINVAL, "%s: patch area overlaps the key page", path);
     // Dual patch islands: the second island sits on the other side of the base
     // (before it for the near layout, after the key page for FAR), page aligned.
-    if (l->patch2_off && ((l->patch2_off < 0) == (l->patch_off < 0) || l->patch2_off == INT64_MIN || l->patch2_off % (int64_t)PAGE16
+    if (l->patch2_off && ((l->patch2_off < 0) == (l->patch_off < 0) || l->patch2_off == INT64_MIN || (l->patch2_off + (int64_t)l->load_bias) % (int64_t)PAGE16
                           || l->patch2_len % 4 || l->patch2_len > SIZE_MAX - PAGE16
                           || (l->patch2_off > 0 && (uint64_t)l->patch2_off < l->image_size)))
         return fail(err, n, EINVAL, "%s: PATCH2_OFF / PATCH2_LEN invalid", path);
@@ -191,6 +192,19 @@ static int slurp(const char *path, uint8_t **out, size_t *size, char *err, size_
     if (!p || got != (size_t)st.st_size) { free(p); return fail(err, n, EIO, "short read of %s", path); }
     *out = p; *size = got;
     return 0;
+}
+
+// 可写区间（数据段与 bss，避开键页、到补丁区或映像末）：映射与「卸了再装」复原共用。按「基址 − 偏置」的宿主页网格取整（偏置 0 时与原式相同）：
+//   代码段末所在的页属于代码（只读可执行），数据从它之后的整页起
+static void writable_parts(const struct s2a_module_layout *l, uint64_t size, uint64_t parts[4]) {
+    const uint64_t lb = l->load_bias, d = (l->data_off + lb) & ~(PAGE16 - 1);
+    uint64_t shared_lo = d > lb ? d - lb : 0;
+    uint64_t text_end = UP16(l->text_end + lb) - lb;
+    if (shared_lo < text_end) shared_lo = text_end;
+    uint64_t shared_hi = l->patch_off < 0 ? size : (((uint64_t)l->patch_off + lb) & ~(PAGE16 - 1)) - lb;
+    uint64_t key_end = l->key_page_off + PAGE16;
+    parts[0] = shared_lo; parts[1] = l->key_page_off < shared_hi ? l->key_page_off : shared_hi;
+    parts[2] = key_end > shared_lo ? key_end : shared_lo; parts[3] = shared_hi;
 }
 
 // Code pages: copy is done, so publish it to the instruction side, then drop write.
@@ -247,7 +261,7 @@ int s2a_module_map_mem(const char *what, const char *fixups, size_t fixups_len, 
     } else {
         size = UP16(sz);
         if (l->patch2_off < 0) {   // near dual: the front island lies FRONT bytes before the base
-            pre = (uint64_t)-l->patch2_off;
+            pre = (uint64_t)-l->patch2_off - l->load_bias;   // 前岛在映射起点（base − 偏置）前
             if (up2 > pre) return fail(err, n, EINVAL, "%s: front island does not fit before the base", path);
         }
         span = size;
@@ -255,22 +269,18 @@ int s2a_module_map_mem(const char *what, const char *fixups, size_t fixups_len, 
         if (l->key_page_off + PAGE16 > size || (uint64_t)l->patch_off > size)
             return fail(err, n, EINVAL, "%s: key page or patch area outside the file", path);
     }
-    if (span > SIZE_MAX - pre) return fail(err, n, EOVERFLOW, "%s: mapping size overflow", path);
+    const uint64_t lb = l->load_bias;
+    if (span > SIZE_MAX - pre - lb) return fail(err, n, EOVERFLOW, "%s: mapping size overflow", path);
     if (l->data_off > size) return fail(err, n, EINVAL, "%s: DATA_OFF outside image", path);
     // Reserve the complete contiguous image privately. Only writable data/bss
     // backing is remapped shared, excluding the text, key and patch pages.
     // Replacing mappings is safe here: this range was just reserved by us and
     // no bytes, pointers or executable pages have been published yet.
-    uint8_t *a = mmap(NULL, pre + span, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (a == MAP_FAILED) { e = errno; return fail(err, n, e, "mmap %#llx bytes", (unsigned long long)(pre + span)); }
-    m->map = a; m->map_size = pre + span; m->base = a + pre;
-    uint64_t shared_lo = l->data_off & ~(PAGE16 - 1);
-    uint64_t text_end = UP16(l->text_end);
-    if (shared_lo < text_end) shared_lo = text_end;
-    uint64_t shared_hi = l->patch_off < 0 ? size : (uint64_t)l->patch_off & ~(PAGE16 - 1);
-    uint64_t key_end = l->key_page_off + PAGE16;
-    uint64_t parts[4] = {shared_lo, l->key_page_off < shared_hi ? l->key_page_off : shared_hi,
-                         key_end > shared_lo ? key_end : shared_lo, shared_hi};
+    uint8_t *a = mmap(NULL, pre + lb + span, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (a == MAP_FAILED) { e = errno; return fail(err, n, e, "mmap %#llx bytes", (unsigned long long)(pre + lb + span)); }
+    m->map = a; m->map_size = pre + lb + span; m->base = a + pre + lb;   // 映射从 base − 偏置起：base + DATA_OFF 落在宿主页边界
+    uint64_t parts[4];
+    writable_parts(l, size, parts);
     for (int i = 0; i < 4; i += 2) {
         if (parts[i] >= parts[i + 1]) continue;
         size_t length = (size_t)(parts[i + 1] - parts[i]);
@@ -297,12 +307,12 @@ int s2a_module_map_mem(const char *what, const char *fixups, size_t fixups_len, 
     page[S2A_OHOS_TSDOFF_IDX] = (uint64_t)tsd_offset;
 #endif
     if (mprotect(page, PAGE16, PROT_READ)) e = fail(err, n, errno, "mprotect key page");
-    if (!e) e = seal_rx(m->base, UP16(l->text_end), "text", err, n);
+    if (!e) e = seal_rx(m->base - lb, UP16(l->text_end + lb), "text", err, n);   // [base − 偏置, 宿主页网格上的代码段末)
     if (!e && far) {
         if (patch_len) e = seal_rx(a, patch_len, "patch area", err, n);
         if (!e && pre > patch_len && mprotect(a + patch_len, pre - patch_len, PROT_NONE)) e = fail(err, n, errno, "mprotect gap");
     } else if (!e) {
-        uint64_t po = (uint64_t)l->patch_off & ~(PAGE16 - 1);
+        uint64_t po = (((uint64_t)l->patch_off + lb) & ~(PAGE16 - 1)) - lb;
         if (size > po) e = seal_rx(m->base + po, size - po, "patch area", err, n);
     }
     if (!e && l->patch2_off) {   // second island R|X; the rest of its reserved side stays inaccessible
@@ -339,13 +349,8 @@ int s2a_module_reset_writable(const char *what, const char *fixups, size_t fixup
     } else {
         size = UP16(sz); file_len = sz;
     }
-    uint64_t shared_lo = l.data_off & ~(PAGE16 - 1);
-    uint64_t text_end = UP16(l.text_end);
-    if (shared_lo < text_end) shared_lo = text_end;
-    uint64_t shared_hi = l.patch_off < 0 ? size : (uint64_t)l.patch_off & ~(PAGE16 - 1);
-    uint64_t key_end = l.key_page_off + PAGE16;
-    uint64_t parts[4] = {shared_lo, l.key_page_off < shared_hi ? l.key_page_off : shared_hi,
-                         key_end > shared_lo ? key_end : shared_lo, shared_hi};
+    uint64_t parts[4];
+    writable_parts(&l, size, parts);
     for (int i = 0; i < 4; i += 2) {
         uint64_t lo = parts[i], hi = parts[i + 1];
         if (lo >= hi) continue;

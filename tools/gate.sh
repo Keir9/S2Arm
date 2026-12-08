@@ -526,12 +526,29 @@ red_view() {   # red_view <日志>：红步摘要的取材（11-23 维护者：�
   awk '/^【失败子项摘要开始】/ { d = 1; buf = ""; next } /^【失败子项摘要结束】/ { d = 0; got = 1; out = buf; next } d { buf = buf $0 "\n"; next }
        /【负对照开始】/ { n = 1; next } /【负对照结束】/ { n = 0; next } !n { all = all $0 "\n" } END { printf "%s", got ? out : all }' "$1" 2> /dev/null
 }
+RED_CASE='^(不通|✗|FAIL[: ]|ERROR: )|AssertionError|: (RED|FAIL)$'
+red_pick() {   # red_pick <红取材>：红步一句话结论。判据行优先：用例级失败行 > 行首【红】（测试脚本自己的结论）> 夹在日志里的【红】
+  #   （产品日志「[标签] 【红】…」多是告警。12-06 android_vk_test：「[gpu] 【红】GPU 解排不可用」排在最前，结论和明细前 5 条全是它，真红用例看不到）
+  local re l
+  for re in "$RED_CASE" '^[[:space:]]*【红】' '【红】'; do
+    l=$(grep -a -m1 -E "$re" "$1" 2> /dev/null | cut -c1-200); [ -n "$l" ] && { printf '%s\n' "$l"; return 0; }; done; return 0; }
+red_lines() {   # red_lines <红取材>：明细里的判红行，判据行与行首【红】在前、日志里夹带的【红】在后，同一行只列一次
+  { grep -a -E "$RED_CASE"'|^  File "[^"]+", line [0-9]+|^[[:space:]]*【红】' "$1"; grep -a '【红】' "$1" | grep -av '^[[:space:]]*【红】'; } 2> /dev/null | awk '!s[$0]++'; }
+red_full() {   # red_full <步日志>：门禁守护（gate2）设 GATE_RED_FULL=1 → 红步整份日志原样跟在摘要后（每行「    ‖ 」开头），结果库整份留存，
+  #   退回时从全文抽失败用例（12-06：原先只留摘要十几行，红在长输出中段就只能整套重跑定位）。人手跑不打。超 GATE_RED_FULL_MAX 字节只留开头、判红行上下文与末尾
+  [ "${GATE_RED_FULL:-}" = 1 ] && [ -f "$1" ] || return 0
+  local n max=${GATE_RED_FULL_MAX:-16777216}; n=$(wc -c < "$1" | tr -d ' ')
+  echo "    ‖ 【红步全文开始】${n} 字节"
+  if [ "$n" -le "$max" ]; then sed 's/^/    ‖ /' "$1"
+  else echo "    ‖ （超 ${max} 字节：只留开头 500 行、全部判红行前后各 3 行、末尾 3000 行）"
+    { head -500 "$1"; echo "……"; grep -a -n -B3 -A3 -E "$RED_CASE"'|【红】|Traceback' "$1" | head -20000; echo "……"; tail -3000 "$1"; } | sed 's/^/    ‖ /'; fi
+  echo "    ‖ 【红步全文结束】"; }
 show() {   # show <行首> <结果文件（$L 下，不带后缀）> <显示名> <上限>：打一行（红时带细节）；返回 0 绿 / 1 红 / 2 没跑完 / 3 这一步自报环境未就绪（退出 75） / 4 被早停
   local f=$L/$2 rc sec last
   [ -f "$f.rc" ] || { gl_put "$2" "$3" 无 0; if [ -f "$f.started" ]; then echo "${1}🔴 ${3}：没跑完（无退出码：步已起、被强杀（KILL）或门禁先于它退出）"; else echo "${1}🔴 ${3}：没跑完（无退出码：步没起来）"; fi; return 2; }
   read -r rc sec < "$f.rc"; gl_put "$2" "$3" "$rc" "$sec"; last=$(grep -v '^[[:space:]]*$' "$f.log" | grep -av '^\(待宿主证\|已证宿主项\)	' | tail -1 | cut -c1-200)
   # 红步的一句话结论优先取第一条失败行（11-15 gate2：python 单测全文末尾是「OK」——那是别的子单测的，红因在中间，回执只写个 OK，属主看不出）
-  [ "$rc" != 0 ] && { red_view "$f.log" > "$f.red"; fl=$(grep -a -m1 -E '^(不通|✗|FAIL: |ERROR: )|AssertionError|【红】' "$f.red" 2> /dev/null | cut -c1-200); [ -n "$fl" ] && last=$fl; }
+  [ "$rc" != 0 ] && { red_view "$f.log" > "$f.red"; fl=$(red_pick "$f.red"); [ -n "$fl" ] && last=$fl; }
   # 宿主项（10-30 维护者：与「待 Mac 证」对称）：步 / 子项在本宿主做不了的项打「待宿主证<TAB>类别<TAB>项」、在具备的宿主上做过且绿打「已证宿主项<TAB>类别<TAB>项」，
   #   不影响本步红绿；这里按「类别<TAB>项<TAB>步名」收进 $L/hostlines，结论里列出（列车凭它核宿主证明，见 tools/train.sh hostproof）
   grep -a '^\(待宿主证\|已证宿主项\)	' "$f.log" 2> /dev/null | awk -F'\t' -v n="$CUR" 'NF >= 3 { print $1 "\t" $2 "\t" $3 "\t" n }' >> "$L/hostlines"
@@ -550,11 +567,11 @@ show() {   # show <行首> <结果文件（$L 下，不带后缀）> <显示名>
   #   同 75 走「环境未就绪」（没有真红时整份退 75）。列车遇 75 先核干净 main，main 能过而本支超时才算本支的（真卡死照样拦下）。步自己内部 timeout 退 124 仍是红
   # 无进展看门狗判的挂死（步跑在 tools/nostall.py 下，见 job）：与负载无关，记红；墙钟保底 = 本步上限 × GATE_HARD_X，撞保底才是超时未判
   local ns= hard=$4; [ -f "$f.ns" ] && read -r ns hard < "$f.ns"
-  if [ "$rc" = 124 ] && [ -n "$ns" ] && grep -q '【红】无进展看门狗' "$f.log" 2> /dev/null; then echo "${1}🔴 $3 $sec 秒（挂死：连续 ${ns} 秒无进展——日志不长、CPU / 磁盘不涨、没有编译子进程，被停）：$last"; { grep -a '无进展看门狗' "$f.log" | head -2; grep -a -A8 -E '^✗ 组 [^：]+：被停时还在跑|^被停时没有在跑的组' "$f.log" | head -60; } | sed 's/^/    | /'; return 1; fi
+  if [ "$rc" = 124 ] && [ -n "$ns" ] && grep -q '【红】无进展看门狗' "$f.log" 2> /dev/null; then echo "${1}🔴 $3 $sec 秒（挂死：连续 ${ns} 秒无进展——日志不长、CPU / 磁盘不涨、没有编译子进程，被停）：$last"; { grep -a '无进展看门狗' "$f.log" | head -2; grep -a -A8 -E '^✗ 组 [^：]+：被停时还在跑|^被停时没有在跑的组' "$f.log" | head -60; } | sed 's/^/    | /'; red_full "$f.log"; return 1; fi
   #   ↑ 步自己被停时点名的「哪几组还在跑、各跑多久、输出尾巴」（runtime/gate.sh hung_report，11-19）一并摘进来：原先只摘看门狗那两行，点名写了也看不到
   set -- "$1" "$2" "$3" "$hard"
   if [ "$rc" = 124 ] && [ "$sec" -ge $(($4 - 2)) ]; then echo "${1}🟡 $3 $sec 秒（超时未判：跑满 ${4} 秒上限被杀，负载 $(sysctl -n vm.loadavg 2> /dev/null | awk '{print $2}')；不算本支红）：$last"; echo "$3" >> "$L/timeouts"; return 3; fi
-  echo "${1}🔴 $3 $sec 秒（rc=$rc$([ "$rc" = 124 ] && { [ "$sec" -ge $(($4 - 2)) ] && echo "，超 ${4} 秒" || echo "，没到 ${4} 秒上限：是这一步自己退出 124（它内部的 timeout 到点）"; })）：$last"; { grep -E '^(不通|✗)' "$f.red" | head -10; grep -a -E '^(FAIL: |ERROR: )|AssertionError|^  File "[^"]+", line [0-9]+|【红】' "$f.red" | head -5; grep -a '^  ┊' "$f.red" | head -400; grep -v '^[[:space:]]*$' "$f.red" | grep -av '^  ┊' | tail -12; } | sed 's/^/    | /'   # 先列「不通 / ✗」行，再列 python 单测的 FAIL / ERROR / 断言 / 出错文件行号与【红】行（各至多 5 行）：单测全文长时末尾看不到是哪条（✗ 是 python 单测与 widen 系列的写法，10-31 widen_auto_pkg 红行被截掉）
+  echo "${1}🔴 $3 $sec 秒（rc=$rc$([ "$rc" = 124 ] && { [ "$sec" -ge $(($4 - 2)) ] && echo "，超 ${4} 秒" || echo "，没到 ${4} 秒上限：是这一步自己退出 124（它内部的 timeout 到点）"; })）：$last"; { grep -E '^(不通|✗)' "$f.red" | head -10; red_lines "$f.red" | head -8; grep -a '^  ┊' "$f.red" | head -400; grep -v '^[[:space:]]*$' "$f.red" | grep -av '^  ┊' | tail -12; } | sed 's/^/    | /'; red_full "$f.log"   # 先列「不通 / ✗」行，再列 python 单测的 FAIL / ERROR / 断言 / 出错文件行号与【红】行（各至多 5 行）：单测全文长时末尾看不到是哪条（✗ 是 python 单测与 widen 系列的写法，10-31 widen_auto_pkg 红行被截掉）
   return 1
 }
 # <<< show

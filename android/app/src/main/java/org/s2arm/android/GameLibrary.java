@@ -42,6 +42,9 @@ final class GameLibrary {
         default void onGameAvailable(String titleId, String name, File art) { onGameAvailable(titleId, name); }
         /** 装过的这款 game.img 不见了（玩家挪走 / 删了）：照常列进库（名字、封面照读），界面标「需要游戏数据」、点开说怎么放回。 */
         default void onGameImageMissing(String titleId, String name, File art) { }
+        /** 装着、但这个包起不来（和当前 App 版本不配 / 包读不了）：照常列进库，界面标黄、点开用 reasonRes 那句说原因和办法。
+         *  读不出游戏号 / 名字时 titleId、name 都是游戏目录名（目录名本就是游戏号）；原始原因只进日志。 */
+        default void onGameUnusable(String titleId, String name, File art, int reasonRes) { }
         /** 两件套导入（「放这里导入」文件夹）每个文件的结论，码见 TwoFileImport.Code；界面按码给提示。 */
         default void onImportResult(TwoFileImport.Result result) { }
         /** 两件套配上一对、开始解开之前（工作线程上）：界面「正在导入 X（大小）…」。名字不同、按游戏号配上的一对也报。 */
@@ -106,6 +109,39 @@ final class GameLibrary {
     private void failure(String logText, int what, Throwable error) {
         tell(logText);
         listener.onStatus(PlayerError.text(context, what, error));
+    }
+
+    /** 删游戏的结论（在工作线程上回调）：error == null 是删掉了、bytes 是腾出的字节；GameStorage.Busy = 这款在玩 / 在导入，什么都没删。 */
+    interface Removal { void done(long bytes, IOException error); }
+
+    /** 两件套导入的 game.img 放在共享存储 getExternalMediaDirs()[0]/games/<程序号>/（TwoFileImport.install）；没有共享存储为 null */
+    private File mediaGames() {
+        File[] media = context.getExternalMediaDirs();
+        return media == null || media.length == 0 || media[0] == null ? null : new File(media[0], "games");
+    }
+
+    /** 这款的着色器 / 程序缓存（会话状态目录下 direct-cache，GameSession.statePath 只算路径）：删游戏时一并删，可重建 */
+    private File shaderCache(String titleId) {
+        return new File(GameSession.statePath(context.getFilesDir(), titleId), "direct-cache");
+    }
+
+    /** 删这款能腾出多少（确认框写）：只读，单独起一个线程算，不排在可能正忙着导入的 worker 后面。 */
+    void footprint(String titleId, java.util.function.LongConsumer out) {
+        new Thread(() -> out.accept(GameInstall.footprint(gamesDir, mediaGames(), shaderCache(titleId), titleId)), "S2Arm-footprint").start();
+    }
+
+    /** 删一款游戏（游戏库长按「删除游戏」）：排在 worker 上，和扫描 / 导入串行；存档不动（见 GameInstall.uninstall）。 */
+    void uninstall(String titleId, Removal out) {
+        worker.execute(() -> {
+            try {
+                long bytes = GameInstall.uninstall(gamesDir, mediaGames(), shaderCache(titleId), titleId);
+                tell("Uninstalled " + titleId + ": freed " + bytes + " bytes, saves kept");
+                out.done(bytes, null);
+            } catch (IOException error) {
+                tell("Uninstall " + titleId + " refused: " + error.getMessage());
+                out.done(0, error);
+            }
+        });
     }
 
     /** Resume without an import target only reports the library. */
@@ -507,6 +543,8 @@ final class GameLibrary {
             String state;
             if (mismatch != null) {
                 state = boot.summary() + "; refused: " + mismatch;
+                File revision = boot.contentDir(g), banner = new File(revision, "banner.jpg"), icon = new File(revision, "icon.jpg");
+                listener.onGameUnusable(boot.titleId, info.name, banner.isFile() ? banner : icon.isFile() ? icon : null, R.string.library_unusable_app_text);
             } else {
                 state = boot.summary() + "; launch requires session admission";
                 File revision = boot.contentDir(g), banner = new File(revision, "banner.jpg"), icon = new File(revision, "icon.jpg");
@@ -522,9 +560,11 @@ final class GameLibrary {
                 listener.onGameImageMissing(info.titleId, info.name, banner.isFile() ? banner : icon.isFile() ? icon : null);
                 sb.append("\n").append(info.name).append(" [").append(info.titleId).append("]: game.img missing (").append(missing.getMessage()).append(")");
             } catch (GamePack.BadPack | IOException e) {
+                listener.onGameUnusable(g.getName(), g.getName(), null, R.string.library_unusable_broken_text);
                 sb.append("\n").append(g.getName()).append(": unreadable (").append(missing.getMessage()).append("; ").append(e.getMessage()).append(")");
             }
-        } catch (BootContract.BadGame | GamePack.BadPack | IOException e) {
+        } catch (BootContract.BadGame | GamePack.BadPack | IOException e) {   // 包读不了：照常列出（用目录名），不再从库里悄悄消失
+            listener.onGameUnusable(g.getName(), g.getName(), null, R.string.library_unusable_broken_text);
             sb.append("\n").append(g.getName()).append(": unreadable (").append(e.getMessage()).append(")");
         }
     }
@@ -584,9 +624,11 @@ final class GameLibrary {
             long bytes = 0;
             for (GamePack.Entry e : entries) bytes += e.size;
             String state = "Legacy package; A0 re-import required";
+            listener.onGameUnusable(info.titleId, info.name, null, R.string.library_unusable_app_text);   // 旧格式包：同「和 App 版本不配」，重新出包
             sb.append(String.format(Locale.ROOT, "\n%s %s [%s]: %d files, %.1f MiB; %s", info.name, info.version, info.titleId,
                 entries.size(), bytes / 1048576.0, state));
         } catch (GamePack.BadPack | IOException e) {
+            listener.onGameUnusable(g.getName(), g.getName(), null, R.string.library_unusable_broken_text);
             sb.append("\n").append(g.getName()).append(": unreadable (").append(e.getMessage()).append(")");
         }
     }

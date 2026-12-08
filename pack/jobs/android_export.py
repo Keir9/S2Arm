@@ -20,6 +20,7 @@ adb：Android SDK 里有就用它，没有就从 Google 官方地址下载 platf
 from __future__ import annotations
 from core import make_dirs
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -117,9 +118,10 @@ def fetch_adb(c=None):
     return own
 
 
-def list_devices(adb):
-    """adb devices -l → [{serial, state, model}]；state 原样（device / unauthorized / offline），未授权的也列出来让玩家看到。"""
-    kw = dict(capture_output=True, text=True, timeout=30)
+def list_devices(adb, timeout=30):
+    """adb devices -l → [{serial, state, model}]；state 原样（device / unauthorized / offline），未授权的也列出来让玩家看到。
+    timeout：诊断包（library.phone_apps）给 5 秒，不让读手机拖住上传"""
+    kw = dict(capture_output=True, text=True, timeout=timeout)
     if os.name == "nt":
         kw["creationflags"] = 0x08000000   # CREATE_NO_WINDOW
     out = subprocess.run([str(adb), "devices", "-l"], **kw)
@@ -144,15 +146,94 @@ def adb_error(error):
 
 def devices_job(c):
     """开关只决定 enabled；adb 只管「推到哪台手机」那一行：拿不到 adb、adb devices 报错都照回 enabled=True，devices=[]，
-    原因放 adbError = {code, message}（code 为 adb_download_failed / adb_failed），界面在手机那一行提示、给重试。adb 正常时没有 adbError 键"""
+    原因放 adbError = {code, message}（code 为 adb_download_failed / adb_failed），界面在手机那一行提示、给重试。adb 正常时没有 adbError 键。
+    请求带 games=true（手机总控台，12-05）：每台已连好（state=device）的手机再带 appInstalled / appVersion / games（phone_games）"""
     if not enabled():
         return dict(enabled=False, adb=None, devices=[])
     adb = None
     try:
         adb = fetch_adb(c)
-        return dict(enabled=True, adb=str(adb), devices=list_devices(adb))
+        devices = list_devices(adb)
+        if (getattr(c, "r", None) or {}).get("games"):
+            library = library_packs(c)
+            for d in devices:
+                if d["state"] == "device":
+                    d.update(phone_games(adb, d["serial"], library))
+        return dict(enabled=True, adb=str(adb), devices=devices)
     except Exception as error:   # 什么原因都不许让作业失败：失败了前端就把安卓卡锁成「即将推出」，玩家连两个文件都出不了
         return dict(enabled=True, adb=str(adb) if adb else None, devices=[], adbError=adb_error(error))
+
+
+IMG_HEADER = 136   # pack/img.py HDR（<8sII16s64s5Q）：magic 8 + 格式 4 + 保留 4 + 程序号 16 + 资源包号 64 + 5×8
+
+
+def img_pack_id(head):
+    """IMG 头（前 136 字节）→ 资源包号；不是 IMG → None"""
+    if len(head) < IMG_HEADER or head[:8] != b"S2AIMG01":
+        return None
+    return head[32:96].rstrip(b"\0").decode("ascii", "replace") or None
+
+
+def library_packs(c):
+    """游戏库里出过安卓两件套的款 → {程序号: {name, packId, packedBy}}（catalog_status 认可的那一对；读 .img 头取资源包号）"""
+    out = {}
+    try:
+        games = c.catalog()["games"]
+    except Exception:
+        return out
+    for game in games:
+        gid = game["id"].upper()
+        entry = dict(name=game.get("name") or "", packId=None, packedBy=None)
+        status = catalog_status(c, game, None)
+        if status:
+            try:
+                with open(status["img"], "rb") as f:
+                    entry.update(packId=img_pack_id(f.read(IMG_HEADER)), packedBy=status["packedBy"])
+            except OSError:
+                pass
+        out[gid] = entry
+    return out
+
+
+def app_version(adb, serial, timeout=60):
+    """这台手机上通用 App 的 (versionName, versionCode)：dumpsys package 原值，读不到的项为 None（没装 / adb 出错一样）。
+    手机总控台与诊断包（library.phone_apps）共用"""
+    rc, text = _adb(adb, serial, "shell", "dumpsys", "package", APP_PACKAGE, timeout=timeout)
+    if rc != 0:
+        return None, None
+    name, code = re.search(r"versionName=(\S+)", text), re.search(r"versionCode=(\d+)", text)
+    return (name.group(1) if name else None), (int(code.group(1)) if code else None)
+
+
+def phone_games(adb, serial, library):
+    """手机总控台（12-05）：这台手机上通用 App 装没装、版本、导入过哪些游戏。
+    游戏：App 导入时把 game.img 放在 媒体目录/games/<程序号>/game.img（TwoFileImport.install，adb 不用权限就能读）；
+    读每份的 IMG 头取资源包号，与游戏库这一款的两件套（library_packs）比：相同 = matchesLibrary 真（手机上就是库里这一版），
+    库里没出过安卓包 → None。读不到的一律当没有，不让作业失败"""
+    rc, text = _adb(adb, serial, "shell", "pm", "path", APP_PACKAGE, timeout=60)
+    installed = rc == 0 and "package:" in text
+    version = app_version(adb, serial)[0] if installed else None
+    games = []
+    root = f"/sdcard/Android/media/{APP_PACKAGE}/games"
+    rc, text = _adb(adb, serial, "shell",
+                    f'for d in {root}/*/; do echo "== $d"; od -An -tx1 -N{IMG_HEADER} "${{d}}game.img" 2>/dev/null; done', timeout=120)
+    if installed and rc == 0:
+        for block in text.split("== ")[1:]:
+            head, _, body = block.partition("\n")
+            gid = head.strip().rstrip("/").rsplit("/", 1)[-1].upper()
+            if not re.fullmatch(r"[0-9A-F]{16}", gid):
+                continue
+            try:
+                pid = img_pack_id(bytes.fromhex("".join(body.split())))
+            except ValueError:
+                pid = None
+            if pid is None:
+                continue
+            lib = library.get(gid) or {}
+            matches = None if not lib.get("packId") else lib["packId"] == pid
+            games.append(dict(gameId=gid, name=lib.get("name") or "", packId=pid, matchesLibrary=matches,
+                              packedBy=lib.get("packedBy") if matches else None))
+    return dict(appInstalled=installed, appVersion=version, games=sorted(games, key=lambda g: g["gameId"]))
 
 
 APP_PACKAGE = "org.s2arm.android"   # 通用 S2Arm 安卓 App 的包名
@@ -227,17 +308,39 @@ def build_job(c):
         extra["S2A_ANDROID_BANNER"] = str(banner)
     serial = c.r.get("installSerial") or None
     inputs = export_inputs(c, extra)
+    # 整单进度：与打 iPhone 包同一套里程碑（milestones.py；体积口径同 ipa.py：选中的原件按 sha256 去重后求和），成功后各段实测记进本机历史
+    import milestones as ms
+    gid = c.r.get("gameId") or ""
+    size_gb = _size_gb(c, gid)
     if serial:   # 「推到手机」：上次出的两件套还在、和游戏库这一款现在的输入对得上，就只推送，不整单重出（12-04）
         done = reusable(c, inputs)
         if done:
             print(f"[s2a] 两件套和上次出包时的输入一致、文件没动过，只推送：{done['s2arm']}", file=sys.stderr, flush=True)  # 非玩家句
+            ms.plan(c, size_gb, "android_repush")
+            ms.enter(c, "push")
             _push(c, serial, done)
+            ms.record(c, size_gb, gameId=gid)
             return dict(done, installedSerial=serial, reused=True)
-    result = adapter.build(c, extra_env=extra)   # 两件套照出：出包不用 adb，adb 下不到也不能拦在出包前
+    ms.plan(c, size_gb, "android_push" if serial else "android_dual")
+    ms.enter(c, "unpack")
+    lines = ms.OneclickLines(c, Path(c.library) / "Android" / gid / "roots", "android")   # 一键出包逐行输出 → 里程碑（同打 iPhone 包；产物根在交付文件夹的 roots/）
+    try:
+        result = adapter.build(c, extra_env=extra, on_line=lines)   # 两件套照出：出包不用 adb，adb 下不到也不能拦在出包前
+    finally:
+        lines.close()
     remember(result, inputs)
     if serial:
+        ms.enter(c, "push")
         _push(c, serial, result)
+    ms.record(c, size_gb, gameId=gid)
     return dict(result, installedSerial=serial)
+
+
+def _size_gb(c, gid):
+    """这款选中的原件体积（GB，同 ipa.py：按 sha256 去重后求和）；游戏库里没这款 → 0（adapter.build 接着报「游戏库里没有这款游戏」）"""
+    from library import selected_packages
+    game = next((g for g in c.catalog()["games"] if g["id"] == gid), None)
+    return sum(p.get("size", 0) for p in {p["sha256"]: p for p in selected_packages(game)}.values()) / 1e9 if game else 0.0
 
 
 RECEIPT = ".android_export.json"   # 交付文件夹（<游戏库>/Android/<程序号>/）里记这一单的输入身份与两件套的大小 / 修改时间
@@ -247,20 +350,29 @@ def export_inputs(c, extra):
     """这款这次出包的输入身份（纯数据，能比）：选中的原件（类型 / 程序号 / 版本 / 身份 / 大小）、出包版本（界面版本字 + 提交号）、
     预编引擎 identity.json、S 级优化开关、商店横图（大小 + 修改时间）。哪样取不到 → None（不复用，照常出）"""
     try:
-        import hashlib
-        import core
-        from space_rule import selected_packages
         gid = (c.r.get("gameId") or "").upper()
         game = next(g for g in c.catalog()["games"] if g["id"].upper() == gid)
-        packages = [[p.get("type"), p.get("titleId"), p.get("version"), p.get("sha256"), p.get("size")] for p in selected_packages(game)]
-        engine = engine_dir(c)
-        ident = hashlib.sha256((engine / "identity.json").read_bytes()).hexdigest() if engine else ""
         banner = extra.get("S2A_ANDROID_BANNER")
         st = os.stat(banner) if banner else None
-        return dict(v=1, gameId=gid, packages=packages, packedBy=core.packed_by(c.engine), engine=ident,
+        return dict(v=1, gameId=gid, packages=_packages(game), **shared_inputs(c),
                     sgrade=c.r.get("sgrade") is not False, banner=[st.st_size, st.st_mtime_ns] if st else None)
     except Exception:
         return None
+
+
+def _packages(game):
+    """选中的原件（类型 / 程序号 / 版本 / 身份 / 大小）：出包记录与游戏库「要不要重出」同用这一份口径"""
+    from space_rule import selected_packages
+    return [[p.get("type"), p.get("titleId"), p.get("version"), p.get("sha256"), p.get("size")] for p in selected_packages(game)]
+
+
+def shared_inputs(c):
+    """各款共用的输入身份：出包版本（界面版本字 + 提交号）、预编引擎 identity.json 的 sha256（没带引擎 → 空串）"""
+    import hashlib
+    import core
+    engine = engine_dir(c)
+    ident = hashlib.sha256((engine / "identity.json").read_bytes()).hexdigest() if engine else ""
+    return dict(packedBy=core.packed_by(c.engine), engine=ident)
 
 
 def _stamp(path):
@@ -302,8 +414,35 @@ def reusable(c, inputs):
         return None
 
 
+def catalog_status(c, game, shared):
+    """游戏库目录里这款的安卓状态（12-05，0.7.2 两端库卡「已出安卓包」标记与「更新这款」用；作业层算一处，两端只读）：
+    没出过、记录不在或两件套被删 / 动过 → None；否则 {s2arm, img, folder, packedBy, at, update}。
+    update = 和上次出包比变了的输入：game（选中的原件 / 更新版本）、launcher（出包版本）、engine（预编引擎）；空 = 不用重出。
+    shared 是 shared_inputs(c)（读库时各款共用，只算一次）；取不到 → 不判 launcher / engine。
+    S 级优化开关、商店横图不进 update：前者是玩家每次出包时选的，后者不影响能不能玩（「推到手机」复用仍按 export_inputs 全量比）"""
+    try:
+        import json
+        folder = Path(c.library) / "Android" / game["id"].upper()
+        rec = json.loads((folder / RECEIPT).read_text(encoding="utf-8"))
+        s2arm, img = Path(rec["s2arm"][0]), Path(rec["img"][0])
+        if s2arm.parent != folder or img.parent != folder or _stamp(s2arm) != rec["s2arm"] or _stamp(img) != rec["img"]:
+            return None
+        inputs = rec.get("inputs") or {}
+    except Exception:
+        return None
+    update = []
+    if inputs.get("packages") != _packages(game):
+        update.append("game")
+    if shared and inputs.get("packedBy") != shared["packedBy"]:
+        update.append("launcher")
+    if shared and inputs.get("engine") != shared["engine"]:
+        update.append("engine")
+    return dict(s2arm=str(s2arm), img=str(img), folder=str(folder), packedBy=inputs.get("packedBy") or {},
+                at=rec["s2arm"][2] // 1_000_000_000, update=update)
+
+
 def _push(c, serial, result):
-    """推两件套（不另起阶段名：翻译表里还没有「推到手机」这句）；推送那一步才取 adb，取不到按推送失败报（两个文件已出好，facts 带路径），reason=adb_missing"""
+    """推两件套（这一段的里程碑「推到手机」由 build_job 进）；推送那一步才取 adb，取不到按推送失败报（两个文件已出好，facts 带路径），reason=adb_missing"""
     try:
         adb = fetch_adb(c)
     except Exception as error:   # 推送那一步才取 adb；取不到按推送失败报（两个文件已出好，facts 带路径），reason=adb_missing

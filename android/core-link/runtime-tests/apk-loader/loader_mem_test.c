@@ -8,8 +8,10 @@
 #include "platform/plat.h"
 #include <assert.h>
 #include <sys/stat.h>
+#include <math.h>
 // Real widen.c is linked; only unrelated patch/screen dependencies are controlled.
-int s2a_android_screen_metrics(int *w,int *h) { *w=1920;*h=1080;return 1; }
+static int g_test_sw=1920,g_test_sh=1080;   // 归一后的屏幕尺寸（同 android/native/screen_metrics.c 口径：宽屏按 1080 高折算）
+int s2a_android_screen_metrics(int *w,int *h) { *w=g_test_sw;*h=g_test_sh;return 1; }
 int s2a_patch_widen_rows(const char *m,int d,const s2a_patch_wrow_t **r) { (void)m;(void)d;(void)r;return -1; }
 int s2a_patch_widen_full(int d) { (void)d;return -1; }
 const char *s2a_patch_build(void) { return ""; }
@@ -180,6 +182,16 @@ int main(int argc,char **argv) {
         if (!strcmp(mode,"cpatch-nul")) assets[asset_count-1].bytes[20]=0;
         setenv("S2A_CPATCH_ON","gfx:A,gfx:S",1);   // 两份表里都是缺省关，显式开
     }
+    if (!strncmp(mode,"wsp",3)) {   // 社区满屏补丁走 APK 读面：真屏 2376x1080（归一宽 2376、画幅 2.2），包里一份 21:9 定画幅变体（画幅 2.3333）+ 本款安卓宽屏验证标记
+        g_test_sw=2376; g_test_sh=1080;
+        const char *table="编号\t模块\t位\t类别\t段名\t许可\t来源\t数据写入\t缺省开\t目标帧率\t画幅\n"
+            "widescreen:W\tmain\t3\twidescreen\t21:9\t\tw.pchtxt\t\t0\t\t2.3333\n";
+        save(dir,"cpatch","tsv",table,strlen(table));
+        const char *verified="0100000000000F00\taaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\tt\tandroid\t2026-12-04\t单测\n";
+        save(dir,"widen_verified","tsv",verified,strlen(verified));
+        if (!strcmp(mode,"wsp-off")) setenv("S2A_CPATCH_ON","none",1); else unsetenv("S2A_CPATCH_ON");   // 没选过 = 开（同苹果）；none = 全关
+        unsetenv("S2A_DOCKED");   // 起局前没给档位（缺省掌机）
+    }
     if (!strcmp(mode,"nro")) {   // NRO 子模块：nro0 定义 main 起局没解析的 needed（main 照 missing 场景，sdk 不提供它）
         module(dir,"nro/nro0",1,"valid");
         module(dir,"nro/nro1",1,"nopatch");
@@ -204,6 +216,17 @@ int main(int argc,char **argv) {
         assert(((uint64_t *)(g_mod[0].base+g_mod[0].key_page_off))[2046]==1);
         assert(((uint64_t *)(g_mod[1].base+g_mod[1].key_page_off))[2046]==2);
         assert(g_mod[0].base[0x9000]==0x7f && g_mod[1].base[0x9000]==0);
+    }
+    if (!strncmp(mode,"wsp",3)) {
+        // 期望按语义手写：补丁开着 → 装载时按真屏画幅 2.2 选开 21:9 那份（main 槽 2046 的位 3 = 0x8）、上屏按它的画幅 2.3333 拉满、我方满屏让位（屏幕宽 1920）；
+        //   补丁全关（wsp-off）→ 位不开、上屏画幅 0、我方满屏按安卓验证标记放开（屏幕宽 = 真屏 2376）
+        int off=!strcmp(mode,"wsp-off"); double s2a_cpatch_present_aspect(void); int s2a_screen_w(void);
+        uint64_t slot=((uint64_t *)(g_mod[0].base+g_mod[0].key_page_off))[2046]; double pa=s2a_cpatch_present_aspect(); int sw=s2a_screen_w();
+        const char *dk=getenv("S2A_DOCKED");   // 21:9 定画幅变体只改主机档渲染宽高（同苹果 s2a_cpatch_ws_needs_docked 口径）→ 装模块前切主机档；全关不切
+        int s2a_cpatch_ws_source_needs_docked(void); int nd=s2a_cpatch_ws_source_needs_docked();
+        printf("%s: slot=%#llx present_aspect=%.4f screen_w=%d needs_docked=%d S2A_DOCKED=%s expected %s\n",mode,(unsigned long long)slot,pa,sw,nd,dk?dk:"未设",
+               off?"0/0.0000/2376/0/未设":"0x8/2.3333/1920/1/1");
+        assert(off ? (slot==0 && pa==0 && sw==2376 && nd==0 && !dk) : (slot==8 && fabs(pa-2.3333)<1e-4 && sw==1920 && nd==1 && dk && !strcmp(dk,"1")));
     }
     for(int i=0;i<asset_count;i++) if (strncmp(assets[i].filename,"nro/",4)) assert(assets[i].reads==1 && assets[i].releases==1 && !assets[i].bytes);
     assert(!strcmp(s2a_main_build_id(),""));

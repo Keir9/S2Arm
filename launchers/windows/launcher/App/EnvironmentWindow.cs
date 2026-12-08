@@ -87,7 +87,7 @@ public sealed partial class EnvironmentWindow : Window
         //   原先只在还没查过时查，玩家装好切回来还显示没装，要自己点「重新检查」或重开（11-11 新用户首装实测）。5 秒内不重复查
         Activated += (_, _) =>
         {
-            if (busy || (report is not null && report.Ready) || DateTime.UtcNow - lastAutoCheck < TimeSpan.FromSeconds(5)) return;
+            if (busy || (report is not null && report.Ready && MetalHint is null) || DateTime.UtcNow - lastAutoCheck < TimeSpan.FromSeconds(5)) return;
             lastAutoCheck = DateTime.UtcNow; _ = CheckAsync();
         };
         DockPanel.SetDock(pageTop, Dock.Top); DockPanel.SetDock(pageBottom, Dock.Bottom);
@@ -198,6 +198,8 @@ public sealed partial class EnvironmentWindow : Window
         .GetCustomAttribute<System.Reflection.AssemblyInformationalVersionAttribute>()?.InformationalVersion ?? "0.1.0");
 
     private string T(string key) => text.Get(key, language);
+    /// <summary>作业起不来时给玩家看的那句：程序没解压完整说「要先解压」，其余照旧用异常原文（#2591）</summary>
+    private string ErrorText(Exception error) => error is BundleIncompleteException ? T("environment.unzip_first") : error.Message;
     private readonly BackendText backend;
     /// <summary>作业层来的中文原句（报错、阶段、检查项、进度说明）在英文界面下的显示；T() 的文案本来就是英文，原样通过。#361</summary>
     private string B(string value) => backend.Translate(value, language);
@@ -236,7 +238,7 @@ public sealed partial class EnvironmentWindow : Window
         var header = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto") };
         var brand = new Button
         {
-            Content = new TextBlock { Text = "S2Arm × NX2Apple", FontSize = 22, FontWeight = FontWeight.SemiBold, Foreground = Ink },
+            Content = new TextBlock { Text = "S2Arm", FontSize = 22, FontWeight = FontWeight.SemiBold, Foreground = Ink },
             Background = Brushes.Transparent, Padding = new Thickness(0), VerticalAlignment = VerticalAlignment.Center,
             Cursor = new Avalonia.Input.Cursor(Avalonia.Input.StandardCursorType.Hand)
         };
@@ -454,6 +456,11 @@ public sealed partial class EnvironmentWindow : Window
         var ipaReady = ipa is not null && File.Exists(ipa);
         locations.Children.Add(SettingRow(T("settings.locations.ipa"), ipaReady ? null : T("settings.locations.ipa_none"),
             ipaReady ? Action("progress.reveal_ipa", () => Reveal(ipa!)) : null, ipaReady ? ipa : null));
+        // 安卓两件套的交付文件夹 <游戏库>/Android/（pack/jobs/android_export.py：每款一个 <程序号> 子文件夹）
+        var android = connectedFolder is null ? null : Path.Combine(connectedFolder, "Android");
+        var androidReady = android is not null && Directory.Exists(android);
+        locations.Children.Add(SettingRow(T("settings.locations.android"), androidReady ? null : T("settings.locations.android_none"),
+            androidReady ? Action("settings.open", () => OpenFolder(android!)) : null, androidReady ? android : null));
         locations.Children.Add(SettingRow(T("settings.locations.space"), libraryId is null ? T("settings.locations.not_set") : null,
             libraryId is null ? null : Action("storage.open", OpenStorage, !libraryBusy)));   // 没库时存储总览只有空页，先写「还没设置」，建好库再给按钮
         body.Children.Add(Card(locations));
@@ -593,7 +600,7 @@ public sealed partial class EnvironmentWindow : Window
     private void OpenFolder(string folder)
     {
         if (!Directory.Exists(folder)) return;
-        try { if (OperatingSystem.IsWindows()) Process.Start(new ProcessStartInfo("explorer.exe") { ArgumentList = { folder } })?.Dispose(); }
+        try { LauncherReveal.Show(folder); }
         catch (Exception error) when (error is System.ComponentModel.Win32Exception or InvalidOperationException)
         { diagnostics = T("process.start_failed") + "\n" + error.Message; Render(); }
     }

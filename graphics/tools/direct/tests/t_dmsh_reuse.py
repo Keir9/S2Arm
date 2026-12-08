@@ -5,7 +5,7 @@
 #   期望按缓存规格写，不跑被测实现推：翻译缓存键 = 记录 + 本键的映射 / 答案行 + 工具指纹（含 --profile-rows）；Metal 缓存键 = 编译约定（分侧）+ 编译器身份 + MSL；
 #   同 MSL 的键共用一份批库；收尾只留本次用到的条目。三支同 MSL → 每侧只编 1 份库；仓里条目 = 3 份翻译 + 每侧 1 份库 + 每侧 1 条批成员索引（Unity.ReuseIndex：三支同 MSL 只有一个代表键，每侧一条「ubu/<侧>/…」）。
 #   ① 两份冷出（不发布：两侧按键导出）：Mac 每键 .metal / .metallib / .json、iOS 每键 .metallib / .json；命中 / 重编 (0, 3)；Metal 每侧 (复用 0, 新编 1)；
-#      _b_build.json 3 键全 ok；两侧 inputs.tsv 印章 = 给的程序号与摘要 + 本树翻译器指纹 / 锁摘要；①′ --check-stamp 本树库过、篡改 / 旧印章红，--lock 不存在出库红；①″ 没 SDK 的玩家机按内置件 .xfp 记录核过 / 核红；仓 7 条留 0 条删；进度「直连库·翻译与收尾 / 编批库」从 0 到完成（7965ddea7 起翻译与逐键收尾同线程流水、合成一段）；
+#      _b_build.json 3 键全 ok；两侧 inputs.tsv 印章 = 给的程序号与摘要 + 本树翻译器指纹 / 锁摘要；①′ --check-stamp 本树库过、篡改 / 旧印章红，--lock 不存在出库红；①″ 没 SDK 的玩家机按内置件 .xfp 记录核过 / 核红；仓 7 条留 0 条删；进度「直连库·翻译与收尾 / 编批库 / 采样模拟变体改写 / 采样模拟变体」从 0 到完成（后两个总数 = 键数 3）（7965ddea7 起翻译与逐键收尾同线程流水、合成一段）；
 #      _se 每个键都试（0.6.0 出包着色器全覆盖，83a632e4e 起；se_want.tsv 只报覆盖）：se_want.tsv 列 K1 与一个不在本次出库里的键 → 试 3 个、请求 2 个其中出了 0 个，
 #      三支都是计算核、没有要模拟的采样「nothing to emulate 3」、不出 _se
 #   ② 原地再出、什么都没变：(3, 0)、Metal 每侧 (1, 0)、两侧每个按键文件逐字节不变、仓 7 条留 0 删、仓里条目修改时间不变（含批成员索引：整批拿来时不重记）（命中不改写条目，出包机缓存裁剪按目录时间算款的新旧）
@@ -139,7 +139,7 @@ rl = subprocess.run([*CMD, 'build', '--pkg', PKG, '--profile', P, '--game', TID,
                      '--lock', os.path.join(t, 'no_such.lock')], capture_output=True, text=True)
 check(rl.returncode != 0 and '[RED] --lock' in rl.stdout + rl.stderr, f'①′ --lock 指向不存在的文件：退出 {rl.returncode}（期望非 0）、报 [RED] --lock')
 rows = [l.rstrip('\n').split('\t') for l in open(progress)] if os.path.exists(progress) else []
-for stg, total in (('直连库·翻译与收尾', 3), ('直连库·编批库（MB）', None), ('直连库·采样模拟变体', 3)):   # 采样模拟变体在编批库满了之后逐键编：要有自己的计数，界面才不停在 100%
+for stg, total in (('直连库·翻译与收尾', 3), ('直连库·编批库（MB）', None), ('直连库·采样模拟变体改写', 3), ('直连库·采样模拟变体', 3)):   # 采样模拟变体在编批库满了之后逐键编：要有自己的计数，界面才不停在 100%；改写与编完各一个计数，总数都 = 键数 3（界面显示「已完成 / 总数」，不许虚报）
     v = [(int(x[2]), int(x[3])) for x in rows if len(x) == 4 and x[1] == stg]
     check(bool(v) and v[0][0] == 0 and v[-1][0] == v[-1][1] and all(a <= b for (a, _), (b, _) in zip(v, v[1:])) and (total is None or v[-1][1] == total),
           f'① 进度 {stg} 从 0 到完成：{v}')

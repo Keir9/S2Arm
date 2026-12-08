@@ -189,7 +189,13 @@ namespace Ryujinx.Audio.Backends.Common
             Span<long> s = stackalloc long[Window];
             _bursts.AsSpan(0, _burstN).CopyTo(s);
             s = s[.._burstN];
-            s.Sort();
+            // Insertion sort, not Span.Sort: under NativeAOT Span<long>.Sort goes through ArraySortHelper with a new comparison delegate per call
+            for (int i = 1; i < s.Length; i++)
+            {
+                long v = s[i]; int j = i - 1;
+                while (j >= 0 && s[j] > v) { s[j + 1] = s[j]; j--; }
+                s[j + 1] = v;
+            }
 
             Volatile.Write(ref _leadBytes, Math.Min(s[_burstN / 2], _maxLeadBytes) / _bytesPerFrame * _bytesPerFrame);
         }

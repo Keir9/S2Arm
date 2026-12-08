@@ -112,8 +112,12 @@ fs=(); while IFS=$'\t' read -r f _; do fs+=("$f"); done <<< "$L"
 C=${S2A_AOC_CACHE:-${S2A_RUN_ROOT:-$HOME/.s2arm/run}/s2arm/cache/aoc}/$G-$K
 [ -f "$C/aoc.tsv" ] && touch "$C" 2> /dev/null   # 命中：刷新条目时刻，总量上限按最久没用回收（pack/jobs/cache_retention.py trim_build_caches）
 MISS=(); FROM=$C; KEEP=0   # MISS：「文件名<TAB>原因」；FROM：克隆来源（全部解出 = 共享缓存）；KEEP=1：一份都没解出，aoc/ 与 aoc.tsv 沿用现行
+# 一键出包 --consume（S2A_CONSUME=1，手机）：输出目录每次新建、用完即弃，播种用的解包目录刚从这同一批原件完整解过（nx_unpack 全解与 --aoc-only 同一套
+#   按内容认包与解法，写同样的 aoc/<序号>/ + aoc.tsv）——就用它，不再解第二遍、不进缓存；产物根软链过去（clonedir --link），整次出包只有这一份 DLC
+SX=$(sed -n 's/^src=//p' "$CUR/seed.txt" 2> /dev/null | head -1)
+[ "${S2A_CONSUME:-0}" = 1 ] && [ -n "$SX" ] && [ -f "$SX/aoc.tsv" ] && FROM=$SX
 miss() { MISS+=("$(basename "$1")	$(printf '%s' "$2" | tr '\t\n' '  ' | cut -c1-160)"); echo "🟡 ${G} 追加内容 $(basename "$1") 未能解出（$(printf '%s' "$2" | cut -c1-160)），跳过"; }
-if [ ! -f "$C/aoc.tsv" ]; then   # 缓存没有：解到 C.tmp.<pid>（带一份 main 供版本核对，解完删），再改名；并发时后到的丢弃自己那份
+if [ "$FROM" = "$C" ] && [ ! -f "$C/aoc.tsv" ]; then   # 缓存没有：解到 C.tmp.<pid>（带一份 main 供版本核对，解完删），再改名；并发时后到的丢弃自己那份
   S=$C.tmp.$$; rm -rf "$S"; mkdir -p "$S/exefs" && aoc_cp "$CUR/exefs/main" "$S/exefs/main" || { echo "【红】$G 建追加内容缓存失败"; exit 1; }
   # 解不出（原始包与产物根程序版本不符、密钥缺等）只跳过不拦出包：DLC 是附加内容，拦住会让整款出不了包（10-20 01006F8002326000：产物根 exefs 与本机 3.0.3 卡带版本不符，刷新全红）
   if ! ${S2A_HDD_READ:-} "$SRC_N" "$SRC_K" "$S" --aoc-only --title-id="$TID" "${fs[@]}" > "$S/aoc.log" 2>&1; then   # S2A_HDD_READ：读原件锁前缀（见 pack/stages/unpack.sh）
@@ -148,7 +152,10 @@ if [ $KEEP = 1 ]; then   # 一份都没解出：aoc/ 与 aoc.tsv 沿用现行（
   echo "🟡 $G 追加内容 ${#MISS[@]} 份都没解出（$(printf '%s\n' "${MISS[@]}" | cut -f1 | tr '\n' ' ')），本体照常出包、现行追加内容不动"; exit 0
 fi
 _root_rm "$W/aoc"; rm -f "$W/aoc.tsv" "$W/aoc.log"
-{ [ ! -d "$FROM/aoc" ] || python3 "$R/tools/clonedir.py" "$FROM/aoc" "$W/aoc"; } && aoc_cp "$FROM/aoc.tsv" "$FROM/aoc.log" "$W/" || { echo "【红】$G 从追加内容缓存克隆失败"; root_abort "$G" "$TAG"; exit 1; }
+# --consume 下软链到来源那一份（clonedir --link；同播种），解包目录没有 aoc.log（那是 --aoc-only 的日志），按 aoc.tsv 记一行来源
+{ [ ! -d "$FROM/aoc" ] || python3 "$R/tools/clonedir.py" --link '*' "$FROM/aoc" "$W/aoc"; } && aoc_cp "$FROM/aoc.tsv" "$W/" \
+  && { if [ -f "$FROM/aoc.log" ]; then aoc_cp "$FROM/aoc.log" "$W/"; else echo "追加内容取自本次解包 ${FROM}：$(($(wc -l < "$FROM/aoc.tsv") - 1)) 项" > "$W/aoc.log"; fi; } \
+  || { echo "【红】$G 从追加内容缓存克隆失败"; root_abort "$G" "$TAG"; exit 1; }
 K=$(stage_deps_save "$W" aoc "$KB" "$SELF") || { root_abort "$G" "$TAG"; exit 1; }
 echo "$K" > "$W/.stage_aoc"
 ROOT_REPLAY='aoc aoc.tsv aoc.log .stage_aoc .stage_aoc.deps' root_commit "$G" "$TAG" || exit 1   # 与改写 / 系统数据 / 界面布局并行：本阶段只写这些

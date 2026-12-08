@@ -2,6 +2,7 @@
 #   生成：缓存都指空目录冷出壳，S2A_SHELL_CLOSURE_SUGGEST=<文件> bash pack/shell_build.sh <壳目录>；之后每次出壳都核（pack/shell/closure.py check），读到表外文件即红
 #   iOS 游戏库界面（runtime/build.mk S2A_SHELLUI）：本表有「入	shell」行 = 出壳编进库界面（pack/shell_build.sh 只按这行定开关）；11-07 起带上（多款容器要库界面；单款包不调库界面，弱链接不影响）
 入	.editorconfig
+入	Directory.Build.props
 入	Directory.Build.rsp
 入	Makefile
 入	graphics/vulkan/cache/ComputeTranslationProfile.cs
@@ -220,6 +221,8 @@
 外	nuget.config	根目录的 NuGet 源配置，包版本由各工程钉死，不影响壳内容
 外	tools/gmake.sh	出壳挑 GNU Make 4 的路径（开发机工具），不影响壳内容
 外	pack/orch/dirrename.py	出壳 / 组容器时目录改名的 Windows 占用退避重试，只影响改名会不会重试，不影响壳内容
+外	tools/plock.sh	出壳与各编译缓存脚本排队用的进程锁（内核文件锁），只管谁先编，不影响壳内容
+外	tools/flock_hold.py	tools/plock.sh 的持锁小进程，同上，不影响壳内容
 
 # 「不」= 不编进壳（pack/shell/closure.py csiblings 用：表里逐文件登记的目录下，C 系文件要么入 / 外、要么在这里写明不编进壳）。
 #   出壳闭包与壳编号都不认这一类；下面 25 个是 11-10 首次核对时的现状，v0.2.3 出壳闭包核过、出壳没读到它们。

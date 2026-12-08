@@ -118,7 +118,7 @@ public sealed partial class EnvironmentWindow
                 }
                 catch (Exception error) when (error is LibraryProtocolException or IOException or UnauthorizedAccessException or ArgumentException or
                     InvalidOperationException or OperationCanceledException or System.ComponentModel.Win32Exception)
-                { why = stop.IsCancellationRequested ? T("diag.upload.cancelled") : error.Message; }
+                { why = stop.IsCancellationRequested ? T("diag.upload.cancelled") : ErrorText(error); }
                 dialog.Closed -= closed;
                 body.Children.Clear();
                 body.Children.Add(Label(T("diag.upload.button"), 20));

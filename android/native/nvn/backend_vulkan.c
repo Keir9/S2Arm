@@ -31,7 +31,11 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <time.h>
+#ifdef __ANDROID__
+#include <sys/system_properties.h>
+#endif
 
+#include "nvn_vk_tex_suballoc.h"
 #include "nvn_vk_dirty_spv.h"
 #include "backend_vulkan_dirty_copy_spv.h"
 #include "nvn_vk_fp16_store.h"
@@ -66,7 +70,7 @@
 #include "spirv_compliance.h"   // #1865 统一装载闸：能力 / 扩展 / 存储类字节声明扫描
 #include "../capprobe/capprobe.h"
 #include "../../../runtime/src/s2a_sha256.h"
-_Static_assert(NVN_GPU_CONTRACT_VERSION == 31, "核对 Vulkan 后端与新版 NVN GPU 契约");
+_Static_assert(NVN_GPU_CONTRACT_VERSION == 32, "核对 Vulkan 后端与新版 NVN GPU 契约");
 #include "nvn_vk_pass_dep.h"
 // 通道外部依赖只挡片元阶段（pass_deps）：下一个通道的顶点 / 分块可以和上一个通道的片元重叠，不再每开一个通道排空一次
 //   （0100F2C0115B6000 洞穴每帧 130 个通道，小通道每个 0.05–0.07 ms 固定开销；放松上限 GPU 忙 31.4 → 27.8 ms）。
@@ -77,7 +81,7 @@ enum { PD_SLOTS = 64 };
 uint32_t g_nvn_diag;
 static struct { _Atomic uintptr_t cb; _Atomic uint32_t pending; } g_pd[PD_SLOTS];
 static _Atomic uint32_t g_pd_next;
-#define PD_ALL (NVK_PD_W_XFER | NVK_PD_W_COMPUTE | NVK_PD_W_GSTORE | NVK_PD_W_ATTACH)
+#define PD_ALL (NVK_PD_W_XFER | NVK_PD_W_COMPUTE | NVK_PD_W_GSTORE | NVK_PD_W_ATTACH | NVK_PD_W_XFER_IMG)
 static int pd_slot(VkCommandBuffer cb) {
     for (int i = 0; i < PD_SLOTS; i++) if (atomic_load_explicit(&g_pd[i].cb, memory_order_acquire) == (uintptr_t)cb) return i;
     return -1;
@@ -111,6 +115,7 @@ extern uint64_t nvn_tex_level_offset(const nvn_texdesc *, unsigned) __attribute_
 extern uint32_t nvn_tex_level_gobs(const nvn_texdesc *, unsigned) __attribute__((weak));
 extern const char *nvk_shader_cs_lib_note(const uint8_t key[8]) __attribute__((weak));   // 计算阶段键没走出包预编库的原因（诊断，gfx_plat/nvk_shader.c；苹果侧没有这个符号）
 extern void s2a_fatal_note(const char *text) __attribute__((weak));   // 本线程现场注记（runtime/src/crash_android_fatal.inc；只编后端的宿主夹具没有这个符号）
+extern void s2a_fatal_pipe_note(uint64_t a, uint64_t b, int compute) __attribute__((weak));   // 最近绑定的管线环（runtime/src/crash_android_fatal.inc）：任何线程的致命行尾带 recent=
 extern int nvn_gob_switch2 __attribute__((weak));
 static struct { VkDescriptorSetLayout dsl; VkPipelineLayout layout; VkShaderModule module; VkPipeline pipe; } g_deswizzle;
 static uint64_t g_deswizzle_count, g_deswizzle_bytes, g_deswizzle_fallbacks;
@@ -188,6 +193,8 @@ struct nvn_gpu_tex_s {
     VkImage image;
     VkDeviceMemory memory;
     VkDeviceSize mem_size; uint32_t mem_type;   // 这块显存向驱动要的大小和内存类型（还回 texmem 池时用）
+    VkDeviceSize mem_offset;    // 子分配在 slab 内的字节偏移（独立/专用分配为 0）
+    uint16_t sub_block1;        // 0 = 独立/专用显存；>0 = g_texsub 块号 + 1
     uint8_t memory_dedicated;   // 绑定到特定图像的显存随图像释放。
     VkImageView view;
     VkFormat format, sample_format;
@@ -269,6 +276,9 @@ struct half_store_variant {
     struct half_store_variant *next;
 };
 
+enum sampler_usage { SAMPLER_UNKNOWN, SAMPLER_PLAIN, SAMPLER_SHADOW };
+struct reflected_binding { VkFormat texel_format; enum sampler_usage sampling; };
+
 struct nvn_gpu_shader_s {
     VkShaderModule mod;
     struct half_store_shader *half_store;
@@ -285,7 +295,7 @@ struct nvn_gpu_shader_s {
     uint8_t stage_key[8], spirv_digest[32];  // 库阶段键与实际交给 Vulkan 的模块摘要
     uint8_t src_key[8];          // 装载时调用方给的阶段键（现编 / 出库都有，只作日志；stage_key 只在出库件上填）
     nvn_gpu_layout_ent *ents;
-    VkFormat *tfmt;              // 与 ents 平行：TBUF / IMAGE_TBUF 项的 texel 视图格式（自 blob 反射）；非 texel 项 UNDEFINED
+    struct reflected_binding *reflection;   // 与布局项同下标，来自实际 SPIR-V
     uint32_t nent;
     uint32_t push_off, push_bytes;
     char entry[32];
@@ -309,7 +319,7 @@ struct nvn_gpu_pipe_s {
     int16_t *stage_dyn[6];   // 动态 UBO 偏移（#1233）：与 stage_ents 同下标，>= 0 = 这一项是动态 UBO、值是它在所属组里的动态序号起点（按 binding 升序累加个数）；-1 = 静态；整条管线不用动态时为 NULL
     uint8_t ndyn[4];         // 每组的动态描述符个数
     uint8_t dyn_all;         // 整条管线布局里动态描述符总数（≤ 设备 maxDescriptorSetUniformBuffersDynamic 且 ≤ 32）；0 = 这条管线的 UBO 都是静态的
-    VkFormat *stage_tfmt[6];
+    struct reflected_binding *stage_reflection[6];
     int8_t texel_binds;   // 有没有纹素缓冲类的绑定项：0 还没数，1 有，-1 没有（见 bind_descriptor_groups）
     uint32_t stage_nent[6];
     uint32_t stage_push_off[6], stage_push_bytes[6];
@@ -331,10 +341,11 @@ struct nvn_gpu_pipe_s {
 
 struct nvn_gpu_samp_s {
     VkSampler sampler;
-    VkSampler average_sampler; // 分离绑定无法核对配对视图时，按需创建同参数的平均采样器
-    VkSamplerCreateInfo average_info;
-    VkSamplerCustomBorderColorCreateInfoEXT average_border;
-    int average_custom;
+    VkSampler plain_sampler; // 普通读比较采样器，或分离绑定归约采样器时按需建立。
+    VkBool32 compare_enabled;
+    VkSamplerCreateInfo plain_info;
+    VkSamplerCustomBorderColorCreateInfoEXT plain_border;
+    int plain_custom;
     VkSampler int_sampler;   // 给整数格式的视图用：最近点、不做各向异性、整数边界色（整数格式不能线性过滤）；参数本来就合规时与 sampler 是同一个
     uint8_t reduction;       // #976：sampler 带 min / max 归约（NVN_SAMPLER_REDUCTION_MIN / MAX；0 = 平均）。int_sampler 是最近点，不带归约
     int released, refs;
@@ -385,7 +396,13 @@ enum { DESC_MEMO_N = 2048 };
 struct desc_memo { uint64_t h1, h2; VkDescriptorSetLayout dsl; VkDescriptorSet set; };
 struct dset_bin;
 struct dset_use { struct dset_bin *bin; VkDescriptorSet set; VkDescriptorPool pool; };   // 本段从按布局回收的表项里取的一组（见「描述符组按布局回收」）；bin = 取用时的表项，放回时直接放回它
-struct bc_temp { VkImage image; VkDeviceMemory memory; struct nvn_vk_bcdec_rec rec; struct bc_temp *next; };   // rec：缓冲 → BC 贴图录进段里的解码资源（#697）
+struct bc_temp { VkImage image; VkDeviceMemory memory; VkDeviceSize mem_off, mem_len; void *mem_blk; struct nvn_vk_bcdec_rec rec; struct bc_temp *next;   // rec：缓冲 → BC 贴图录进段里的解码资源（#697）
+                 uint32_t k_fmt, k_nvn, k_w, k_h; uint64_t k_bytes; };   // k_*：复用池的键（见 bc_pool_take）与这一套占的显存
+static uint64_t bc_pool_cap(void); static void bc_pool_put(struct bc_temp *b); static void bc_pool_drain(void);
+static void bc_pool_stats(uint64_t *hit, uint64_t *miss, uint64_t *bytes, int *n);
+static void bc_sub_stats(uint64_t *subs, uint64_t *reals, uint64_t *bytes, int *nblk); static void bc_sub_drain(void);
+static int bc_sub_alloc(uint32_t type, const VkMemoryRequirements *mr, VkDeviceMemory *mem, VkDeviceSize *off, void **blk);
+static void bc_sub_free(VkDeviceMemory mem, VkDeviceSize off, VkDeviceSize len, void *blk);   // 复用池与显存子分配，定义在 bc_temp_image 前
 enum { TS_PASS_MAX = 250 };   // 调试读数：一段里逐个计时的通道数上限
 enum { OCC_CHUNK = 256, OCC_QUERY_SPARE_MAX = 65536 };   // 遮挡查询的续段槽按块给：一块 = 一个 OCC_CHUNK 槽的查询池，用到哪块才要哪块；OCC_QUERY_SPARE_MAX = 一个声明槽名下最多几个续段槽（保险丝：防失控，不是预期用量）
 
@@ -412,12 +429,13 @@ struct vk_segment {
 
 struct feedback_copy {
     struct feedback_copy *next;
+    const struct feedback_copy *candidate;  // 本段已有的同视图快照；核完整笔的写序号后才借用
     struct nvn_gpu_view_s *source;
     VkImageView view;
     struct nvn_gpu_tex_s *snap, *snap_src; // 快照图（本段 REF_TEX 保活到 fence）与它照的源图；同段同源复用，见 feedback_make
     uint32_t epoch, epoch_cs;   // 拍这份快照时的两个快照代号（c->fb_epoch / fb_epoch_cs，见 feedback_borrow）
     uint32_t pass_serial;   // 读数：拍它时的通道序号（借用跨没跨通道）
-    uint64_t wseq;     // 拍完（拷贝已录）时的图写序号：之后源图 / 快照图再被写过就不借（fb_img_written_since）
+    uint64_t wseq;     // 拍完（拷贝已录）时的图写序号：之后源图 / 快照图再被写过就不借（fb_img_written_since_locked）
     struct { VkImage img; VkImageViewType type; VkFormat format; VkComponentMapping comp; VkImageAspectFlags aspect; uint32_t bl, nl, by, ny; } id;   // 建条目时抄下的源视图身份：
                        // 更早条目的 source 可能已经放掉（整池表项在段内被替换），借用比对只用这份抄件，不解引用 source
     uint8_t borrowed;  // 1 = 这一条借用更早一笔的快照（view / snap 属于那一条，段收尾不销毁）
@@ -454,12 +472,13 @@ struct nvn_gpu_cmd_s {
     uint32_t fb_pass_serial;     // 读数：通道开始次数（借用是否跨了通道）
     uint16_t feedback_read_mask; // 颜色 bit0..7、深度模板物理附件 bit8：本物理通道 LOAD / NONE
     int recording;
-    int in_pass;
+    int in_pass;                 // 逻辑通道；pending_pass.renderPass 非空时尚未录物理 Begin
+    VkRenderPassBeginInfo pending_pass; // 只延后全 LOAD，不带清屏值或其他指向栈的指针
     unsigned area_cuts;
     // 上一道全屏障之后录过「缓冲作目标」的传输：传输只在开头带屏障，绘制有渲染通道开头的外部依赖兜着，
     // 计算派发没有，所以派发前按它补一道（开段置 1：前置段 / 上一段的传输写，段末那道屏障只对主机可见）
     int xfer_dirty;
-    uint32_t pd_begin;           // 开这个通道时还没对顶点阶段可见的写（只剩附件写时才留着，见 pd_pass_begin）：通道里遇到 pd_prefrag 的笔要先补屏障重开
+    uint32_t pd_begin;           // 开这个通道时还没对顶点阶段可见的写（只剩附件写 / 只写图像的传输时才留着，见 pd_pass_begin）：通道里遇到 pd_prefrag 的笔要先补屏障重开
     uint8_t pd_reopen_bar;       // pass_reopen 收通道之后、重开之前补一道到顶点阶段的屏障
     nvn_gpu_rc sticky;
     char why[192];
@@ -555,7 +574,7 @@ struct nvn_gpu_cmd_s {
     // 按块给（qchunk[k] = 第 k 块，一个 OCC_CHUNK 槽的查询池，用到哪块才要哪块）：同一段里这样拆几次不定（固定 64 个续段槽的版本在真机上有一个场景用完了，#1658），所以不定死一个数。
     // 读回时把续段槽的样本数并回它所属的声明槽（q_owner[j] = 第 j 个续段槽属于哪个声明槽）；调用方看到的槽数、槽号和读数都不变。
     // q_active = 活动查询的声明槽号；q_active_pool / q_active_idx = 它此刻所在的池与池内下标（声明槽就是 qpool 的第 q_active 个）。
-    // q_used[槽] 的位：1 = 本段用过；2 = 这个查询续不下去了（保险丝到顶 / 分配或建池失败，拆通道照做，只是它不再续数）；
+    // q_used[槽] 的位：16 = 已声明但尚未在 GPU 上开查询（空查询完成后值为 0）；1 = 实际开过；2 = 这个查询续不下去了（保险丝到顶 / 分配或建池失败，拆通道照做，只是它不再续数）；
     //   4 = 读回时它名下有一段没读到；8 = 读回时它的声明槽那一段没读到。带 2 或 4 的槽按「未完成」处理（读 0，计入 nvn_unimpl），不拿部分和当结果。
     // 一个查询名下的续段槽在 q_owner 里是连续的（一个槽一段里只开一次、同一时刻只有一个活动查询），q_run_start = 当前这一串的起点。
     VkQueryPool qpool; uint32_t qcount, qmax_used; int32_t q_active; uint8_t *q_used; uint8_t pass_occl;
@@ -670,6 +689,8 @@ struct nvn_gpu_vk {
     uint64_t failed;
     uint64_t last_signal;
     uint64_t *submitted;
+    VkFence fence_pool[16];      // 提交用 VkFence 复用池（持 g_mu），消除高频 vkCreateFence/vkDestroyFence
+    uint32_t fence_pool_n;
     uint32_t nsub, capsub;
     struct vk_segment *qhead, *qtail;
     struct vk_segment *active_segment;   // g_mu：已出队，worker 尚未处理完 Vulkan 等待
@@ -694,6 +715,7 @@ struct nvn_gpu_vk {
     VkPipelineLayout dirty_copy_layout;
     VkPipeline dirty_copy_pipe;
     int dirty_on, dirty_subgroup, dirty_copy_attempted;
+    uint32_t subgroup_stages;   // VkPhysicalDeviceSubgroupProperties.supportedStages（1.0 设备为 0）：不含的阶段，模块里的子组运算按单 lane 改写（nvn_vk_subgroup_stage.h）
     int land_readback;
     int vbuf_batch;                 // 会话内固定；debug.s2a.nvk_replay_cpu_cuts 缺省开启
     int xfer_general, clear_batch;
@@ -1059,10 +1081,12 @@ static struct nvn_gpu_tex_s *bind_tex_of(const nvn_gpu_binding *b) {
 // 段做完后：命令池、描述符池各放进一张空闲表；开段 / 要描述符池时先从表里取，取出来再重置（vkResetCommandPool / vkResetDescriptorPool）。
 // 重置之后上一段分出去的描述符组句柄全部失效——段内的影子（desc_sets、备忘表）都随段对象一起没了，不会带到下一段。
 // 表有上限（多出来的照旧销毁），会话收尾全部销毁。诊断开关 nvk_seg_reuse=0 关掉（同一局里对照用），缺省开。
-enum { SEGPOOL_CMD_N = 32, SEGPOOL_DESC_N = 64 };
+// 段内描述符组备忘表（desc_memo，DESC_MEMO_N 项）也进同一套回收：段完成时整块留下，下一段取出清零再用，省掉每段一次大块 calloc / free。
+enum { SEGPOOL_CMD_N = 32, SEGPOOL_DESC_N = 64, SEGPOOL_MEMO_N = 8 };
 static struct { VkCommandPool pool; VkCommandBuffer cb, init_cb; } g_seg_cmd[SEGPOOL_CMD_N];
 static VkDescriptorPool g_seg_desc[SEGPOOL_DESC_N];
-static uint32_t g_seg_ncmd, g_seg_ndesc; static uint64_t g_seg_hit_cmd, g_seg_hit_desc;
+static struct desc_memo *g_seg_memo[SEGPOOL_MEMO_N];
+static uint32_t g_seg_ncmd, g_seg_ndesc, g_seg_nmemo; static uint64_t g_seg_hit_cmd, g_seg_hit_desc;
 static int g_seg_closed;   // 会话收尾已经清过表：之后再还回来的一律直接销毁（持 g_seg_mu 读写）
 static pthread_mutex_t g_seg_mu = PTHREAD_MUTEX_INITIALIZER;
 static int seg_reuse_on(void) { static int cur = -1; static uint32_t k; int c = __atomic_load_n(&cur, __ATOMIC_RELAXED); if (c < 0 || !(__atomic_add_fetch(&k, 1, __ATOMIC_RELAXED) & 63)) { c = nvn_plat_flag("nvk_seg_reuse", 1) != 0; __atomic_store_n(&cur, c, __ATOMIC_RELAXED); } return c; }
@@ -1120,6 +1144,26 @@ static void seg_give_desc(VkDescriptorPool p) {
         pthread_mutex_unlock(&g_seg_mu);
     }
     if (!kept) vkDestroyDescriptorPool(g.d, p, NULL);
+}
+static struct desc_memo *seg_take_memo(void) {
+    struct desc_memo *m = NULL;
+    if (seg_reuse_on()) {
+        pthread_mutex_lock(&g_seg_mu);
+        if (g_seg_nmemo) m = g_seg_memo[--g_seg_nmemo];
+        pthread_mutex_unlock(&g_seg_mu);
+    }
+    if (m) { memset(m, 0, DESC_MEMO_N * sizeof *m); return m; }
+    return calloc(DESC_MEMO_N, sizeof *m);
+}
+static void seg_give_memo(struct desc_memo *m) {
+    if (!m) return;
+    int kept = 0;
+    if (seg_reuse_on()) {
+        pthread_mutex_lock(&g_seg_mu);
+        if (!g_seg_closed && g_seg_nmemo < SEGPOOL_MEMO_N) { g_seg_memo[g_seg_nmemo++] = m; kept = 1; }
+        pthread_mutex_unlock(&g_seg_mu);
+    }
+    if (!kept) free(m);
 }
 // 同一张回收的账里再加两样（真机取样：池回收之后回放线程还有约 4.5% 在 nvn_gpu_buf_create → vkAllocateMemory、约 2.5% 在 vkCreateQueryPool）：
 // · 命令段的暂存缓冲（arena 的块，多数是 VK_ARENA_MIN 那么大）：整个缓冲对象留下，大小相同的直接再用。它一直留在 g.bufs 链里，
@@ -1186,7 +1230,8 @@ static void seg_drain(void) {
     for (uint32_t i = 0; i < g_seg_ncmd; i++) vkDestroyCommandPool(g.d, g_seg_cmd[i].pool, NULL);
     for (uint32_t i = 0; i < g_seg_ndesc; i++) vkDestroyDescriptorPool(g.d, g_seg_desc[i], NULL);
     for (uint32_t i = 0; i < g_seg_nq; i++) vkDestroyQueryPool(g.d, g_seg_q[i].q, NULL);
-    g_seg_ncmd = g_seg_ndesc = 0; g_seg_nq = 0; g_seg_nstg = 0; g_seg_closed = 1;   // 暂存缓冲在 g.bufs 链里，由收尾遍历销毁
+    for (uint32_t i = 0; i < g_seg_nmemo; i++) free(g_seg_memo[i]);
+    g_seg_ncmd = g_seg_ndesc = g_seg_nmemo = 0; g_seg_nq = 0; g_seg_nstg = 0; g_seg_closed = 1;   // 暂存缓冲在 g.bufs 链里，由收尾遍历销毁
     tex_stg_drain_locked();
     pthread_mutex_unlock(&g_seg_mu);
 }
@@ -1247,6 +1292,9 @@ static uint32_t g_dset_cap = DSET_MAX_SETS;   // 总量上限（持 g_dset_mu �
 // （binding 编号不同、类型 / 数量 / 阶段任何一项不同都是不同的布局）；散列表按条数翻倍（装填因子 ≤ 1），不会因为满了而退化。
 // 表项归布局表所有，会话收尾（所有管线销毁之后）才销毁布局；管线里只借用句柄。
 struct dset_lb { uint32_t binding, type, count, stages; };
+// 一组（set）最多几条绑定：等于整条管线的合并上限（建管线时「描述符项超过 64」），一组装满全部也放得下。
+// 原来写死 32，比合并上限小：vs+fs 合起来 33–64 条落在同一组的管线被拒建、整笔跳过（一款 3D 游戏真机日志「单 set 描述符项超过 32」）。
+#define DSET_MAX_BINDINGS 64
 struct dset_lay {
     struct dset_lay *all_next, *hnext;   // all_next：全部表项（收尾销毁、翻倍重排用）；hnext：散列桶链
     uint64_t hash;
@@ -1470,6 +1518,259 @@ static void texmem_drain(VkDevice d) {
     pthread_mutex_unlock(&g_texmem_mu);
 }
 
+// 开关读数统一走 nvn_plat_flag：调试包（S2A_ANDROID_DEBUG_ENV）且 debug.s2a.debug_env=1 时认 debug.s2a.<名>，玩家包只用缺省值（同 plat_nvn.c 调试门）
+static int nvk_opt_flag(const char *prop_suffix, const char *env_name, int dflt) {
+    (void)env_name;
+    return prop_suffix ? (nvn_plat_flag(prop_suffix, dflt) != 0) : dflt;
+}
+
+int nvn_vk_ub_opt_on(void) {
+    static _Atomic int cur = -1;
+    static _Atomic uint32_t k = 0;
+    uint32_t n = atomic_fetch_add_explicit(&k, 1u, memory_order_relaxed);
+    int v = atomic_load_explicit(&cur, memory_order_relaxed);
+    if (v < 0 || !(n & 63u)) {
+        v = nvk_opt_flag("nvk_ub_opt", "S2A_NVK_UB_OPT", 1);
+        atomic_store_explicit(&cur, v, memory_order_relaxed);
+    }
+    return v;
+}
+
+// 常规小/中尺寸（<= 4 MiB、非专用、OPTIMAL）设备本地贴图显存子分配池（nvn_vk_tex_suballoc.h）。
+// 将成百上千次散碎 vkAllocateMemory 合并为少量 8–32 MiB slab，降低驱动内存分配器开销与页表碎片；
+// 空 slab 仅保留少量热块，超出立即 vkFreeMemory，会话关闭时彻底清空全部 slab。
+// 开关 nvk_tex_suballoc（缺省开；读数走 nvk_opt_flag 调试门，调试包可 setprop 关掉做对照）。
+#define TEX_SUB_MAX_ALLOC (4ull << 20)
+#define TEX_SUB_MAX_ALIGN (1ull << 20)
+enum { TEX_SUB_IDLE_KEEP = 2 };
+
+struct tex_sub_slab {
+    VkDeviceMemory mem;
+    VkDeviceSize size;
+    uint32_t type;
+    uint32_t live_allocs;
+    uint64_t live_bytes;
+};
+
+static struct {
+    struct s2a_sub_allocator alloc;
+    struct tex_sub_slab slabs[S2A_SUB_MAX_BLOCKS];
+    uint32_t live_slabs;
+    uint32_t live_allocs;
+    uint64_t slab_bytes;
+    uint64_t live_bytes;
+    uint64_t peak_slab_bytes;
+    uint64_t peak_live_bytes;
+    uint64_t vk_alloc_dedicated;
+    uint64_t vk_alloc_direct;
+    uint64_t vk_alloc_slab;
+    uint64_t sub_hit;
+    uint64_t sub_reuse;
+    uint64_t sub_free;
+    uint64_t slab_freed;
+} g_texsub;
+static pthread_mutex_t g_texsub_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static int texsub_on(void) {
+    static _Atomic int cur = -1;
+    static _Atomic uint32_t k = 0;
+    uint32_t n = atomic_fetch_add_explicit(&k, 1u, memory_order_relaxed);
+    int v = atomic_load_explicit(&cur, memory_order_relaxed);
+    if (v < 0 || !(n & 63u)) {
+        v = nvk_opt_flag("nvk_tex_suballoc", "S2A_NVK_TEX_SUBALLOC", 1);
+        atomic_store_explicit(&cur, v, memory_order_relaxed);
+    }
+    return v;
+}
+
+static VkDeviceSize texsub_slab_size_for(uint32_t same_type_slabs, VkDeviceSize need, VkDeviceSize align) {
+    VkDeviceSize min_sz = s2a_sub_align_up(need, align ? align : 1);
+    VkDeviceSize target = same_type_slabs < 2 ? (8ull << 20) : same_type_slabs < 8 ? (16ull << 20) : (32ull << 20);
+    return target >= min_sz ? target : min_sz;
+}
+
+static void texsub_note_vk_alloc(int dedicated) {
+    pthread_mutex_lock(&g_texsub_mu);
+    if (dedicated) g_texsub.vk_alloc_dedicated++;
+    else g_texsub.vk_alloc_direct++;
+    pthread_mutex_unlock(&g_texsub_mu);
+}
+
+static int texsub_alloc(VkDevice d, VkDeviceSize size, VkDeviceSize align, uint32_t type,
+                        VkDeviceMemory *mem_out, VkDeviceSize *off_out, int *block_out) {
+    if (!size || size > TEX_SUB_MAX_ALLOC || align > TEX_SUB_MAX_ALIGN) return -1;
+    const VkDeviceSize al = align ? align : 1;
+    pthread_mutex_lock(&g_texsub_mu);
+    // 先尝试复用已有活跃块（紧凑装填），再尝试复用已保留的空闲热块
+    for (int pass = 0; pass < 2; pass++) {
+        for (int i = 0; i < g_texsub.alloc.block_n; i++) {
+            if (!g_texsub.alloc.blocks[i].live || g_texsub.slabs[i].type != type) continue;
+            if ((pass == 0) != (g_texsub.slabs[i].live_allocs > 0)) continue;
+            uint64_t off = 0;
+            if (s2a_sub_alloc_in(&g_texsub.alloc, i, size, al, &off) == 0) {
+                g_texsub.slabs[i].live_allocs++;
+                g_texsub.slabs[i].live_bytes += size;
+                g_texsub.live_allocs++;
+                g_texsub.live_bytes += size;
+                if (g_texsub.live_bytes > g_texsub.peak_live_bytes) g_texsub.peak_live_bytes = g_texsub.live_bytes;
+                g_texsub.sub_hit++;
+                g_texsub.sub_reuse++;
+                *mem_out = g_texsub.slabs[i].mem;
+                *off_out = off;
+                *block_out = i;
+                pthread_mutex_unlock(&g_texsub_mu);
+                return 0;
+            }
+        }
+    }
+    if (g_texsub.live_slabs >= S2A_SUB_MAX_BLOCKS) {
+        pthread_mutex_unlock(&g_texsub_mu);
+        return -1;
+    }
+    uint32_t same_type = 0;
+    for (int i = 0; i < g_texsub.alloc.block_n; i++)
+        if (g_texsub.alloc.blocks[i].live && g_texsub.slabs[i].type == type) same_type++;
+    VkDeviceSize slab_sz = texsub_slab_size_for(same_type, size, al);
+    VkMemoryAllocateInfo ai;
+    memset(&ai, 0, sizeof ai);
+    ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    ai.allocationSize = slab_sz;
+    ai.memoryTypeIndex = type;
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    if (vkAllocateMemory(d, &ai, NULL, &mem) != VK_SUCCESS) {
+        // 大 slab 分配失败时退回最小 8 MiB 再试一次；仍失败则回退到常规单张分配
+        VkDeviceSize fallback_sz = s2a_sub_align_up(size, al);
+        if (fallback_sz < (8ull << 20)) fallback_sz = (8ull << 20);
+        if (fallback_sz < slab_sz) {
+            slab_sz = fallback_sz;
+            ai.allocationSize = slab_sz;
+            if (vkAllocateMemory(d, &ai, NULL, &mem) != VK_SUCCESS) mem = VK_NULL_HANDLE;
+        }
+    }
+    if (!mem) {
+        pthread_mutex_unlock(&g_texsub_mu);
+        return -1;
+    }
+    int blk = s2a_sub_add_block(&g_texsub.alloc, type, slab_sz, 0);
+    if (blk < 0) {
+        pthread_mutex_unlock(&g_texsub_mu);
+        vkFreeMemory(d, mem, NULL);
+        return -1;
+    }
+    uint64_t off = 0;
+    if (s2a_sub_alloc_in(&g_texsub.alloc, blk, size, al, &off) != 0) {
+        s2a_sub_remove_block(&g_texsub.alloc, blk);
+        pthread_mutex_unlock(&g_texsub_mu);
+        vkFreeMemory(d, mem, NULL);
+        return -1;
+    }
+    g_texsub.slabs[blk] = (struct tex_sub_slab){ .mem = mem, .size = slab_sz, .type = type, .live_allocs = 1, .live_bytes = size };
+    g_texsub.live_slabs++;
+    g_texsub.slab_bytes += slab_sz;
+    if (g_texsub.slab_bytes > g_texsub.peak_slab_bytes) g_texsub.peak_slab_bytes = g_texsub.slab_bytes;
+    g_texsub.live_allocs++;
+    g_texsub.live_bytes += size;
+    if (g_texsub.live_bytes > g_texsub.peak_live_bytes) g_texsub.peak_live_bytes = g_texsub.live_bytes;
+    g_texsub.vk_alloc_slab++;
+    g_texsub.sub_hit++;
+    *mem_out = mem;
+    *off_out = off;
+    *block_out = blk;
+    pthread_mutex_unlock(&g_texsub_mu);
+    return 0;
+}
+
+static void texsub_free(VkDevice d, int block, VkDeviceSize off, VkDeviceSize size, int force_evict) {
+    if (block < 0 || block >= S2A_SUB_MAX_BLOCKS) return;
+    VkDeviceMemory evict = VK_NULL_HANDLE;
+    pthread_mutex_lock(&g_texsub_mu);
+    if (g_texsub.alloc.blocks[block].live && g_texsub.slabs[block].mem) {
+        s2a_sub_free(&g_texsub.alloc, block, off, size);
+        if (g_texsub.slabs[block].live_allocs > 0) g_texsub.slabs[block].live_allocs--;
+        if (g_texsub.slabs[block].live_bytes >= size) g_texsub.slabs[block].live_bytes -= size;
+        else g_texsub.slabs[block].live_bytes = 0;
+        if (g_texsub.live_allocs > 0) g_texsub.live_allocs--;
+        if (g_texsub.live_bytes >= size) g_texsub.live_bytes -= size;
+        else g_texsub.live_bytes = 0;
+        g_texsub.sub_free++;
+        if (g_texsub.slabs[block].live_allocs == 0) {
+            s2a_sub_reset_block(&g_texsub.alloc, block);
+            uint32_t idle = 0;
+            for (int i = 0; i < g_texsub.alloc.block_n; i++)
+                if (g_texsub.alloc.blocks[i].live && g_texsub.slabs[i].live_allocs == 0) idle++;
+            if (force_evict || idle > TEX_SUB_IDLE_KEEP) {
+                evict = g_texsub.slabs[block].mem;
+                g_texsub.slab_bytes -= g_texsub.slabs[block].size;
+                g_texsub.live_slabs--;
+                g_texsub.slab_freed++;
+                memset(&g_texsub.slabs[block], 0, sizeof g_texsub.slabs[block]);
+                s2a_sub_remove_block(&g_texsub.alloc, block);
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_texsub_mu);
+    if (evict) vkFreeMemory(d, evict, NULL);
+}
+
+static void texsub_log_summary(const char *tag) {
+    pthread_mutex_lock(&g_texsub_mu);
+    const uint64_t vk_ded = g_texsub.vk_alloc_dedicated;
+    const uint64_t vk_dir = g_texsub.vk_alloc_direct;
+    const uint64_t vk_slb = g_texsub.vk_alloc_slab;
+    const uint64_t sub_hit = g_texsub.sub_hit;
+    const uint64_t sub_reuse = g_texsub.sub_reuse;
+    const uint64_t sub_free = g_texsub.sub_free;
+    const uint64_t slb_freed = g_texsub.slab_freed;
+    const uint32_t live_slb = g_texsub.live_slabs;
+    const uint32_t live_al = g_texsub.live_allocs;
+    const uint64_t slb_b = g_texsub.slab_bytes;
+    const uint64_t peak_slb_b = g_texsub.peak_slab_bytes;
+    const uint64_t live_b = g_texsub.live_bytes;
+    const uint64_t peak_live_b = g_texsub.peak_live_bytes;
+    pthread_mutex_unlock(&g_texsub_mu);
+    char b[320];
+    snprintf(b, sizeof b,
+             "%s on=%d vk_alloc=%llu (dedicated=%llu direct=%llu slab=%llu) sub_hit=%llu sub_reuse=%llu sub_free=%llu slabs=%u live_allocs=%u slab=%.1fMB(peak=%.1fMB) live=%.1fMB(peak=%.1fMB) slab_freed=%llu",
+             tag ? tag : "stat", texsub_on(),
+             (unsigned long long)(vk_ded + vk_dir + vk_slb),
+             (unsigned long long)vk_ded, (unsigned long long)vk_dir, (unsigned long long)vk_slb,
+             (unsigned long long)sub_hit, (unsigned long long)sub_reuse, (unsigned long long)sub_free,
+             live_slb, live_al,
+             (double)slb_b / 1048576.0, (double)peak_slb_b / 1048576.0,
+             (double)live_b / 1048576.0, (double)peak_live_b / 1048576.0,
+             (unsigned long long)slb_freed);
+    nvn_plat_log(NVN_PLAT_LOG_INFO, "tex-suballoc", b);
+}
+
+static void texsub_drain(VkDevice d) {
+    VkDeviceMemory out[S2A_SUB_MAX_BLOCKS];
+    uint32_t nout = 0;
+    pthread_mutex_lock(&g_texsub_mu);
+    for (int i = 0; i < S2A_SUB_MAX_BLOCKS; i++) {
+        if (g_texsub.slabs[i].mem) {
+            out[nout++] = g_texsub.slabs[i].mem;
+        }
+    }
+    memset(&g_texsub, 0, sizeof g_texsub);
+    s2a_sub_init(&g_texsub.alloc);
+    pthread_mutex_unlock(&g_texsub_mu);
+    for (uint32_t i = 0; i < nout; i++) vkFreeMemory(d, out[i], NULL);
+}
+
+static void tex_release_memory(VkDevice d, struct nvn_gpu_tex_s *t, int allow_pool, int force_evict) {
+    if (!t || !t->memory) return;
+    if (t->sub_block1) {
+        texsub_free(d, (int)t->sub_block1 - 1, t->mem_offset, t->mem_size, force_evict);
+    } else if (t->memory_dedicated || !allow_pool) {
+        vkFreeMemory(d, t->memory, NULL);
+    } else {
+        texmem_give(d, t->memory, t->mem_size, t->mem_type);
+    }
+    t->memory = VK_NULL_HANDLE;
+    t->sub_block1 = 0;
+    t->mem_offset = 0;
+}
+
 // 调用方持 g_mu。贴图 / 视图没有 retired 回调，最后一次引用结束即可销毁。
 static void destroy_tex_locked(struct nvn_gpu_vk *vk, struct nvn_gpu_tex_s *t) {
     newimg_del_locked(t);
@@ -1480,8 +1781,7 @@ static void destroy_tex_locked(struct nvn_gpu_vk *vk, struct nvn_gpu_tex_s *t) {
     pc_drop_view(t->view); LIFE_ADD(6);
     if (t->view) vkDestroyImageView(vk->d, t->view, NULL);
     if (t->image) vkDestroyImage(vk->d, t->image, NULL);
-    if (t->memory_dedicated) vkFreeMemory(vk->d, t->memory, NULL);
-    else texmem_give(vk->d, t->memory, t->mem_size, t->mem_type);
+    tex_release_memory(vk->d, t, 1, vk->closing || vk->device_lost);
     LIFE_ADD(7);
     if (t->bc_sbuf) vkDestroyBuffer(vk->d, t->bc_sbuf, NULL);
     if (t->bc_smem) vkFreeMemory(vk->d, t->bc_smem, NULL);
@@ -1556,7 +1856,7 @@ static void destroy_samp_locked(struct nvn_gpu_vk *vk, struct nvn_gpu_samp_s *s)
     while (*pp && *pp != s) pp = &(*pp)->all_next;
     if (*pp) *pp = s->all_next;
     vk->border_live -= s->border_slots;
-    if (s->average_sampler) vkDestroySampler(vk->d, s->average_sampler, NULL);
+    if (s->plain_sampler) vkDestroySampler(vk->d, s->plain_sampler, NULL);
     if (s->int_sampler && s->int_sampler != s->sampler) vkDestroySampler(vk->d, s->int_sampler, NULL);
     if (s->sampler) vkDestroySampler(vk->d, s->sampler, NULL);
     free(s);
@@ -2270,7 +2570,7 @@ static void finish_cmd(struct nvn_gpu_cmd_s *c, int executed) {
     free(c->pool_dpools);
     free(c->passes);
     free(c->lay);
-    free(c->memo);
+    seg_give_memo(c->memo);
     for (int i = 0; i < 6; i++) free(c->push_data[i]);
     seg_give_desc(c->dpool);
     for (uint32_t i = 0; i < c->ndpools_full; i++) seg_give_desc(c->dpools_full[i]);
@@ -2286,12 +2586,21 @@ static void finish_cmd(struct nvn_gpu_cmd_s *c, int executed) {
     // 段内解码资源在 nvn_vk_bcdec.c 里销毁，那边的 vkDestroy* 不走两级回放的包装（不先清空录制队列）：
     // 放弃的段里录制线程可能还没录到用它们的命令，先清空再销毁（开关关着时只是一次比较）。
     if (c->bc_temps) vk_dq_drain();
-    while (c->bc_temps) {
+    {   // 一段攒下的 BC 解码临时资源 ≥ 64 MiB 时报一行（临时图 + 输入块图，随段释放）
+        uint64_t nb = 0, bytes = 0;
+        for (struct bc_temp *b = c->bc_temps; b; b = b->next) { nb++; bytes += b->mem_len + b->rec.in_len; }
+        if (bytes >= (64ull << 20)) {
+            uint64_t ph, pm, pb; int pn; bc_pool_stats(&ph, &pm, &pb, &pn);
+            uint64_t sn, sr, sb; int sk; bc_sub_stats(&sn, &sr, &sb, &sk);
+            char line[420]; snprintf(line, sizeof line, "memacct seg-bc: 段释放 BC 解码临时 %llu 份共 %.1f MiB；复用池累计命中 %llu、新建 %llu，池里现有 %d 套 %.1f MiB（上限 %llu MiB）；显存子分配累计 %llu 次、真分配显存 %llu 次（大块与临时图独占；大输入块图独占不计），大块 %d 个 %.1f MiB",
+                                     (unsigned long long)nb, (double)bytes / 1048576.0, (unsigned long long)ph, (unsigned long long)pm, pn, (double)pb / 1048576.0, (unsigned long long)(bc_pool_cap() >> 20),
+                                     (unsigned long long)sn, (unsigned long long)sr, sk, (double)sb / 1048576.0);
+            nvn_plat_log(NVN_PLAT_LOG_INFO, "mem", line);
+        }
+    }
+    while (c->bc_temps) {   // 放回复用池（见 bc_pool_take）；池关着或超上限时照旧销毁
         struct bc_temp *b = c->bc_temps; c->bc_temps = b->next;
-        nvn_vk_bcdec_rec_free(g.dev, &b->rec);
-        if (b->image) vkDestroyImage(g.d, b->image, NULL);
-        if (b->memory) vkFreeMemory(g.d, b->memory, NULL);
-        free(b);
+        bc_pool_put(b);
     }
     clr_cmd_free(c);   // 先解除旧命令的管线依赖，再把命令池交给另一线程复用
     dtx_cmd_free(c);
@@ -2461,6 +2770,43 @@ static int gpu_time_take(struct vk_segment *s, int adpf, uint64_t *adpf_ns) {
 // 三条时间线（回放层上屏处每 5 秒取走，rp_present.c）：调试读数 nvk_diag 的 GPUTIME 位 的段首尾时间戳按窗口累计——GPU 段内纳秒 / 段与段之间空着的纳秒 / 段数
 static _Atomic uint64_t g_gtw[3];
 void nvn_gpu_gputime_win_take(uint64_t out[3]) { for (int i = 0; i < 3; i++) out[i] = atomic_exchange_explicit(&g_gtw[i], 0, memory_order_relaxed); }
+static VkResult fence_acquire(struct nvn_gpu_vk *vk, VkFence *out) {
+    *out = VK_NULL_HANDLE;
+    pthread_mutex_lock(&g_mu);
+    if (vk->fence_pool_n > 0) {
+        *out = vk->fence_pool[--vk->fence_pool_n];
+    }
+    pthread_mutex_unlock(&g_mu);
+    if (*out) return VK_SUCCESS;
+    VkFenceCreateInfo fi;
+    memset(&fi, 0, sizeof fi);
+    fi.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    return vkCreateFence(vk->d, &fi, NULL, out);
+}
+
+static void fence_release(struct nvn_gpu_vk *vk, VkFence f, int recycle) {
+    if (!f) return;
+    if (recycle && !vk->closing && !atomic_load(&vk->device_lost) &&
+        vkResetFences(vk->d, 1, &f) == VK_SUCCESS) {
+        pthread_mutex_lock(&g_mu);
+        if (!vk->closing && vk->fence_pool_n < 16u) {
+            vk->fence_pool[vk->fence_pool_n++] = f;
+            pthread_mutex_unlock(&g_mu);
+            return;
+        }
+        pthread_mutex_unlock(&g_mu);
+    }
+    vkDestroyFence(vk->d, f, NULL);
+}
+
+static void fence_pool_drain_locked(struct nvn_gpu_vk *vk) {
+    for (uint32_t i = 0; i < vk->fence_pool_n; i++) {
+        if (vk->fence_pool[i]) vkDestroyFence(vk->d, vk->fence_pool[i], NULL);
+        vk->fence_pool[i] = VK_NULL_HANDLE;
+    }
+    vk->fence_pool_n = 0;
+}
+
 static void process_segment(struct nvn_gpu_vk *vk, struct vk_segment *s) {
     const uint64_t adpf_epoch = s->cmd ? s->cmd->adpf_session : 0;
     const uint64_t adpf_seq = s->cmd ? s->cmd->adpf_seq : 0;
@@ -2481,7 +2827,9 @@ static void process_segment(struct nvn_gpu_vk *vk, struct vk_segment *s) {
             nanosleep(&ts, NULL);
         }
         VkResult r = VK_TIMEOUT;
-        while (!vk->stop && !vk->device_lost) {
+        // 只认驱动对这把栅栏的结论：主机侧 device_lost 标志（另一路观察到的丢失、或测试钩子）不能当「栅栏已完成」——
+        // 提前退出后下面会销毁仍在途的 fence（VUID-vkDestroyFence-fence-01120）。设备真丢了，vkWaitForFences 自己会回 DEVICE_LOST。
+        while (!vk->stop) {
             r = vkWaitForFences(vk->d, 1, &s->fence, VK_TRUE, 50ull * 1000ull * 1000ull);
             if (r != VK_TIMEOUT) break;
         }
@@ -2611,7 +2959,7 @@ static void process_segment(struct nvn_gpu_vk *vk, struct vk_segment *s) {
         if (published_ns) diag_fence_note(s->signal, DIAG_PUBLISHED, published_ns, 0, 0);
     }
     if (s->diag_trace) diag_end_fence(s->signal);
-    if (s->fence) vkDestroyFence(vk->d, s->fence, NULL);
+    if (s->fence) fence_release(vk, s->fence, !failed && s->executed);
     int embedded = s->embedded;
     finish_cmd(s->cmd, s->executed);
     if (!embedded) free(s);
@@ -3099,12 +3447,21 @@ nvn_gpu_rc nvn_gpu_open(const nvn_gpu_open_desc *d, nvn_gpu_err *err) {
     vk_dq_init(g.d);
     g.phys = dev->physical;
     g.dirty_on = nvn_plat_flag("nvk_land_bitmap", 1) != 0;
-    if (g.dirty_on && dev->properties.apiVersion >= VK_API_VERSION_1_1) {
+    g.subgroup_stages = 0;
+    if (dev->properties.apiVersion >= VK_API_VERSION_1_1) {
         VkPhysicalDeviceSubgroupProperties sg = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
         VkPhysicalDeviceProperties2 props = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &sg};
         vkGetPhysicalDeviceProperties2(g.phys, &props);
+        g.subgroup_stages = sg.supportedStages;
+        // 定因用（只在调试包生效，玩家包恒 0）：从本机能力里再去掉这些阶段位，在本来支持的设备上也走一遍单 lane 改写、交真驱动编，
+        //   证改写出的模块驱动收、管线建得起来（例：16 = 片元）
+        g.subgroup_stages &= ~(uint32_t)nvn_plat_flag("nvk_subgroup_stage_strip", 0);
+        char line[120];
+        snprintf(line, sizeof line, "子组运算支持的阶段 0x%x（设备报 0x%x）", (unsigned)g.subgroup_stages, (unsigned)sg.supportedStages);
+        nvn_plat_log(NVN_PLAT_LOG_INFO, "gpu", line);
         const VkSubgroupFeatureFlags ops = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_VOTE_BIT;
-        g.dirty_subgroup = (sg.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) && (sg.supportedOperations & ops) == ops;
+        if (g.dirty_on)
+            g.dirty_subgroup = (sg.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) && (sg.supportedOperations & ops) == ops;
     }
     g.queue = dev->queue;
     if (!g_cv_ready) {
@@ -3136,6 +3493,7 @@ nvn_gpu_rc nvn_gpu_open(const nvn_gpu_open_desc *d, nvn_gpu_err *err) {
     if (pthread_create(&g.worker, NULL, worker_main, &g) != 0)
         return fail(err, NVN_GPU_E_DEVICE, "worker 线程创建失败");
     g.worker_started = 1;
+    stage_watch_open();
     // 自校段可能需交给 close 等待；在 open 最后一个可失败的步骤之后才提交。
     report_timestamp_open();
     gpu_time_open();
@@ -3206,10 +3564,13 @@ uint32_t nvn_gpu_format_caps(uint32_t nvn_format) {
     if (nvn_vk_format_is_depth(f)) out |= NVN_GPU_FMT_DEPTH;
     if (o & VK_FORMAT_FEATURE_STORAGE_IMAGE_ATOMIC_BIT) out |= NVN_GPU_FMT_ATOMIC;
     if (o & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT) out |= NVN_GPU_FMT_VERTEX;
+    if (!nvn_vk_format_is_depth(f) && (o & VK_FORMAT_FEATURE_BLIT_SRC_BIT) && (o & VK_FORMAT_FEATURE_BLIT_DST_BIT) && (o & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT))
+        out |= NVN_GPU_FMT_BLIT;   // 同步自 S2Harmony：nvn_gpu_blit 颜色这条路的同一组条件
     if (nvn_vk_format_substituted(nvn_format)) out |= NVN_GPU_FMT_SUBST;   // #398：D24 换 D32 存储
     if (readback_exact(nvn_format)) out |= NVN_GPU_FMT_READBACK;
     if (expand) {
         out |= NVN_GPU_FMT_SUBST;   // 存储被换成展开目标，逐字节拷贝要核心换算
+        out &= ~(uint32_t)NVN_GPU_FMT_BLIT;
         VkFormat sf = nvn_vk_format(nvn_format);
         VkFormatProperties sp;
         memset(&sp, 0, sizeof sp);
@@ -3336,6 +3697,7 @@ nvn_gpu_rc nvn_gpu_close(uint64_t timeout_ns, nvn_gpu_err *err) {
     dset_close();   // 在途段都完成了：增长池整池销毁（组随池一起没了；布局只在会话收尾销毁，下面销毁完管线之后才轮到它，所以回收表不用跟着布局摘表）
     prs_close();    // 整池组回收的空闲组：连池销毁
     easu_close();
+    pthread_mutex_lock(&g_mu); fence_pool_drain_locked(&g); pthread_mutex_unlock(&g_mu);
     cold_guard_close();
     struct nvn_gpu_pipe_s *p = g.pipes;
     g.pipes = NULL;
@@ -3361,7 +3723,7 @@ nvn_gpu_rc nvn_gpu_close(uint64_t timeout_ns, nvn_gpu_err *err) {
     g.border_live = 0;
     while (sp) {
         struct nvn_gpu_samp_s *sn = sp->all_next;
-        if (sp->average_sampler) vkDestroySampler(g.d, sp->average_sampler, NULL);
+        if (sp->plain_sampler) vkDestroySampler(g.d, sp->plain_sampler, NULL);
         if (sp->int_sampler && sp->int_sampler != sp->sampler) vkDestroySampler(g.d, sp->int_sampler, NULL);
         if (sp->sampler) vkDestroySampler(g.d, sp->sampler, NULL);
         free(sp);
@@ -3382,18 +3744,22 @@ nvn_gpu_rc nvn_gpu_close(uint64_t timeout_ns, nvn_gpu_err *err) {
     g.texs = NULL;
     g_fbpool_n = 0; g_fbpool_bytes = 0;   // 池里的快照图都还挂在 g.texs 上，随下面一起销毁
     free(g_newimg); g_newimg = NULL; g_newimg_n = g_newimg_cap = 0;
+    texsub_log_summary("close");
     while (tx) {
         struct nvn_gpu_tex_s *tn = tx->all_next;
         if (tx->view) vkDestroyImageView(g.d, tx->view, NULL);
         if (tx->image) vkDestroyImage(g.d, tx->image, NULL);
-        if (tx->memory) vkFreeMemory(g.d, tx->memory, NULL);
+        if (tx->memory && !tx->sub_block1) vkFreeMemory(g.d, tx->memory, NULL);   // slab 里的子分配随下面 texsub_drain 整块释放
         if (tx->bc_sbuf) vkDestroyBuffer(g.d, tx->bc_sbuf, NULL);   // 现解贴图的压缩影子（同 destroy_tex_locked）
         if (tx->bc_smem) vkFreeMemory(g.d, tx->bc_smem, NULL);
         free(tx);
         tx = tn;
     }
+    texsub_drain(g.d);
     texmem_drain(g.d);
     seg_drain();
+    bc_pool_drain();   // 复用池里的 BC 解码临时资源：在解码器（管线 / 布局）之前拆
+    bc_sub_drain();    // 再拆它们切自的显存大块（此时已没有切片在用）
     if (g.bc) nvn_vk_bcdec_destroy(g.dev, g.bc);
     deswizzle_close();
     d24_readback_close();
@@ -3408,6 +3774,7 @@ nvn_gpu_rc nvn_gpu_close(uint64_t timeout_ns, nvn_gpu_err *err) {
     g.close_active = 0;
     if (g_nvn_diag) diag_report_window(1);
     nvn_vk_diag_hooks = (struct nvn_gpu_diag_hooks){0};
+    stage_watch_close();
     g_open = 0;
     return rc(NVN_GPU_OK);
 }
@@ -3860,7 +4227,7 @@ static uint64_t g_pd_bars[3];   // 读数：开通道前补 / 通道里重开补
 static VkPipelineStageFlags pd_src_stages(uint32_t pend) {
     if ((pend & PD_ALL) == PD_ALL) return VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
     VkPipelineStageFlags st = 0;
-    if (pend & NVK_PD_W_XFER) st |= VK_PIPELINE_STAGE_TRANSFER_BIT;
+    if (pend & (NVK_PD_W_XFER | NVK_PD_W_XFER_IMG)) st |= VK_PIPELINE_STAGE_TRANSFER_BIT;
     if (pend & NVK_PD_W_COMPUTE) st |= VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;   // 后端内部派发（BC / ASTC 解码、D24 回读、解排、冷路径守卫）
     if (pend & NVK_PD_W_GSTORE) st |= VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT;      // 图形着色器存储写、变换反馈
     if (pend & NVK_PD_W_ATTACH) st |= VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
@@ -3871,11 +4238,12 @@ static void pd_vertex_barrier(struct nvn_gpu_cmd_s *c, uint32_t pend) {
     pd_clear(c->cb);
 }
 // 开通道前（通道外）：还没对顶点阶段可见的写里有传输 / 计算 / 图形存储写——顶点输入、间接参数、顶点读的缓冲都可能是它们写的——就在这里补；
-//   只剩附件写（链式后处理的常态）先不补，记进 c->pd_begin，通道里遇到顶点前阶段采样图像 / 写的笔（管线 pd_prefrag）再补。
-//   带遮挡查询的通道查询开着时重开不了：有任何待可见的写就在这里一并补掉。
+//   只剩只可能被当贴图读到的写（附件写——链式后处理的常态，或只写图像的传输——贴图上传 / 清图）先不补，记进 c->pd_begin，
+//   通道里遇到顶点前阶段采样图像 / 写的笔（管线 pd_prefrag）再补；重开时 pend 里仍带着这些位（pd 表没清），源阶段照样罩到。
+//   遮挡查询不能在这里拆开；关闭反馈保留时旧通道可能丢弃附件。这两类都在开通道前补。
 static void pd_pass_begin(struct nvn_gpu_cmd_s *c, int occlusion) {
     uint32_t pend = pd_get(c->cb);
-    if (c->pd_reopen_bar || (pend & ~(uint32_t)NVK_PD_W_ATTACH) || (pend && occlusion)) {
+    if (c->pd_reopen_bar || (pend & ~(uint32_t)NVK_PD_W_IMG_ONLY) || (pend && (occlusion || !c->feedback_on))) {
         if (c->pd_reopen_bar) __atomic_fetch_add(&g_pd_bars[1], 1, __ATOMIC_RELAXED); else __atomic_fetch_add(&g_pd_bars[0], 1, __ATOMIC_RELAXED);
         pd_vertex_barrier(c, c->pd_reopen_bar ? (pend | NVK_PD_W_ATTACH) : pend); pend = 0; c->pd_reopen_bar = 0;
     }
@@ -3886,23 +4254,66 @@ static void pd_pass_begin(struct nvn_gpu_cmd_s *c, int occlusion) {
 //   出通道：本通道的附件写 → 之后的片元、传输、计算、宿主。
 // 顶点前各阶段（取间接参数 / 顶点 / 索引、顶点 / 几何着色器）要读的东西，此前的写是否已对它们可见，不再靠这里：
 //   开通道前 pd_pass_begin 按「还没对顶点阶段可见的写」补屏障；只剩附件写时留到通道里，遇到顶点前阶段采样图像 / 写的笔再补（重开通道）。
-static void pass_deps(VkSubpassDependency dep[2]) {
+// 窄依赖（开关 nvk_rp_dep_narrow，缺省开）：入通道的源阶段只列真会写的阶段（不用 ALL_COMMANDS 逼整条管线排空），
+//   出通道不再带 HOST 位（附件在设备本地内存，CPU 回读都经传输 + 栅栏）。关掉回到原先的宽依赖。
+static int rp_dep_narrow_on(void) {
+    static _Atomic int cur = -1;
+    static _Atomic uint32_t k = 0;
+    uint32_t n = atomic_fetch_add_explicit(&k, 1u, memory_order_relaxed);
+    int v = atomic_load_explicit(&cur, memory_order_relaxed);
+    if (v < 0 || !(n & 127u)) {
+        v = nvk_opt_flag("nvk_rp_dep_narrow", "S2A_NVK_RP_DEP_NARROW", 1);
+        atomic_store_explicit(&cur, v, memory_order_relaxed);
+    }
+    return v;
+}
+static void pass_deps_ex(VkSubpassDependency dep[2], int narrow) {
     const VkPipelineStageFlags frag = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
                                       VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
     memset(dep, 0, 2 * sizeof dep[0]);
     dep[0].srcSubpass = VK_SUBPASS_EXTERNAL;
     dep[0].dstSubpass = 0;
-    dep[0].srcStageMask = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
     dep[0].dstStageMask = frag;
-    dep[0].srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
-    dep[0].dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
     dep[1].srcSubpass = 0;
     dep[1].dstSubpass = VK_SUBPASS_EXTERNAL;
-    dep[1].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
-    dep[1].dstStageMask = frag | VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_HOST_BIT;
     dep[1].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-    dep[1].dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    if (narrow) {
+        VkPipelineStageFlags src_st = frag | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
+                                      VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+        VkAccessFlags src_acc = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                                VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+                                VK_ACCESS_SHADER_WRITE_BIT |
+                                VK_ACCESS_TRANSFER_WRITE_BIT;
+        if (g.dev && g.dev->core_features.geometryShader) src_st |= VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT;
+        if (g.dev && g.dev->core_features.tessellationShader)
+            src_st |= VK_PIPELINE_STAGE_TESSELLATION_CONTROL_SHADER_BIT | VK_PIPELINE_STAGE_TESSELLATION_EVALUATION_SHADER_BIT;
+        if (g.dev && g.dev->transform_feedback_enabled) {
+            src_st |= VK_PIPELINE_STAGE_TRANSFORM_FEEDBACK_BIT_EXT;
+            src_acc |= VK_ACCESS_TRANSFORM_FEEDBACK_WRITE_BIT_EXT | VK_ACCESS_TRANSFORM_FEEDBACK_COUNTER_WRITE_BIT_EXT;
+        }
+        dep[0].srcStageMask = src_st;
+        dep[0].srcAccessMask = src_acc;
+        dep[0].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                               VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+                               VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_UNIFORM_READ_BIT;
+        dep[1].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                              VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                              VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+        dep[1].dstStageMask = frag | VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+        dep[1].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                               VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+                               VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+                               VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+    } else {
+        dep[0].srcStageMask = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+        dep[0].srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+        dep[0].dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+        dep[1].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+        dep[1].dstStageMask = frag | VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_HOST_BIT;
+        dep[1].dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    }
 }
+static void pass_deps(VkSubpassDependency dep[2]) { pass_deps_ex(dep, rp_dep_narrow_on()); }
 
 
 static int buf_range(const struct nvn_gpu_buf_s *b, uint64_t off, uint64_t bytes) {
@@ -4463,10 +4874,10 @@ enum { SPV_DIM_BUFFER = 5, SPV_SC_UNIFORM_CONST = 0 };   // SPIR-V Dim：0-3 维
 
 struct spv_id {
     uint8_t kind;          // 1 int 2 float 3 vector 4 image 5 array 7 pointer 8 variable 9 sampled_image
-    uint8_t sgn, sampled, dim;
+    uint8_t sgn, sampled, dim, depth;
     uint8_t atom;          // variable: 着色器对它取过 OpImageTexelPointer（图像原子）
     uint32_t a;            // int/float: 位宽；vector: 分量类型 id；image: sampled 类型 id；array: elem id；ptr: pointee id；var: 指针类型 id
-    uint32_t fmt;          // image: ImageFormat 操作数
+    union { uint32_t fmt; uint32_t next_var; };   // image: ImageFormat；variable: 下一个描述符变量
 };
 
 // SPIR-V ImageFormat 操作数（非 Unknown）→ VkFormat
@@ -4524,8 +4935,8 @@ static int texel_unknown_storage_supported(VkFormat f) {
     return 0;
 }
 
-static nvn_gpu_rc spv_texel_formats(const void *blob, size_t bytes,
-                                    const nvn_gpu_layout_ent *ents, uint32_t nent, VkFormat *tfmt,
+static nvn_gpu_rc spv_reflect_bindings(const void *blob, size_t bytes,
+                                    const nvn_gpu_layout_ent *ents, uint32_t nent, struct reflected_binding *reflection,
                                     uint32_t *required, nvn_gpu_err *err) {
     const uint32_t *w = blob;
     if (bytes < 20 || w[0] != 0x07230203u) return fail(err, NVN_GPU_E_ARG, "SPIR-V 头非法");
@@ -4538,6 +4949,7 @@ static nvn_gpu_rc spv_texel_formats(const void *blob, size_t bytes,
         return fail(err, NVN_GPU_E_OOM, "SPIR-V 反射暂存分配失败");
     }
     for (uint32_t i = 0; i < bound; i++) vset[i] = vbind[i] = UINT32_MAX;
+    uint32_t first_var = 0, texel_capabilities = 0;
     size_t pos = 5, n = bytes / 4;
     while (pos < n) {
         uint32_t w0 = w[pos], op = w0 & 0xFFFFu, wc = w0 >> 16;
@@ -4545,8 +4957,8 @@ static nvn_gpu_rc spv_texel_formats(const void *blob, size_t bytes,
         const uint32_t *o = w + pos + 1;
         switch (op) {
         case SPV_OP_CAPABILITY:
-            if (wc >= 2 && o[0] == 55) *required |= NVN_GPU_ACC_R;
-            if (wc >= 2 && o[0] == 56) *required |= NVN_GPU_ACC_W;
+            if (wc >= 2 && o[0] == 55) texel_capabilities |= NVN_GPU_ACC_R;
+            if (wc >= 2 && o[0] == 56) texel_capabilities |= NVN_GPU_ACC_W;
             break;
         case SPV_OP_TYPE_INT:
             if (wc >= 4 && o[0] < bound) { struct spv_id *t = &ids[o[0]]; t->kind = 1; t->a = o[1]; t->sgn = (uint8_t)o[2]; }
@@ -4560,7 +4972,7 @@ static nvn_gpu_rc spv_texel_formats(const void *blob, size_t bytes,
         case SPV_OP_TYPE_IMAGE:
             if (wc >= 9 && o[0] < bound) {
                 struct spv_id *t = &ids[o[0]];
-                t->kind = 4; t->a = o[1]; t->dim = (uint8_t)o[2]; t->sampled = (uint8_t)o[6]; t->fmt = o[7];
+                t->kind = 4; t->a = o[1]; t->dim = (uint8_t)o[2]; t->depth = (uint8_t)o[3]; t->sampled = (uint8_t)o[6]; t->fmt = o[7];
             }
             break;
         case SPV_OP_TYPE_SAMPLED_IMAGE:
@@ -4574,9 +4986,9 @@ static nvn_gpu_rc spv_texel_formats(const void *blob, size_t bytes,
             if (wc >= 4 && o[0] < bound) { struct spv_id *t = &ids[o[0]]; t->kind = 7; t->a = o[2]; }
             break;
         case SPV_OP_VARIABLE:
-            if (wc >= 4 && o[1] < bound && o[2] == SPV_SC_UNIFORM_CONST) {
+            if (wc >= 4 && o[1] && o[1] < bound && !ids[o[1]].kind && o[2] == SPV_SC_UNIFORM_CONST) {
                 struct spv_id *t = &ids[o[1]];
-                t->kind = 8; t->a = o[0];
+                t->kind = 8; t->a = o[0]; t->next_var = first_var; first_var = o[1];
             }
             break;
         case SPV_OP_IMAGE_TEXEL_POINTER:   // 结果类型 / 结果 / 图像（指向变量的指针）/ 坐标 / 样本：图像原子要格式的 STORAGE_TEXEL_BUFFER_ATOMIC
@@ -4595,20 +5007,30 @@ static nvn_gpu_rc spv_texel_formats(const void *blob, size_t bytes,
     nvn_gpu_rc r = rc(NVN_GPU_OK);
     for (uint32_t i = 0; i < nent; i++) {
         const nvn_gpu_layout_ent *e = &ents[i];
-        if (e->cls != NVN_GPU_RES_TBUF && e->cls != NVN_GPU_RES_IMAGE_TBUF) continue;
+        const int combined = e->cls == NVN_GPU_RES_TEX_SAMP;
+        if (!combined && e->cls != NVN_GPU_RES_TBUF && e->cls != NVN_GPU_RES_IMAGE_TBUF) continue;
         uint32_t v = UINT32_MAX;
-        for (uint32_t j = 0; j < bound; j++)
-            if (ids[j].kind == 8 && vset[j] == e->set && vbind[j] == e->binding) { v = j; break; }
+        for (uint32_t j = first_var; j; j = ids[j].next_var)
+            if (vset[j] == e->set && vbind[j] == e->binding) { v = j; break; }
         if (v == UINT32_MAX) {
+            if (combined) continue;   // 布局可包含本模块未使用的项。
             r = fail(err, NVN_GPU_E_LAYOUT, "texel 布局项 (set %u, binding %u) 在 blob 里无对应 OpVariable", e->set, e->binding);
             break;
         }
         uint32_t t = ids[v].a, guard = 0;
         while (t < bound && (ids[t].kind == 7 || ids[t].kind == 5 || ids[t].kind == 9) && ++guard <= 16) t = ids[t].a;
+        if (combined) {
+            // 直连编译器按 SamplerType.Shadow 写 OpTypeImage.Depth。2 表示未知，保留来客采样器。
+            if (t < bound && ids[t].kind == 4 && ids[t].depth <= 1)
+                reflection[i].sampling = ids[t].depth ? SAMPLER_SHADOW : SAMPLER_PLAIN;
+            continue;
+        }
         if (t >= bound || ids[t].kind != 4) {
             r = fail(err, NVN_GPU_E_LAYOUT, "texel 布局项 (set %u, binding %u) 的类型链解不到 OpTypeImage", e->set, e->binding);
             break;
         }
+        // 只有纹素缓冲走原有的无格式访问能力检查。组合采样的反射不改变该检查的射程。
+        *required |= texel_capabilities;
         if (ids[t].dim != SPV_DIM_BUFFER) {
             r = fail(err, NVN_GPU_E_LAYOUT, "texel 布局项 (set %u, binding %u) Dim=%u 不是 Buffer", e->set, e->binding, ids[t].dim);
             break;
@@ -4639,7 +5061,7 @@ static nvn_gpu_rc spv_texel_formats(const void *blob, size_t bytes,
                 break;
             }
         }
-        tfmt[i] = f;
+        reflection[i].texel_format = f;
     }
     free(ids);
     free(vset);
@@ -4700,7 +5122,7 @@ static void destroy_shader_objects(VkDevice dev, struct nvn_gpu_shader_s *sh) {
         free(guard);
     }
     free(sh->ents);
-    free(sh->tfmt);
+    free(sh->reflection);
     if (sh->half_store) {
         free(sh->half_store->source);
         free(sh->half_store);
@@ -4976,6 +5398,8 @@ static nvn_gpu_rc spv_compliance_check(const nvn_gpu_shader_src *s, nvn_gpu_err 
 }
 
 #include "nvn_vk_array_query.h"
+#include "nvn_vk_subgroup_stage.h"
+#include "nvn_vk_sg_inline.h"
 // 数组采样层坐标改写（nvn_vk_array_query.h）的缺省值按设备定：规范要求驱动自己把层号夹到视图的层范围，合规驱动上这段改写结果不变、
 //   只是每次数组采样多一次尺寸查询和一次夹取，所以只对实测需要的驱动缺省开。目前只有华为 Maleoon 一族（vendorID 0x19E5、驱动名以 Maleoon 开头；
 //   实测 Maleoon 920，驱动名 "Maleoon 920"、driverID 9、驱动版本 3104880233）。nvk_array_query 显式设 0 / 1 仍能强制。
@@ -5061,20 +5485,21 @@ nvn_gpu_rc nvn_gpu_shader_load(const nvn_gpu_shader_src *s, nvn_gpu_shader *out,
             }
             memcpy(sh->ents, s->layout->ent, (size_t)sh->nent * sizeof *sh->ents);
         }
-        int need_tfmt = 0;
+        int need_reflection = 0;
         for (uint32_t i = 0; i < sh->nent; i++)
-            if (sh->ents[i].cls == NVN_GPU_RES_TBUF || sh->ents[i].cls == NVN_GPU_RES_IMAGE_TBUF) need_tfmt = 1;
-        if (need_tfmt) {
-            sh->tfmt = calloc(sh->nent, sizeof *sh->tfmt);
-            if (!sh->tfmt) {
+            if (sh->ents[i].cls == NVN_GPU_RES_TBUF || sh->ents[i].cls == NVN_GPU_RES_IMAGE_TBUF ||
+                sh->ents[i].cls == NVN_GPU_RES_TEX_SAMP) need_reflection = 1;
+        if (need_reflection) {
+            sh->reflection = calloc(sh->nent, sizeof *sh->reflection);
+            if (!sh->reflection) {
                 free(sh->ents);
                 free(sh);
-                return fail(err, NVN_GPU_E_OOM, "texel 格式表分配失败");
+                return fail(err, NVN_GPU_E_OOM, "绑定反射表分配失败");
             }
             uint32_t required = 0;
-            nvn_gpu_rc tr = spv_texel_formats(s->blob, s->bytes, sh->ents, sh->nent, sh->tfmt, &required, err);
+            nvn_gpu_rc tr = spv_reflect_bindings(s->blob, s->bytes, sh->ents, sh->nent, sh->reflection, &required, err);
             if (!rc_is(tr, NVN_GPU_OK)) {
-                free(sh->tfmt);
+                free(sh->reflection);
                 free(sh->ents);
                 free(sh);
                 return tr;
@@ -5110,6 +5535,56 @@ nvn_gpu_rc nvn_gpu_shader_load(const nvn_gpu_shader_src *s, nvn_gpu_shader *out,
                 if (__atomic_fetch_add(&array_logs, 1, __ATOMIC_RELAXED) < 16) {
                     char line[128]; snprintf(line, sizeof line, "array-query stage=%u samples=%u words=%u", (unsigned)s->stage, array_count, array_words);
                     nvn_plat_log(NVN_PLAT_LOG_INFO, "gpu", line);
+                }
+            }
+        }
+        // 含子组运算的被调函数内联进调用处（nvn_vk_sg_inline.h）：发射器把 SHFL 生成成辅助函数，Adreno 7xx 编译器
+        //   （libllvm-qgl.so，732 / 750 多个驱动构建）建这类管线时空指针崩（D-D3EH 族）；内联后语义不变、入口外不再有子组运算。
+        //   离线库与现编都走这里，已出的包不用重出。形状不认识的原样交驱动，记红（首次）。nvk_sg_inline=0 可关（只作定因对照）。
+        if (nvn_plat_flag("nvk_sg_inline", 1) && ci.codeSize / 4 <= UINT32_MAX) {
+            uint32_t in_words = 0, in_sites = 0;
+            int in_status = NVK_SGI_UNCHANGED;
+            uint32_t *in_code = nvn_vk_sg_inline(ci.pCode, (uint32_t)(ci.codeSize / 4), &in_words, &in_sites, &in_status);
+            if (in_code) {
+                free(array_code);   // 链式改写：前面改写的结果已复制进 in_code
+                array_code = in_code;
+                ci.pCode = in_code; ci.codeSize = (size_t)in_words * 4;
+                static unsigned in_logs;
+                if (__atomic_fetch_add(&in_logs, 1, __ATOMIC_RELAXED) < 16) {
+                    char line[160]; snprintf(line, sizeof line, "sg-inline stage=%u sites=%u words=%u", (unsigned)s->stage, in_sites, in_words);
+                    nvn_plat_log(NVN_PLAT_LOG_INFO, "gpu", line);
+                }
+            } else if (in_status == NVK_SGI_UNSUPPORTED) {
+                static unsigned in_said;
+                if (!__atomic_fetch_add(&in_said, 1, __ATOMIC_RELAXED)) {
+                    char line[200]; snprintf(line, sizeof line, "【红】阶段 %u 的模块有含子组运算的被调函数、形状不认识没内联：原样交驱动", (unsigned)s->stage);
+                    nvn_plat_log(NVN_PLAT_LOG_RED, "gpu", line);
+                }
+            }
+        }
+        // 子组运算的阶段（nvn_vk_subgroup_stage.h）：设备 supportedStages 不含本模块的阶段（Adreno 7xx / 8xx 只有片元 + 计算、Maleoon 只有计算）时，
+        //   规范不许在这一阶段用子组运算；发射器与离线库各设备出同一份 SPIR-V（顶点模拟 lane id、SHFL / VOTE），这里按本机能力降成单 lane 语义。
+        //   改写不了的构造：原样交驱动，记红（每阶段首次）。nvk_subgroup_stage=0 可关（只作定因对照）。
+        if (nvn_plat_flag("nvk_subgroup_stage", 1) && ci.codeSize / 4 <= UINT32_MAX) {
+            uint32_t sg_words = 0, sg_count = 0;
+            int sg_status = NVK_SG_UNCHANGED;
+            uint32_t *sg_code = nvn_vk_subgroup_stage(ci.pCode, (uint32_t)(ci.codeSize / 4), g.subgroup_stages, &sg_words, &sg_count, &sg_status);
+            if (sg_code) {
+                free(array_code);   // 链式改写：数组采样改写的结果已复制进 sg_code
+                array_code = sg_code;
+                ci.pCode = sg_code; ci.codeSize = (size_t)sg_words * 4;
+                static unsigned sg_logs;
+                if (__atomic_fetch_add(&sg_logs, 1, __ATOMIC_RELAXED) < 16) {
+                    char line[160]; snprintf(line, sizeof line, "subgroup-stage stage=%u lowered=%u words=%u supported=0x%x",
+                                             (unsigned)s->stage, sg_count, sg_words, (unsigned)g.subgroup_stages);
+                    nvn_plat_log(NVN_PLAT_LOG_INFO, "gpu", line);
+                }
+            } else if (sg_status == NVK_SG_UNSUPPORTED) {
+                static unsigned sg_said;
+                if (!(__atomic_fetch_or(&sg_said, 1u << (s->stage & 15), __ATOMIC_RELAXED) & (1u << (s->stage & 15)))) {
+                    char line[200]; snprintf(line, sizeof line, "【红】阶段 %u 的模块用了本机不支持的子组运算、改写不了（supported=0x%x）：原样交驱动",
+                                             (unsigned)s->stage, (unsigned)g.subgroup_stages);
+                    nvn_plat_log(NVN_PLAT_LOG_RED, "gpu", line);
                 }
             }
         }
@@ -5405,10 +5880,14 @@ void nvn_vk_dbg_pipe_test_mode(int m) { g_pipe_ht_test = m; }
 static _Thread_local int t_warm_scope, t_demand_worker;
 static _Atomic uint64_t g_sync_pipelines;
 void nvk_pipe_demand_worker_enter(void) { t_demand_worker = 1; }   // 专用后台线程，退出时 TLS 一并释放
+static _Atomic uint64_t g_sync_pipe_ns;   // 同一批（前台成功建出的）管线各自从进建造函数到建成的墙钟合计，长帧行「现编毫秒」的管线那份
 uint64_t rp_sync_pipelines_created(void) { return atomic_load_explicit(&g_sync_pipelines, memory_order_relaxed); }
-static void note_sync_pipeline(void) {
-    if (!t_warm_scope && !t_demand_worker)
+uint64_t rp_sync_pipelines_ns(void) { return atomic_load_explicit(&g_sync_pipe_ns, memory_order_relaxed); }
+static void note_sync_pipeline(uint64_t t0) {
+    if (!t_warm_scope && !t_demand_worker) {
         atomic_fetch_add_explicit(&g_sync_pipelines, 1, memory_order_relaxed);
+        const uint64_t t1 = now_ns(); if (t1 > t0) atomic_fetch_add_explicit(&g_sync_pipe_ns, t1 - t0, memory_order_relaxed);
+    }
 }
 static uint64_t g_warm_hits, g_warm_created, g_pipe_dup;
 static uint64_t g_pipe_cache_probe_hit, g_pipe_cache_probe_miss, g_pipe_cache_probe_fail;
@@ -5561,14 +6040,14 @@ static void destroy_pipe_objects(struct nvn_gpu_pipe_s *p) {
     if (p->dirty_layout) vkDestroyPipelineLayout(g.d, p->dirty_layout, NULL);
     if (p->dirty_dsl) vkDestroyDescriptorSetLayout(g.d, p->dirty_dsl, NULL);
     // 描述符组布局（p->dsl / p->dlay）归布局表所有，会话收尾由 dlay_close 销毁，这里只借用过、不销毁
-    for (int i = 0; i < 6; i++) { free(p->stage_ents[i]); free(p->stage_tfmt[i]); free(p->stage_dyn[i]); }
+    for (int i = 0; i < 6; i++) { free(p->stage_ents[i]); free(p->stage_reflection[i]); free(p->stage_dyn[i]); }
     free(p);
 }
 
-// 取一组的布局（#1096）：先按结构在布局表里找，找到就共用，没有才向驱动建一个。b[0..nb) 是这一组的全部绑定（nb ≤ 32），顺序随意，这里按 binding 升序排好再比。
+// 取一组的布局（#1096）：先按结构在布局表里找，找到就共用，没有才向驱动建一个。b[0..nb) 是这一组的全部绑定（nb ≤ DSET_MAX_BINDINGS），顺序随意，这里按 binding 升序排好再比。
 // 返回表项（句柄在 ->dsl）；NULL = 失败：*oom = 1 是主机内存不够，0 是驱动不给建。调用方持有的只是借用，不销毁。
 static struct dset_lay *dlay_get(const VkDescriptorSetLayoutBinding *b, uint32_t nb, int *oom) {
-    struct dset_lb k[32];
+    struct dset_lb k[DSET_MAX_BINDINGS];
     uint64_t h = 1469598103934665603ull ^ nb;
     *oom = 0;
     for (uint32_t i = 0; i < nb; i++) {
@@ -5596,7 +6075,7 @@ static struct dset_lay *dlay_get(const VkDescriptorSetLayoutBinding *b, uint32_t
     }
     struct dset_lay *e = calloc(1, sizeof *e + nb * sizeof k[0]);
     if (!e) { pthread_mutex_unlock(&g_dlay_mu); *oom = 1; return NULL; }
-    VkDescriptorSetLayoutBinding sb[32];
+    VkDescriptorSetLayoutBinding sb[DSET_MAX_BINDINGS];
     for (uint32_t i = 0; i < nb; i++) {
         memset(&sb[i], 0, sizeof sb[i]);
         sb[i].binding = k[i].binding; sb[i].descriptorType = (VkDescriptorType)k[i].type;
@@ -5625,8 +6104,8 @@ static void dlay_close(void) {
 // 建一套图形管线对象（只碰驱动与 VkPipelineCache，不装缓存、不碰 g.pipes 表）。
 // 线程：在 g_mu / g_pi_mu 之外执行，不同配方的多条线程（[提交] / [后台] 预热 / 其它提交线程）会同时进来。
 // 并发只读清单（P1 复查过，全部只读或由各自对象同步；除布局表（在 g_dlay_mu 下）外，这里不写任何共享状态）：
-//   · d->st[st].sh 指向的 struct nvn_gpu_shader_s：mod / entry / nent / ents / tfmt / push_off / push_bytes /
-//     missing_storage_format_feature 都是 nvn_gpu_shader_load 装载期写死的（ents / tfmt 就是「描述符布局缓存」
+//   · d->st[st].sh 指向的 struct nvn_gpu_shader_s：mod / entry / nent / ents / reflection / push_off / push_bytes /
+//     missing_storage_format_feature 都是 nvn_gpu_shader_load 装载期写死的（ents / reflection 就是「描述符布局缓存」
 //     本身，建管线只读它、往自己的 p->stage_* 里拷）。refs / released 是唯一会被并发写的字段，但只在 g_mu 下
 //     由 nvn_gpu_shader_release 与 install_link（装缓存时加引用）改，本函数不读写它们；
 //     片元混合保护的变体由各 shader 自己的 blend_guard->mu 同步。
@@ -5744,8 +6223,19 @@ static void pipe_fatal_note(const char *kind, const nvn_gpu_stage_desc *st, unsi
     }
     if (s2a_fatal_note) s2a_fatal_note(b);
 }
+// 程序键 8 字节按日志里的写法（逐字节十六进制，同 pipe_fatal_note）拼成一个 64 位数
+static uint64_t sh_key64(const struct nvn_gpu_shader_s *sh) {
+    uint64_t v = 0;
+    if (sh) for (unsigned k = 0; k < sizeof sh->src_key; ++k) v = (v << 8) | sh->src_key[k];
+    return v;
+}
+// 真换管线时记进最近绑定的管线环（Mali 甲族：GPU 执行期出错、驱动在别的线程崩，建管线时的 doing= 带不出来）
+static void pipe_ring_note(const nvn_gpu_stage_desc *st, int compute) {
+    if (s2a_fatal_pipe_note) s2a_fatal_pipe_note(sh_key64(st[0].sh), compute ? 0 : sh_key64(st[1].sh), compute);
+}
 static nvn_gpu_rc pipe_build_flagged(const nvn_gpu_pipe_desc *d, VkPipelineCreateFlags extra_flags,
                                      struct nvn_gpu_pipe_s **out, nvn_gpu_err *err, int *compile_required) {
+    const uint64_t t_build0 = now_ns();   // 长帧行：建成才记（note_sync_pipeline）
     *out = NULL;
     if (compile_required) *compile_required = 0;
     const nvn_gpu_pipe_desc *requested = d;
@@ -5839,7 +6329,7 @@ static nvn_gpu_rc pipe_build_flagged(const nvn_gpu_pipe_desc *d, VkPipelineCreat
     if (dyn_n) __atomic_fetch_add(&g_dyn_pipes[1], 1, __ATOMIC_RELAXED);
     if (ubo_dyn) __atomic_fetch_add(&g_dyn_pipes[0], 1, __ATOMIC_RELAXED);
     for (uint32_t set = 0; set < p->nset; set++) {
-        VkDescriptorSetLayoutBinding b[32];
+        VkDescriptorSetLayoutBinding b[DSET_MAX_BINDINGS];
         uint32_t nb = 0;
         if (ubo_dyn) {   // 本组每条动态 UBO 的组内动态序号：按 binding 升序累加个数（Vulkan 按这个顺序消费动态偏移）
             for (uint32_t i = 0; i < nm; i++) {
@@ -5853,7 +6343,7 @@ static nvn_gpu_rc pipe_build_flagged(const nvn_gpu_pipe_desc *d, VkPipelineCreat
         }
         for (uint32_t i = 0; i < nm; i++) {
             if (m[i].set != set) continue;
-            if (nb == 32) { free(p); return fail(err, NVN_GPU_E_UNSUPPORTED, "契约：单 set 描述符项超过 32"); }
+            if (nb == DSET_MAX_BINDINGS) { free(p); return fail(err, NVN_GPU_E_UNSUPPORTED, "契约：单 set 描述符项超过 %d", DSET_MAX_BINDINGS); }
             memset(&b[nb], 0, sizeof b[nb]);
             b[nb].binding = m[i].binding;
             b[nb].descriptorType = m[i].dbase >= 0 ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC : vk_desc_type(m[i].cls);
@@ -6256,13 +6746,13 @@ static nvn_gpu_rc pipe_build_flagged(const nvn_gpu_pipe_desc *d, VkPipelineCreat
                     p->stage_dyn[st][i] = v;
                 }
             }
-            if (sh->tfmt) {
-                p->stage_tfmt[st] = calloc(sh->nent, sizeof *p->stage_tfmt[st]);
-                if (!p->stage_tfmt[st]) {
+            if (sh->reflection) {
+                p->stage_reflection[st] = calloc(sh->nent, sizeof *p->stage_reflection[st]);
+                if (!p->stage_reflection[st]) {
                     destroy_pipe_objects(p);
-                    return fail(err, NVN_GPU_E_OOM, "图形管线 texel 格式表分配失败");
+                    return fail(err, NVN_GPU_E_OOM, "图形管线绑定反射表分配失败");
                 }
-                memcpy(p->stage_tfmt[st], sh->tfmt, (size_t)sh->nent * sizeof *p->stage_tfmt[st]);
+                memcpy(p->stage_reflection[st], sh->reflection, (size_t)sh->nent * sizeof *p->stage_reflection[st]);
             }
         }
     }
@@ -6278,7 +6768,7 @@ static nvn_gpu_rc pipe_build_flagged(const nvn_gpu_pipe_desc *d, VkPipelineCreat
             if (wr) p->pd_store = 1;
         }
     p->key = *requested;   // 以原请求查找：预热、在途表与缓存使用同一身份。
-    if (!cache_probe) note_sync_pipeline();
+    if (!cache_probe) note_sync_pipeline(t_build0);
     *out = p;
     return rc(NVN_GPU_OK);
 }
@@ -6544,7 +7034,7 @@ static VkResult cpipe_create_handle(VkShaderModule module, const char *entry,
 }
 
 static nvn_gpu_rc cpipe_build(const nvn_gpu_stage_desc *cs, int mode, nvn_gpu_pipe *out, nvn_gpu_err *err) {
-    (void)mode;
+    (void)mode; const uint64_t t_build0 = now_ns();
     if (!out) return fail(err, NVN_GPU_E_ARG, "out 为空");
     *out = NULL;
     if (!cs || !cs->sh) return fail(err, NVN_GPU_E_ARG, "计算阶段为空");
@@ -6570,11 +7060,11 @@ static nvn_gpu_rc cpipe_build(const nvn_gpu_stage_desc *cs, int mode, nvn_gpu_pi
     if (sh->nent && maxset >= 4) { destroy_pipe_objects(p); return fail(err, NVN_GPU_E_LAYOUT, "契约：set %u 超过四 set 上限", maxset); }
     p->nset = sh->nent ? maxset + 1 : 0;
     for (uint32_t set = 0; set < p->nset; set++) {
-        VkDescriptorSetLayoutBinding b[32];
+        VkDescriptorSetLayoutBinding b[DSET_MAX_BINDINGS];
         uint32_t nb = 0;
         for (uint32_t i = 0; i < sh->nent; i++) {
             if (sh->ents[i].set != set) continue;
-            if (nb == 32) { destroy_pipe_objects(p); return fail(err, NVN_GPU_E_UNSUPPORTED, "契约：单 set 描述符项超过 32"); }
+            if (nb == DSET_MAX_BINDINGS) { destroy_pipe_objects(p); return fail(err, NVN_GPU_E_UNSUPPORTED, "契约：单 set 描述符项超过 %d", DSET_MAX_BINDINGS); }
             memset(&b[nb], 0, sizeof b[nb]);
             b[nb].binding = sh->ents[i].binding;
             b[nb].descriptorType = vk_desc_type(sh->ents[i].cls);
@@ -6650,16 +7140,16 @@ static nvn_gpu_rc cpipe_build(const nvn_gpu_stage_desc *cs, int mode, nvn_gpu_pi
             return fail(err, NVN_GPU_E_OOM, "计算管线阶段布局分配失败");
         }
         memcpy(p->stage_ents[NVN_GPU_SH_CS], sh->ents, (size_t)sh->nent * sizeof *sh->ents);
-        if (sh->tfmt) {
-            p->stage_tfmt[NVN_GPU_SH_CS] = calloc(sh->nent, sizeof *p->stage_tfmt[NVN_GPU_SH_CS]);
-            if (!p->stage_tfmt[NVN_GPU_SH_CS]) {
+        if (sh->reflection) {
+            p->stage_reflection[NVN_GPU_SH_CS] = calloc(sh->nent, sizeof *p->stage_reflection[NVN_GPU_SH_CS]);
+            if (!p->stage_reflection[NVN_GPU_SH_CS]) {
                 destroy_pipe_objects(p);
-                return fail(err, NVN_GPU_E_OOM, "计算管线 texel 格式表分配失败");
+                return fail(err, NVN_GPU_E_OOM, "计算管线绑定反射表分配失败");
             }
-            memcpy(p->stage_tfmt[NVN_GPU_SH_CS], sh->tfmt, (size_t)sh->nent * sizeof *sh->tfmt);
+            memcpy(p->stage_reflection[NVN_GPU_SH_CS], sh->reflection, (size_t)sh->nent * sizeof *sh->reflection);
         }
     }
-    note_sync_pipeline();
+    note_sync_pipeline(t_build0);
     *out = p;
     return rc(NVN_GPU_OK);
 }
@@ -6839,6 +7329,7 @@ static int pc_on(void) { static int on = -1; static uint32_t n; if (on < 0 || !(
 struct pc_rp {
     uint32_t natt, ncol;
     int has_depth;
+    uint8_t dep_narrow;   // 依赖是窄版还是宽版（开关局内可切，进键免得混用）
     VkAttachmentDescription att[9];
     VkAttachmentReference col[8], dref;
     VkRenderPass rp;
@@ -6853,7 +7344,7 @@ struct pc_fb { VkRenderPass rp; uint32_t natt, w, h, layers; VkImageView v[9]; V
 static struct pc_fb g_pc_fb[PC_FB_N];
 static VkRenderPass pc_pass(const VkRenderPassCreateInfo *ci, const VkAttachmentDescription *att, uint32_t natt,
                             const VkAttachmentReference *col, uint32_t ncol, const VkAttachmentReference *dref,
-                            VkExtent2D *granularity) {
+                            uint8_t dep_narrow, VkExtent2D *granularity) {
     VkRenderPass pass = VK_NULL_HANDLE;
     if (!g_pc_use || natt > 9 || ncol > 8) {
         OC(OC_RP);
@@ -6861,7 +7352,7 @@ static VkRenderPass pc_pass(const VkRenderPassCreateInfo *ci, const VkAttachment
         if (granularity) vkGetRenderAreaGranularity(g.d, pass, granularity);
         return pass;
     }
-    struct pc_rp k; memset(&k, 0, sizeof k); k.natt = natt; k.ncol = ncol; k.has_depth = dref != NULL;
+    struct pc_rp k; memset(&k, 0, sizeof k); k.natt = natt; k.ncol = ncol; k.has_depth = dref != NULL; k.dep_narrow = dep_narrow;
     memcpy(k.att, att, natt * sizeof *att); memcpy(k.col, col, ncol * sizeof *col); if (dref) k.dref = *dref;
     pthread_mutex_lock(&g_pc_mu);
     for (uint32_t i = 0; i < g_pc_nrp; i++) {
@@ -6994,6 +7485,7 @@ static VkRenderPass make_pass(const nvn_gpu_pass_desc *d, VkImageView fb_views[9
                               struct nvn_gpu_tex_s *att_tex[9], int feedback, uint16_t read_mask,
                               VkExtent2D *granularity) {
     uint32_t a = 0, ncol = 0;
+    const int dep_narrow = rp_dep_narrow_on();
     VkAttachmentReference stencil_ref;
     for (uint32_t i = 0; i < d->ncolor && i < 8; i++) {
         struct nvn_gpu_view_s *v = d->color[i].view;
@@ -7062,7 +7554,7 @@ static VkRenderPass make_pass(const nvn_gpu_pass_desc *d, VkImageView fb_views[9
     sp.pColorAttachments = ncol ? col : NULL;
     sp.pDepthStencilAttachment = *has_depth ? dref : NULL;
     VkSubpassDependency dep[2];
-    pass_deps(dep);   // 建管线用的通道模板与实际通道同一份依赖
+    pass_deps_ex(dep, dep_narrow);   // 建管线用的通道模板与实际通道同一份依赖
     VkRenderPassCreateInfo rp;
     memset(&rp, 0, sizeof rp);
     rp.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
@@ -7085,7 +7577,7 @@ static VkRenderPass make_pass(const nvn_gpu_pass_desc *d, VkImageView fb_views[9
                 if (att_tex[i]->image == att_tex[j]->image) granularity = NULL;
         }
     }
-    return pc_pass(&rp, att, a, col, ncol, *has_depth ? dref : NULL, granularity);
+    return pc_pass(&rp, att, a, col, ncol, *has_depth ? dref : NULL, (uint8_t)dep_narrow, granularity);
 }
 
 static VkRect2D pass_area_aligned(const nvn_gpu_pass_desc *d, VkExtent2D granularity) {
@@ -7172,6 +7664,52 @@ static void pass_read_sync(struct nvn_gpu_cmd_s *c) {
                 VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
 }
 
+// 消掉全 LOAD 前缀后，保留原两条 external 依赖把先前写发布给后续消费者的范围。
+static void pass_prefix_dependency(struct nvn_gpu_cmd_s *c) {
+    VkSubpassDependency dep[2];
+    pass_deps(dep);
+    mem_barrier(c, dep[0].srcStageMask, dep[0].srcAccessMask, dep[1].dstStageMask, dep[1].dstAccessMask);
+}
+
+static void occl_begin(struct nvn_gpu_cmd_s *c, VkQueryPool pool, uint32_t idx);
+enum { OCC_DECLARED_ONLY = 16 };
+
+static void pass_begin_query(struct nvn_gpu_cmd_s *c) {
+    if (c->q_active < 0) return;
+    occl_begin(c, c->q_active_pool, c->q_active_idx);
+    c->q_used[c->q_active] = 1;
+}
+
+static void pass_record_begin(struct nvn_gpu_cmd_s *c, const VkRenderPassBeginInfo *bi,
+                              const nvn_gpu_pass_desc *d, unsigned natt, int has_depth) {
+    if (c->tsq && c->ntsp < TS_PASS_MAX) {
+        c->tsp[c->ntsp].w = (uint16_t)d->w; c->tsp[c->ntsp].h = (uint16_t)d->h;
+        c->tsp[c->ntsp].draws = 0; c->tsp[c->ntsp].ncol = (uint8_t)(natt - has_depth);
+        c->tsp[c->ntsp].ds = (uint8_t)has_depth;
+        vkCmdWriteTimestamp(c->cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, c->tsq, 2 + 2 * c->ntsp);
+    }
+    pd_pass_begin(c, d->occlusion);
+    vkCmdBeginRenderPass(c->cb, bi, VK_SUBPASS_CONTENTS_INLINE);
+}
+
+static void pass_materialize(struct nvn_gpu_cmd_s *c) {
+    if (!c->pending_pass.renderPass) return;
+    const nvn_gpu_pass_desc *d = &c->pass_desc;
+    pass_record_begin(c, &c->pending_pass, d, c->pass_natt, d->depth.view || d->stencil.view);
+    c->pending_pass.renderPass = VK_NULL_HANDLE;
+    pass_begin_query(c);
+}
+
+static int pass_all_load_store(const VkAttachmentDescription *att, struct nvn_gpu_tex_s **tex, unsigned n) {
+    for (unsigned i = 0; i < n; i++) {
+        if ((tex[i]->aspect & (VK_IMAGE_ASPECT_COLOR_BIT | VK_IMAGE_ASPECT_DEPTH_BIT)) &&
+            (att[i].loadOp != VK_ATTACHMENT_LOAD_OP_LOAD || att[i].storeOp != VK_ATTACHMENT_STORE_OP_STORE)) return 0;
+        if ((tex[i]->aspect & VK_IMAGE_ASPECT_STENCIL_BIT) &&
+            (att[i].stencilLoadOp != VK_ATTACHMENT_LOAD_OP_LOAD || att[i].stencilStoreOp != VK_ATTACHMENT_STORE_OP_STORE)) return 0;
+    }
+    return n != 0;
+}
+
 // 绘制范围超出当前 renderArea 时保留附件内容，以整区重开。
 static int pass_reopen(struct nvn_gpu_cmd_s *c) {
     if (!c->in_pass || c->q_active >= 0) return 0;   // 查询不能跨通道；声明了 occlusion 的通道从开头就用整区
@@ -7218,13 +7756,7 @@ static int pass_reopen(struct nvn_gpu_cmd_s *c) {
     VkRenderPassBeginInfo bi;
     VkClearValue clear[9];
     pass_begin_info(&d, pass, fb, natt, has_depth, &bi, clear, (VkExtent2D){0});
-    if (c->tsq && c->ntsp < TS_PASS_MAX) {
-        c->tsp[c->ntsp].w = (uint16_t)d.w; c->tsp[c->ntsp].h = (uint16_t)d.h; c->tsp[c->ntsp].draws = 0;
-        c->tsp[c->ntsp].ncol = (uint8_t)(has_depth ? natt - 1 : natt); c->tsp[c->ntsp].ds = (uint8_t)has_depth;
-        vkCmdWriteTimestamp(c->cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, c->tsq, 2 + 2 * c->ntsp);
-    }
-    pd_pass_begin(c, d.occlusion);   // 通道外：此前还没对顶点阶段可见的写（见 pass_deps、nvn_vk_pass_dep.h）
-    vkCmdBeginRenderPass(c->cb, &bi, VK_SUBPASS_CONTENTS_INLINE);
+    pass_record_begin(c, &bi, &d, natt, has_depth);
     c->in_pass = 1;   // 通道的其它状态（尺寸 / 格式 / 颜色槽 / 层数）与原来一致，不重设
     c->pass_occl = d.occlusion;
     c->pass_desc.area_w = c->pass_desc.area_h = 0;
@@ -7232,6 +7764,17 @@ static int pass_reopen(struct nvn_gpu_cmd_s *c) {
     for (uint32_t i = 0; i < natt; i++) c->pass_tex[i] = att_tex[i];
     if (!pass_rec_add(c, g_pc_use ? VK_NULL_HANDLE : pass, fb_cached ? VK_NULL_HANDLE : fb)) { set_sticky(c, NVN_GPU_E_OOM, "通道列表分配失败"); return 0; }
     return 1;
+}
+
+// 延后到实际消费这笔附件写的绘制。此时反馈视图和绘制区域均已确定。
+static int pd_draw_check(struct nvn_gpu_cmd_s *c, const struct nvn_gpu_pipe_s *p) {
+    if (!c->pd_begin || !p->pd_prefrag) return 1;
+    c->pd_reopen_bar = 1;
+    if (pass_reopen(c)) return 1;
+    __atomic_fetch_add(&g_pd_bars[2], 1, __ATOMIC_RELAXED);
+    if (rc_is(c->sticky, NVN_GPU_OK))
+        set_sticky(c, NVN_GPU_E_ORDER, "附件写对顶点阶段不可见，无法重开渲染通道");
+    return 0;
 }
 
 // 用真实 VkScissor 或清除矩形作最后一道检查。回放前端可能比实际对齐后的区域更保守；
@@ -7247,6 +7790,11 @@ static int pass_ensure_area(struct nvn_gpu_cmd_s *c, VkRect2D rect) {
     if (bottom > d->h) bottom = d->h;
     if (right > left && bottom > top && left >= d->area_x && top >= d->area_y &&
         right <= (int64_t)d->area_x + d->area_w && bottom <= (int64_t)d->area_y + d->area_h) return 1;
+    if (c->pending_pass.renderPass) {
+        c->pending_pass.renderArea = (VkRect2D){{0, 0}, {d->w, d->h}};
+        c->pass_desc.area_w = c->pass_desc.area_h = 0;
+        return 1;
+    }
     if (pass_reopen(c)) { c->area_cuts++; return 1; }
     if (rc_is(c->sticky, NVN_GPU_OK)) set_sticky(c, NVN_GPU_E_ORDER, "局部通道：需要整区，无法重开");
     return 0;
@@ -7255,13 +7803,21 @@ static int pass_ensure_area(struct nvn_gpu_cmd_s *c, VkRect2D rect) {
 // 诊断读数（开关 debug.s2a.nvk_pass_prof）：开通道内部各步的耗时（纳秒累计 / 次数，每 512 个通道打一行）。
 // 真机上一帧 112 个通道，「后端开通道」占 2.5 毫秒（每次 22 微秒），要看清是渲染通道查表、帧缓冲查表还是记账。
 static uint64_t g_pbp_ns[6], g_pbp_n;
-static void pass_prof(int i, uint64_t t0) {
-    static int on = -1; static unsigned k;
-    if (on < 0 || !(++k & 255)) on = nvn_plat_flag("nvk_pass_prof", 0) != 0;
-    if (!on) return;
-    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); uint64_t now = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
-    if (i >= 0) g_pbp_ns[i] += now - t0;
-    else if (++g_pbp_n >= 512) {
+static int pass_prof_on(void) {
+    static _Atomic int on = -1;
+    static _Atomic unsigned calls;
+    int enabled = atomic_load_explicit(&on, memory_order_relaxed);
+    const unsigned k = atomic_load_explicit(&calls, memory_order_relaxed);
+    // 计数只决定重读时机，重叠的调用无需争用原子加。
+    atomic_store_explicit(&calls, k + 1, memory_order_relaxed);
+    if (enabled < 0 || !(k & 255)) {
+        enabled = nvn_plat_flag("nvk_pass_prof", 0) != 0;
+        atomic_store_explicit(&on, enabled, memory_order_relaxed);
+    }
+    return enabled;
+}
+static void pass_prof_finish(void) {
+    if (++g_pbp_n >= 512) {
         char pl[300];
         snprintf(pl, sizeof pl, "开通道内部（每通道微秒）：渲染通道 %.2f / 附件迁移 %.2f / 帧缓冲 %.2f（命中 %llu / 未命中 %llu，未命中里新建共 %.0f 微秒）/ 开通道 %.2f / 引用与记账 %.2f（%llu 个，已缓存的渲染通道 %u 个）",
                  (double)g_pbp_ns[0] / 1e3 / (double)g_pbp_n, (double)g_pbp_ns[1] / 1e3 / (double)g_pbp_n, (double)g_pbp_ns[2] / 1e3 / (double)g_pbp_n,
@@ -7294,14 +7850,17 @@ uint64_t nvn_gpu_pass_area_saved(nvn_gpu_cmd c, unsigned *extra_cuts) {
     return (uint64_t)d->w * d->h - (uint64_t)d->area_w * d->area_h;
 }
 
-void nvn_gpu_pass_begin(nvn_gpu_cmd ch, const nvn_gpu_pass_desc *d) {
-    struct nvn_gpu_cmd_s *c = ch;
+// held = 1：后端在同一个逻辑通道里拆物理通道后续开（feedback_restart 拿 c->pass_desc 重开）。描述里的附件视图本段在原 pass_begin
+//   已登记过引用、到整段完成才退役，调用方之后放掉句柄是合法的（录过的命令照样保活）；续开再按「新使用」登记会把合法的放出
+//   误报成「release 之后仍在使用」粘滞 E_ARG，整段作废（真机：钉住临时视图随建它的窗口收尾放出，逻辑通道还开着，下一笔反馈拆通道就红）。
+static void pass_begin_held(struct nvn_gpu_cmd_s *c, const nvn_gpu_pass_desc *d, int held) {
     if (!c || !rc_is(c->sticky, NVN_GPU_OK)) return;
     c->fb_pass_serial++;   // 读数：借用是否跨了通道（通道边界不是 NVN 的可见性点，不作废快照）
     if (c->in_pass) { set_sticky(c, NVN_GPU_E_ORDER, "pass_begin 时已在通道里"); return; }
-    struct timespec pbp_ts; clock_gettime(CLOCK_MONOTONIC, &pbp_ts);
-    uint64_t pbp_t = (uint64_t)pbp_ts.tv_sec * 1000000000ull + (uint64_t)pbp_ts.tv_nsec;
-#define PBP_STEP(i) do { struct timespec z_; clock_gettime(CLOCK_MONOTONIC, &z_); uint64_t n_ = (uint64_t)z_.tv_sec * 1000000000ull + (uint64_t)z_.tv_nsec; pass_prof(i, pbp_t); pbp_t = n_; } while (0)
+    // 整个通道沿用同一次开关判定，关档不取诊断时钟。
+    const int pbp_on = pass_prof_on();
+    uint64_t pbp_t = pbp_on ? now_ns() : 0;
+#define PBP_STEP(i) do { if (pbp_on) { const uint64_t n_ = now_ns(); g_pbp_ns[i] += n_ - pbp_t; pbp_t = n_; } } while (0)
     es_reset(c);   // 冗余状态消除：新通道先保守地全部重发（#708）
     if (!d || !d->w || !d->h) { set_sticky(c, NVN_GPU_E_ARG, "pass_begin 参数非法（尺寸为 0）"); return; }   // 一个附件都没有也合法（NVN_GPU_CAP_NO_ATTACH_PASS）：帧缓冲按 w / h
     if (d->depth.view && d->stencil.view && d->depth.view != d->stencil.view) { set_sticky(c, NVN_GPU_E_ARG, "pass_begin 的深度与模板必须是同一个视图"); return; }
@@ -7363,12 +7922,17 @@ void nvn_gpu_pass_begin(nvn_gpu_cmd ch, const nvn_gpu_pass_desc *d) {
     VkRenderPassBeginInfo bi;
     VkClearValue clear[9];
     pass_begin_info(d, pass, fb, natt, has_depth, &bi, clear, granularity);
-    if (c->tsq && c->ntsp < TS_PASS_MAX) {
-        c->tsp[c->ntsp].w = (uint16_t)d->w; c->tsp[c->ntsp].h = (uint16_t)d->h; c->tsp[c->ntsp].draws = 0; c->tsp[c->ntsp].ncol = (uint8_t)(has_depth ? natt - 1 : natt); c->tsp[c->ntsp].ds = (uint8_t)has_depth;
-        vkCmdWriteTimestamp(c->cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, c->tsq, 2 + 2 * c->ntsp);
+    if (!held && pass_all_load_store(att, att_tex, natt)) {
+        c->pending_pass = bi;
+        c->pending_pass.clearValueCount = 0;
+        c->pending_pass.pClearValues = NULL;
+    } else {
+        pass_record_begin(c, &bi, d, natt, has_depth);
     }
-    pd_pass_begin(c, d->occlusion);   // 通道外：此前还没对顶点阶段可见的写（见 pass_deps、nvn_vk_pass_dep.h）
-    vkCmdBeginRenderPass(c->cb, &bi, VK_SUBPASS_CONTENTS_INLINE);
+    // 物理通道确实用 CLEAR 载入的面会改变快照源内容；反馈重开用 LOAD。
+    for (uint32_t i = 0; i < natt; i++)
+        if (att[i].loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR || att[i].stencilLoadOp == VK_ATTACHMENT_LOAD_OP_CLEAR)
+            fb_img_written(att_tex[i]->image);
     PBP_STEP(3);
     c->in_pass = 1;
     c->pass_occl = d->occlusion;
@@ -7391,26 +7955,37 @@ void nvn_gpu_pass_begin(nvn_gpu_cmd ch, const nvn_gpu_pass_desc *d) {
         c->pass_desc.area_w = bi.renderArea.extent.width;
         c->pass_desc.area_h = bi.renderArea.extent.height;
     }
-    for (uint32_t i = 0; i < d->ncolor && i < 8; i++) {
+    for (uint32_t i = 0; i < d->ncolor && i < 8 && !held; i++) {
         if (!d->color[i].view) continue;
         cmd_ref(c, d->color[i].view, REF_VIEW);   // 附件 view（连带贴图）保活到本段完成
     }
-    if (d->depth.view || d->stencil.view) {
+    if ((d->depth.view || d->stencil.view) && !held) {
         struct nvn_gpu_view_s *dsv = d->depth.view ? d->depth.view : d->stencil.view;
         cmd_ref(c, dsv, REF_VIEW);
     }
     pc_fb_note_desc(d, fbsl, fbgen, fb);
     // 记在段上的只有「段做完要销毁」的：没进缓存的帧缓冲、缓存关着时的渲染通道对象
     PBP_STEP(4);
-    pass_prof(-1, 0);
+    if (pbp_on) pass_prof_finish();
     if (!pass_rec_add(c, g_pc_use ? VK_NULL_HANDLE : pass, fb_cached ? VK_NULL_HANDLE : fb)) { set_sticky(c, NVN_GPU_E_OOM, "通道列表分配失败"); return; }
 #undef PBP_STEP
 }
+void nvn_gpu_pass_begin(nvn_gpu_cmd ch, const nvn_gpu_pass_desc *d) { pass_begin_held(ch, d, 0); }
 
 void nvn_gpu_pass_end(nvn_gpu_cmd ch) {
     struct nvn_gpu_cmd_s *c = ch;
     if (!c) return;
     if (!c->in_pass) { set_sticky(c, NVN_GPU_E_ORDER, "pass_end 时不在通道里"); return; }
+    if (c->pending_pass.renderPass) {
+        pass_prefix_dependency(c);
+        c->pending_pass.renderPass = VK_NULL_HANDLE;
+        c->in_pass = 0;
+        c->pass_occl = 0;
+        c->pass_natt = 0;
+        c->feedback_read_mask = 0;
+        c->q_active = -1;
+        return;
+    }
     if (c->q_active >= 0) { vkCmdEndQuery(c->cb, c->q_active_pool, c->q_active_idx); c->q_active = -1; }   // 查询不跨通道（后端内部拆通道要接着数的，由 occl_spare_* 在新通道里续上）
     c->pass_occl = 0;
     xfb_pause(c);   // 捕获不跨通道（want 留着：下一个通道的第一笔绘制前续上）
@@ -7782,17 +8357,17 @@ static VkImageView feedback_view(struct nvn_gpu_cmd_s *c, struct nvn_gpu_view_s 
         if (f->source == v) return f->view;
     return v ? v->view : VK_NULL_HANDLE;
 }
-// 仅在分离绑定时按需建立平均采样器，组合绑定仍使用原归约采样器。
+// 普通采样变体沿用原过滤、寻址和边框设置，关闭比较和 min/max。
 // s 已被命令引用保活；g_mu 同时保护创建、边框配额和销毁。
-static VkSampler samp_separate_average(struct nvn_gpu_samp_s *s) {
+static VkSampler samp_plain_variant(struct nvn_gpu_samp_s *s) {
     pthread_mutex_lock(&g_mu);
-    if (!s->average_sampler && (!s->average_custom || g.border_live < g.dev->custom_border_max)) {
-        if (vkCreateSampler(g.d, &s->average_info, NULL, &s->average_sampler) == VK_SUCCESS && s->average_custom) {
+    if (!s->plain_sampler && (!s->plain_custom || g.border_live < g.dev->custom_border_max)) {
+        if (vkCreateSampler(g.d, &s->plain_info, NULL, &s->plain_sampler) == VK_SUCCESS && s->plain_custom) {
             g.border_live++;
             s->border_slots++;
         }
     }
-    VkSampler sampler = s->average_sampler;
+    VkSampler sampler = s->plain_sampler;
     pthread_mutex_unlock(&g_mu);
     return sampler;
 }
@@ -7846,7 +8421,7 @@ static int write_binds(struct nvn_gpu_cmd_s *c, const struct nvn_gpu_pipe_s *p, 
             memset(im, 0, sizeof *im);
             im->sampler = b->u.samp ? b->u.samp->sampler : VK_NULL_HANDLE;
             if (b->u.samp && b->u.samp->reduction) {
-                im->sampler = samp_separate_average(b->u.samp);
+                im->sampler = samp_plain_variant(b->u.samp);
                 if (!im->sampler) {
                     set_sticky(c, NVN_GPU_E_UNSUPPORTED, "sampler_reduction_average_separate_create：无法建立平均采样器");
                     return -1;
@@ -7861,6 +8436,14 @@ static int write_binds(struct nvn_gpu_cmd_s *c, const struct nvn_gpu_pipe_s *p, 
             im->imageView = feedback_view(c, b->u.ts.view);
             { nvn_fmt_info vfi; int vint = nvn_fmt_info_of(b->u.ts.view->nvn_format, &vfi) && (vfi.kind == NVN_FMT_UINT || vfi.kind == NVN_FMT_SINT);
               im->sampler = vint ? b->u.ts.samp->int_sampler : b->u.ts.samp->sampler;
+              if (!vint && b->u.ts.samp->compare_enabled && p->stage_reflection[st] &&
+                  p->stage_reflection[st][b->ent].sampling == SAMPLER_PLAIN) {
+                  im->sampler = samp_plain_variant(b->u.ts.samp);
+                  if (!im->sampler) {
+                      set_sticky(c, NVN_GPU_E_UNSUPPORTED, "plain_sampler_create：无法建立非比较采样器");
+                      return -1;
+                  }
+              }
               if (!vint && b->u.ts.samp->reduction) {   // #976：做 min / max 归约的视图：格式要有 FILTER_MINMAX
                   VkFormatProperties fp; vkGetPhysicalDeviceFormatProperties(g.phys, b->u.ts.view->format, &fp);
                   if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_MINMAX_BIT_EXT)) {
@@ -7900,7 +8483,7 @@ static int write_binds(struct nvn_gpu_cmd_s *c, const struct nvn_gpu_pipe_s *p, 
         case NVN_GPU_RES_TBUF:
         case NVN_GPU_RES_IMAGE_TBUF: {
             struct nvn_gpu_view_s *v = b->u.view; // 已在 bind 时核验并保活
-            VkFormat f = p->stage_tfmt[st] ? p->stage_tfmt[st][b->ent] : VK_FORMAT_UNDEFINED;
+            VkFormat f = p->stage_reflection[st] ? p->stage_reflection[st][b->ent].texel_format : VK_FORMAT_UNDEFINED;
             if (f != VK_FORMAT_UNDEFINED && f != v->buffer_format) {
                 set_sticky(c, NVN_GPU_E_LAYOUT, "texel 绑定视图格式与着色器声明不符");
                 return -1;
@@ -8035,7 +8618,7 @@ static int bind_descriptor_groups(struct nvn_gpu_cmd_s *c, const struct nvn_gpu_
             h1[set] = (h1[set] ^ pinfo[set].k1) * 1099511628211ull;
             h2[set] = (h2[set] + pinfo[set].k2) * 0xff51afd7ed558ccdull; h2[set] ^= h2[set] >> 29;
         }
-        if (!c->memo) c->memo = calloc(DESC_MEMO_N, sizeof *c->memo);
+        if (!c->memo) c->memo = seg_take_memo();
         for (uint32_t set = 0; set < p->nset; set++) {
             if (!(dirty & (1u << set))) continue;
             struct desc_memo *slot = NULL; int found = 0;
@@ -8141,7 +8724,6 @@ void nvn_gpu_draw(nvn_gpu_cmd ch, const nvn_gpu_draw_args *a) {
     struct nvn_gpu_cmd_s *c = ch;
     if (!c || !rc_is(c->sticky, NVN_GPU_OK)) return;
     if (!c->in_pass || !c->pipe || !a) { set_sticky(c, NVN_GPU_E_ORDER, "draw 缺通道 / 管线 / 参数"); return; }
-    if (c->tsq && c->ntsp < TS_PASS_MAX) c->tsp[c->ntsp].draws++;
     if (a->xfb_cnt) {   // v30 按捕获量画（NVN DrawTransformFeedback）
         if (!(g.caps.caps & NVN_GPU_CAP_XFB_DRAW)) { set_sticky(c, NVN_GPU_E_UNSUPPORTED, "按捕获量画：设备没有 transformFeedbackDraw"); return; }
         if (a->ibuf || a->ind || a->cnt || !a->xfb_stride || a->xfb_stride > g.dev->transform_feedback_max_stride ||
@@ -8186,6 +8768,9 @@ void nvn_gpu_draw(nvn_gpu_cmd ch, const nvn_gpu_draw_args *a) {
     if (!pass_ensure_area(c, sc)) return;
 
     if (!feedback_prepare(c, 0)) return;
+    pass_materialize(c);
+    if (!pd_draw_check(c, p)) return;
+    if (c->tsq && c->ntsp < TS_PASS_MAX) c->tsp[c->ntsp].draws++;
     if (!bind_descriptor_groups(c, p, 0)) return;
     const uint64_t dt1 = dtm ? now_ns() : 0;
     // 以下各项只在和上次真正录进去的不同时才录（#708；影子见 nvn_gpu_cmd_s.es）
@@ -8201,7 +8786,7 @@ void nvn_gpu_draw(nvn_gpu_cmd ch, const nvn_gpu_draw_args *a) {
     if (c->has_dyn && (c->dyn.origin_ll != 0) != (p->key.origin_ll != 0)) { set_sticky(c, NVN_GPU_E_ARG, "绘制时的窗口原点（左下 = %d）与管线描述里的不一致", (int)c->dyn.origin_ll); return; }
     // 换游戏管线不动动态状态：所有游戏管线声明的动态状态是同一组（见建管线处的 dyn[7]；丢弃光栅化的管线例外，见下方 frag_state），按规范切换时保留；
     // 只声明了一部分的管线（矩形清除的）用过之后整份影子作废（nvn_gpu_clear_rect）。
-    if (!c->es.gpipe || c->es.gpipe != p->pipe) { xfb_pause(c); vkCmdBindPipeline(c->cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p->pipe); c->es.gpipe = p->pipe; c->es_count[ES_PIPE]++; }
+    if (!c->es.gpipe || c->es.gpipe != p->pipe) { xfb_pause(c); vkCmdBindPipeline(c->cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p->pipe); c->es.gpipe = p->pipe; c->es_count[ES_PIPE]++; pipe_ring_note(p->key.st, 0); }
     xfb_resume(c, p);   // 通道和管线到这里都不会再变（拆通道、补区域在上面）
     VkViewport vp;
     if (c->has_dyn && c->dyn.nvp) {
@@ -8360,6 +8945,8 @@ void nvn_gpu_draw(nvn_gpu_cmd ch, const nvn_gpu_draw_args *a) {
     } else {
         DIAG_DRAW(vkCmdDraw(c->cb, a->count, inst, a->first, a->base_instance));
     }
+    // 普通绘制的存储写也要发布给后续通道的顶点与间接读取。
+    if (dm != 1 && p->pd_store) pd_note_cb(c->cb, NVK_PD_W_GSTORE);
     if (dm != 1 && (a->ind ? !a->cnt || a->max_draws : a->count)) {
         if (diag_on(NVN_DIAG_LONGFRAME))
             atomic_fetch_add_explicit(&g_draw_by_origin[p->prebuilt_for_draw], 1, memory_order_relaxed);
@@ -8518,6 +9105,7 @@ void nvn_gpu_dispatch(nvn_gpu_cmd ch, nvn_gpu_pipe ph, uint32_t x, uint32_t y, u
                            p->stage_push_off[NVN_GPU_SH_CS], p->stage_push_bytes[NVN_GPU_SH_CS],
                            c->push_data[NVN_GPU_SH_CS] + p->stage_push_off[NVN_GPU_SH_CS]);
     vkCmdBindPipeline(c->cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+    pipe_ring_note(p->key.st, 1);
     // 之前录过缓冲作目标的传输（核心的池镜像同步、缓冲写 / 填 / 拷贝、贴图→缓冲）：契约说之后的读看到新值（nvn_backend.h buf_write），
     // 传输自己只在开头带屏障，这里补一道再派发；连续派发之间不加（NVN 不保证无屏障的派发之间的顺序，游戏屏障另走 nvn_gpu_barrier）
     if (c->xfer_dirty && !g_test_no_xfer_bar) full_barrier(c);
@@ -8853,6 +9441,8 @@ nvn_gpu_rc nvn_gpu_tex_create(const nvn_gpu_tex_desc *d, nvn_gpu_tex *out, nvn_g
     uint32_t levels = d->d.levels ? (uint32_t)d->d.levels : 1;
     uint32_t samples = d->d.samples > 1 ? (uint32_t)d->d.samples : 1;
     if (bc_decoded && samples != 1) return fail(err, NVN_GPU_E_UNSUPPORTED, "BC 计算解码不支持多重采样");
+    const int cube_candidate = target == NVN_TEXTURE_TARGET_2D_ARRAY && layers >= 6 &&
+                               d->d.width == d->d.height && samples == 1;
 
     VkImageUsageFlags usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     if (d->usage & NVN_GPU_TEX_SAMPLED) usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
@@ -8860,7 +9450,9 @@ nvn_gpu_rc nvn_gpu_tex_create(const nvn_gpu_tex_desc *d, nvn_gpu_tex *out, nvn_g
         usage |= nvn_vk_format_is_depth(fmt) ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     }
     if (d->usage & NVN_GPU_TEX_STORAGE) usage |= VK_IMAGE_USAGE_STORAGE_BIT;
-    if (bc_decoded && bc1_astc_storage((uint32_t)d->d.format, d, itype, layers, iflags, &fmt)) sample_fmt = fmt;
+    // 紧凑 ASTC 存储也须支持底图可建立的立方体视图，否则保留 RGBA8 解码。
+    const VkImageCreateFlags astc_flags = iflags | (cube_candidate ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0);
+    if (bc_decoded && bc1_astc_storage((uint32_t)d->d.format, d, itype, layers, astc_flags, &fmt)) sample_fmt = fmt;
     // 可改格式的三种（见 tex_fmt_allowed 上的说明）：any_fmt = 自由 MUTABLE；fmt_list = MUTABLE + 格式列表；都不是 = 不开 MUTABLE
     const int want_view = (d->usage & NVN_GPU_TEX_VIEW_FMT) != 0;
     const int plain = want_view && !bc_decoded && sample_fmt == fmt && !(usage & VK_IMAGE_USAGE_STORAGE_BIT);
@@ -8905,7 +9497,7 @@ nvn_gpu_rc nvn_gpu_tex_create(const nvn_gpu_tex_desc *d, nvn_gpu_tex *out, nvn_g
         if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)) { iflags |= VK_IMAGE_CREATE_EXTENDED_USAGE_BIT; ext_usage = 1; }
     }
     int cube_compat = 0;
-    if (target == NVN_TEXTURE_TARGET_2D_ARRAY && layers >= 6 && d->d.width == d->d.height && samples == 1 && !bc_decoded) {
+    if (cube_candidate) {
         VkImageFormatProperties ip = {0};
         VkImageCreateFlags flags = iflags | VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT | mut_flag;
         if (vkGetPhysicalDeviceImageFormatProperties(g.phys, fmt, itype, VK_IMAGE_TILING_OPTIMAL, usage, flags, &ip) == VK_SUCCESS &&
@@ -9006,19 +9598,34 @@ nvn_gpu_rc nvn_gpu_tex_create(const nvn_gpu_tex_desc *d, nvn_gpu_tex *out, nvn_g
         if (vkAllocateMemory(g.d, &exact, NULL, &memory) == VK_SUCCESS) {
             t->memory = memory;
             t->memory_dedicated = 1;
+            texsub_note_vk_alloc(1);
         }
     }
     // 显式关闭只禁用偏好。驱动强制专用时不可用普通池代替。
     if (type != UINT32_MAX && !t->memory && !required) {
-        if (texmem_on()) t->memory = texmem_take(req.size, type, &t->mem_size);
+        // nvk_texmem=0 的夹具要 1:1 真分配计数：子分配随显存池一起关
+        if (!preferred && texmem_on() && texsub_on() && req.size <= TEX_SUB_MAX_ALLOC && req.alignment <= TEX_SUB_MAX_ALIGN) {
+            VkDeviceMemory sub_mem = VK_NULL_HANDLE;
+            VkDeviceSize sub_off = 0;
+            int sub_blk = -1;
+            if (texsub_alloc(g.d, req.size, req.alignment, type, &sub_mem, &sub_off, &sub_blk) == 0) {
+                t->memory = sub_mem;
+                t->mem_offset = sub_off;
+                t->sub_block1 = (uint16_t)(sub_blk + 1);
+            }
+        }
+        if (!t->memory && texmem_on()) t->memory = texmem_take(req.size, type, &t->mem_size);
         if (!t->memory) {
             VkDeviceMemory memory;
-            if (vkAllocateMemory(g.d, &ai, NULL, &memory) == VK_SUCCESS) t->memory = memory;
+            if (vkAllocateMemory(g.d, &ai, NULL, &memory) == VK_SUCCESS) {
+                t->memory = memory;
+                texsub_note_vk_alloc(0);
+            }
         }
     }
-    if (!t->memory || vkBindImageMemory(g.d, t->image, t->memory, 0) != VK_SUCCESS) {
+    if (!t->memory || vkBindImageMemory(g.d, t->image, t->memory, t->mem_offset) != VK_SUCCESS) {
         vkDestroyImage(g.d, t->image, NULL);
-        if (t->memory) vkFreeMemory(g.d, t->memory, NULL);
+        tex_release_memory(g.d, t, 0, 0);
         free(t);
         return fail(err, NVN_GPU_E_OOM, "贴图显存分配失败（%ux%u，%u 级）", d->d.width, d->d.height, levels);
     }
@@ -9033,7 +9640,7 @@ nvn_gpu_rc nvn_gpu_tex_create(const nvn_gpu_tex_desc *d, nvn_gpu_tex *out, nvn_g
     vi.subresourceRange = (VkImageSubresourceRange){(t->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) ? VK_IMAGE_ASPECT_DEPTH_BIT : t->aspect, 0, levels, 0, itype == VK_IMAGE_TYPE_3D ? 1 : layers};   // 深度模板格式：采样只取深度面
     if (vkCreateImageView(g.d, &vi, NULL, &t->view) != VK_SUCCESS) {
         vkDestroyImage(g.d, t->image, NULL);
-        vkFreeMemory(g.d, t->memory, NULL);
+        tex_release_memory(g.d, t, 0, 0);
         free(t);
         return fail(err, NVN_GPU_E_OOM, "默认贴图视图创建失败");
     }
@@ -9044,7 +9651,7 @@ nvn_gpu_rc nvn_gpu_tex_create(const nvn_gpu_tex_desc *d, nvn_gpu_tex *out, nvn_g
         pc_drop_view(t->view);
         vkDestroyImageView(g.d, t->view, NULL);
         vkDestroyImage(g.d, t->image, NULL);
-        vkFreeMemory(g.d, t->memory, NULL);
+        tex_release_memory(g.d, t, 0, 0);
         free(t);
         return fail(err, NVN_GPU_E_OOM, "待转布局表分配失败");
     }
@@ -9502,14 +10109,16 @@ nvn_gpu_rc nvn_gpu_samp_create(const samp_par *p, nvn_gpu_samp *out, nvn_gpu_err
         cb.pNext = ci.pNext;
         ci.pNext = &cb;
     }
-    if (s->reduction) {
-        s->average_info = ci;
-        s->average_info.pNext = NULL;
-        s->average_custom = custom;
+    s->compare_enabled = ci.compareEnable;
+    if (s->reduction || s->compare_enabled) {
+        s->plain_info = ci;
+        s->plain_info.compareEnable = VK_FALSE;
+        s->plain_info.pNext = NULL;
+        s->plain_custom = custom;
         if (custom) {
-            s->average_border = cb;
-            s->average_border.pNext = NULL;
-            s->average_info.pNext = &s->average_border;
+            s->plain_border = cb;
+            s->plain_border.pNext = NULL;
+            s->plain_info.pNext = &s->plain_border;
         }
     }
     if (vkCreateSampler(g.d, &ci, NULL, &s->sampler) != VK_SUCCESS) {
@@ -9522,6 +10131,7 @@ nvn_gpu_rc nvn_gpu_samp_create(const samp_par *p, nvn_gpu_samp *out, nvn_gpu_err
         ii.pNext = NULL;   // 全最近点：归约不起作用，也不要求视图格式有 FILTER_MINMAX
         ii.magFilter = ii.minFilter = VK_FILTER_NEAREST; ii.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
         ii.anisotropyEnable = VK_FALSE; ii.maxAnisotropy = 1.0f;
+        ii.compareEnable = VK_FALSE;   // 整数颜色视图不提供 Dref。
         ii.borderColor = custom ? VK_BORDER_COLOR_INT_CUSTOM_EXT : fixed_int[preset_i];
         if (custom) {
             cbi.pNext = ii.pNext == &cb ? cb.pNext : ii.pNext;   // 换掉浮点那份，链上其余结构不动
@@ -10023,6 +10633,142 @@ static int bc_src_check(struct nvn_gpu_cmd_s *c, struct nvn_gpu_tex_s *t, uint32
 
 #include "backend_vulkan_bc1_astc.inc"
 
+// BC 段内解码临时资源复用池（开关 nvk_bc_pool_mb = 池上限 MiB，缺省 128；0 = 关，照旧每片现建现拆）。
+// 原先每个切片（每张贴图的每个 mip / 层）在回放线程上同步建一整套：临时图 + 输入块图各一次 vkCreateImage 和独立的
+//   vkAllocateMemory、两个视图、一个描述符池与集，段完成后全部销毁。进新场景时一帧首传几百张贴图，这套建拆就是上千次驱动调用
+//   （12-06 帧 955：一窗释放 1245 套，那一帧 802 毫秒，上屏处等回放跑空）。
+// 一套资源完全由（临时图格式、NVN 格式、宽、高）决定：描述符集只指向它自己的两个视图、管线按 NVN 格式选，
+//   所以整套原样复用。安全性：解码开头两张图都从 UNDEFINED 转（内容整张覆写）；只在段完成（或放弃并清空录制队列）后才放回，
+//   之后取用的段按队列顺序排在它后面。池里的套不被任何在途段引用，超上限时从最旧的直接销毁。
+// BC 段内解码临时图的显存子分配（开关 nvk_bc_sub，缺省开；0 = 每张图独占一次 vkAllocateMemory，旧行为）。
+// 原先每个切片两次独立分配（临时图 + 输入块图），进新场景一帧首传几百张就是上千次 vkAllocateMemory；复用池只救得了重复尺寸，
+//   首次进场景的贴图尺寸各异，根上要去掉「每片一次分配」。做法：按内存类型开 16 MiB 大块，块内按空闲区间表首次适配切，
+//   释放时把区间还回并与左右相邻空闲区间合并。切片随段释放 / 进复用池 / 从池里逐出时还回；块空了留着复用，
+//   空块合计超过 nvk_bc_sub_keep_mb（缺省 64）才真释放。大于块四分之一的请求不切，照旧独占分配。
+//   安全性：区间只在持有它的图销毁后才还回（段完成或放弃并清空录制队列之后），之后切到同一区间的图从 UNDEFINED 转、整张覆写。
+enum { BCSUB_BLK = 16u << 20, BCSUB_FREE_MAX = 4096 };
+struct bcsub_blk { VkDeviceMemory mem; uint32_t type, nfr, live; struct { VkDeviceSize off, len; } fr[BCSUB_FREE_MAX]; struct bcsub_blk *next; };
+static pthread_mutex_t g_bcsub_mu = PTHREAD_MUTEX_INITIALIZER;
+static struct bcsub_blk *g_bcsub; static int g_bcsub_nblk; static uint64_t g_bcsub_n, g_bcsub_real;
+static int bc_sub_on(void) { static int v = -1; if (v < 0) v = nvn_plat_flag("nvk_bc_sub", 1) != 0; return v; }
+static uint64_t bc_sub_keep(void) { static int64_t v = -1; if (v < 0) v = (int64_t)nvn_plat_flag("nvk_bc_sub_keep_mb", 64) << 20; return (uint64_t)v; }
+static int bcsub_cut(struct bcsub_blk *b, const VkMemoryRequirements *mr, VkDeviceSize *off) {   // 持 g_bcsub_mu：首次适配
+    const VkDeviceSize al = mr->alignment ? mr->alignment : 1;
+    for (uint32_t i = 0; i < b->nfr; i++) {
+        const VkDeviceSize lo = b->fr[i].off, hi = lo + b->fr[i].len, st = (lo + al - 1) / al * al;
+        if (st + mr->size > hi) continue;
+        const VkDeviceSize tail_off = st + mr->size, tail_len = hi - tail_off;
+        if (st > lo && tail_len) {   // 两头都剩：拆成两段
+            if (b->nfr >= BCSUB_FREE_MAX) continue;
+            memmove(&b->fr[i + 2], &b->fr[i + 1], (size_t)(b->nfr - i - 1) * sizeof b->fr[0]); b->nfr++;
+            b->fr[i].len = st - lo; b->fr[i + 1].off = tail_off; b->fr[i + 1].len = tail_len;
+        } else if (st > lo) b->fr[i].len = st - lo;
+        else if (tail_len) { b->fr[i].off = tail_off; b->fr[i].len = tail_len; }
+        else { memmove(&b->fr[i], &b->fr[i + 1], (size_t)(b->nfr - i - 1) * sizeof b->fr[0]); b->nfr--; }
+        *off = st; b->live++; return 1;
+    }
+    return 0;
+}
+static int bc_sub_alloc(uint32_t type, const VkMemoryRequirements *mr, VkDeviceMemory *mem, VkDeviceSize *off, void **blk) {
+    if (!bc_sub_on() || !mr->size || mr->size > BCSUB_BLK / 4 || !(mr->memoryTypeBits & (1u << type))) return -1;
+    pthread_mutex_lock(&g_bcsub_mu);
+    struct bcsub_blk *b = g_bcsub;
+    for (; b; b = b->next) if (b->type == type && bcsub_cut(b, mr, off)) break;
+    if (!b) {
+        b = calloc(1, sizeof *b);
+        VkMemoryAllocateInfo ai = {0}; ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO; ai.allocationSize = BCSUB_BLK; ai.memoryTypeIndex = type;
+        if (!b || vkAllocateMemory(g.d, &ai, NULL, &b->mem) != VK_SUCCESS) { free(b); pthread_mutex_unlock(&g_bcsub_mu); return -1; }
+        b->type = type; b->nfr = 1; b->fr[0].off = 0; b->fr[0].len = BCSUB_BLK; b->next = g_bcsub; g_bcsub = b; g_bcsub_nblk++; __atomic_fetch_add(&g_bcsub_real, 1, __ATOMIC_RELAXED);
+        bcsub_cut(b, mr, off);
+    }
+    g_bcsub_n++;
+    pthread_mutex_unlock(&g_bcsub_mu);
+    *mem = b->mem; *blk = b; return 0;
+}
+static void bc_sub_free(VkDeviceMemory mem, VkDeviceSize off, VkDeviceSize len, void *blk) {
+    (void)mem; struct bcsub_blk *b = blk; VkDeviceMemory drop = VK_NULL_HANDLE;
+    pthread_mutex_lock(&g_bcsub_mu);
+    uint32_t i = 0; while (i < b->nfr && b->fr[i].off < off) i++;   // 按偏移有序插入，再并左右
+    const int left = i > 0 && b->fr[i - 1].off + b->fr[i - 1].len == off, right = i < b->nfr && off + len == b->fr[i].off;
+    if (left && right) { b->fr[i - 1].len += len + b->fr[i].len; memmove(&b->fr[i], &b->fr[i + 1], (size_t)(b->nfr - i - 1) * sizeof b->fr[0]); b->nfr--; }
+    else if (left) b->fr[i - 1].len += len;
+    else if (right) { b->fr[i].off = off; b->fr[i].len += len; }
+    else if (b->nfr < BCSUB_FREE_MAX) { memmove(&b->fr[i + 1], &b->fr[i], (size_t)(b->nfr - i) * sizeof b->fr[0]); b->fr[i].off = off; b->fr[i].len = len; b->nfr++; }
+    // 区间表满（极端碎片）时这一小段不再回收，直到整块随设备拆除；live 照减，块空的判断以 live 为准
+    b->live--;
+    if (!b->live) {   // 块空了：空块合计超过保留上限才真释放
+        b->nfr = 1; b->fr[0].off = 0; b->fr[0].len = BCSUB_BLK;
+        uint64_t idle = 0; for (struct bcsub_blk *x = g_bcsub; x; x = x->next) if (!x->live) idle += BCSUB_BLK;
+        if (idle > bc_sub_keep()) {
+            for (struct bcsub_blk **pp = &g_bcsub; *pp; pp = &(*pp)->next) if (*pp == b) { *pp = b->next; break; }
+            g_bcsub_nblk--; drop = b->mem;
+        } else b = NULL;
+    } else b = NULL;
+    pthread_mutex_unlock(&g_bcsub_mu);
+    if (drop) { vkFreeMemory(g.d, drop, NULL); free(blk); }
+}
+static void bc_sub_stats(uint64_t *subs, uint64_t *reals, uint64_t *bytes, int *nblk) {
+    pthread_mutex_lock(&g_bcsub_mu); *subs = g_bcsub_n; *reals = __atomic_load_n(&g_bcsub_real, __ATOMIC_RELAXED); *nblk = g_bcsub_nblk; *bytes = (uint64_t)g_bcsub_nblk * BCSUB_BLK; pthread_mutex_unlock(&g_bcsub_mu);
+}
+static void bc_sub_drain(void) {   // 设备拆除前（复用池已清空、没有段在用切片）
+    pthread_mutex_lock(&g_bcsub_mu);
+    while (g_bcsub) { struct bcsub_blk *b = g_bcsub; g_bcsub = b->next; vkFreeMemory(g.d, b->mem, NULL); free(b); }
+    g_bcsub_nblk = 0;
+    pthread_mutex_unlock(&g_bcsub_mu);
+}
+static void bc_temp_mem_free(struct bc_temp *b) {
+    if (!b->memory) return;
+    if (b->mem_blk) bc_sub_free(b->memory, b->mem_off, b->mem_len, b->mem_blk); else vkFreeMemory(g.d, b->memory, NULL);
+    b->memory = VK_NULL_HANDLE;
+}
+enum { BC_POOL_N = 512 };
+static pthread_mutex_t g_bcpool_mu = PTHREAD_MUTEX_INITIALIZER;
+static struct bc_temp *g_bcpool[BC_POOL_N]; static int g_bcpool_n; static uint64_t g_bcpool_bytes, g_bcpool_hit, g_bcpool_miss;
+static uint64_t bc_pool_cap(void) { static int64_t v = -1; if (v < 0) v = (int64_t)nvn_plat_flag("nvk_bc_pool_mb", 128) << 20; return (uint64_t)v; }
+static void bc_temp_destroy(struct bc_temp *b) {
+    nvn_vk_bcdec_rec_free(g.dev, &b->rec);
+    if (b->image) vkDestroyImage(g.d, b->image, NULL);
+    bc_temp_mem_free(b);
+    free(b);
+}
+static struct bc_temp *bc_pool_take(const struct nvn_gpu_tex_s *t, VkExtent3D ext) {   // 回放线程：命中就整套拿走
+    if (!bc_pool_cap()) return NULL;
+    const uint32_t fmt = (uint32_t)t->format;
+    struct bc_temp *r = NULL;
+    pthread_mutex_lock(&g_bcpool_mu);
+    for (int i = g_bcpool_n - 1; i >= 0; i--) {
+        struct bc_temp *b = g_bcpool[i];
+        if (b->k_fmt == fmt && b->k_nvn == t->nvn_format && b->k_w == ext.width && b->k_h == ext.height) {
+            r = b; g_bcpool_bytes -= b->k_bytes; memmove(&g_bcpool[i], &g_bcpool[i + 1], (size_t)(g_bcpool_n - 1 - i) * sizeof *g_bcpool); g_bcpool_n--; break;
+        }
+    }
+    if (r) g_bcpool_hit++; else g_bcpool_miss++;
+    pthread_mutex_unlock(&g_bcpool_mu);
+    if (r) r->next = NULL;
+    return r;
+}
+static void bc_pool_put(struct bc_temp *b) {   // 段释放时：放回池尾（最新），超上限从池头（最旧）销毁
+    const uint64_t cap = bc_pool_cap();
+    if (!cap || !b->k_bytes || b->k_bytes > cap) { bc_temp_destroy(b); return; }
+    struct bc_temp *ev[BC_POOL_N]; int nev = 0;
+    pthread_mutex_lock(&g_bcpool_mu);
+    while (g_bcpool_n && (g_bcpool_n >= BC_POOL_N || g_bcpool_bytes + b->k_bytes > cap)) {
+        ev[nev++] = g_bcpool[0]; g_bcpool_bytes -= g_bcpool[0]->k_bytes; memmove(&g_bcpool[0], &g_bcpool[1], (size_t)(g_bcpool_n - 1) * sizeof *g_bcpool); g_bcpool_n--;
+    }
+    g_bcpool[g_bcpool_n++] = b; g_bcpool_bytes += b->k_bytes;
+    pthread_mutex_unlock(&g_bcpool_mu);
+    for (int i = 0; i < nev; i++) bc_temp_destroy(ev[i]);
+}
+static void bc_pool_drain(void) {   // 设备拆除前
+    pthread_mutex_lock(&g_bcpool_mu);
+    while (g_bcpool_n) bc_temp_destroy(g_bcpool[--g_bcpool_n]);
+    g_bcpool_bytes = 0;
+    pthread_mutex_unlock(&g_bcpool_mu);
+}
+void nvn_vk_bc_pool_trim(void) { bc_pool_drain(); }
+static void bc_pool_stats(uint64_t *hit, uint64_t *miss, uint64_t *bytes, int *n) {
+    pthread_mutex_lock(&g_bcpool_mu); *hit = g_bcpool_hit; *miss = g_bcpool_miss; *bytes = g_bcpool_bytes; *n = g_bcpool_n; pthread_mutex_unlock(&g_bcpool_mu);
+}
 // 解码用的临时图：解出来的像素先落在这里（带 STORAGE 的可变格式），再按区域拷进目标贴图（bc_upload 与缓冲 → BC 贴图共用）。
 static struct bc_temp *bc_temp_image(const struct nvn_gpu_tex_s *t, VkExtent3D ext) {
     struct bc_temp *tmp = calloc(1, sizeof *tmp);
@@ -10035,12 +10781,18 @@ static struct bc_temp *bc_temp_image(const struct nvn_gpu_tex_s *t, VkExtent3D e
     if (vkCreateImage(g.d, &ci, NULL, &tmp->image) != VK_SUCCESS) goto fail;
     vkGetImageMemoryRequirements(g.d, tmp->image, &mr);
     ai.allocationSize = mr.size; ai.memoryTypeIndex = s2a_vk_memory_type(g.dev, mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, NULL);
-    if (ai.memoryTypeIndex == UINT32_MAX || vkAllocateMemory(g.d, &ai, NULL, &tmp->memory) != VK_SUCCESS ||
-        vkBindImageMemory(g.d, tmp->image, tmp->memory, 0) != VK_SUCCESS) goto fail;
+    if (ai.memoryTypeIndex == UINT32_MAX) goto fail;
+    tmp->mem_len = mr.size;
+    if (bc_sub_alloc(ai.memoryTypeIndex, &mr, &tmp->memory, &tmp->mem_off, &tmp->mem_blk) != 0) {   // 切不出来：独占一次分配
+        tmp->mem_off = 0; tmp->mem_blk = NULL;
+        if (vkAllocateMemory(g.d, &ai, NULL, &tmp->memory) != VK_SUCCESS) { tmp->memory = VK_NULL_HANDLE; goto fail; }
+        __atomic_fetch_add(&g_bcsub_real, 1, __ATOMIC_RELAXED);
+    }
+    if (vkBindImageMemory(g.d, tmp->image, tmp->memory, tmp->mem_off) != VK_SUCCESS) goto fail;
     return tmp;
 fail:
     if (tmp->image) vkDestroyImage(g.d, tmp->image, NULL);
-    if (tmp->memory) vkFreeMemory(g.d, tmp->memory, NULL);
+    bc_temp_mem_free(tmp);
     free(tmp);
     return NULL;
 }
@@ -10112,11 +10864,16 @@ static int bc_record_slice(struct nvn_gpu_cmd_s *c, struct nvn_gpu_tex_s *t, VkB
     c->xfer_dirty = 1;   // 缓冲作目标的传输：下一次计算派发前要补全屏障（见 nvn_gpu_dispatch）
     free(rg);
     if (bc1_astc_image(t)) return bc1_astc_encode(c, t, sb, soff, bh * (packed_row / 8), level, layer, off, ext);
-    struct bc_temp *tmp = bc_temp_image(t, ext);
-    if (!tmp) { set_sticky(c, NVN_GPU_E_OOM, "BC 上传：临时图分配失败"); return 0; }
-    if (nvn_vk_bcdec_prepare(g.bc, g.dev, tmp->image, t->nvn_format, ext.width, ext.height, 0, 0, &tmp->rec, why, sizeof why) != 0) {
-        vkDestroyImage(g.d, tmp->image, NULL); vkFreeMemory(g.d, tmp->memory, NULL); free(tmp);
-        set_sticky(c, NVN_GPU_E_DEVICE, "BC 解码失败：%s", why); return 0;
+    struct bc_temp *tmp = bc_pool_take(t, ext);   // 复用池命中：整套资源（两张图、显存、视图、描述符）原样再用
+    if (!tmp) {
+        tmp = bc_temp_image(t, ext);
+        if (!tmp) { set_sticky(c, NVN_GPU_E_OOM, "BC 上传：临时图分配失败"); return 0; }
+        if (nvn_vk_bcdec_prepare(g.bc, g.dev, tmp->image, t->nvn_format, ext.width, ext.height, 0, 0, &tmp->rec, why, sizeof why) != 0) {
+            vkDestroyImage(g.d, tmp->image, NULL); bc_temp_mem_free(tmp); free(tmp);
+            set_sticky(c, NVN_GPU_E_DEVICE, "BC 解码失败：%s", why); return 0;
+        }
+        tmp->k_fmt = (uint32_t)t->format; tmp->k_nvn = t->nvn_format; tmp->k_w = ext.width; tmp->k_h = ext.height;
+        tmp->k_bytes = tmp->mem_len + tmp->rec.in_len;
     }
     bc_record_decode(c, &tmp->rec, tmp->image, sb, soff, ext.width, ext.height, t->nvn_format);
     c->desc_layout = VK_NULL_HANDLE;   // 计算绑定点被解码占过：下一次派发重绑描述符组
@@ -10130,6 +10887,7 @@ static int bc_decoder_ready(struct nvn_gpu_cmd_s *c) {
     char why[192] = {0};
     pthread_mutex_lock(&g_submit_mu);
     int ready = g.bc || nvn_vk_bcdec_create(g.dev, &g.bc, why, sizeof why) == 0;
+    if (ready) nvn_vk_bcdec_set_suballoc(g.bc, bc_sub_alloc, bc_sub_free);
     pthread_mutex_unlock(&g_submit_mu);
     if (!ready) set_sticky(c, NVN_GPU_E_DEVICE, "BC 解码初始化失败：%s", why);
     return ready;
@@ -10303,12 +11061,6 @@ void nvn_gpu_tex_upload(nvn_gpu_cmd ch, nvn_gpu_tex th, uint32_t level, uint32_t
 void nvn_gpu_clear_rect(nvn_gpu_cmd ch, const nvn_gpu_clear *d) {
     struct nvn_gpu_cmd_s *c = ch;
     if (!c || !rc_is(c->sticky, NVN_GPU_OK)) return;
-    {   // 通道内清除写附件：给本通道各附件的图记一笔写（反馈快照记脏，见 feedback_borrow）
-        const nvn_gpu_pass_desc *pd = &c->pass_desc;
-        for (uint32_t i = 0; i < pd->ncolor && i < 8; i++) if (pd->color[i].view && pd->color[i].view->tex) fb_img_written(pd->color[i].view->tex->image);
-        if (pd->depth.view && pd->depth.view->tex) fb_img_written(pd->depth.view->tex->image);
-        if (pd->stencil.view && pd->stencil.view->tex) fb_img_written(pd->stencil.view->tex->image);
-    }
     if (!c->in_pass) { set_sticky(c, NVN_GPU_E_ORDER, "clear_rect 在通道外"); return; }
     es_reset(c);   // 内部画一笔整屏三角形：换管线（只声明了部分动态状态）、改视口裁剪与模板、写 push；下一笔绘制全部重发（#708）
     if (!d || (d->color < 0 && !d->depth && !d->stencil)) { set_sticky(c, NVN_GPU_E_ARG, "clear_rect 什么都不清"); return; }
@@ -10323,6 +11075,7 @@ void nvn_gpu_clear_rect(nvn_gpu_cmd ch, const nvn_gpu_clear *d) {
     if (!cm || !sm) { set_sticky(c, NVN_GPU_E_ARG, "clear_rect 写掩码为 0（颜色 %#x 模板 %#x）", (unsigned)d->color_mask, (unsigned)d->stencil_mask); return; }
     if (c->feedback_read_mask && !feedback_restart(c, 0, 0)) return;
     if (!pass_ensure_area(c, (VkRect2D){{d->x, d->y}, {d->w, d->h}})) return;
+    pass_materialize(c);
     // 一律画一笔整屏三角形（backend_vulkan_clear.inc：不用附件清除命令，理由见那里）。颜色、深度、模板同一笔做
     clr_draw(c, d->color, cm, &d->value, d->depth != 0, d->stencil ? sm : 0, d->stencil_value, d);
     c->desc_layout = VK_NULL_HANDLE; c->desc_dirty = 0xfu;   // 内部清除改绑状态：下一笔全部重建
@@ -10380,6 +11133,11 @@ void nvn_gpu_compute_to_graphics(nvn_gpu_cmd ch) {
 }
 
 void nvn_gpu_note_texture_barrier(nvn_gpu_cmd ch) { struct nvn_gpu_cmd_s *c = ch; if (c) c->fb_epoch++; }   // 见 nvn_backend.h 与 feedback_borrow
+// 契约 v31（同步自 S2Harmony）：鸿蒙后端用这两项管反馈快照的沿用期。安卓后端的反馈机制（backend_vulkan_feedback.inc）自己在屏障里处理，
+// 这里不记账；通道中间不收通道交段（返回 0），回放侧 nvk_split_idle_pass 的切分在安卓上不生效。
+void nvn_gpu_barrier_note(nvn_gpu_cmd ch, uint32_t nvn_bits) { (void)ch; (void)nvn_bits; }
+int nvn_gpu_cmd_pass_cut_ok(nvn_gpu_cmd ch) { (void)ch; return 0; }
+int nvn_gpu_present_keep_last;   // 核心在挂窗口时设（rp_present_set_surface）；安卓后端不留底，只为链接
 void nvn_gpu_barrier(nvn_gpu_cmd ch, uint32_t nvn_bits) {
     (void)nvn_bits;
     struct nvn_gpu_cmd_s *c = ch;
@@ -10511,10 +11269,15 @@ void nvn_gpu_occlusion(nvn_gpu_cmd ch, int32_t slot) {
     if (!c->in_pass || !c->pass_occl) { set_sticky(c, NVN_GPU_E_ORDER, "遮挡查询只能在声明了 occlusion 的通道里开关"); return; }
     if (!c->qpool) { set_sticky(c, NVN_GPU_E_ARG, "遮挡查询：本段开段时没声明 occlusion_slots"); return; }
     if (slot >= 0 && ((uint32_t)slot >= c->qcount || c->q_used[slot])) { set_sticky(c, NVN_GPU_E_ARG, "遮挡查询槽 %d 越界（本段 %u 槽）或本段已用过", slot, c->qcount); return; }
-    if (c->q_active >= 0) { vkCmdEndQuery(c->cb, c->q_active_pool, c->q_active_idx); c->q_active = -1; }
+    if (c->q_active >= 0 && !c->pending_pass.renderPass)
+        vkCmdEndQuery(c->cb, c->q_active_pool, c->q_active_idx);
+    c->q_active = slot;
     if (slot < 0) return;
-    occl_begin(c, c->qpool, (uint32_t)slot);   // 精确 / 快速计数的选择见 occl_begin
-    c->q_active = slot; c->q_active_pool = c->qpool; c->q_active_idx = (uint32_t)slot; c->q_used[slot] = 1; if ((uint32_t)slot + 1 > c->qmax_used) c->qmax_used = (uint32_t)slot + 1;
+    c->q_active_pool = c->qpool;
+    c->q_active_idx = (uint32_t)slot;
+    c->q_used[slot] = OCC_DECLARED_ONLY;
+    if ((uint32_t)slot + 1 > c->qmax_used) c->qmax_used = (uint32_t)slot + 1;
+    if (!c->pending_pass.renderPass) pass_begin_query(c);
 }
 
 void nvn_gpu_timestamp(nvn_gpu_cmd ch, uint32_t slot, uint32_t type) {
@@ -10544,6 +11307,7 @@ void nvn_gpu_timestamp(nvn_gpu_cmd ch, uint32_t slot, uint32_t type) {
     }
     if (c->wb_active) xfer_batch_flush(c);
     if (c->tb_active) tex_batch_flush(c);
+    pass_materialize(c);
     vkCmdWriteTimestamp(c->cb, type == NVN_COUNTER_TYPE_TIMESTAMP_TOP ?
         VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT : VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, c->report_ts, slot);
     c->report_used |= UINT64_C(1) << slot;
@@ -10847,11 +11611,8 @@ static nvn_gpu_rc commit_impl(nvn_gpu_cmd ch, uint64_t signal, nvn_gpu_done_fn d
     // 结束录制并提交。
     VkResult r = vkEndCommandBuffer(c->cb);
     if (r == VK_SUCCESS) {
-        VkFenceCreateInfo fi;
-        memset(&fi, 0, sizeof fi);
-        fi.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
         VkFence fence = VK_NULL_HANDLE;
-        r = vkCreateFence(g.d, &fi, NULL, &fence);
+        r = fence_acquire(&g, &fence);
         if (r == VK_SUCCESS) {
             VkSubmitInfo si;
             memset(&si, 0, sizeof si);
@@ -10886,7 +11647,7 @@ static nvn_gpu_rc commit_impl(nvn_gpu_cmd ch, uint64_t signal, nvn_gpu_done_fn d
             }
             if (r == VK_ERROR_DEVICE_LOST) device_loss_report(&g, s, LOSS_SUBMIT_UNCERTAIN);
             atomic_store(&g.submitting, NULL);
-            vkDestroyFence(g.d, fence, NULL);
+            fence_release(&g, fence, 0);
             err = err ? err : &(nvn_gpu_err){0};
             fail(err, NVN_GPU_E_DEVICE, "vkQueueSubmit 失败");
         } else {
@@ -11172,8 +11933,8 @@ uint64_t nvn_vk_dbg_dset_stat(int which) {
 // 用例（只给宿主单测）：直接按结构取一个布局（不经管线），k4 = nb 条 {binding, 类型, 数量, 阶段} 四元组；返回布局句柄的数值，0 = 失败。会话开着才能用；布局归布局表，会话收尾销毁。
 uint64_t nvn_vk_dbg_dlay_get(const uint32_t *k4, uint32_t nb);
 uint64_t nvn_vk_dbg_dlay_get(const uint32_t *k4, uint32_t nb) {
-    VkDescriptorSetLayoutBinding b[32];
-    if (nb > 32) return 0;
+    VkDescriptorSetLayoutBinding b[DSET_MAX_BINDINGS];
+    if (nb > DSET_MAX_BINDINGS) return 0;
     for (uint32_t i = 0; i < nb; i++) {
         memset(&b[i], 0, sizeof b[i]);
         b[i].binding = k4[4 * i]; b[i].descriptorType = (VkDescriptorType)k4[4 * i + 1]; b[i].descriptorCount = k4[4 * i + 2]; b[i].stageFlags = (VkShaderStageFlags)k4[4 * i + 3];
@@ -11261,6 +12022,15 @@ void nvn_gpu_vk_test_set_fault(int mode) {
     if (!g_open) return;
     pthread_mutex_lock(&g_mu);
     g.fault_inject = mode;
+    pthread_mutex_unlock(&g_mu);
+}
+
+// 测试钩子：置 / 清设备丢失（只给测试核「设备丢失后取图返回 E_DEVICE、不当超时」；清掉只为同一进程里后面的用例接着跑）。
+void nvn_gpu_vk_test_device_lost(int on) {
+    if (!g_open) return;
+    pthread_mutex_lock(&g_mu);
+    g.device_lost = on != 0;
+    pthread_cond_broadcast(&g_cv);
     pthread_mutex_unlock(&g_mu);
 }
 

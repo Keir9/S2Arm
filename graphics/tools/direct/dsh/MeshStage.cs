@@ -179,7 +179,10 @@ namespace S2A.Dsh
             var names = ps.Select(Name).ToList();
             var plain = ps.Select(p => s_attr.Replace(p, "")).ToList();
             // 计算核本体改成内联函数，阶段内存由包装持有：本体里的提前返回（没东西可写的线程）回到包装，照样交输出。线程变量留在本体里：每线程调一次，同计算核
-            string src = msl[..m.Index] + "static inline __attribute__((always_inline)) void dm_stage_body(" + string.Join(", ", plain.Append($"threadgroup spvUnsafeArray<uint, {words}>& {mem}")) + ")\n{\n"
+            // 网格的本体与入口不许编译器自行融合乘加（fp contract off；任务阶段不出位置，不加）：本体把位置先写进阶段内存、入口再读出交 set_vertex，位置上的 invariant 管不到写入之前的运算；
+            //   缺省编译下 a * b + c 成 llvm.fmuladd，后端融不融看上下文，深度预通道与着色通道两支网格就可能差一个最低位（花瓣边上的白线）。
+            //   客体的 FFMA 本来就译成显式 fma()，关掉的只是客体分开写的 FMUL + FADD 被私自并成一条，同原硬件的算法
+            string src = msl[..m.Index] + (kind == "ms" ? "#pragma METAL fp contract(off)\n" : "") + "static inline __attribute__((always_inline)) void dm_stage_body(" + string.Join(", ", plain.Append($"threadgroup spvUnsafeArray<uint, {words}>& {mem}")) + ")\n{\n"
                 + (local.Length > 0 ? "    " + local + "\n" : "") + msl[(m.Index + m.Length)..];
             // 先提取阶段内存，再在本体插入护栏声明，保留原始计算核开头供匹配。
             src = GuardLoops(src);
@@ -266,7 +269,10 @@ namespace S2A.Dsh
             var vm = Members(i.Vertex);
             var pm = Members(i.Primitive);
             if (!vm.Any(x => x.N == null)) throw new DshError("mesh stage failed", "ms: SPH 没开位置分量");
-            head += "struct dm_vertex_t {\n    float4 position [[position]];\n" + string.Concat(vm.Where(x => x.N != null).Select(x => $"    float4 a{x.N} [[user(locn{x.N})]];\n")) + "};\n"
+            // 位置带 invariant（同顶点着色器 [[position, invariant]]、编译带 -fpreserve-invariance）：深度预通道与着色通道常是两支不同的网格着色器，
+            //   一支只算位置、一支连材质一起算；不带 invariant 时编译器可以把两支的位置算法排得不同（乘加融合、运算次序），深度差一个最低位，
+            //   着色通道的「等于」深度测试在三角形边上的像素失败，先画满整屏的天空色就从这些像素露出来（植被、浮在水面的叶子一闪一闪的白块）
+            head += "struct dm_vertex_t {\n    float4 position [[position, invariant]];\n" + string.Concat(vm.Where(x => x.N != null).Select(x => $"    float4 a{x.N} [[user(locn{x.N})]];\n")) + "};\n"
                   + (pm.Count > 0 ? "struct dm_prim_t {\n" + string.Concat(pm.Select(x => $"    float4 p{x.N} [[user(locn{x.N})]];\n")) + "};\n" : "")
                   + $"using dm_mesh_t = metal::mesh<dm_vertex_t, {(pm.Count > 0 ? "dm_prim_t" : "void")}, {i.MaxV}, {i.MaxP}, metal::topology::triangle>;\n";
             string Block(string v) => $"{outw}u + ({v} / {BLOCK}u) * {vstride}u + {v} % {BLOCK}u";
@@ -342,8 +348,8 @@ namespace S2A.Dsh
                     + $"        b = {PBlock("dm_p")};\n{xsets}"
                     + "        dm_vb[n] = v;\n        dm_ib[n] = dm_v0 + n;\n    }\n}\n";
             }
-            string xhead = "struct dm_xvertex_t {\n    float4 position [[position]];\n" + string.Concat(vm.Where(x => x.N != null).Select(x => $"    float4 a{x.N} [[user(locn{x.N})]];\n"))
-                         + string.Concat(pm.Select(x => $"    float4 p{x.N} [[user(locn{x.N})]];\n")) + "};\n";
+            string xhead = "struct dm_xvertex_t {\n    float4 position [[position, invariant]];\n" + string.Concat(vm.Where(x => x.N != null).Select(x => $"    float4 a{x.N} [[user(locn{x.N})]];\n"))
+                         + string.Concat(pm.Select(x => $"    float4 p{x.N} [[user(locn{x.N})]];\n")) + "};\n";   // 位置 invariant：同 dm_vertex_t
             string emuMc = pm.Count == 0
                 ? EntryMc("main0_mc", true) + "\n" + EntryMc("main0_mc_z", false) + "\nvertex dm_vertex_t main0_mv(const device dm_vertex_t* dm_vb [[buffer(" + EMU_SLOT + ")]], uint dm_vid [[vertex_id]]) { return dm_vb[dm_vid]; }\n"
                 : xhead + EntryMcX("main0_mc", true) + "\n" + EntryMcX("main0_mc_z", false) + "\nvertex dm_xvertex_t main0_mv(const device dm_xvertex_t* dm_vb [[buffer(" + EMU_SLOT + ")]], uint dm_vid [[vertex_id]]) { return dm_vb[dm_vid]; }\n";

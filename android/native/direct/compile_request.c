@@ -509,6 +509,13 @@ int s2a_compile_request_build(const struct s2a_compile_request_input *in,
         GS_BOOL("tessCw", 1, (tm & 0x100) != 0);
         GS_STR("tessPatchType", 1, patch[tm & 3]);
         GS_STR("tessSpacing", 1, spacing[(tm >> 4) & 3]);
+    } else if (!(stage_mask & 0x18u)) {
+        // 没有曲面阶段（tcs / tes）：这三项编译器照样必填（DirectProgram.cs），但只有曲面阶段读它，取值不影响结果；
+        //   写固定值 = tess_mode 1（三角、等距、逆时针，同 nvk_shader.c 与 iOS dmsh_xlate 的缺省）。原先记缺口不写，
+        //   NVN2 着色器的控制段没有 +0x744，整笔被编译器按 MISSING_FIELD 拒掉
+        GS_BOOL("tessCw", 1, 0);
+        GS_STR("tessPatchType", 1, "Triangles");
+        GS_STR("tessSpacing", 1, "EqualSpacing");
     } else {
         (void)append_gap(gaps, gaps_size, "graphicsState.tessCw/tessPatchType/tessSpacing",
                          "域着色器控制段的曲面模式");

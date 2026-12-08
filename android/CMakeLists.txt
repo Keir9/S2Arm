@@ -114,19 +114,19 @@ if(ANDROID)
     add_dependencies(s2arm_android s2a_jni_abi)
     target_include_directories(s2arm_android PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
     if(S2A_ANDROID_NATIVE_MODE STREQUAL "game")
-        # 编解码静态库（libs2a_avc.a / libs2a_opus.a / libs2a_vpx.a）由
+        # 编解码静态库（libs2a_avc.a / libs2a_opus.a / libs2a_vpx.a / libs2a_dav1d.a）由
         # android/codecs/build.sh 产出；此前 Android 侧没有任何地方链接它们，
         # game 模式恒定缺 18 个编解码符号。传参：
-        # -DS2A_ANDROID_CODEC_LIBS="libs2a_avc.a;libs2a_opus.a;libs2a_vpx.a"
+        # -DS2A_ANDROID_CODEC_LIBS="libs2a_avc.a;libs2a_opus.a;libs2a_vpx.a;libs2a_dav1d.a"
         # 未显式给出时先按 android/codecs/build.sh 的缓存约定自动找；仍找不到只告警——
         # 链接期会以缺符号暴露（现状），不能让只做链接门禁的配置（ctest_link 的 game 档）
         # 在 configure 阶段就红。
+        include(core-link/CodecArchives.cmake)
         if(NOT S2A_ANDROID_CODEC_LIBS)
             set(_codec_cache "$ENV{S2A_BUILD_CACHE}")
             if(NOT _codec_cache)
                 set(_codec_cache "$ENV{HOME}/.cache/s2arm-build")
             endif()
-            include(core-link/CodecArchives.cmake)
             s2a_android_codec_archives(S2A_ANDROID_CODEC_LIBS "${_codec_cache}")
         endif()
         foreach(codec_lib IN LISTS S2A_ANDROID_CODEC_LIBS)
@@ -146,6 +146,13 @@ if(ANDROID)
         # 要装载器的模块表（game 模式才有）和共用前端（VK 引擎才编）都在，所以放在这里而不是前端源列表。
         if(S2A_ANDROID_VK_ENGINE)
             target_sources(s2arm_android PRIVATE native/nvn/nvn_drvinfo_android.c)
+            # Switch 2：宿主触发的 SystemEvent 与 nn::vi::GetDisplayVsyncEvent 的宿主实现（构造函数登记进 nvn2.c 的接管表；不链则游戏走 sdk 原路径要 nn::gs，
+            #   起局后崩，D-3XCK）。要装载器的 guest_sym（game 模式才有），所以同 nvn_drvinfo_android.c 放这里，不进共用前端源列表
+            target_sources(s2arm_android PRIVATE ../graphics/nvn/gfx/nvn/nvn2_vi.c)
+            # Switch 2：nn::codec 视频解码 / nn::syncpt / nn::gs / NVN2 原生图像的宿主实现（s2a_codec_entry，direct_session.c ns2_sdk_entry 最后问）。
+            #   不链则游戏进视频走 sdk 原路径要 gsv 会话、锁空指针崩（D-EVGS、D-MY45）。VP9 / VP8 用上面 S2A_ANDROID_CODEC_LIBS 的 libs2a_vpx.a，
+            #   H.264 用其中的 libs2a_avc.a（libavc）；没有对应后端的部分（AV1 没链 dav1d、H.264 编码）在文件里按 CV_VT 关掉。要 guest_sym（game 模式才有），同 nvn2_vi.c 放这里
+            target_sources(s2arm_android PRIVATE ../graphics/nvn/gfx/nvn/nvn2_codec.c)
             set_source_files_properties(native/nvn/nvn_drvinfo_android.c PROPERTIES COMPILE_OPTIONS "-Wno-error")
         endif()
         # Bionic exposes process_vm_readv (used by crash.c's safe frame read)
@@ -173,6 +180,7 @@ if(ANDROID)
     target_link_libraries(s2arm_android PRIVATE s2arm_android_memory android log vulkan aaudio mediandk)
     if(S2A_ANDROID_NATIVE_MODE STREQUAL "game")
         target_link_libraries(s2arm_android PRIVATE ${S2A_ANDROID_CODEC_LIBS})
+        s2a_android_codec_force_shims(s2arm_android "${S2A_ANDROID_CODEC_LIBS}")
         # 窄 shim：选驱动时把实例创建入口路由到 adrenotools 的私有 loader；其余 Vulkan 命令不变。
         target_compile_definitions(s2arm_android PRIVATE S2A_ANDROID_VK_LOADER_SHIM=1)
         target_link_options(s2arm_android PRIVATE
@@ -249,6 +257,15 @@ if(ANDROID)
         target_compile_definitions(s2arm_android PRIVATE S2A_CS_STATIC=1)
         # Archive symbols (managed code, runtime) stay inside this library.
         target_link_libraries(s2arm_android PRIVATE "${cs_static}/libs2a_cs.a" ${cs_link_inputs} -Wl,--exclude-libs,ALL)
+        if(S2A_ANDROID_NATIVE_MODE STREQUAL "game")
+            # 托管阻塞等待登记安全等待（thread_android.inc __wrap_SystemNative_LowLevelMonitor_*）：
+            # 客体线程在宿主回调里卡在 WaitHandle.WaitOne 上时，停世界不必等它。
+            target_link_options(s2arm_android PRIVATE
+                -Wl,--wrap=SystemNative_LowLevelMonitor_Wait
+                -Wl,--wrap=SystemNative_LowLevelMonitor_TimedWait)
+            # link.txt 里 codecs/build.sh 追加的 libs2a_dav1d.a：直连视频解码按弱符号用它，强制取入（core-link/CodecArchives.cmake）
+            s2a_android_codec_force_shims(s2arm_android "${cs_link_inputs}")
+        endif()
         # NativeAOT 的模块注册段用 __start_/__stop___modules 这种封装符号。较新的 lld（NDK r29）
         # 默认按 start-stop-gc 语义把这类符号连同段一起丢掉，链接就报 undefined symbol __stop___modules；
         # 老版本 lld 没这个开关，所以先探测再用，不假设工具链版本。
@@ -541,10 +558,15 @@ else()
     target_link_libraries(pcm_ring_test PRIVATE Threads::Threads)
     add_test(NAME android_pcm_ring COMMAND pcm_ring_test)
     # Fake only the Android API; compile and exercise the production audio sink.
-    add_executable(aaudio_format_test tests/aaudio_format_test.c native/aaudio_sink.c native/pcm_ring.c)
-    target_include_directories(aaudio_format_test PRIVATE tests/aaudio_stubs native)
-    target_compile_options(aaudio_format_test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
-    add_test(NAME android_aaudio_format COMMAND aaudio_format_test)
+    if(_vs_inc)
+        add_executable(aaudio_format_test tests/aaudio_format_test.c native/aaudio_sink.c native/pcm_ring.c)
+        target_include_directories(aaudio_format_test PRIVATE tests/aaudio_stubs native)
+        target_compile_options(aaudio_format_test PRIVATE -Wall -Wextra -Werror -UNDEBUG "-idirafter" "${_vs_inc}")
+        add_test(NAME android_aaudio_format COMMAND aaudio_format_test)
+    else()
+        add_test(NAME android_aaudio_format COMMAND "${CMAKE_COMMAND}" -E echo "SKIP: AAudio test requires Android NDK headers")
+        set_tests_properties(android_aaudio_format PROPERTIES SKIP_REGULAR_EXPRESSION "SKIP:")
+    endif()
     # ADPF's Android API/clock/thread IDs are the only fake boundary.
     add_executable(adpf_hint_test tests/adpf_hint_test.c native/adpf_hint.c native/system_tuning.c)
     target_include_directories(adpf_hint_test PRIVATE native)

@@ -89,8 +89,8 @@ hit && use
 store=1; for o in "${OUTS[@]}"; do [ -e "$o" ] && [ -n "$(ls -A "$o" 2> /dev/null)" ] && store=; done
 [ -n "$store" ] || { say "没命中（键 ${K}），产物目录事先非空（增量编），只编不存"; raw; }
 L=$C/.lock-$K
-until mkdir "$L" 2> /dev/null; do p=$(cat "$L/pid" 2> /dev/null || true); [ -n "$p" ] && ! kill -0 "$p" 2> /dev/null && rm -rf "$L"; sleep 0.5; done
-echo $$ > "$L/pid"; trap 'rm -rf "$L" "$E.tmp.$$"' EXIT
+source "$ROOT/tools/plock.sh"; plock_take "$L.flock" - || { say "【红】编译缓存锁取不到（$L.flock）"; raw; }   # 内核文件锁（tools/plock.sh）：持锁者退出（含 kill -9）内核即放锁；原 mkdir 锁在「建了锁目录、还没写 pid」时被杀会让后来者永远干等
+trap 'rm -rf "$E.tmp.$$"' EXIT
 hit && use   # 等锁期间别人编好了
 say "没命中（键 ${K}），照原命令现编"
 "${CMD[@]}"; rc=$?

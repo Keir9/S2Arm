@@ -127,7 +127,7 @@ public sealed partial class EnvironmentWindow
             var row = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto,Auto"), ColumnSpacing = 10 };
             var text = new StackPanel { Spacing = 2 };
             text.Children.Add(new TextBlock { Text = name, FontSize = 13.5, FontWeight = FontWeight.SemiBold, TextWrapping = TextWrapping.Wrap });
-            text.Children.Add(Muted(T("display.mods.files").Replace("{0}", files.ToString()).Replace("{1}", $"{bytes / 1048576.0:0.#} MB"), 12));
+            text.Children.Add(Muted(T("display.mods.files").Replace("{0}", files.ToString()).Replace("{1}", FormatBytes(bytes)), 12));
             row.Children.Add(text);
             var remove = Action("display.mods.remove", () => _ = RunModsAsync(new Dictionary<string, object?> { ["modsRemove"] = new List<object?> { name } }), !modsLoading && !libraryBusy);
             AutomationId(remove, "mods.remove." + name);

@@ -15,6 +15,7 @@ enum { S2A_KEY_K18, S2A_KEY_KTLS, S2A_KEY_KTLR, S2A_KEY_KGATE, S2A_KEY_N };
 struct s2a_module_layout {
     int64_t patch_off, patch2_off;   // patch2_off：双补丁岛的另一个岛（0 = 单岛）；近布局在基址前，FAR 在键页后
     uint64_t image_size, file_image_len, key_page_off, key_page_size, text_end, data_off, patch2_len;
+    uint64_t load_bias;   // LOAD_BIAS：数据段与代码段末页共页时基址前移的字节数（映射从 base − load_bias 起，base + DATA_OFF 落在 16 KB 页边界；不共页为 0）
     unsigned key_idx[S2A_KEY_N];
 };
 

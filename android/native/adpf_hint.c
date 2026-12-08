@@ -232,7 +232,8 @@ static int backend_init(void) {
     return api_supported;
 }
 #endif
-static void *backend_create(int cap, int max_cap, const int32_t *tids, int *n, int64_t target) {
+static void *backend_create(int cap, int max_cap, const int32_t *tids, int *n, int64_t target, int *last_rc) {
+    if (last_rc) *last_rc = 0;
     if (!(cap & CAP_PIPELINE)) return backend_create_plain(tids, (size_t)*n, target);
 
     static int logged;
@@ -256,6 +257,7 @@ static void *backend_create(int cap, int max_cap, const int32_t *tids, int *n, i
                          max_cap, count, result, has_failed_handle);
         }
     }
+    if (last_rc) *last_rc = result;
     // 全拒仍停用图形负载的提示：普通会话接管曾伴随 GPU 降频。
     if (log_probe) {
         logged++;
@@ -315,6 +317,8 @@ static _Atomic uint64_t pending_seq;
 static _Thread_local int32_t cached_tid;
 #endif
 static uint64_t retry_at;
+enum { MAX_CREATE_FAILURES = 4 };
+static unsigned create_failures;
 static uint64_t property_checked;
 static int enabled = 1;
 // 会话成员（全在 mu 里动）：pinned = 登记的常驻帧线程（录制线程），跨会话保留；extra = 最近一次扫描挑出的忙线程；
@@ -326,6 +330,7 @@ static clockid_t pinned_clock[ADPF_MAX_PINNED];
 static int npinned, nextra, nmembers, threads_dirty, scan_frames;
 static uint64_t session_gen, members_gen;
 static int thread_logs;
+static int pipeline_ebusy_streak;
 static int logged_legacy_report2;
 // 普通会话沿用 nvk_diag 的 GPUTIME 位 已结算的诊断读数。
 static _Atomic uint64_t legacy_gpu_acc, legacy_gpu_last;
@@ -558,12 +563,12 @@ static int report_graphics_frames_locked(void) {
 }
 void s2a_adpf_set_foreground(int v) {
     pthread_mutex_lock(&mu); foreground = !!v;
-    if (!foreground) { close_locked(); retry_at = 0; }
+    if (!foreground) { close_locked(); retry_at = 0; pipeline_ebusy_streak = 0; create_failures = 0; }
     pthread_mutex_unlock(&mu);
 }
 void s2a_adpf_set_surface(int v) {
     pthread_mutex_lock(&mu); surface = !!v;
-    if (!surface) { close_locked(); retry_at = 0; }
+    if (!surface) { close_locked(); retry_at = 0; pipeline_ebusy_streak = 0; create_failures = 0; }
     pthread_mutex_unlock(&mu);
 }
 void s2a_adpf_work_begin(uint64_t seq) {
@@ -633,17 +638,33 @@ void s2a_adpf_frame_end(int64_t target_ns, uint64_t seq) {
     if (session && session_tid != tid) close_locked();
     if (session && threads_dirty && !(cap & CAP_THREADS)) close_locked();   // API 33 没有 setThreads：换成员只能重建
     if (!session) {
+        if (create_failures >= MAX_CREATE_FAILURES) { pthread_mutex_unlock(&mu); return; }
         int32_t list[ADPF_MAX_THREADS];
         const int max_cap = cap & CAP_PIPELINE ? backend_pipeline_limit() : 0;
         const int requested = build_members_locked(tid, list, max_cap);
         int n = requested;
-        session = backend_create(cap, max_cap, list, &n, adpf_target);
+        int create_rc = 0;
+        session = backend_create(cap, max_cap, list, &n, adpf_target, &create_rc);
         if (!session) {
             const uint64_t failed_at = monotonic_ns();
-            fail_locked(failed_at > now ? failed_at : now);
+            const uint64_t since = failed_at > now ? failed_at : now;
+            const int busy = max_cap > 0 && create_rc == EBUSY;
+            const uint64_t delay = busy ? 1000000000ULL : 1000000000ULL << create_failures;
+            create_failures++;
+            pipeline_ebusy_streak = busy ? pipeline_ebusy_streak + 1 : 0;
+            close_locked();
+            if (pipeline_ebusy_streak >= 3) {
+                retry_at = UINT64_MAX;
+                ADPF_LOG("[s2a-adpf] graphics pipeline EBUSY circuit-breaker latched after %d refusals; skipping retries",
+                         pipeline_ebusy_streak);
+            } else {
+                retry_at = since > UINT64_MAX - delay ? UINT64_MAX : since + delay;
+            }
             pthread_mutex_unlock(&mu);
             return;
         }
+        pipeline_ebusy_streak = 0;
+        create_failures = 0;
         session_tid = tid; session_target = adpf_target; session_max_cap = max_cap;
         session_thread_limit = n < requested ? n : max_cap;
         memcpy(members, list, sizeof list[0] * (size_t)n); nmembers = n;
@@ -704,11 +725,11 @@ void s2a_adpf_discard(void) {
     pthread_mutex_unlock(&mu);
 }
 void s2a_adpf_invisible(void) { pthread_mutex_lock(&mu); close_locked(); pthread_mutex_unlock(&mu); }
-void s2a_adpf_stop(void) { pthread_mutex_lock(&mu); stopping = 1; foreground = surface = 0; close_locked(); backend_release(); pthread_mutex_unlock(&mu); }
+void s2a_adpf_stop(void) { pthread_mutex_lock(&mu); stopping = 1; foreground = surface = 0; create_failures = 0; pipeline_ebusy_streak = 0; close_locked(); backend_release(); pthread_mutex_unlock(&mu); }
 #ifdef S2A_ADPF_TEST
 void s2a_adpf_test_reset(void) {
-    pthread_mutex_lock(&mu); close_locked(); foreground = surface = stopping = 0; retry_at = property_checked = 0; enabled = 1;
-    npinned = threads_dirty = scan_frames = thread_logs = logged_legacy_report2 = 0;
+    pthread_mutex_lock(&mu); close_locked(); foreground = surface = stopping = 0; retry_at = property_checked = 0; create_failures = 0; enabled = 1;
+    npinned = threads_dirty = scan_frames = thread_logs = logged_legacy_report2 = pipeline_ebusy_streak = 0;
     atomic_store(&legacy_gpu_acc, 0);
     atomic_store(&legacy_gpu_last, 0);
     atomic_store(&legacy_gpu_seen, 0);

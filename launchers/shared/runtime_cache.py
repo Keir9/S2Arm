@@ -10,6 +10,7 @@ import hashlib
 import os
 from pathlib import Path
 import shutil
+import sys
 import urllib.request
 
 FILES = {
@@ -58,7 +59,14 @@ def sha256(path):
     return digest.hexdigest()
 
 
-def fetch_file(name, cache=None, fetch=urllib.request.urlretrieve):
+def download(url, dest):
+    """打包机取件：超时 + 有限次重试 + 核收全，实现在作业层 pack/jobs/core.py download（Impactor / rcodesign 同一个）；打包从仓库跑，按仓库根拼路径"""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "pack/jobs"))
+    from core import download as core_download
+    return core_download(url, dest)
+
+
+def fetch_file(name, cache=None, fetch=download):
     """返回缓存里核过 SHA-256 的文件路径；表里没有这个文件、下载失败、哈希不符都报红退出"""
     if name not in FILES:
         raise SystemExit(f"【红】{name} 没有钉版哈希：在 launchers/shared/runtime_cache.py 的 FILES 里登记后再打包")

@@ -59,8 +59,8 @@ else echo "🔴 符号链接缓存根：生成器缓存落位后不全"; exit 1;
 C=$(jobgen_root "${S2A_VPX_CACHE:-${S2A_RUN_ROOT:-$HOME/.s2arm/run}/s2arm/cache/vpx}")
 G=$C/jobgen-$VER-$KEY-$(printf '%s' "$TCV" | shasum -a 256 | cut -c1-8)
 if ! jobgen_complete "$G"; then
-    until mkdir "$C/.lock-jobgen" 2> /dev/null; do p=$(cat "$C/.lock-jobgen/pid" 2> /dev/null || true); [ -n "$p" ] && ! kill -0 "$p" 2> /dev/null && rm -rf "$C/.lock-jobgen"; sleep 0.5; done
-    echo $$ > "$C/.lock-jobgen/pid"; trap 'rm -rf "$W" "$C/.lock-jobgen"' EXIT   # 几棵树同时跑时排队
+    source "$H/tools/plock.sh"; plock_take "$C/.lock-jobgen.flock" - || { echo "✗ 取不到 jobgen 锁"; exit 1; }   # 内核文件锁：持锁者退出（含 kill -9）即放（tools/plock.sh）
+    trap 'rm -rf "$W"' EXIT   # 几棵树同时跑时排队
     if ! jobgen_complete "$G"; then   # 没有，或是旧的半套（含 0bbff046 在符号链接根上留下的）：重建
         source "$H/android/tools/fetch_source.sh"
         TGZ=$(s2a_source_fetch "libvpx-$VER.tar.gz" "https://github.com/webmproject/libvpx/archive/refs/tags/v$VER.tar.gz" "$SHA")

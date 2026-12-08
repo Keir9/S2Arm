@@ -31,7 +31,10 @@ static _Thread_local uint64_t android_vm_deadline;        // 本次事务唯一�
 // 外层收尾若再走正常 end() 就是二次收尾（实测 FATAL Android VM writer end 没有同线程 begin → SIGABRT）。
 // 状态必须显式传播，不能靠把 end() 改成静默忽略来掩盖。
 static _Thread_local int android_vm_revoked;
-static _Atomic int android_vm_current_serial_only;        // 当前已发布 epoch 的形态（供收局诊断）
+// 当前已发布 epoch 的形态：1 = 只串行（0x02 / 0x2C 空页增页 / 0x2D 无引用解除，发起方不等任何线程确认）。
+//   只串行 epoch 里没人需要停：各处主动停车点（屏障、宿主安全点、参与者安全点）见它为 1 就直接过，不白等这笔事务做完。
+//   升级成全体停稳（s2a_android_guest_writers_quiesce）时先清 0 再点名，此后的停车点照常停驻确认。
+static _Atomic int android_vm_current_serial_only;
 static _Thread_local int android_vm_svc_num = -1;         // 进入内存 SVC 时登记，仅用于到期证据
 static _Thread_local uint64_t android_vm_svc_args[3];
 static _Atomic uint64_t android_vm_begin_ns;   // 诊断：本次 writer epoch 发布的时刻（0 = 没有进行中的）
@@ -51,7 +54,7 @@ static void android_vm_park_poll(thr_t *thread, void (*poll)(thr_t *)) {
     for (;;) {
         if (poll) poll(thread);
         unsigned epoch = atomic_load_explicit(&android_vm_epoch, memory_order_acquire);
-        if (!epoch || atomic_load(&android_vm_owner) == thread) break;
+        if (!epoch || atomic_load(&android_vm_owner) == thread || atomic_load(&android_vm_current_serial_only)) break;
         atomic_store_explicit(&thread->vm_ack, epoch, memory_order_release);
         syscall(SYS_futex, &android_vm_epoch, FUTEX_WAIT_PRIVATE, epoch, NULL, NULL, 0);
     }
@@ -62,7 +65,7 @@ static void android_vm_park(thr_t *thread) { android_vm_park_poll(thread, NULL);
 static void android_vm_barrier_poll(thr_t *thread, void (*poll)(thr_t *)) {
     if (!thread) return;
     if (poll) poll(thread);
-    if (!atomic_load(&android_vm_epoch) || atomic_load(&android_vm_owner) == thread) return;
+    if (!atomic_load(&android_vm_epoch) || atomic_load(&android_vm_owner) == thread || atomic_load(&android_vm_current_serial_only)) return;
     int had_core = atomic_load(&thread->held_core);
     if (had_core) core_release(thread);
     android_vm_park_poll(thread, poll);
@@ -422,15 +425,15 @@ static int android_vm_quiesced(thr_t *thread, unsigned epoch) {
     return thread->exited || thread->vm_wait_safe || thread->vm_admission_wait
         || atomic_load(&thread->wcore) || atomic_load(&thread->vm_ack) == epoch;
 }
-// 持 G 调：发布唯一 epoch；pin=1 还是全体停稳事务，pin=0 是 0x2C 空页增页的只串行事务。
+// 持 G 调：发布唯一 epoch；pin=1 还是全体停稳事务，pin=0 是 0x2C 空页增页 / 0x2D 无引用解除的只串行事务。
 static int android_vm_publish_locked(thr_t *self, int pin, uint64_t started, unsigned *epoch_out) {
     android_vm_unpin_locked();
     unsigned epoch = ++android_vm_sequence;
     if (!epoch) epoch = ++android_vm_sequence;
     atomic_store(&android_vm_owner, self);
     atomic_store(&android_vm_begin_ns, started);
+    atomic_store(&android_vm_current_serial_only, pin ? 0 : 1);   // 先定形态再发布：停车点读到新 epoch 时形态已是这一笔的
     atomic_store_explicit(&android_vm_epoch, epoch, memory_order_release);
-    atomic_store(&android_vm_current_serial_only, pin ? 0 : 1);
     *epoch_out = epoch;
     if (!pin) return 0;
     for (thr_t *thread = g_all; thread; thread = thread->all) {
@@ -508,7 +511,7 @@ void s2a_android_host_participant_unregister(struct s2a_host_participant *p) {
 static void android_vm_host_park(struct s2a_host_participant *p) {
     for (;;) {
         unsigned epoch = atomic_load(&android_vm_epoch);
-        if (!epoch) break;
+        if (!epoch || atomic_load(&android_vm_current_serial_only)) break;
         __atomic_store_n(&p->ack, epoch, __ATOMIC_SEQ_CST);
         syscall(SYS_futex, &android_vm_epoch, FUTEX_WAIT_PRIVATE, epoch, NULL, NULL, 0);
     }
@@ -570,7 +573,7 @@ int s2a_android_guest_writers_begin(void) {
     android_vm_active = 1;
     return 0;
 }
-// 只给已证明是“向全空宿主页增加新零页”的 0x2C 使用。串行锁与 epoch 照旧发布，
+// 只给已证明是“向全空宿主页增加新零页”的 0x2C、“解除的页都没被别名引用”的 0x2D（不合并相邻段的平台）使用。串行锁与 epoch 照旧发布，
 // 但不等其他 writer 停稳；随后由 svc_mem.c 在映射表锁内复核，条件不再成立就升级停世界。
 int s2a_android_guest_writers_begin_serial(void) {
     if (!s2a_android_guest_writers_ready()) return ENOTSUP;
@@ -640,6 +643,8 @@ int s2a_android_guest_writers_quiesce(void) {
         android_vm_active = 0; android_vm_serial_only = 0; android_vm_release();
         return ECANCELED;
     }
+    // 先清只串行形态再点名：此前在停车点直接过的线程，从这一刻起在下一个停车点 / 停车信号里停驻确认，点名才等得齐。
+    atomic_store(&android_vm_current_serial_only, 0);
     android_vm_unpin_locked();
     int pin_error = 0;
     for (thr_t *thread = g_all; thread; thread = thread->all) {
@@ -660,7 +665,6 @@ int s2a_android_guest_writers_quiesce(void) {
         return error;
     }
     android_vm_serial_only = 0;
-    atomic_store(&android_vm_current_serial_only, 0);
     return 0;
 }
 // Terminal shutdown can originate inside ExitProcess/Break's memory SVC.
@@ -725,23 +729,76 @@ int s2a_android_guest_writers_revoked(void) { return android_vm_revoked; }
 // census-safe and free its virtual core while waiting. End revokes under G and
 // passes the VM barrier before any later guest access. Callers hold no G / VM /
 // tracker lock.
-static _Thread_local int android_host_wait_core;
+// Also brackets a pipeline build in the GPU driver (nvn_plat_host_block_*): one
+// compute pipeline can take longer than the 2 s census budget. Nestable: only
+// the outermost begin / end publish and revoke.
+static _Thread_local int android_host_wait_core, android_host_wait_depth;
 void s2a_android_guest_host_wait_begin(void) {
     thr_t *thread = pthread_getspecific(g_keythr);
-    if (!thread) return;
+    if (!thread || android_host_wait_depth++) return;
     android_host_wait_core = atomic_load(&thread->held_core) != 0;
     if (android_host_wait_core) core_release(thread);
     glock(); thread->vm_wait_safe = 1; pthread_mutex_unlock(&G);
 }
 void s2a_android_guest_host_wait_end(void) {
     thr_t *thread = pthread_getspecific(g_keythr);
-    if (!thread) return;
+    if (!thread || !android_host_wait_depth || --android_host_wait_depth) return;
     glock(); thread->vm_wait_safe = 0; pthread_mutex_unlock(&G);
     if (android_host_wait_core) core_acquire(thread); // includes android_vm_barrier
     else android_vm_barrier(thread);
     android_host_wait_core = 0;
 }
 
+// 托管阻塞等待（NativeAOT CoreLib：WaitHandle.WaitOne / Monitor.Wait / 锁竞争信号量都落到 LowLevelMonitor 这两个入口，
+//   再进 pthread_cond_*wait）。客体线程在宿主回调里调到托管代码、在这里阻塞时不碰客体内存，登记安全等待，
+//   停世界不必等它（实测：一条回调线程卡在 WaitOne 上，0x2D 全体停稳 2 s × 4 轮到期中止整局）。
+//   安卓构建（链了托管代码的那份）用 -Wl,--wrap 把两个入口接到这里；没链托管代码时 __real_ 是弱引用、永远不会被调。
+//   醒来时手里拿着监视器锁：先在 G 下撤销安全等待、再看有没有进行中的全体停稳事务（census 也在 G 下读，二者不会错过）；
+//   要停驻或要拿回核时先放监视器锁、停驻 / 拿核、再取回锁——等价于醒来后抢锁晚了一步，条件变量语义允许；
+//   拿着锁停驻会让要这把锁的线程（可能就是停世界发起方）卡死。已在安全等待里（外层登记过）的嵌套等待不重复登记。
+struct s2a_managed_monitor;
+void __real_SystemNative_LowLevelMonitor_Wait(struct s2a_managed_monitor *monitor) __attribute__((weak));
+int32_t __real_SystemNative_LowLevelMonitor_TimedWait(struct s2a_managed_monitor *monitor, int32_t timeout_ms) __attribute__((weak));
+void SystemNative_LowLevelMonitor_Acquire(struct s2a_managed_monitor *monitor) __attribute__((weak));
+void SystemNative_LowLevelMonitor_Release(struct s2a_managed_monitor *monitor) __attribute__((weak));
+static _Thread_local int android_managed_wait_core;
+static thr_t *android_managed_wait_begin(void) {
+    thr_t *thread = pthread_getspecific(g_keythr);
+    if (!thread) return NULL;
+    glock();
+    int nested = thread->vm_wait_safe;
+    if (!nested) thread->vm_wait_safe = 1;
+    pthread_mutex_unlock(&G);
+    if (nested) return NULL;
+    android_managed_wait_core = atomic_load(&thread->held_core) != 0;
+    if (android_managed_wait_core) core_release(thread);
+    return thread;
+}
+static void android_managed_wait_end(thr_t *thread, struct s2a_managed_monitor *monitor) {
+    if (!thread) return;
+    glock();
+    thread->vm_wait_safe = 0;
+    int stop = atomic_load(&android_vm_epoch) && atomic_load(&android_vm_owner) != thread
+        && !atomic_load(&android_vm_current_serial_only);
+    pthread_mutex_unlock(&G);
+    if (!stop && !android_managed_wait_core) return;
+    SystemNative_LowLevelMonitor_Release(monitor);
+    if (android_managed_wait_core) core_acquire(thread);   // 含 android_vm_barrier
+    else android_vm_barrier(thread);
+    android_managed_wait_core = 0;
+    SystemNative_LowLevelMonitor_Acquire(monitor);
+}
+void __wrap_SystemNative_LowLevelMonitor_Wait(struct s2a_managed_monitor *monitor) {
+    thr_t *thread = android_managed_wait_begin();
+    __real_SystemNative_LowLevelMonitor_Wait(monitor);
+    android_managed_wait_end(thread, monitor);
+}
+int32_t __wrap_SystemNative_LowLevelMonitor_TimedWait(struct s2a_managed_monitor *monitor, int32_t timeout_ms) {
+    thr_t *thread = android_managed_wait_begin();
+    int32_t signaled = __real_SystemNative_LowLevelMonitor_TimedWait(monitor, timeout_ms);
+    android_managed_wait_end(thread, monitor);
+    return signaled;
+}
 // 宿主长活（同步回放 NVN 命令：读盘装程序、建管线可连续数秒）在包边界自查停世界 epoch：
 // 调用方不持 G / VM / GPU 后端锁。有进行中的 epoch 就在这里停车确认，结束后返回、再碰客体内存。
 void s2a_android_guest_host_poll(void) {
@@ -764,7 +821,7 @@ void s2a_android_guest_host_safepoint(void) {
 //   没有宿主线程在读。没有事务、或本线程就是事务发起者时不调 quiesce（不白付）。事务在检查之后才发布的，这一次不停驻，
 //   下一个安全点再收尾，不会漏。quiesce 卡住时本线程迟迟不确认，发起方照常按预算超时、报红（android_vm_report_timeout），不死锁。
 void s2a_android_guest_host_safepoint_quiesce(void (*quiesce)(void)) {
-    if (!atomic_load_explicit(&android_vm_epoch, memory_order_acquire)) return;
+    if (!atomic_load_explicit(&android_vm_epoch, memory_order_acquire) || atomic_load(&android_vm_current_serial_only)) return;
     thr_t *thread = pthread_getspecific(g_keythr);
     if (!thread || atomic_load(&android_vm_owner) == thread) return;
     if (quiesce) quiesce();

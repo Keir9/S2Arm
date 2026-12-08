@@ -174,6 +174,20 @@ public final class DiagnosticBundleWriterTest {
         expect("manifest.json 全文", manifest, z.get("manifest.json"));
         expect("输出目录只有这个包", Collections.singletonList("S2Arm-diag-1112-0123.zip"), names(out));
 
+        // ---- 1b. 手机出包日志（<media>/出包日志.txt）→ logs/unpack.log：脱敏、进 files 表、过白名单；不给 / 不存在 = 没有这一条
+        Path packLog = write(root.resolve("files/pack.log"), "出包 /data/user/0/org.s2arm.android/files/pack-env\n🔴 key 00112233445566778899aabbccddeeff\n", T2);
+        Path out2 = root.resolve("cache/diag2");
+        DiagnosticBundleWriter.Result r2 = DiagnosticBundleWriter.write(saves, null, out2, redactor::redact, info(), new ArrayList<>(), "diag", NOW, UTC,
+            DiagnosticBundleWriter.MAX_ZIP_BYTES, "", packLog);
+        Map<String, String> z2 = zip(r2.bundle);
+        expect("出包日志进包、脱敏", "出包 <APP>/files/pack-env\n🔴 key [REDACTED]\n", z2.get("logs/unpack.log"));
+        expect("出包日志排在会话日志后", "logs/unpack.log", new ArrayList<>(z2.keySet()).get(z2.size() - 1));
+        expect("files 表里有它", true, z2.get("manifest.json").contains("\"path\" : \"logs/unpack.log\""));
+        Path out3 = root.resolve("cache/diag3");
+        Map<String, String> z3 = zip(DiagnosticBundleWriter.write(saves, null, out3, redactor::redact, info(), new ArrayList<>(), "diag", NOW, UTC,
+            DiagnosticBundleWriter.MAX_ZIP_BYTES, "", root.resolve("files/none.log")).bundle);
+        expect("出包日志不存在：没有这一条", false, z3.containsKey("logs/unpack.log"));
+
         // ---- 2. Same minute again: -2; older bundles beyond three go, leftovers from a killed export go.
         write(out.resolve("S2Arm-diag-1101-0000.zip"), "old1", T0 - 3000);
         write(out.resolve("S2Arm-诊断-1102-0000.zip"), "old2", T0 - 2000);

@@ -52,6 +52,12 @@ class SnapshotIgnoresBuildOutputs(unittest.TestCase):
         from launchers.macos.bundle_engine import INPUTS
         self.assertIn(".gitignore", INPUTS)
 
+    def test_root_build_props_is_an_engine_input(self):
+        # 读取器身份（pack/orch/oneclick_win.py nx_unpack_id）算进仓根 Directory.Build.props：快照漏了它，玩家机现算的身份对不上预编件、出包找不到读取器
+        sys.path.insert(0, str(self.ROOT))
+        from launchers.macos.bundle_engine import snapshot_files
+        self.assertIn("Directory.Build.props", {str(p) for p in snapshot_files(self.ROOT)})
+
     def test_build_outputs_do_not_count_as_changes(self):
         self.assertEqual(self.snapshot(True), "")
         self.assertIn("?? graphics/widen/bin/", self.snapshot(False))   # 反证：没有忽略规则就是旧的红

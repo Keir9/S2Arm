@@ -105,6 +105,32 @@ static int prot_of(const void *p) {   // 页的当前保护（vm_region 读，�
     vm_address_t a = (vm_address_t)p; vm_size_t sz = 0; vm_region_basic_info_data_64_t info; mach_msg_type_number_t c = VM_REGION_BASIC_INFO_COUNT_64; mach_port_t o = MACH_PORT_NULL;
     return vm_region_64(mach_task_self(), &a, &sz, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &c, &o) == KERN_SUCCESS ? info.protection : -1; }
 void s2a_track_test_snap_chunks(int n);
+uintptr_t s2a_track_test_snap_base(int c, int *low);
+// ㊷ 快照池放宿主高位区（D-634Z）：写跟踪起局时按名字取原生层 s2a_host_hi_range（dlsym），这里替原生层给一段。期望按规则手算：
+//   区间够放一块（32 MB）→ 首块落在 [lo, top) 里、不记低区；区间只有 16 MB（放不下）→ 退回低区、不在区间里；不给区间（返回 0）→ 低区（只核低区标记：mmap(NULL) 可能正好落进那段刚空出的地址，「不在区间里」不可作判据）。
+//   各在一个新子进程里起写跟踪（写跟踪进程内只初始化一次）
+static uint64_t g_test_hi_lo, g_test_hi_top; static int g_test_hi_rc;
+int s2a_host_hi_range(uint64_t *lo, uint64_t *hi) { *lo = g_test_hi_lo; *hi = g_test_hi_top; return g_test_hi_rc; }
+static int t_hi_child(uint64_t span, int rc, int want_in) {
+    void *r = mmap(NULL, 512ull << 20, PROT_NONE, MAP_ANON | MAP_PRIVATE, -1, 0); if (r == MAP_FAILED) return 3;
+    munmap(r, 512ull << 20);   // 一段刚空出来的地址：提示 mmap 会落在它起点
+    g_test_hi_lo = (uint64_t)(uintptr_t)r; g_test_hi_top = g_test_hi_lo + span; g_test_hi_rc = rc;
+    s2a_track_prepare();
+    int low = -1; uint64_t a = s2a_track_test_snap_base(0, &low);
+    int in = a >= g_test_hi_lo && a + (8192ull << 12) <= g_test_hi_top;
+    return (want_in < 0 || in == want_in) && low == (want_in != 1) ? 0 : 1;
+}
+static void t_hi_range(void) {
+    struct { const char *what; uint64_t span; int rc, want_in; } c[] = {
+        { "㊷ 高位区 512 MB：首块落区内、不记低区", 512ull << 20, 1, 1 },
+        { "㊷ 高位区只有 16 MB（放不下 32 MB 一块）：退回低区", 16ull << 20, 1, 0 },
+        { "㊷ 没有高位区（返回 0）：低区", 512ull << 20, 0, -1 } };
+    for (int i = 0; i < 3; i++) {
+        pid_t pid = fork(); if (pid == 0) _exit(t_hi_child(c[i].span, c[i].rc, c[i].want_in));
+        int st = 0; waitpid(pid, &st, 0);
+        EXPECT(c[i].what, 0, WIFEXITED(st) ? WEXITSTATUS(st) : 99);
+    }
+}
 static uint64_t faults(void) { s2a_track_stat s; s2a_track_stats(&s); return s.faults; }
 static s2a_track_batch B;
 static void drain(void) { s2a_track_drain(&B); }
@@ -571,6 +597,7 @@ int main(void) {
 #endif
     if (getenv("S2A_T_TRACK_ONLY_TEAR")) { t_tear(); printf("t_track 撕裂：%d 项，失败 %d\n", count, fail); return fail != 0; }
     if (getenv("S2A_T_TRACK_ONLY30")) { t30(); printf("t_track ㉚：%d 项，失败 %d\n", count, fail); return fail != 0; }
+    t_hi_range();
     t_session_retirement();
     t_tear();
     uint8_t *p = mmap(NULL, 0x8000, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0); memset(p, 0x11, 0x8000);

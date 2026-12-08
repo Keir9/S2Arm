@@ -46,6 +46,7 @@ __attribute__((constructor)) static void cheats_register_host(void) { void (*f)(
 #include "../runtime/include/s2a_hud.h"
 #import "perf_brief.h"
 #import "cheat_panel.h"
+#import "dock_icon.h"   // 游戏封面 → Dock / Cmd+Tab 圆角图标（#2675）
 #include "../runtime/include/s2a_native.h"
 #include "../runtime/include/s2a_home_quit.h"
 #include "../runtime/include/s2a_mac_focus.h"
@@ -735,6 +736,7 @@ static GCController *g_rumble_main;              // 主线程：当前手柄
     GCController *device;
     // 一路或两路（ios/haptic_retry.h s2a_hp_split）：手柄同时支持 LeftHandle / RightHandle 就左右各一个引擎（[0] 左、[1] 右），否则 [0] 两侧合成一路
     int split;                          // -1 = 还没看过这只手柄，0 = 合成一路，1 = 左右两路
+    GCHapticsLocality side[2];          // 分两路时左 / 右用的 locality（s2a_hp_sides：LeftHandle / RightHandle，或分体手柄的 JoyCon (L) / (R)）
     CHHapticEngine *engine[2];
     id<CHHapticPatternPlayer> player[2];   // 能建循环播放器就用循环的；建不了用普通播放器，快到事件末尾时重起
     BOOL loops[2], playing[2], plainOnly;  // plainOnly：这只手柄建循环播放器失败过，之后只建普通播放器
@@ -869,7 +871,7 @@ static void rumbler_play(S2ARumbler *r, s2a_pad_vibration pair[2]) {
     }
     if (r->split < 0) {
         NSSet<GCHapticsLocality> *loc = r->device.haptics.supportedLocalities;
-        r->split = s2a_hp_split([loc containsObject:GCHapticsLocalityLeftHandle], [loc containsObject:GCHapticsLocalityRightHandle]);
+        r->split = s2a_hp_sides(loc, r->side);
         fprintf(stderr, "手柄震动（%s）：%s（支持 %s）\n", r->device.vendorName.UTF8String ?: "?", r->split ? "左右马达分开震" : "两侧合成一路", [loc.allObjects componentsJoinedByString:@","].UTF8String ?: "");
     }
     float lo[2] = {pair[0].low_amp, pair[1].low_amp}, hi[2] = {pair[0].high_amp, pair[1].high_amp}, lz[2] = {pair[0].low_hz, pair[1].low_hz}, hz[2] = {pair[0].high_hz, pair[1].high_hz};
@@ -881,7 +883,7 @@ static void rumbler_play(S2ARumbler *r, s2a_pad_vibration pair[2]) {
     if (fmaxf(amp[0], amp[1]) <= 0.001f) { rumbler_stop(r); return; }
     if (s2a_hp_should_try(&r->retry, clock_gettime_nsec_np(CLOCK_UPTIME_RAW)) == S2A_HP_SKIP) return;
     for (int k = 0; k < n; k++) {
-        GCHapticsLocality locality = !r->split ? GCHapticsLocalityDefault : k == 0 ? GCHapticsLocalityLeftHandle : GCHapticsLocalityRightHandle;
+        GCHapticsLocality locality = !r->split ? GCHapticsLocalityDefault : r->side[k];
         BOOL again = NO;
         if (!rumbler_channel(r, k, locality, amp[k], sharp[k], &again)) { rumbler_reset(r); if (again) rumbler_play(r, pair); return; }
     }
@@ -2532,19 +2534,14 @@ void s2a_front_run(void (*guest_main)(void)) {
         if (!g_s2a_no_nap) g_s2a_no_nap = [[NSProcessInfo processInfo] beginActivityWithOptions:(NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical) reason:@"S2Arm real-time game rendering"];
         S2AMacDelegate *delegate = [S2AMacDelegate new]; app.delegate = delegate; g_delegate = delegate;
         // Dock / Cmd+Tab 图标（#994）：启动器起局带 S2A_GAME_COVER（游戏库列表同一张封面，pack/jobs/build.py runtime_env）就换成它；
-        //   横图取中央方形（同游戏库卡片裁法）。没带（无封面）/ 读不出：保持宿主包默认图标（compile_host 编进 Resources/S2ArmGame.icns）
+        //   按 macOS 图标规范画成圆角成品（#2675，macos/dock_icon.h：横图取中央方形、1024 画布 824 内容区、透明边角、淡阴影）。
+        //   没带（无封面）/ 读不出：保持宿主包默认图标（compile_host 编进 Resources/S2ArmGame.icns）
         { const char *cover = getenv("S2A_GAME_COVER");
           if (cover && cover[0]) {
               NSImage *loaded = [[NSImage alloc] initWithContentsOfFile:[NSString stringWithUTF8String:cover]];
-              CGImageRef raw = loaded ? [loaded CGImageForProposedRect:NULL context:NULL hints:nil] : NULL;
-              if (raw) {
-                  size_t w = CGImageGetWidth(raw), h = CGImageGetHeight(raw);
-                  CGImageRef square = raw;   // 方形封面原样用；横图 / 竖图取中央方形
-                  if (w != h) { size_t side = MIN(w, h); square = CGImageCreateWithImageInRect(raw, CGRectMake((w - side) / 2, (h - side) / 2, side, side)); }
-                  NSImage *icon = [[NSImage alloc] initWithCGImage:square size:NSMakeSize(CGImageGetWidth(square), CGImageGetHeight(square))];
-                  if (square != raw) CGImageRelease(square);
-                  app.applicationIconImage = icon;
-              } else fprintf(stderr, "[s2a] 【黄】游戏封面读不出来（%s），Dock 图标用宿主包默认\n", cover);
+              NSImage *icon = s2a_mac_dock_icon(loaded ? [loaded CGImageForProposedRect:NULL context:NULL hints:nil] : NULL);
+              if (icon) app.applicationIconImage = icon;
+              else fprintf(stderr, "[s2a] 【黄】游戏封面读不出来（%s），Dock 图标用宿主包默认\n", cover);
           } }
         // 心跳（#1050）：每 10 秒一行实占 / 出帧 / 读写盘 / 缺页读入（macos/heartbeat_mac.c s2a_heartbeat_mac；只此一处用，不进 native.h），后台串行队列上打，不占主线程
         { void s2a_heartbeat_mac(void); int s2a_playtime_flush(void); static dispatch_source_t hb; dispatch_queue_t q = dispatch_queue_create("s2a.heartbeat", DISPATCH_QUEUE_SERIAL);

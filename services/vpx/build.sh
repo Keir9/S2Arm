@@ -21,8 +21,7 @@ H1=$( { cat "$0"; echo "$MMAC $MIOS $VARIANT"; [ "$VARIANT" = nopatch ] || cat "
 [ "$VARIANT" = ship ] && { source "$ROOT/services/prebuilt_lib.sh"; s2a_prebuilt_lib vpx "$RID" "$KEY" libs2a_vpx.a; }
 C=${S2A_VPX_CACHE:-${S2A_RUN_ROOT:-$HOME/.s2arm/run}/s2arm/cache/vpx}; mkdir -p "$C"   # 整机级缓存（10-20 出包提速）：键 = 本脚本内容（含版本与 sha256）+ 平台，各工作树共用
 OUT=$C/$RID-$VER-$H1
-until mkdir "$C/.lock" 2> /dev/null; do p=$(cat "$C/.lock/pid" 2> /dev/null || true); [ -n "$p" ] && ! kill -0 "$p" 2> /dev/null && rm -rf "$C/.lock"; sleep 0.5; done
-echo $$ > "$C/.lock/pid"; trap 'rm -rf "$C/.lock"' EXIT   # 几棵树同时编同一键时排队（.tmp 名字不撞）
+source "$ROOT/tools/plock.sh"; plock_take "$C/.lock.flock" - || { echo "🔴 vpx：取不到编译锁（$C/.lock.flock）" >&2; exit 1; }   # 内核文件锁（tools/plock.sh）：持锁者退出（含 kill -9）内核即放锁；原 mkdir 锁在「建了锁目录、还没写 pid」时被杀会让后来者永远干等
 ARCH=arm64
 case $RID in
   osx-arm64) TARGET=arm64-darwin20-gcc; MIN=-mmacosx-version-min=$MMAC; SDK=macosx ;;

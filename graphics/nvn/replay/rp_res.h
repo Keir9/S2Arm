@@ -4,6 +4,7 @@
 #pragma once
 #include "nvn_obj.h"
 #include "nvn_backend.h"
+#include <stdio.h>   // FILE（帧回放帧末对照 rp_frec_end_compare）
 #include <string.h>
 
 // 贴图对象 → 后端贴图。首次使用时建；内容来自游戏内存的，在 c 这一段里上传 / 脏了重传。NULL = 取不到（已经 nvn_unimpl 记账）。线程：[提交]。
@@ -14,6 +15,24 @@ int rp_tex_ensure_storage(const tex_t *t, nvn_gpu_cmd c);
 int rp_tex_ensure_view_format(const tex_t *t, const view_t *v, nvn_gpu_cmd c, int pass_closed);
 uint64_t rp_tex_afbc_generation(void);
 int rp_tex_afbc_take(uint64_t counts[4]);
+// 回放窗口：开着的时候别的线程销毁贴图 / 池，后端贴图延到收尾再放，rp_tex_resolve 返回的句柄到那时为止可用。
+// 一次提交的回放由 rp_exec.c 开关；窗口外要录后端命令的（ReadTexels）自己开关，须持提交锁。
+void rp_tex_hold_begin(void);
+void rp_tex_hold_end(void);
+// 帧回放：录下的「只在 GPU 上」的贴图内容直接传进后端存储并归 GPU（不经游戏内存，见 rp_res.c）。不在提交里、持提交锁调；0 = 成功
+int rp_res_frec_tex_put(const tex_t *t, unsigned level, unsigned layer, const NVNcopyRegion *r, const void *src, size_t row, size_t img);
+uint64_t rp_res_frec_share_miss(void);
+void rp_res_frec_pass_reset(uint32_t out[3]);   // 帧回放每遍开始前清掉上一遍留下的 GPU 内容待落回账（见 rp_res.c）
+uint64_t rp_res_reg_changes(void);   // 贴图 / 采样器登记真变了的累计处数（帧录量帧开头到第 1 次提交之间的变化）
+// 帧录写序：on = 1 开新一轮（录制那一帧开头 / 回放每遍载回之后），0 = 停。回放按录制的对象查同一份存储的本轮写序（1 = 本轮被 GPU 写过；rd 回填回放里指着它的对象）；帧末按本轮写过的存储逐个回调
+void rp_res_frec_epoch(int on);
+int rp_res_frec_wstamp(const tex_t *t, uint32_t *wev, uint64_t *fw_draw, uint64_t *lw_draw, tex_t *rd);
+int rp_res_frec_written_each(void (*cb)(void *ctx, const tex_t *t, uint32_t wev, uint64_t fw_draw, uint64_t lw_draw), void *ctx);
+// 帧回放帧末对照（rp_frec.inc）：gpu_end.bin 一条一项。st：0 = 比过（diff / texels 是不同的块数 / 总块数）、1 = 录制写过、回放本遍没写、2 = 回放读不回
+struct rp_frec_endres { uint64_t serial, texels, diff, rfw, rlw, pfw, plw; int fmt, target, st; uint32_t w, h, d, ly, rwev, pwev; };
+uint64_t rp_frec_texel_diff(const uint8_t *a, const uint8_t *b, uint64_t n, uint32_t bpb);
+int rp_frec_end_compare(FILE *f, struct rp_frec_endres *res, uint32_t cap, uint32_t *n);
+int rp_frec_first_split(const struct rp_frec_endres *r, uint32_t n, uint32_t pct);   // 帧回放核对：本局有几次「与载回的存储同址同描述却另建了一份」
 void rp_res_xfer_aborted(uint64_t sub);
 void rp_res_byte_upload_failed(void);
 // 宿主整段读贴图存储的入口：整段在它的内存池里 → t->mem；伸出池子（真机：存储偏移 -1）→ 副本，池内照拷、池外按 0，*part 交调用方 free。
@@ -26,6 +45,9 @@ nvn_gpu_view rp_view_by_id(int id, nvn_gpu_cmd c, tex_t *t_out);
 // 按着色器声明取兼容视图；dtt = NVN 目标 + 1，0 沿用原样。elem 表示句柄数组元素。
 // 返回视图由核心持有；调用方在 pin 窗口内取用并交给后端。t_out 同 rp_view_by_id（调用方持有的快照）。线程：[提交]。
 nvn_gpu_view rp_view_by_id_decl(int id, uint8_t dtt, uint8_t dcls, int elem, nvn_gpu_cmd c, tex_t *t_out);
+// 诊断：接下来在本线程取的贴图属于哪个阶段（NVN 阶段序：0 顶点、1 片元、2 几何、3 细分控制、4 细分求值、5 计算）的哪个贴图槽、该阶段着色器键（rp_S.skey）。
+//   只用于日志：「贴图类型不符」行带上它，才能对到是哪段着色器声明了别的维度。stage < 0 = 清掉（之后的行写「位置不明」）。不改任何取贴图的结果
+void rp_decl_where(int stage, int slot, const uint8_t key[8]);
 // 句柄在游戏常量缓冲里（NVN_RB_TEXU）：号没登记（越过池容量 / 负号 / 池里没登记）按 Ryujinx 的 null 贴图绑声明类型的零贴图，不跳整笔；
 // 其余同 rp_view_by_id_decl（elem = 0）。信息计数 rp_ubo_zero_count（换局清零）。
 nvn_gpu_view rp_view_by_ubo_handle_decl(int id, uint8_t dtt, uint8_t dcls, nvn_gpu_cmd c, tex_t *t_out);
@@ -105,6 +127,7 @@ nvn_gpu_view rp_view_for_plain(const tex_t *t, const view_t *v, nvn_gpu_cmd c);
 // 由调用方在开通道前用 rp_tex_take_zero 取走并把这个附件的载入方式改成清零（显卡做，CPU 不搬一整张零）。
 // 没被取走的待清零，下一次任何别的用途取它时照旧填零。
 nvn_gpu_view rp_view_for_attach(const tex_t *t, const view_t *v, nvn_gpu_cmd c);
+int rp_tex_state(const tex_t *t);       // 诊断（RM-24）：0 = 没序号、1 = 序号不在登记表里（已销毁 / 还没建）、2 = 在表里
 int rp_tex_take_zero(const tex_t *t);   // 1 = 这张图待清零，已取走：调用方必须让它在这个通道里整张清成零
 // 上屏用的默认视图：不经可淘汰的视图缓存（上屏线程与提交线程共用一份环会互相淘汰；
 // iOS 的 present 直接拿贴图对象，没有这层缓存）。调用方用完即 release，后端段按引用保活。
@@ -112,6 +135,12 @@ nvn_gpu_view rp_present_view(const tex_t *t);
 // 一段取视图的窗口：窗口内取到的缓存项不会被轮转淘汰（一笔通道要同时挂好几个附件，
 // 取第二个的时候不能把第一个已经从缓存里拿到、还没交给后端的视图放掉）。
 void rp_view_pin_begin(void);
+// 一笔的取视图 / 采样器整段沿用（rp_draw.c nvk_draw_same）：begin 之后照常取，end 记下能不能沿用；reuse 在钉住窗口里调
+struct rp_view_track { int ok, cpu, n; int slot[64]; uint64_t stamp, dnow, dmap, seg, lser; };
+void rp_view_track_begin(void); int rp_view_track_end(struct rp_view_track *out); int rp_view_track_reuse(const struct rp_view_track *t);
+// 跟踪窗口里有视图不经 rp_view_by_id_decl 取（采样预绑定 rp_sample_slot 直接复用上一笔的槽）：照取视图备忘命中那样报给跟踪，cpu = 这张是 CPU 内容。
+//   不报的话跟踪以为这一笔没取过视图，下一笔的沿用判定漏掉它的依赖（比对档种子 10：CPU 贴图换底后仍判「相同」，完整路径却重传了）
+void rp_view_track_note(int cpu);
 void rp_view_pin_end(void);
 // 标量采样的可选预绑定。开始时同时钉住视图并取代际，结束时只认证仍在登记表里的原视图。
 struct rp_sample_stamp {
@@ -122,6 +151,7 @@ struct rp_sample_slot {
     nvn_gpu_samp sampler;
     uint64_t serial;    // 0 = 未证明可以复用
     int tex_id, samp_id;
+    int cpu;            // 证明可复用时这张是 CPU 内容（rp_sample_pin_end 记）：复用时报给取视图跟踪，沿用判定照 CPU 内容核写代号 / 日志序号 / 映射 / 段
 };
 void rp_sample_pin_begin(struct rp_sample_stamp *stamp);
 int rp_sample_pin_end(const struct rp_sample_stamp *stamp, struct rp_sample_slot *const *slots, size_t count);
@@ -138,17 +168,22 @@ nvn_gpu_samp rp_samp_for_tex(int sid, int tid);
 // 默认采样器（rp_sampler_for_query）、不跳整笔；其余同 rp_samp_for_tex。登记了但后端建不出 / 默认采样器也建不出 → NULL（调用方具名跳过）。
 // pool_base / pool_n（采样器池起点、容量）只给每局首行日志用。信息计数 rp_const_samp_default_count（换局清零）。线程：[提交]。
 nvn_gpu_samp rp_samp_for_const_handle(int sid, int tid, int pool_base, int pool_n);
+// 组合句柄 / 分离采样器 / 贴图数组：采样器号没登记时绑默认采样器（同 Ryujinx 的 dummy sampler），整笔照画；登记了但建不出返回 NULL
+nvn_gpu_samp rp_samp_or_default(int sid, int tid);
+uint64_t rp_samp_default_count(void);   // 号没登记、绑默认采样器的次数（各口径合计）
 uint64_t rp_const_samp_default_count(void);   // 类型 3 句柄的采样器号没登记、绑默认采样器的次数（#1594 片 6；信息计数，换局清零）
 // 格式能力（nvn_gpu_format_caps）按格式缓存，会话重开时清。
 uint32_t rp_fmt_caps(uint32_t f);
 // 仅供已证明不读取采样器的组合描述符；Vulkan 仍要求描述符里的对象有效。
 nvn_gpu_samp rp_sampler_for_query(void);
 // 整池数组（NVN_RB_TEXP / SAMPP）的池快照：按键缓存、登记纪元变了才重建；NULL = 建不出，*why 是具名跳过的原因。线程：[提交]，开通道前
+// 整笔取表、查依赖与绑定须在同一提交线程的资源借用窗口内；窗口结束后由命令段持有已绑的表。
 nvn_gpu_pool_table rp_pool_table(nvn_gpu_cmd c, int samp, int base, uint32_t n, uint8_t dtt, uint8_t dcls, const char **why);
 // 这张贴图的内容从此以 GPU 为准（当了渲染目标 / 被拷贝写 / 被着色器写）：不再从游戏内存重传。
 void rp_tex_mark_gpu_written(const tex_t *t);
 // 提交末尾（这次提交里的 GPU 写都录完之后，rp_exec.c 交主段前）：GPU 写进「CPU 可见」贴图的内容要落回游戏内存的，各级拷进暂存缓冲（rp_res.c gland_*）。线程：[提交]
 void rp_tex_gland_flush(nvn_gpu_cmd c);
+void rp_tex_mark_gpu_written_multi(const tex_t *const *ts, int n);   // 一次持锁标记通道里的全部附件
 // 提交末尾（同上，在 rp_tex_gland_flush 之前、g_sub 还在时）：GPU 写过的线性小渲染目标拷进池镜像、登记成 GPU 写，由缓冲落地写回游戏内存（rp_res.c linear_wb_*）。
 //   NULL 段 = 这次做不了，留到下次提交再试（最多 8 次）。线程：[提交]
 void rp_tex_flush_linear_writes(nvn_gpu_cmd c);
@@ -173,4 +208,5 @@ void nvn_be_pool_gpu_written(const void *pool);                    // 这个池�
 int nvn_be_tex_gpu_owned_since(uint64_t serial, uint64_t stamp);   // 脏页轮询：这张贴图的内容自 stamp 起是否归 GPU
 int rp_tex_debug_state(uint64_t serial);   // 调试取证（逐笔日志用）
 uint64_t rp_tex_reg_gen(void);   // 贴图登记表的代号：登记 / 注销 / 清空各加一
+uint64_t rp_tex_ser_gen(void);   // 「序号 → 存储」映射的代号：新建 / 换存储 / 释放 / 清空各加一
 uint64_t rp_tex_fact_sig(const uint64_t *handles, int n, int tex_base, int tex_pool_n);   // 一组贴图槽的编译事实摘要（着色器来源的快路径用）

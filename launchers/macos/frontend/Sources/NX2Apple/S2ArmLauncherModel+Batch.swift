@@ -1,4 +1,4 @@
-// S2Arm（不是上游文件）：批量出包（v0.2.4，维护者批）。一次放进多款 → 识别完列成清单，每款勾 iPhone / Mac（可以同时勾）→
+// S2Arm（不是上游文件）：批量出包（v0.2.4，维护者批）。一次放进多款 → 识别完列成清单，每款勾 iPhone / 安卓（Beta）/ Mac（可以同时勾）→
 // 一批共用一个存放位置 → 一款接一款地出；同一款的两个平台连着出，解包等平台无关阶段作业层本来就共用。
 // 清单、状态和规则（下一个出谁、磁盘满暂停、继续 / 重试 / 取消、汇总）在共用后端 pack/jobs/batch.py，执行在 pack/jobs/export_plan.py（剃刀 H13），
 // Windows 同一份；这里只发起作业、画状态。
@@ -12,7 +12,8 @@ struct BatchRow: Identifiable, Equatable {
     var iphone: Bool
     var mac: Bool
     var problem: String?
-    var platforms: [String] { (iphone ? ["iphone"] : []) + (mac ? ["mac"] : []) }
+    var android = false
+    var platforms: [String] { (iphone ? ["iphone"] : []) + (mac ? ["mac"] : []) + (android ? ["android"] : []) }
 }
 
 extension S2ArmLauncherModel {
@@ -61,8 +62,10 @@ extension S2ArmLauncherModel {
             guard let g = games.first(where: { $0.id == id }) else { return nil }
             let problem = !g.buildable ? Self.requirementsText(g) : (g.needsKeys && provider.library.keysReady == false) ? "keys" : nil
             // 缺东西的款也照勾（只写原因，v0.3.1 不预先挡）：出包作业开头核实，真缺就这一款报失败、不挡后面的款
-            return BatchRow(id: g.id, name: g.name, iphone: picked.contains("iphone"), mac: picked.contains("mac"), problem: problem)
+            return BatchRow(id: g.id, name: g.name, iphone: picked.contains("iphone"), mac: picked.contains("mac"), problem: problem,
+                            android: picked.contains("android") && androidEnabled)
         }
+        loadAndroidPhones()   // 安卓一栏开不开、连着哪些手机（同单款出包页）
         batchUnrecognized = unrecognized
         if batchLocation.isEmpty, let first = ids.compactMap({ id in games.first { $0.id == id } }).first { batchLocation = defaultLocation(for: first) }
         exportFor = nil
@@ -72,8 +75,14 @@ extension S2ArmLauncherModel {
     /// 全选某个平台：没问题的款全勾上；已全勾就全取消
     func batchToggleAll(_ platform: String) {
         let ok = Array(batchDraft.indices)
-        let all = ok.allSatisfy { platform == "iphone" ? batchDraft[$0].iphone : batchDraft[$0].mac }
-        for i in ok { if platform == "iphone" { batchDraft[i].iphone = !all } else { batchDraft[i].mac = !all } }
+        let all = ok.allSatisfy { platform == "iphone" ? batchDraft[$0].iphone : platform == "android" ? batchDraft[$0].android : batchDraft[$0].mac }
+        for i in ok {
+            switch platform {
+            case "iphone": batchDraft[i].iphone = !all
+            case "android": batchDraft[i].android = !all
+            default: batchDraft[i].mac = !all
+            }
+        }
     }
 
     /// 点「出包（N 款）」：后端建批次，起出包编排作业
@@ -94,6 +103,8 @@ extension S2ArmLauncherModel {
         guard let state = await provider.client.batch("create", ["--json", json]) else { return "批次脚本起不来" }
         guard state["batch"] != nil else { return state["error"] as? String ?? "建批次失败" }
         batchState = state
+        // 计划顶层 androidSerial 对这批每一款的安卓子作业都生效（export_plan._run_step → installSerial）：建批时定，继续 / 重试沿用
+        batchAndroidSerial = items.contains { ($0["platforms"] as? [String] ?? []).contains("android") } ? androidPhone : nil
         batchDraft = []
         runBatchExport()
         return nil
@@ -108,7 +119,7 @@ extension S2ArmLauncherModel {
             guard let self else { return }
             let sink = self.exportSink(EventSink { [weak self] e in self?.ingest(e) })
             var failure: JobFailure?, other: Error?
-            do { _ = try await self.provider.export(plan: ["source": "batch"], hasIPhone: hasIPhone, events: sink) }
+            do { _ = try await self.provider.export(plan: self.batchPlan(), hasIPhone: hasIPhone, events: sink) }
             catch let f as JobFailure { failure = f } catch { other = error }
             self.finishBatchGame()   // 最后一款的会话收尾（取消时正在出的那个平台由作业层记成已取消）
             self.batchRunning = false
@@ -118,6 +129,24 @@ extension S2ArmLauncherModel {
             else if let other { self.batchError = other.localizedDescription }
             self.batchFinished()
             self.pumpQueue()
+        }
+    }
+
+    /// 编排作业的计划：source = batch；选了安卓手机时带计划顶层 androidSerial（这批每一款的安卓包出好都推到这台）
+    func batchPlan() -> [String: Any] {
+        var plan: [String: Any] = ["source": "batch"]
+        if let serial = batchAndroidSerial, !serial.isEmpty { plan["androidSerial"] = serial }
+        return plan
+    }
+
+    /// 结果行的平台名（batch.py PLATFORMS）：原先只分 iPhone / 其余写 Mac，安卓会被写成「Mac」
+    static func batchPlatformName(_ p: String, language: String) -> String {
+        switch p {
+        case "iphone": return "iPhone"
+        case "mac": return "Mac"
+        case "appletv": return "Apple TV"
+        case "android": return BackendText.launcherText("batch.android", language: language)
+        default: return p
         }
     }
 

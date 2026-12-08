@@ -134,6 +134,78 @@ static size_t ent3(void) {
 static int load_now(void) { return nvk_prog_warm_load(); }
 static void stats_now(struct nvk_prog_warm_stats *s) { nvk_prog_warm_stats(s); }
 
+static int same_file(const char *file, const uint8_t *expected, size_t size) {
+    uint8_t *got = NULL;
+    size_t n = 0;
+    int same = expected && read_file(file, &got, &n) == 0 && n == size && !memcmp(expected, got, n);
+    free(got);
+    return same;
+}
+
+static void check_periodic_save(const char *file) {
+    dir_reset();
+    g_warm_max = 2;
+    struct nvk_prog_rec a = mkrec(1, 3), b = mkrec(2, 3), c = mkrec(3, 3), got;
+    nvk_prog_warm_note(&a);
+    nvk_prog_warm_note(&b);
+    CHECK(nvk_prog_warm_save_periodic() == 1, "periodic program save publishes new payload");
+    uint8_t *before = NULL;
+    size_t n = 0;
+    CHECK(read_file(file, &before, &n) == 0, "new payload creates the program manifest");
+    CHECK(nvk_prog_warm_touch(a.identity), "program touch hits");
+    nvk_prog_warm_note(&a);   // 同样的阶段键、载荷和 c1，仅加热度
+    CHECK(nvk_prog_warm_save_periodic() == 0 && same_file(file, before, n),
+          "periodic program save skips heat and keeps the original file");
+
+    char tmp[640];
+    snprintf(tmp, sizeof tmp, "%s.tmp.%ld", file, (long)getpid());
+    CHECK(mkdir(tmp, 0700) == 0, "obstruct program temp path");
+    nvk_prog_warm_save();   // 收尾有热度要写，写失败后也只剩热度待存
+    CHECK(same_file(file, before, n), "failed heat save preserves program manifest");
+    CHECK(rmdir(tmp) == 0, "release program temp path");
+    CHECK(nvk_prog_warm_save_periodic() == 0 && same_file(file, before, n),
+          "failed heat save does not invent program payload dirty");
+    nvk_prog_warm_save();
+    CHECK(!same_file(file, before, n), "full program save retries the heat update");
+    free(before);
+    nvk_prog_warm_reset();
+    g_warm_max = 2;
+    CHECK(load_now() == 2 && nvk_prog_warm_take(&got) == 1 && rec_is(&got, 1) && got.uses == 3,
+          "full program save persists the new heat order and use count");
+
+    uint8_t c1[NVK_PROG_REC_C1_MIN];
+    memset(c1, 0xb7, sizeof c1);
+    a.c1[0] = c1;
+    nvk_prog_warm_note(&a);
+    CHECK(nvk_prog_warm_save_periodic() == 1, "changed bytes at the same c1 length trigger periodic save");
+    nvk_prog_warm_reset();
+    g_warm_max = 2;
+    CHECK(load_now() == 2 && nvk_prog_warm_take(&got) == 1 && rec_is(&got, 1) && got.c1[0] &&
+          got.c1[0][0] == 0xb7, "periodic program save persists the changed c1");
+    nvk_prog_warm_note(&a);
+    CHECK(nvk_prog_warm_save_periodic() == 0, "equal c1 from a caller snapshot does not change payload");
+
+    before = NULL;
+    CHECK(read_file(file, &before, &n) == 0, "read before program eviction");
+    nvk_prog_warm_note(&c);
+    CHECK(mkdir(tmp, 0700) == 0, "obstruct program eviction save");
+    CHECK(nvk_prog_warm_save_periodic() == 0 && same_file(file, before, n),
+          "failed program payload save preserves old file");
+    CHECK(rmdir(tmp) == 0, "release program eviction save");
+    CHECK(nvk_prog_warm_save_periodic() == 1 && !same_file(file, before, n),
+          "program payload failure retries at the next period");
+    CHECK(nvk_prog_warm_save_periodic() == 0, "successful program save clears dirty flags");
+    free(before);
+    nvk_prog_warm_reset();
+    g_warm_max = 2;
+    CHECK(load_now() == 2 && nvk_prog_warm_contains(a.identity) && nvk_prog_warm_contains(c.identity) &&
+          !nvk_prog_warm_contains(b.identity), "periodic program save persists the eviction");
+    free((void *)a.input);
+    free((void *)b.input);
+    free((void *)c.input);
+    unlink(file);
+}
+
 int main(void) {
     char tmpl[] = "/tmp/nvk-prog-warm-XXXXXX";
     char *dir = mkdtemp(tmpl);
@@ -212,6 +284,47 @@ int main(void) {
         CHECK(load_now() == 1, "touch adds no entry");
         struct nvk_prog_rec got;
         CHECK(nvk_prog_warm_take(&got) == 1 && rec_is(&got, 1) && got.uses == 3, "touch counted two uses (got uses=%u, want 3)", (unsigned)got.uses);
+    }
+
+    // 2y) 同内容组的变体（rec.alias）：标记随清单落盘读回；读回后 take 只给代表（按 uses 热点序），
+    //     代表没取完 take_alias 给 0，取完后才按热点序给变体；pending / alias_pending 分开记。
+    //     期望手算：代表 1(uses 1)、3(uses 2)；变体 2(uses 4)、4(uses 3) → take 次序 3、1；take_alias 次序 2、4。
+    {
+        dir_reset();
+        struct nvk_prog_rec r1 = mkrec(1, 3), v2 = mkrec(2, 3), r3 = mkrec(3, 3), v4 = mkrec(4, 3);
+        v2.alias = 1; v4.alias = 1;
+        nvk_prog_warm_note(&r1);
+        for (int i = 0; i < 4; i++) nvk_prog_warm_note(&v2);
+        for (int i = 0; i < 2; i++) nvk_prog_warm_note(&r3);
+        for (int i = 0; i < 3; i++) nvk_prog_warm_note(&v4);
+        nvk_prog_warm_save();
+        nvk_prog_warm_reset();
+        CHECK(load_now() == 4, "alias round-trip loads all 4 records");
+        CHECK(nvk_prog_warm_pending() == 2 && nvk_prog_warm_alias_pending() == 2, "pending counts 2 representatives and 2 variants (got %d / %d)",
+              nvk_prog_warm_pending(), nvk_prog_warm_alias_pending());
+        struct nvk_prog_rec g;
+        CHECK(nvk_prog_warm_take_alias(&g) == 0, "variants wait until every representative is taken");
+        CHECK(nvk_prog_warm_take(&g) == 1 && rec_is(&g, 3) && g.alias == 0, "take #1 is representative 3 (uses 2)");
+        CHECK(nvk_prog_warm_take_alias(&g) == 0, "variants still wait with one representative left");
+        CHECK(nvk_prog_warm_take(&g) == 1 && rec_is(&g, 1) && g.alias == 0, "take #2 is representative 1 (uses 1)");
+        CHECK(nvk_prog_warm_take(&g) == 0, "take never hands out a variant");
+        CHECK(nvk_prog_warm_take_alias(&g) == 1 && rec_is(&g, 2) && g.alias == 1 && g.uses == 4, "take_alias #1 is variant 2 (uses 4), alias kept");
+        CHECK(nvk_prog_warm_take_alias(&g) == 1 && rec_is(&g, 4) && g.alias == 1 && g.uses == 3, "take_alias #2 is variant 4 (uses 3), alias kept");
+        CHECK(nvk_prog_warm_take_alias(&g) == 0 && nvk_prog_warm_alias_pending() == 0, "variant cursor is exhausted");
+    }
+    // 2x) 满表淘汰先挑变体：上限 3，代表 1(uses 1)、变体 2(uses 5)、代表 3(uses 1)，再记 4 → 淘汰变体 2（它 uses 最高也先走）。
+    {
+        dir_reset();
+        g_warm_max = 3;
+        struct nvk_prog_rec r1 = mkrec(1, 3), v2 = mkrec(2, 3), r3 = mkrec(3, 3), r4 = mkrec(4, 3);
+        v2.alias = 1;
+        nvk_prog_warm_note(&r1);
+        for (int i = 0; i < 5; i++) nvk_prog_warm_note(&v2);
+        nvk_prog_warm_note(&r3);
+        nvk_prog_warm_note(&r4);
+        CHECK(!nvk_prog_warm_contains(v2.identity) && nvk_prog_warm_contains(r1.identity) && nvk_prog_warm_contains(r3.identity) &&
+              nvk_prog_warm_contains(r4.identity), "full list evicts the variant before any representative");
+        g_warm_max = -1;
     }
 
     // 2a) 预编库可用位 lp_ok：随清单落盘读回；旧清单（保留字节为 0）读作 0；同身份再 note 时按最新值刷新。
@@ -674,6 +787,7 @@ int main(void) {
         g_compute_warm = -1;
         unlink(file);
     }
+    check_periodic_save(file);
     printf("nvn_vk_prog_warm: %d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
 }

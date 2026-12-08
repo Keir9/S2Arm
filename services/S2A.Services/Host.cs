@@ -900,10 +900,10 @@ namespace S2A.Services
     {
         public IHostUITheme HostUITheme => null;
 
-        // Apple 系统输入框异步接口；未登记时小程序回落到 DisplayInputDialog。
+        // 系统输入框异步接口（iOS / Mac / 安卓登记原生输入框）；未登记时小程序回落到 DisplayInputDialog。
         public IDisposable BeginTextInput(SoftwareKeyboardUIArgs args, Action<bool, string> done) => TextInput.Begin(args, done);
 
-        // 前台软键盘的平台挂点：Android 登记真实 broker；未登记时使用零配置应答。
+        // 同步输入框的平台挂点：鸿蒙（ohos/cs/OhosHostUi.cs）登记；未登记时使用零配置应答。
         public Func<SoftwareKeyboardUIArgs, string> SoftwareKeyboard { get; set; }
 
         // 软键盘（前台）：真机上直接按确定 = 交回游戏给的默认文本；没有默认文本就交一个合法短名（数字键盘交 0）。

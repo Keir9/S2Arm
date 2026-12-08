@@ -18,8 +18,7 @@ __attribute__((weak)) int dm_nvn2_driver_item(unsigned item, int *out) { (void)i
 int nvn2_on(void) { return s2a_platform_ounce() != 0; }   // 不缓存：装载器重定位期（s2a_nv_entry）也问，原生层 NPDM 那时已读（svc_mem.c layout_prepare）
 
 int nvn2_key(const void *control, const void *code, uint8_t out[8]) {
-    uint8_t ctl[NVN2_KEY_CTL]; memcpy(ctl, control, NVN2_KEY_CTL);
-    memset(ctl + 0x20, 0, 8); memset(ctl + 0x30, 0, 4);
+    uint8_t ctl[NVN2_KEY_CTL]; nvn2_key_ctl(ctl, control);
     uint32_t n = nvn2_code_len(control);
     uint8_t md[CC_SHA256_DIGEST_LENGTH]; CC_SHA256_CTX hc; CC_SHA256_Init(&hc);
     CC_SHA256_Update(&hc, ctl, NVN2_KEY_CTL);
@@ -563,8 +562,49 @@ void nvn2_vi_hdr_probe(unsigned *cap, unsigned *lo, unsigned *hi, int *gamut, in
 }
 // 图层的帧号：Unreal 按它定节奏（参考实现 记八方旅人 0）；宿主的帧号 = 游戏已上屏的帧数（hle_nvn.c；单测不链它，弱定义回 0）。帧历史宿主不留：0 项
 __attribute__((weak)) uint64_t dm_nvn_frame_count(void) { return 0; }
-static uint32_t vi_frame_no(uint64_t *out, const void *layer) { (void)layer; if (out) *out = dm_nvn_frame_count(); return 0; }
-static int vi_frame_hist(void *out, int n, const void *layer) { (void)out; (void)layer; static _Atomic int s; if (!atomic_exchange(&s, 1)) LOG("vi::ListFrameHistory（要 %d 项）：宿主不留帧历史，回 0 项", n); return 0; }
+// 已上屏帧数：nvn2.c 里的弱定义会遮蔽 hle_nvn.c 的强定义（同文件内直接调用绑定到弱定义 → 恒 0，Unreal 的帧号/翻转判定全成 0），
+//   所以由宿主构造函数经这个指针登记真值（同 nvn2_vi_vsync_register 的做法）。图形单测不登记 → 回落弱定义 0。
+static uint64_t (*g_host_frames)(void);
+void nvn2_vi_frames_register(uint64_t (*f)(void)) { g_host_frames = f; }
+static uint64_t host_frames(void) { return g_host_frames ? g_host_frames() : dm_nvn_frame_count(); }
+static uint32_t vi_frame_no(uint64_t *out, const void *layer) {
+    (void)layer; uint64_t f = host_frames();
+    static _Atomic int s1; if (!atomic_exchange(&s1, 1)) LOG("vi::GetLatestFrameNumber：宿主帧号 = %llu（已上屏帧数）", (unsigned long long)f);
+    if (out) *out = f; return 0;
+}
+// 图层帧历史（Unreal 5.6 靠它判「上屏帧被合成器翻到哪一帧」）：Viewport Thread 取最新的**已显示**帧当自己的 flip，
+//   帧尾同步（FFrameEndSync）等它。宿主的直连出图把帧交给 Metal/Mac 合成；Metal 可能报这帧「没真正显示」（presentedTime 0，记为 dropped），
+//   但 Switch 的合成器是交一帧按序显示一帧，对游戏来说**交出去的帧就是已显示**。所以这里按「已交出即已显示（status 2）」回答，
+//   帧号＝已上屏帧数 dm_nvn_frame_count（hle_nvn.c 的 g_frame），ticks 用同一帧号（单调、非 0；queue/present tick 相等＝立即显示）。
+//   FrameInfo 布局取自本 SDK（sdk+0x5d4120 的填充循环，SDK 21.4.2）：0x28 字节/项、最多 8 项、最新在前；
+//   +0x00 状态（2 = 已显示，1 = 排队未显示）、+0x08 帧号、+0x10/+0x18/+0x20 三个 tick。
+//   原先回 0 项（「宿主不留帧历史」）：Unreal 5.6 的 Viewport Thread 永远拿不到新 flip → FFrameEndSync 永远等不到 →
+//   几分钟后 RenderingThread.cpp 的 `GameThread timed out waiting for ...` 中止（#2402 轨道双子星卡第一帧）。
+static int vi_frame_hist(void *out, int n, const void *layer) {
+    (void)layer;
+    // count = 0 是「问历史最多几项」：SDK 在这里回容量 8（sdk+0x5d4100：cbz w2 → mov w0,#8）。
+    //   原先这里对 n<=0 也回 0 → 游戏问「有几帧历史」得到 0 → 认为没有帧历史、不再要条目 → 翻转确认永远不到（#2402）。
+    if (n <= 0) return 8;
+    if (!out) return 0;
+    uint64_t latest = host_frames();
+    if (!latest) return 0;                       // 还没有帧上屏：空历史（与真机开局一致）
+    int maxn = n < 8 ? n : 8;
+    int k = 0;
+    for (int i = 0; i < maxn; i++) {
+        uint64_t no = latest - (uint64_t)i;
+        if (!no) break;
+        uint8_t *e = (uint8_t *)out + (size_t)k * 0x28;
+        *(uint64_t *)(e + 0x00) = 2;             // 已显示（含被 Mac 丢掉的帧：交出去就算显示，见上）
+        *(uint64_t *)(e + 0x08) = no;            // 帧号
+        *(uint64_t *)(e + 0x10) = no;            // queue tick
+        *(uint64_t *)(e + 0x18) = no;            // present tick
+        *(uint64_t *)(e + 0x20) = no;            // present tick（同 SDK：填两遍）
+        k++;
+    }
+    static _Atomic int s;
+    if (!atomic_exchange(&s, 1)) LOG("vi::ListFrameHistory（要 %d 项）：回 %d 项，最新帧 %llu、状态 2（已显示）", n, k, (unsigned long long)latest);
+    return k;
+}
 // 图层用户数据（SDK 22，随下一帧交给系统合成器）：宿主合成不读它
 static uint32_t vi_user_data(void *layer, uint64_t v) { (void)layer; (void)v; return 0; }
 // 图层的 vi2 内部图层：sdk 回 图层 + 8（vi2::LayerType）；宿主图层没有 vi2 对象——回空，谁拿去用谁当场空指针

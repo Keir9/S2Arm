@@ -28,21 +28,38 @@ if sys.platform == 'darwin':
         _clonefile.restype = ctypes.c_int
 
 
-def copy_file(src, dst):
-    """复制 src 到 dst；成功共享数据块返回 True，普通复制返回 False。"""
+def copy_file(src, dst, progress=None, link=False):
+    """复制 src 到 dst；成功共享数据块返回 True，普通复制返回 False。
+    progress：复制完以整份字节数调一次（出包进度；拷贝本身快，慢的是之后算摘要，那里按块报）。
+    link：两边此后都不会原地改写（调用方保证 dst 是新建的、src 是已提交的产物）。一键出包 --consume（S2A_CONSUME=1：输出目录用完即弃、src 都在里面）下
+      不拷，建指向 src 真实路径的绝对软链（返回 True）：手机盘没有块克隆，安卓 App 又建不了硬链接（SELinux 拒，12-06 vivo 实测），原先整份多占一遍"""
     os.makedirs(os.path.dirname(dst) or '.', exist_ok=True)
+    if link and os.environ.get('S2A_CONSUME') == '1':
+        if os.path.lexists(dst):
+            os.unlink(dst)
+        os.symlink(os.path.realpath(src), dst)
+        if progress:
+            progress(os.path.getsize(dst))
+        return True
     if sys.platform == 'darwin':
         # clonefile 只能新建目标。目标已存在时，沿用 copy2 的覆盖语义。
         if _clonefile is not None and os.path.isfile(src) and _clonefile(os.fsencode(src), os.fsencode(dst), 0) == 0:
             shutil.copystat(src, dst)
+            if progress:
+                progress(os.path.getsize(dst))
             return True
     elif fcntl is not None:
         try:
             with open(src, 'rb') as a, open(dst, 'wb') as b:
                 fcntl.ioctl(b.fileno(), _FICLONE, a.fileno())
             shutil.copystat(src, dst)
+            if progress:
+                progress(os.path.getsize(dst))
             return True
         except OSError:
             pass
+    # 不自己按块拷：copy2 在 Windows 上走系统整份复制，4 GB 的 RomFS 镜像约 0.6 秒；改成 Python 每 8 MB 一段读写要 2.4 秒（12-05 实测）
     shutil.copy2(src, dst)
+    if progress:
+        progress(os.path.getsize(dst))
     return False

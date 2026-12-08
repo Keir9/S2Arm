@@ -410,4 +410,33 @@ with contextlib.redirect_stdout(buf): rc = img.main(['ls', str(Path(tempfile.get
 lines = buf.getvalue().splitlines()
 ck(rc == 1 and len(lines) >= 2 and lines[-2].startswith('出错位置：img.py:') and lines[-1].startswith('【红】'), f'⑮ OSError 先打出错位置、末行仍是红行（{lines[-2:]}）')
 
+# ⑯ 产物根不带 RomFS（adoptProduct 收的程序件根，12-07）：RomFS 段取资源包里的库内镜像 romfs.std（pack/romfs_image.py：产物根原版 romfs.std 的克隆 / 硬链）。
+#   原先这种产物根写出的 IMG 没有 RomFS 段，adoptProduct 只好原样收文件形态，同一款手机上两种布局来回整份重推。期望手写：
+#   RomFS 段字节 = 资源包 romfs.std；exefs/main 进其余文件段；转完资源包里不再有 romfs.std；产物根一个文件不少（不动来源）
+T16 = Path(tempfile.mkdtemp(prefix='img test 16 '))
+try:
+    root = T16 / 'kit'; (root / 'exefs').mkdir(parents=True); (root / 'unpack.tsv').write_text('title_id\t0100F43008C44000\n', encoding='utf-8')
+    (root / 'main.npdm').write_bytes(b'NPDM')
+    pk = T16 / 'pack'; (pk / 'exefs').mkdir(parents=True); (pk / 'exefs' / 'main').write_bytes(b'M' * 300)
+    def tiny_std(name, payload):   # 按标准 RomFS 公开格式手写：根目录 + 一个文件（头 0x50、目录 / 文件哈希表与元数据、数据区 0x200 起）
+        nm = name.encode(); nmp = nm + b'\0' * (-len(nm) % 4)
+        dmeta = struct.pack('<6I', 0, 0xFFFFFFFF, 0xFFFFFFFF, 0, 0xFFFFFFFF, 0)
+        fmeta = struct.pack('<IIQQII', 0, 0xFFFFFFFF, 0, len(payload), 0xFFFFFFFF, len(nm)) + nmp
+        dho, dmo = 0x50, 0x54; fho = dmo + len(dmeta); fmo = fho + 4; data = 0x200
+        hdr = struct.pack('<10Q', 0x50, dho, 4, dmo, len(dmeta), fho, 4, fmo, len(fmeta), data)
+        b = hdr + struct.pack('<I', 0) + dmeta + struct.pack('<I', 0) + fmeta
+        return b + b'\0' * (data - len(b)) + payload
+    blob = tiny_std('data.bin', os.urandom(70000)); (pk / 'romfs.std').write_bytes(blob)
+    (pk / 'index.tsv').write_text('exefs/main\t300\th\n', encoding='utf-8')
+    before = files_under(root)
+    with contextlib.redirect_stdout(io.StringIO()): out = img.convert(str(root), str(pk), gid='0100F43008C44000')
+    h = img.header(out); f = open(out, 'rb'); f.seek(h['romfs'][0]) if h.get('romfs') else None
+    ck(bool(h.get('romfs')) and h['romfs'][1] == len(blob) and f.read(len(blob)) == blob, f"⑯ 产物根无 RomFS：RomFS 段 = 资源包 romfs.std（{h.get('romfs')}，期望长 {len(blob)}）")
+    f.close()
+    loc = img.find(out, 'exefs/main'); g = open(out, 'rb'); g.seek(loc[0]) if loc else None
+    ck(bool(loc) and g.read(300) == b'M' * 300, '⑯ exefs/main 进其余文件段'); g.close()
+    ck(not (pk / 'romfs.std').exists() and files_under(root) == before, f'⑯ 转完资源包里不再有 romfs.std、产物根原样（{files_under(root)}）')
+finally:
+    shutil.rmtree(T16, ignore_errors=True)
+
 print(f'img 单测：{"全通" if not bad else f"{bad} 项不通"}'); sys.exit(1 if bad else 0)

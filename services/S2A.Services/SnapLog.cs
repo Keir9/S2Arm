@@ -132,8 +132,11 @@ namespace S2A.Services
         private const uint EntMeta = 7;                                // 存盘末尾的元数据（ReqTable.WriteMeta）：重放跳过，恢复局读回来接着收
         private static int _seq, _dropped, _kept, _bigLogged;
         private static long _nextReport = 16L << 20;
-        private static readonly Dictionary<string, long> _bytesBy = new(); private static readonly Dictionary<string, int> _countBy = new();
-        private static readonly Dictionary<string, int> _dropBy = new();
+        // 按「服务名、命令号」记账：键用元组，不为每条请求拼字符串（D-GCAL：Mac 稳态托管分配近八成在本文件的逐条拼键、建列表与闭包）
+        private static readonly Dictionary<(string, uint), long> _bytesBy = new(); private static readonly Dictionary<(string, uint), int> _countBy = new();
+        private static readonly Dictionary<(string, uint), int> _dropBy = new();
+        private static string KeyText((string N, uint C) k) => k.N + "#" + k.C;
+        private static void DropCount(string n, long cmd) { var k = (n, (uint)cmd); _dropBy[k] = _dropBy.GetValueOrDefault(k) + 1; }
 
         [DllImport("s2a_native")] private static extern void s2a_snap_hctx(int seq);
         [DllImport("s2a_native")] private static extern int s2a_snap_seq_live(int seq);      // runtime/src/thread.c：第 seq 条建的句柄还有活着的吗
@@ -153,9 +156,11 @@ namespace S2A.Services
         // 地址照服务端（IpcBuffDesc / IpcPtrBuffDesc）过一遍 FixIpcAddr（native s2a_ipc_addr39）：老 SDK 只往描述符里写地址 32–35 位，36 位款窗口放在
         //   2^36 以上那一块时游戏地址的高位全丢；macOS 别名区伸到 2^39 之上时第 39 位也丢。原先这里只按原始位拼，记日志时按残缺地址拷缓冲内容，
         //   一款 36 位老版本游戏起局打开显卡驱动（路径 16 字节在 subsdk0 只读区）就段错误；服务端那一路补过、不崩，崩在旁边记日志这一路。C 接收描述符带 48 位地址，不丢位
-        internal static List<Desc> ParseDescs(byte* msg, int size)
+        //   d：调用方给的列表（先清空再填）。生产路径用线程静态的复用列表（t_nvDescs / t_serDescs），稳态每条请求不再新建
+        [ThreadStatic] private static List<Desc> t_nvDescs, t_serDescs;
+        internal static List<Desc> ParseDescs(byte* msg, int size, List<Desc> d)
         {
-            var d = new List<Desc>();
+            d.Clear();
             uint w0 = *(uint*)msg, w1 = *(uint*)(msg + 4);
             int nx = (int)((w0 >> 16) & 0xF), na = (int)((w0 >> 20) & 0xF), nb = (int)((w0 >> 24) & 0xF), nw = (int)((w0 >> 28) & 0xF);
             int dw = (int)(w1 & 0x3FF), recv = (int)((w1 >> 10) & 0xF), off = 8;
@@ -356,8 +361,8 @@ namespace S2A.Services
             if (!_capped)
             {
                 _capped = true;
-                var top = new List<KeyValuePair<string, long>>(_bytesBy); top.Sort((x, y) => y.Value.CompareTo(x.Value));
-                var sb = new StringBuilder(); for (int i = 0; i < Math.Min(5, top.Count); i++) sb.Append($"{top[i].Key} {top[i].Value >> 10} KB×{_countBy[top[i].Key]}；");
+                var top = new List<KeyValuePair<(string, uint), long>>(_bytesBy); top.Sort((x, y) => y.Value.CompareTo(x.Value));
+                var sb = new StringBuilder(); for (int i = 0; i < Math.Min(5, top.Count); i++) sb.Append($"{KeyText(top[i].Key)} {top[i].Value >> 10} KB×{_countBy[top[i].Key]}；");
                 Console.Error.WriteLine($"[s2a] 【红】即时存档：服务请求日志超过上限 {LogCapBytes >> 20} MB（{_tab.Count} 条），这一局放弃即时存档、清空日志、不再记（游戏照常玩）。占地最多：{sb}");
                 SnapSwitch.Save = false;
                 _tab.Clear(); _lastUpdate.Clear(); _lastMm.Clear(); _lastNvWait.Clear(); _lastNifm.Clear();
@@ -391,12 +396,11 @@ namespace S2A.Services
             if (n.StartsWith("mm:") && ((uint)cmd == 1 || (uint)cmd == 5) && MmRequestId(msg, size) is uint fid)
                 lock (_lock) { _lastMm.Remove((cookie, 2u, fid)); _lastMm.Remove((cookie, 6u, fid)); }   // Finalize 了这个请求号：之前留的最后一次设值作废（Finalize 本身照常进日志）
             _pendingNvMap = null;
-            if (NvRule(n, num, cookie, cmd, msg, size)) { lock (_lock) { _dropped++; _dropBy[n + "#" + (uint)cmd] = _dropBy.GetValueOrDefault(n + "#" + (uint)cmd) + 1; } s2a_snap_hctx(-3); return -1; }
-            if (Drop(n, cmd) || DropNvSubmit(n, cmd, msg, size) || DropBinderQuery(n, cmd, msg, size)) { lock (_lock) { _dropped++; _dropBy[n + "#" + (uint)cmd] = _dropBy.GetValueOrDefault(n + "#" + (uint)cmd) + 1; } s2a_snap_hctx(-3); return -1; }
+            if (NvRule(n, num, cookie, cmd, msg, size)) { lock (_lock) { _dropped++; DropCount(n, cmd); } s2a_snap_hctx(-3); return -1; }
+            if (Drop(n, cmd) || DropNvSubmit(n, cmd, msg, size) || DropBinderQuery(n, cmd, msg, size)) { lock (_lock) { _dropped++; DropCount(n, cmd); } s2a_snap_hctx(-3); return -1; }
             if (NifmRulesOn && n.EndsWith(NifmRequest) && ((uint)cmd == 0 || (uint)cmd == 4))
             {
-                ReqTable.Key nk = TargetKey(cookie, msg, size, out _);
-                lock (_lock) { nk = _tab.Canon(nk); if (!_capped) NifmLast(n, cmd, nk, () => Serialize(-1, num, cookie, cmd, n, msg, size)); _dropped++; _dropBy[n + "#" + (uint)cmd] = _dropBy.GetValueOrDefault(n + "#" + (uint)cmd) + 1; }
+                NifmBegin(num, cookie, n, msg, size, cmd);
                 s2a_snap_hctx(-3); return -1;
             }
             lock (_lock)
@@ -408,18 +412,24 @@ namespace S2A.Services
                 // 消息里复制 / 移交的游戏句柄：这条要留着，重放它时句柄得建得出来——钉住建它的日志（移交的处理完就关了，所以在处理前钉）
                 _pendingUses?.Clear();
                 foreach (uint h in HandlesIn(msg, size)) { int cr = s2a_snap_handle_use(h, out uint uid); if (uid != 0 || cr >= 0) (_pendingUses ??= new()).Add((uid, cr)); }
-                { string k = n + "#" + (uint)cmd; _bytesBy[k] = _bytesBy.GetValueOrDefault(k) + _pending.Length; _countBy[k] = _countBy.GetValueOrDefault(k) + 1; }
+                { var k = (n, (uint)cmd); _bytesBy[k] = _bytesBy.GetValueOrDefault(k) + _pending.Length; _countBy[k] = _countBy.GetValueOrDefault(k) + 1; }
                 if (_tab.Bytes >= _nextReport)
                 {   // 日志每翻一倍（16 MB 起）点名占地最多的 5 类：恢复后日志暴涨要知道是谁
                     _nextReport = Math.Max(_nextReport * 2, 16L << 20);
-                    var top = new List<KeyValuePair<string, long>>(_bytesBy); top.Sort((x, y) => y.Value.CompareTo(x.Value));
-                    var sb = new StringBuilder(); for (int i = 0; i < Math.Min(5, top.Count); i++) sb.Append($"{top[i].Key} {top[i].Value >> 10} KB×{_countBy[top[i].Key]}；");
+                    var top = new List<KeyValuePair<(string, uint), long>>(_bytesBy); top.Sort((x, y) => y.Value.CompareTo(x.Value));
+                    var sb = new StringBuilder(); for (int i = 0; i < Math.Min(5, top.Count); i++) sb.Append($"{KeyText(top[i].Key)} {top[i].Value >> 10} KB×{_countBy[top[i].Key]}；");
                     Console.Error.WriteLine($"[s2a] 【黄】即时存档：服务请求日志已 {_tab.Bytes >> 20} MB（{_tab.Count} 条，按活对象收），历来占地最多：{sb}");
                 }
                 if (_pending.Length > (4 << 20) && _bigLogged++ < 8) Console.Error.WriteLine($"[s2a] 【黄】即时存档：请求日志一条就 {_pending.Length >> 20} MB（{n}#{(uint)cmd}，第 {seq} 条；日志共 {_tab.Bytes >> 20} MB）");
                 s2a_snap_hctx(seq);
                 return seq;
             }
+        }
+        // Begin 里 nifm 那支（单独成方法：闭包捕获的是参数，写在 Begin 里每次进 Begin 都会先建闭包对象，哪怕不走这支）
+        private static void NifmBegin(uint num, ulong cookie, string n, byte* msg, int size, long cmd)
+        {
+            ReqTable.Key nk = TargetKey(cookie, msg, size, out _);
+            lock (_lock) { nk = _tab.Canon(nk); if (!_capped) NifmLast(n, cmd, nk, () => Serialize(-1, num, cookie, cmd, n, msg, size)); _dropped++; DropCount(n, cmd); }
         }
         private static readonly Dictionary<ulong, MemoryStream> _lastUpdate = new();   // 会话 → 最后一条 RequestUpdate（复用流，长度 = 条目长）
         private static readonly Dictionary<(ulong, uint, uint), byte[]> _lastMm = new();
@@ -457,10 +467,10 @@ namespace S2A.Services
                 lock (_lock) NvClose(cookie, cfd);
                 return false;
             }
-            List<Desc> ds = ParseDescs(msg, size);
+            List<Desc> ds = ParseDescs(msg, size, t_nvDescs ??= new List<Desc>());
             if (!NvIoctlOf(n, cmd, msg, size, ds, out uint fd, out uint ioc, out byte* arg, out int len)) return false;
             int r; int[] hs;
-            lock (_lock) r = NvStep(cookie, fd, ioc, new ReadOnlySpan<byte>(arg, arg == null ? 0 : len), () => Serialize(-1, num, cookie, cmd, n, msg, size), out hs);
+            lock (_lock) { r = NvStep(cookie, fd, ioc, new ReadOnlySpan<byte>(arg, arg == null ? 0 : len), out hs, out var wait); if (r == 2) NvKeepWait(wait, Serialize(-1, num, cookie, cmd, n, msg, size)); }
             _pendingNvMap = hs;
             return r != 0;
         }
@@ -471,15 +481,16 @@ namespace S2A.Services
             foreach (var k in new List<(ulong, uint, uint)>(_lastNvWait.Keys)) if (k.Item1 == cookie && k.Item2 == fd) _lastNvWait.Remove(k);
         }
         // 一条 nvdrv Ioctl 按上面的规则走一步（持 _lock 调；记录时和恢复后重建表共用）。回 0 = 照常进日志（是新映射时 map 给出要映射的句柄，成功后记成已映射）、
-        //   1 = 不记、2 = 已作为该槽最后一条 EventWaitAsync 收下（entry() 取序列化好的这一条）
-        internal static int NvStep(ulong cookie, uint fd, uint ioc, ReadOnlySpan<byte> arg, Func<byte[]> entry, out int[] map)
+        //   1 = 不记、2 = 是该槽最后一条 EventWaitAsync：调用方把序列化好的这一条交给 NvKeepWait(wait, …) 收下
+        //   （不收委托：记录时每条 nvdrv Ioctl 都走这里，委托 + 闭包每条都要新建）
+        internal static int NvStep(ulong cookie, uint fd, uint ioc, ReadOnlySpan<byte> arg, out int[] map, out (ulong, uint, uint) wait)
         {
-            map = null;
+            map = null; wait = default;
             _nvCookies.Add(cookie);
             if (!NvRulesOn) return 0;
             uint typ = (ioc >> 8) & 0xFF, nr = ioc & 0xFF;
             if (typ == 0x00 && nr == 0x0A) return 1;
-            if (typ == 0x00 && nr == 0x1E && arg.Length >= 16) { _lastNvWait[(cookie, fd, BitConverter.ToUInt32(arg[12..]))] = entry(); return 2; }
+            if (typ == 0x00 && nr == 0x1E && arg.Length >= 16) { wait = (cookie, fd, BitConverter.ToUInt32(arg[12..])); return 2; }
             if (typ == 0x00 && (nr == 0x1C || nr == 0x1F || nr == 0x20) && arg.Length >= 4) _lastNvWait.Remove((cookie, fd, BitConverter.ToUInt32(arg) & 0xFFFF));
             if (typ == 0x00 && nr == 0x21 && arg.Length >= 8)
             {
@@ -497,6 +508,7 @@ namespace S2A.Services
             }
             return 0;
         }
+        internal static void NvKeepWait((ulong, uint, uint) wait, byte[] entry) => _lastNvWait[wait] = entry;
         internal static void NvMapped(int[] hs) { if (hs != null) foreach (int h in hs) _nvMapped.Add(h); }
         internal static int NvWaitsKept => _lastNvWait.Count;
         internal static void NvReset() { _lastNvWait.Clear(); _nvMapped.Clear(); _nvCookies.Clear(); }
@@ -517,7 +529,7 @@ namespace S2A.Services
             return null;
         }
         // 分配账（每 30 秒结一次，请求序列化分配满 64 MB 才报一行【黄】）：每类请求序列化实际分配的字节（含只留最后一条 / 规则不记但先序列化的），对照进程托管总分配
-        private static readonly Dictionary<string, (long B, int C)> _allocBy = new(); private static readonly object _allocLock = new();
+        private static readonly Dictionary<(string, uint), (long B, int C)> _allocBy = new(); private static readonly object _allocLock = new();
         private static long _allocT0, _allocG0;
         // into 给了：写进这个流（先清空、复用它的缓冲），回 null；没给：回新数组
         private static byte[] Serialize(int seq, uint num, ulong cookie, long cmd, string n, byte* msg, int size, MemoryStream into = null)
@@ -525,7 +537,7 @@ namespace S2A.Services
             long a0 = GC.GetAllocatedBytesForCurrentThread();
             byte[] e = SerializeCore(seq, num, cookie, cmd, n, msg, size, into);
             long a = GC.GetAllocatedBytesForCurrentThread() - a0, now = System.Diagnostics.Stopwatch.GetTimestamp();
-            string k = n + "#" + (uint)cmd; string line = null;
+            var k = (n, (uint)cmd); string line = null;
             lock (_allocLock)
             {
                 var v = _allocBy.GetValueOrDefault(k); _allocBy[k] = (v.B + a, v.C + 1);
@@ -533,9 +545,9 @@ namespace S2A.Services
                 else if (now - _allocT0 >= 30 * System.Diagnostics.Stopwatch.Frequency)
                 {
                     long g = GC.GetTotalAllocatedBytes(), sum = 0; double sec = (now - _allocT0) / (double)System.Diagnostics.Stopwatch.Frequency;
-                    var top = new List<KeyValuePair<string, (long B, int C)>>(_allocBy); top.Sort((x, y) => y.Value.B.CompareTo(x.Value.B));
+                    var top = new List<KeyValuePair<(string, uint), (long B, int C)>>(_allocBy); top.Sort((x, y) => y.Value.B.CompareTo(x.Value.B));
                     foreach (var kv in top) sum += kv.Value.B;
-                    var sb = new StringBuilder(); for (int i = 0; i < Math.Min(5, top.Count); i++) sb.Append($"{top[i].Key} {top[i].Value.B >> 10} KB×{top[i].Value.C}；");
+                    var sb = new StringBuilder(); for (int i = 0; i < Math.Min(5, top.Count); i++) sb.Append($"{KeyText(top[i].Key)} {top[i].Value.B >> 10} KB×{top[i].Value.C}；");
                     if (sum >= 64L << 20) line = $"[s2a] 【黄】即时存档分配账：近 {sec:F0} 秒托管总分配 {(g - _allocG0) >> 20} MB，其中请求序列化 {sum >> 20} MB（门槛 64 MB）；前 5 类：{sb}";
                     _allocBy.Clear(); _allocT0 = now; _allocG0 = g;
                 }
@@ -543,11 +555,18 @@ namespace S2A.Services
             if (line != null) Console.Error.WriteLine(line);
             return e;
         }
+        // 复用流（渲染器 RequestUpdate 每会话一条，每秒约 200 次）配一个固定的写入器，不每次新建 BinaryWriter（D-GCAL 修后余量的一半在这）
+        private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<MemoryStream, BinaryWriter> _writers = new();
+        private static BinaryWriter WriterFor(MemoryStream ms)
+        {
+            if (!_writers.TryGetValue(ms, out BinaryWriter w)) _writers.AddOrUpdate(ms, w = new BinaryWriter(ms));
+            return w;
+        }
         private static byte[] SerializeCore(int seq, uint num, ulong cookie, long cmd, string n, byte* msg, int size, MemoryStream into)
         {
-            List<Desc> ds = ParseDescs(msg, size);
+            List<Desc> ds = ParseDescs(msg, size, t_serDescs ??= new List<Desc>());
             AddRawPointers(ds, n, cmd, msg, size);
-            var ms = into ?? new MemoryStream(); ms.SetLength(0); var w = new BinaryWriter(ms);
+            var ms = into ?? new MemoryStream(); ms.SetLength(0); var w = into == null ? new BinaryWriter(ms) : WriterFor(into);
             w.Write(EntReq); w.Write(seq); w.Write(num); w.Write(cookie); w.Write(cmd); w.Write(n);
             w.Write(size); w.Write(new ReadOnlySpan<byte>(msg, size));
             w.Write(ds.Count);
@@ -701,7 +720,7 @@ namespace S2A.Services
                 SaveHidRings(Path.Combine(Path.GetDirectoryName(p) ?? ".", "hid.bin"));
                 SaveNvGuest(Path.Combine(Path.GetDirectoryName(p) ?? ".", "nvmap.bin"));
                 var sb = new StringBuilder();
-                foreach (var kv in _dropBy) sb.Append(kv.Key).Append('×').Append(kv.Value).Append(' ');
+                foreach (var kv in _dropBy) sb.Append(KeyText(kv.Key)).Append('×').Append(kv.Value).Append(' ');
                 Console.Error.WriteLine($"[s2a] 即时存档：服务请求日志 活着的 {_tab.Count} 条（历来记过 {_kept} 条，其余随对象关闭收掉）、原始 {_savedRaw / 1024} KB、压后 {_savedZ / 1024} KB；不记的 {_dropped} 条（{sb}）");
                 return 0;
             }
@@ -1047,7 +1066,8 @@ namespace S2A.Services
                 string n = kv.Value.Name; uint c = (uint)kv.Value.Cmd;
                 if (n.Contains("INvDrvServices") && NvEntryOf(bytes, out uint fd, out uint ioc, out byte[] arg))
                 {   // 同记录时的规则接着算：按槽最后一条收回按槽表；旧快照里本该不记的（Unmap、重复映射）这次存档起不再带
-                    int nr = NvStep(kv.Value.Cookie, fd, ioc, arg, () => bytes, out int[] hs);
+                    int nr = NvStep(kv.Value.Cookie, fd, ioc, arg, out int[] hs, out var wait);
+                    if (nr == 2) NvKeepWait(wait, bytes);
                     if (nr == 2 && !targets.ContainsKey(kv.Key)) continue;
                     if (nr == 1 && !targets.ContainsKey(kv.Key)) continue;
                     NvMapped(hs);

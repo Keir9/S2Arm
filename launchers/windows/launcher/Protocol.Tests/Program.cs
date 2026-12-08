@@ -145,6 +145,12 @@ var advisory = EnvironmentReport.Parse("""
 """, 0);
 Check(advisory.Ready && !advisory.Checks[0].Blocking, "signing tool is advisory and does not block");
 Check(report.Checks[1].Blocking, "reports without the field still block on anything not ok");
+// #2591：S2Arm.exe 旁边没有 Engine / Runtime（没完整解压）时，作业起步抛单独的类型，界面据此说「要先解压」；仍是 DirectoryNotFoundException（原有 IOException 捕获照接）。期望手写
+var unzipped = LauncherPaths.Defaults(Path.Combine(Path.GetTempPath(), "s2arm-no-bundle-" + Guid.NewGuid().ToString("N")));
+Exception? startError = null;
+try { EnvironmentProbe.StartInfo(unzipped, Path.Combine(Path.GetTempPath(), "s2arm-req.json")); } catch (Exception e) { startError = e; }
+Check(startError is BundleIncompleteException && startError is DirectoryNotFoundException && EnvironmentProbe.BundleIncomplete(unzipped),
+    "missing Engine/Runtime throws BundleIncompleteException, still a DirectoryNotFoundException");
 // D-97FT：设置页输入框还没画出来（Text 为 null）或被清空时，空值不覆盖原路径；原先抄成空串，环境检查 GetFullPath("") 抛异常、界面停在「正在检查」。期望手写
 var defaults = LauncherPaths.Defaults(Path.Combine(Path.GetTempPath(), "s2arm-paths"));
 Check(defaults.Edited(null, null, null) == defaults, "blank settings boxes keep the existing launcher paths");
@@ -188,6 +194,8 @@ AndroidResultCases.Run(Check);
 BackendTextCases.Run(Check);
 await WindowsLibraryCases.Run(Check);
 await WindowsProbeCases.Run(Check);
+await UnixProbeCases.Run(Check);
 await ControlPortCases.Run(Check);
 await UpdateClientCases.Run(Check);
+InstallerYieldCases.Run(Check);
 Console.WriteLine($"Launcher protocol: {assertions} assertions passed");

@@ -25,12 +25,14 @@ case "$head" in *[!0-9a-f]*|"") echo "invalid source HEAD" >&2; exit 1 ;; esac
 # 持久缓存目录挂到 /cache（shader_cases 编好的翻译器按输入摘要缓存，tests/shader_cases/run.py build_key；11-05 不稳定项 #12/#13）
 cache=${S2A_VULKAN_CACHE:-$HOME/Library/Caches/s2a_vulkan}
 mkdir -p "$cache" || nr "缓存目录 $cache 建不了"
+# 身份标签（只留身份、不拦）：发起者 S2A_OWNER、本脚本 pid、源目录、源 HEAD；机器上的巡查据此点名谁起的容器
 # 容器内存封顶（--memory 与 --memory-swap 相同 = 不许换页）：不封顶时一个容器能吃满整个 colima 虚拟机，再拖宿主换页。
 # 缺省 4g（colima 虚拟机缺省 6 GiB，留给虚拟机内核与 dockerd）；S2A_VULKAN_MEM 可调
 mem=${S2A_VULKAN_MEM:-4g}
 case "$mem" in *[!0-9kmgKMG]*|"") nr "S2A_VULKAN_MEM=${mem} 不是 docker 内存写法（如 4g）" ;; esac
 "${S2A_VULKAN_ENGINE[@]}" run --platform linux/amd64 --rm --pull=never --network=none --memory "$mem" --memory-swap "$mem" \
   --env "S2A_TEST_SOURCE_HEAD=$head" --env "S2A_VULKAN_IMAGE_ID=$image" --env S2A_VULKAN_CACHE=/cache \
+  --label "org.s2arm.owner=${S2A_OWNER:-}" --label "org.s2arm.pid=$$" --label "org.s2arm.src=$repo" --label "org.s2arm.head=$head" \
   --user "$(id -u):$(id -g)" --mount "type=bind,source=$repo,target=/src" --mount "type=bind,source=$cache,target=/cache" \
   --workdir /src "$image" "$@"
 rc=$?

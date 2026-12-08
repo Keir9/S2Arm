@@ -14,7 +14,9 @@
 #include "nvn_tex.h"
 #include "rp_exec.h"
 #include "rp_res.h"
+#include "replay_pre_cmd_fixture.h"
 #include <math.h>
+void rp_draw_stats(uint64_t *draws, uint64_t *skips) { if (draws) *draws = 0; if (skips) *skips = 0; }   // rp_res.c 的写时间戳读它（rp_exec.c 不进本夹具）
 
 int rp_tm_on;
 static nvn_gpu_cmd active;

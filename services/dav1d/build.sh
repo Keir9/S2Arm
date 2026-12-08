@@ -23,8 +23,7 @@ C=${S2A_DAV1D_CACHE:-${S2A_RUN_ROOT:-$HOME/.s2arm/run}/s2arm/cache/dav1d}; mkdir
 # 下限进键：改了就重编
 OUT=$C/$RID-$VER-$H1
 # 几棵树同时编同一键时排队（.tmp 名字不撞）
-until mkdir "$C/.lock" 2> /dev/null; do p=$(cat "$C/.lock/pid" 2> /dev/null || true); [ -n "$p" ] && ! kill -0 "$p" 2> /dev/null && rm -rf "$C/.lock"; sleep 0.5; done
-echo $$ > "$C/.lock/pid"; trap 'rm -rf "$C/.lock"' EXIT
+source "$ROOT/tools/plock.sh"; plock_take "$C/.lock.flock" - || { echo "🔴 dav1d：取不到编译锁（$C/.lock.flock）" >&2; exit 1; }   # 内核文件锁（tools/plock.sh）：持锁者退出（含 kill -9）内核即放锁；原 mkdir 锁在「建了锁目录、还没写 pid」时被杀会让后来者永远干等
 ARCH=arm64; CPU=aarch64; ASM=true; SUB=macos
 case $RID in
   osx-arm64) MIN=-mmacosx-version-min=$MMAC; SDK=macosx ;;

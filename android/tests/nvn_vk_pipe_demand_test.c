@@ -338,6 +338,7 @@ int main(void) {
     queued.st[0].sh = (nvn_gpu_shader)(uintptr_t)0x32; queued.prim = 9;
     uint8_t idQueued[32]; set_ident(idQueued, 0xD5);
     CHECK(nvn_vk_pipe_demand_kick(&queued, idQueued, &cached) == NVK_DEMAND_PENDING, "second gated job queues behind active build");
+    CHECK(nvn_vk_pipe_demand_pending() == 2, "first-use pending = 1 building + 1 queued");
 
     struct nvn_pipe_demand_stats before, after;
     nvn_vk_pipe_demand_stats(&before);
@@ -361,6 +362,7 @@ int main(void) {
     if (busy_started) pthread_join(busy_thread, NULL);
     CHECK(nvn_vk_pipe_demand_test_stop_busy_returns() == busy_before + 1, "stop publishes without waiting when lifecycle serialization is busy");
     CHECK(nvn_vk_pipe_demand_kick(&queued, idQueued, &cached) == NVK_DEMAND_NONE, "busy-lifecycle stop closes queue admission");
+    CHECK(nvn_vk_pipe_demand_pending() == 1, "stop drops the queued job from first-use pending, the held build stays counted");
 
     const uint64_t timeouts0 = nvn_vk_pipe_demand_test_stop_timeouts();
     struct stop_thread_arg stop_arg = {0};
@@ -410,6 +412,7 @@ int main(void) {
     pthread_mutex_lock(&g_mu); g_fail_next = 1; pthread_mutex_unlock(&g_mu);
     gate_release();
     CHECK(wait_demand_idle(HANG_MS), "late worker completion is joined before close/restart");
+    CHECK(nvn_vk_pipe_demand_pending() == 0, "first-use pending returns to zero after the held build finishes");
     pthread_mutex_lock(&g_mu); int builds_after_stop = g_build_calls; pthread_mutex_unlock(&g_mu);
     CHECK(builds_after_stop == builds_held, "busy-lifecycle stop discards queued work behind active build");
     CHECK(nvn_vk_pipe_demand_worker_count() == 0, "reaped worker count returns to zero");

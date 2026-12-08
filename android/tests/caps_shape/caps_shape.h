@@ -31,6 +31,8 @@ int cs_has_ext(const struct cs_shape *s, const char *name);
 VkFormatProperties cs_format(const struct cs_shape *s, VkFormat f);
 // 假驱动在 vkCreateDevice 时核「启用的 ⊆ 支持的」（真驱动在这里回 FEATURE_NOT_PRESENT / EXTENSION_NOT_PRESENT）；不符时这里写原因
 extern char cs_create_device_why[256];
+// Isolated synthetic fault-feature case. Real profile runs leave the bit clear.
+extern int cs_fault_feature, cs_fault_feature_enabled;
 extern uint32_t cs_enabled_ext_count;
 extern const char *cs_enabled_ext[32];
 // 假驱动记下的每次 vkGetPhysicalDeviceFormatProperties 查询（去重；测试核对它们都在设备事实的格式表里）

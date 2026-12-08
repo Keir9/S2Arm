@@ -69,7 +69,8 @@ class CompilerRetentionTests(unittest.TestCase):
             def usage(path):
                 return SimpleNamespace(free=(12 if paths[3].exists() else 30) << 30)
             with patch.object(library, 'selected_packages', return_value=[{'sha256': 'synthetic', 'size': 4 << 30}]), \
-                 patch('shutil.disk_usage', side_effect=usage):
+                 patch.object(library, 'volume_format', lambda path: ''), \
+                 patch('shutil.disk_usage', side_effect=usage):   # 卷格式固定为读不到：期望按能克隆手算，不随门禁机真实盘（Linux ext4 会多算一份）
                 budget = library.check_pack_space(c, game, compiler_policy=cache_retention.retention_policy())
             # 4 GiB × 1.1 × 2（解包 + 单文件镜像）+ 15 GB，独立手算
             self.assertEqual(budget['compilerMinFreeBytes'], (4 << 30) * 11 // 10 + 15_000_000_000)

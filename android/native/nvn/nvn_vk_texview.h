@@ -7,7 +7,7 @@
 // 2D 视图（v != 0 时 baseArrayLayer = 切片号，layerCount = 1）。
 //
 // 这里把“请求范围是否越界 / 视图类型 / 实际 base/n 范围”集中成一条可测规则：
-//   - 越界仍准确失败（不钳位），错误里带目标、深度、层数；
+//   - mip 末级按 Tegra 描述符和 Metal tex_by_id 裁到图像末尾；起点、层越界仍失败；
 //   - 2D array / cube 的单层视图给出 2D/2D_ARRAY 视图（cube 单面必须 2D）；
 //   - 3D 的 3D 采样视图按 Vulkan 约束固定为 baseArrayLayer=0/layerCount=1，
 //     只有覆盖全部深度时才允许（子范围没有等价的 3D 采样视图，明确失败）。
@@ -39,6 +39,10 @@ static inline void nvn_vk_texview_plan_make(uint32_t target, uint32_t depth, uin
     // has_v && set_levels/set_layers 才写 level/slice，否则用描述符默认值）。
     if (attachment && !(v && v->set_levels)) { bl = 0; nl = 1; }
     if (attachment && !(v && v->set_layers)) { by = 0; ny = 1; }
+    // NVN 允许数量超过余下 mip；描述符末级只覆盖实际存在的级。
+    // 起点本身越界不能靠裁数量修正，层号也不受这条规则影响。
+    const uint32_t level_cap = levels ? levels : 1;
+    if (bl < level_cap && nl > level_cap - bl) nl = level_cap - bl;
     const int image3d = target == NVN_TEXTURE_TARGET_3D && depth > 1;
     const uint32_t layer_cap = image3d ? depth : (layers ? layers : 1);
     p->base_level = bl; p->nlevels = nl; p->base_layer = by; p->nlayers = ny;

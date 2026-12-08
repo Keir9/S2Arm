@@ -14,6 +14,7 @@
 #include "hid_pad.h"
 #include "imu_burst.h"
 #include "xbox_gip_relay.h"
+#include "joycon_imu.h"
 #include <pthread.h>
 #include <stdatomic.h>
 #include <string.h>
@@ -780,6 +781,7 @@ int s2a_mac_hid_pad_read(s2a_hid_pad out[S2A_HID_PAD_MAX]) {
         hp_dev *d = &g_dev[i]; if ((!d->dev && !d->is_xbox)) continue;
         int pro_flag = d->is_xbox ? 0 : d->pro;
         if (!s2a_hidg_joined(d->joined, pro_flag, 0)) continue;   // 通用手柄及 Xbox GIP 没按过键不列（不占玩家位）
+        if (!d->is_xbox && s2a_joycon_half_entry(d->entry)) continue;   // #2697：报 0x2009 的分体手柄半只已由 joycon_imu.m 按一代 Joy-Con 左 / 右读，不再当一只 Pro 占位
         s2a_hid_pad *o = &out[n++];
         if (d->pro) { o->buttons = d->buttons | d->hat; o->lx = d->ax[0]; o->ly = d->ax[1]; o->rx = d->ax[2]; o->ry = d->ax[3]; }
         else { int16_t st[4]; s2a_hidg_sticks(&d->g, st); o->buttons = s2a_hidg_buttons(&d->g); o->lx = st[0]; o->ly = st[1]; o->rx = st[2]; o->ry = st[3]; }

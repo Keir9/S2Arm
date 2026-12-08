@@ -35,8 +35,9 @@ static void t_pass_zero_mask(void) {
         CHECK(nvn_be_tex_gpu_owned(b.serial) == !masked);
         CHECK(nvn_unimpl_kinds() == 0);
     }
-    // Only a change in the retained slot set cuts the pass. Nonzero -> nonzero
-    // changes the pipeline mask but must preserve pass continuation.
+    // Write-mask changes on the same targets: the pass superset (always on) plans the
+    // slots these draws write and attaches them together, so no change cuts the pass;
+    // each draw's pipeline still carries its own mask.
     pass_fresh(); stream transitions = {0}; q_env(&transitions);
     tex_t b = mk_tex(15014, 0x4000, NVN_FORMAT_RGBA8, 64, 36, 1, 0);
     zm_targets(&transitions, &g_qrt, &b, NULL);
@@ -46,11 +47,10 @@ static void t_pass_zero_mask(void) {
     zm_mask(&transitions, 0xf0); q_draw(&transitions);
     zm_mask(&transitions, 0xf); q_draw(&transitions);
     end(&transitions); submit1(&transitions); fake_complete(NVN_GPU_DONE_OK);
-    CHECK(g_gdraws == draws + 4 && g_npd == 3 && g_pass_ends == 3);
-    CHECK(g_pd[0].color[0].view && !g_pd[0].color[1].view);
-    CHECK(!g_pd[1].color[0].view && g_pd[1].color[1].view);
-    CHECK(g_pd[2].color[0].view && !g_pd[2].color[1].view);
-    CHECK(g_pd[2].color[0].load == NVN_GPU_LOAD_LOAD);
+    // 超集通道恒开：开通道时按往后规划把这几笔要写的槽（0 与 1）一起挂上，写掩码换槽不再收通道；每笔管线按自己的写掩码
+    CHECK(g_gdraws == draws + 4 && g_npd == 1 && g_pass_ends == 1);
+    CHECK(g_pd[0].color[0].view && g_pd[0].color[1].view);
+    CHECK(g_last_pdesc.chmask.mask == 0xfu && g_last_pdesc.cfmt[1] == NVN_FORMAT_RGBA8);
     CHECK(nvn_unimpl_kinds() == 0);
 
     // A full clear has its own mask. Hiding its target from an ordinary draw

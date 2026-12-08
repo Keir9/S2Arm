@@ -823,7 +823,7 @@ static void *fail_watch(void *arg) {
         }
         { uint64_t p, d, fe, er; char w[200]; nvn_be_stats(&p, &d); mtl_bad_draws(&fe, &er);
           fe_t x = fe_stats(); d += x.draws; fe += x.feat; er += x.err;   // Vulkan / OpenGL 款的绘制 / 丢弃在前端层（NVN 款恒 0）
-          if (base && pw_push(&pw, d - pd, fe - pf, er - pe, w, sizeof w)) s2a_direct_fail(w);
+          if (base && pw_push(&pw, pw_delta(d, pd), pw_delta(fe, pf), pw_delta(er, pe), w, sizeof w)) s2a_direct_fail(w);
           pd = d; pf = fe; pe = er; base = 1; }
         if (f != last) { last = f; idle = 0; continue; }
         if (++idle >= 45) { char w[96]; snprintf(w, sizeof w, "出帧停住 45 秒（停在第 %llu 帧）", f); s2a_direct_fail(w); idle = 0; }

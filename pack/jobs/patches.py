@@ -20,8 +20,10 @@ import json
 import os
 import re
 import sys
+import threading
 import time
 import urllib.request
+import zlib
 from pathlib import Path
 
 BASE = "https://dl.s2arm.com/patches/v2"
@@ -46,12 +48,29 @@ def module_bids(exefs):
     return out
 
 
-def _get(url):
+def _get(url, tick=None):
+    """tick：每收到一段就以收到的字节数调一次（提前下载报字节进度，Prefetch）；它有 size 时先以这次要收的字节数（Content-Length，没有 = 0）调一次"""
     if url.startswith("/") or url.startswith("file:"):
-        return Path(url[5:] if url.startswith("file:") else url).read_bytes()
-    req = urllib.request.Request(url, headers={"User-Agent": UA})
+        data = Path(url[5:] if url.startswith("file:") else url).read_bytes()
+        if tick:
+            getattr(tick, "size", lambda n: None)(len(data)); tick(len(data))
+        return data
+    # 要压缩传输（12-05 Windows 出包机所在网络：清单 index.json 原样 824 KB 要 5.7 秒，压缩后 318 KB 2.2 秒）；解压同样封 MAX_BYTES
+    req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept-Encoding": "gzip"})
     with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
-        data = r.read(MAX_BYTES + 1)
+        if tick is None:
+            data = r.read(MAX_BYTES + 1)
+        else:
+            getattr(tick, "size", lambda n: None)(int(r.headers.get("Content-Length") or 0))
+            parts, got = [], 0
+            while got <= MAX_BYTES:
+                part = r.read(min(64 << 10, MAX_BYTES + 1 - got))
+                if not part:
+                    break
+                parts.append(part); got += len(part); tick(len(part))
+            data = b"".join(parts)
+        if (r.headers.get("Content-Encoding") or "").strip().lower() == "gzip":
+            data = zlib.decompressobj(16 + zlib.MAX_WBITS).decompress(data, MAX_BYTES + 1)
     if len(data) > MAX_BYTES:
         raise ValueError("太大")  # 非玩家句
     return data
@@ -108,10 +127,10 @@ def _snapshot(c):
     return bundles, fetch
 
 
-def cloud_manifest():
-    """云端清单（每次出包现取，同下载站 index.json）→ bundles；取不到 = None（离线 / 下载站不通：只用本地）"""
+def cloud_manifest(tick=None):
+    """云端清单（每次出包现取，同下载站 index.json）→ bundles；取不到 = None（离线 / 下载站不通：只用本地）。tick 同 _get"""
     try:
-        d = json.loads(_get(_base() + "/index.json"))
+        d = json.loads(_get(_base() + "/index.json") if tick is None else _get(_base() + "/index.json", tick))
         return d.get("bundles", {}) if d.get("schema") == 2 else None
     except Exception as e:
         print(f"补丁清单：云端没取到（{type(e).__name__}），用本地", file=sys.stderr)
@@ -134,7 +153,7 @@ def bundle(c, key, cloud, snap, snap_get):
         return []
 
 
-def bundle_bytes(c, key, cloud, snap, snap_get):
+def bundle_bytes(c, key, cloud, snap, snap_get, tick=None):
     """这一款的一个包的字节（gz 或 v3 快照给的原文）；没有 = None。本地优先、云端兜底（11-13 维护者）：
       云端取得到：以云端清单为准——本地（之前增量下过的 / 随启动器装的快照）有同 sha256 的直接用，没有才下这一个包（增量），下好存进私有缓存；
                   云端清单里已经没有这个包（上游删了）= 不用；
@@ -154,7 +173,7 @@ def bundle_bytes(c, key, cloud, snap, snap_get):
             data = snap_get(key)
         else:
             try:
-                got = _get(f"{_base()}/{name}")
+                got = _get(f"{_base()}/{name}") if tick is None else _get(f"{_base()}/{name}", tick)
             except Exception as e:
                 print(f"补丁：{key} 没取到（{type(e).__name__}）", file=sys.stderr)
                 got = None
@@ -194,12 +213,20 @@ def _local(have, snap, snap_get, key):
 _MANIFEST = {}
 
 
+def manifest():
+    """云端清单，按下载站地址只取一次（取不到的 None 也记下，不再白等超时）；每次出包从 prepare 开头重取一次（那里先清掉）。
+    12-05 Windows 出包机实测：一次出包的 prepare 里取了四次（金手指、统一包、补丁记号的 _has_fpsl、version_key 各一次），每次 4–10 秒，
+    解包读满后整体停了 30 秒；界面那时写着「校验合并结果并写入缓存」，校验与写缓存本身只用 0.2 秒"""
+    base = _base()
+    if base not in _MANIFEST:
+        _MANIFEST[base] = cloud_manifest()
+    return _MANIFEST[base]
+
+
 def version_key(c, gid, main_bid=""):
     """这款在补丁库里的包版本（老游戏补 S 级优化的记号用，pack/jobs/rewrite_refresh.py sgrade_key）：按程序号的包 + 按主程序构建号的包各自的 sha256
-    （云端清单优先，取不到用随启动器装的快照）。云端清单一个进程只取一次（一次更新核几十款不重复请求）"""
-    if "cloud" not in _MANIFEST:
-        _MANIFEST["cloud"] = cloud_manifest()
-    cloud = _MANIFEST["cloud"]
+    （云端清单优先，取不到用随启动器装的快照）。云端清单一个进程只取一次（manifest，一次更新核几十款不重复请求）"""
+    cloud = manifest()
     snap, _ = _snapshot(c)
     keys = [f"g/{gid.upper()}"] + ([f"b/{main_bid[:16].upper()}"] if len(main_bid) >= 16 else [])
     src = cloud if cloud is not None else snap
@@ -208,7 +235,7 @@ def version_key(c, gid, main_bid=""):
 
 def sources(c):
     """（云端清单, 快照清单, 快照取包函数）：一次出包取一次，统一包与管线种子共用（不重复请求下载站清单）"""
-    return (cloud_manifest(),) + _snapshot(c)
+    return (manifest(),) + _snapshot(c)
 
 
 def items_for(c, gid, main_bid, src=None):
@@ -254,11 +281,28 @@ def fetch(c, game, exefs, target="mac"):
     return dirs
 
 
+MOBILE = ("ios", "android")   # 手机包：社区补丁按 iPhone 口径过滤（index_dirs）
+QUALITY = Path(__file__).resolve().parents[1] / "patch_quality.tsv"   # 社区补丁质量表（pack/patch_quality.tsv）：真机画面不对、标「不纳入」的补丁
+
+
+def rejected():
+    """质量表里结论为「不纳入」的补丁 → {sha256 前 16 位: 理由}；没有这张表 = 空（不是错）"""
+    out = {}
+    if QUALITY.is_file():
+        for line in QUALITY.read_text(encoding="utf-8").splitlines():
+            f = line.split("\t")
+            if line.startswith("#") or len(f) < 4 or f[0] == "sha16":
+                continue
+            if f[2].strip() == "不纳入":  # 非玩家句（质量表取值，不是给玩家看的话）
+                out[f[0].strip().lower()[:16]] = f[3].strip()
+    return out
+
+
 def index_dirs(c, game, exefs, target="mac"):
     """统一包这一款的条目 → 交 S2A_CPATCH_DIRS 的索引目录列表（每类一个：fps / widescreen / gfx）；什么都没取到 = []。
     c 只用 private（缓存根）与 r（启动器资源目录，取随包快照；没有 = 只用云端）：维护方出包机道（pack/orch/oneclick_win.py --patches）不带作业层也能调。
-    target = "ios" 时画面类（gfx）只带降负载的（条目 dir = load，tools/patch_index.py gfx_dir：关后处理 / 降阴影 / ≤720p 等；11-16 维护者拍板，
-    取代 11-13「画面补丁 iOS 不进包」）。提画质与认不出的照旧不带：多是主机模式分辨率（1080p / 4K 底座），手机上用不着、可能被系统杀。
+    target = "ios" / "android"（手机包，MOBILE）时画面类（gfx）只带降负载的（条目 dir = load，tools/patch_index.py gfx_dir：关后处理 / 降阴影 / ≤720p 等；11-16 维护者拍板，
+    取代 11-13「画面补丁 iOS 不进包」；安卓与 iOS 同口径）。提画质与认不出的照旧不带：多是主机模式分辨率（1080p / 4K 底座），手机上用不着、可能被系统杀。
     和满屏补丁改同一处时满屏优先（pack/cpatch.py plan 排序：画面类最后占位，落选的在结果页写「和别的补丁改同一处」）"""
     gid = game["id"].upper()
     cache = Path(c.private) / "community-cache"
@@ -266,8 +310,12 @@ def index_dirs(c, game, exefs, target="mac"):
     src = sources(c)
     rows = [x for x in items_for(c, gid, bids.get("main", ""), src) if x[0].get("kind") != "cheat"] if bids else []   # 金手指走 pack/jobs/cheats.py
     rows = [x for x in rows if x[0].get("kind") != "pso"]   # 统一包里旧的管线种子条目不用：种子只认 g/<程序号>.pso.tsv.gz（pso_text）
+    bad = rejected()   # 质量表「不纳入」：整份不进索引（出包不打、启动器补丁列表也不列），这款落到满屏来源的下一档
+    for it, _ in [x for x in rows if (x[0].get("sha256") or "").lower()[:16] in bad]:
+        print(f"补丁：{gid} 不纳入 {it.get('sha256', '')[:16]}（质量表：{bad[it['sha256'].lower()[:16]][:60]}）", file=sys.stderr)
+    rows = [x for x in rows if (x[0].get("sha256") or "").lower()[:16] not in bad]
     pso_write(cache / "games" / gid / "pso", pso_text(c, gid, src))
-    if target == "ios":
+    if target in MOBILE:
         rows = [x for x in rows if (x[0].get("cat") if x[0].get("cat") in FIELDS else "other") != "other"
                 and (x[0].get("cat") != "gfx" or x[0].get("dir") == "load")]   # iPhone 不打其它类；画面类只打降负载的
     out = {}
@@ -291,7 +339,7 @@ def index_dirs(c, game, exefs, target="mac"):
         lines = ["\t".join(head)]
         for it, local in got:
             src = it.get("source") or {}
-            vals = ["", gid, os.path.relpath(local, d), it["kind"], src.get("repo", ""), it.get("license", ""), "yes", it["sha256"]] + ([it.get(col, "")] if col else []) \
+            vals = ["", gid, Path(os.path.relpath(local, d)).as_posix(), it["kind"], src.get("repo", ""), it.get("license", ""), "yes", it["sha256"]] + ([it.get(col, "")] if col else []) \
                 + [src.get("repo", "") + "/" + src.get("path", "") + ("/" + src["member"] if src.get("member") else "")]
             lines.append("\t".join(str(v).replace("\t", " ") for v in vals))
         (d / "INDEX.tsv").write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -351,12 +399,200 @@ def packed(c, gid):
     return m if isinstance(m, dict) and m.get("gid") == gid.upper() else {}
 
 
+PREFETCH = "下载社区补丁（字节）"  # 非玩家句（进度协议的计数名；（字节）结尾 = 按字节显示，core.emit_stage_counter）
+
+
+def _download_size(c, key, cloud, snap):
+    """bundle_bytes 会不会去下这个包、下多少字节（云端清单的 size）：本地缓存或快照里已有同 sha256 的 / 云端没有这个包 / 云端取不到 → 0。判法同 bundle_bytes"""
+    meta = (cloud or {}).get(key) or {}
+    want = meta.get("sha256")
+    if cloud is None or not want:
+        return 0
+    p = Path(c.private) / "community-cache" / "v2" / _file(key, meta)
+    if p.is_file() and hashlib.sha256(p.read_bytes()).hexdigest() == want:
+        return 0
+    return 0 if ((snap or {}).get(key) or {}).get("sha256") == want else int(meta.get("size") or 0)
+
+
+class Prefetch:
+    """解包的同时在后台取云端清单、下这款要用的包（12-05：Windows 出包机约 150 KB/s，解包读满后这些下载要停 15 秒，整体进度不动）。
+    要哪些包与 prepare 完全相同：按程序号的 g/<程序号>、管线种子 g/<程序号>.pso、按主程序构建号的 b/<构建号前 16 位>。
+    清单只要下载站地址，解包一开始就取；构建号要等解包写出 exefs/main（NSO 头 0x40，同 module_bids；exefs 在资源分区之前解出，实测解包开头 0.1 秒内就有，
+    取清单要一两秒）。拿到构建号再一起下三个包：要下多少字节一次定下来，只用一个字节计数（中途换总数或接第二个计数，整体进度会停住等它追上）。
+    只是把 bundle_bytes 提前调一遍：下的、存的、核 sha256 的、打的字都同 prepare 原来那样，下载结果与出包产物不变；之后 prepare 走的是同一份私有缓存。
+    下载进度按出包进度协议写「下载社区补丁（字节） 已收 / 总数」：总数先是清单本身的字节数（响应头 Content-Length，收到响应头就有，一般在解包读满之前），
+    清单解开后加上要下的这几个包的 size（云端清单里的），总数只变这一次、已收只增不减。作业层读到就并进整单进度（overall.py ③）：
+    计数要在解包计数满之前出现，整体进度才会在解包读满后接着走（后出现的计数从 0 起，平均值掉下去，要等它追上来）。
+    出错只记一行、不抛：prepare 照原样再查一遍，原有的报错和黄字一个不少。作业取消或 stop() 后在下一段数据 / 下一个包之前停"""
+    def __init__(self, c, game, extraction, progress=None):
+        self.c, self.gid, self.main = c, game["id"].upper(), Path(extraction) / "exefs" / "main"
+        self.progress = progress
+        self.halt = threading.Event()
+        self.thread = threading.Thread(target=self._run, name="patches-prefetch", daemon=True)
+        self.thread.start()
+
+    def stopped(self):
+        return self.halt.is_set() or bool(getattr(self.c, "cancelled", False))
+
+    def _bid(self):
+        while not self.stopped():
+            try:
+                with open(self.main, "rb") as f:
+                    head = f.read(0x60)
+                if len(head) == 0x60 and head[:4] == b"NSO0":
+                    return head[0x40:0x48].hex().upper()
+            except OSError:
+                pass
+            self.halt.wait(0.2)
+        return ""
+
+    def _run(self):
+        try:
+            tick = _Bytes(self) if self.progress else None   # 起跑就报（清单部分先按估值），见 _Bytes
+            _MANIFEST[_base()] = cloud_manifest(tick)   # 这次出包现取一次云端清单（同 prepare 原来开头那样），后面 prepare 共用（manifest）
+            cloud = _MANIFEST[_base()]
+            if tick:
+                tick.manifest_done(cloud is not None)
+            snap, snap_get = _snapshot(self.c)
+            bid = self._bid()
+            keys = [f"g/{self.gid}", f"g/{self.gid}.pso"] + ([f"b/{bid}"] if bid else [])
+            if tick:
+                tick.size(sum(_download_size(self.c, k, cloud, snap) for k in keys), last=True)
+            # 几个包同时下（各开一条连接）：下载站单条连接限速，Windows 出包机实测三个文件串行 13.6–16.6 秒、同时下 5.1–5.5 秒。
+            #   各包写各自的缓存文件，互不相干；包的字节数上面已按清单记进总数，这里只记收到的
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=len(keys)) as pool:
+                for f in [pool.submit(bundle_bytes, self.c, k, cloud, snap, snap_get, tick and tick.got) for k in keys if not self.stopped()]:
+                    f.result()
+            if tick:
+                tick.finish()
+        except Exception as e:   # 提前下载只是省时间：出错 prepare 照原样再查
+            print(f"补丁：解包时提前下载没做完（{type(e).__name__}: {e}），接着照常查库", file=sys.stderr)
+
+    def stop(self):
+        self.halt.set()
+
+
+    def wait(self, c, progress=None):
+        """等后台下完：每 0.5 秒查一次取消；有进度文件就接着读（解包已结束，没人读它了），整体进度按下载字节照常走"""
+        pos = os.path.getsize(progress) if progress and os.path.exists(progress) else 0
+        try:
+            while self.thread.is_alive():
+                if hasattr(c, "check"):
+                    c.check()   # 取消：抛出，下面 finally 叫停后台
+                self.thread.join(0.5)
+                if progress and hasattr(c, "stage_progress"):
+                    pos = c.stage_progress(progress, pos)
+            if progress and hasattr(c, "stage_progress"):
+                c.stage_progress(progress, pos, final=True)
+        finally:
+            self.stop()
+
+
+MANIFEST_GUESS = 317624   # 清单估值的兜底：12-05 Windows 出包机 curl --compressed 实收 index.json 317624 字节（压缩后约 318 KB）；之后按上一次实收（MANIFEST_BYTES）
+
+
+def _manifest_bytes_file(c):
+    return Path(c.private) / "community-cache" / "manifest-bytes.txt"   # 上一次出包取清单的实收字节数（给下一次当估值）
+
+
+class _Bytes:
+    """Prefetch 的字节计数（出包进度协议，tools/progress.py Ticker 写）。后台一起跑就报（解包计数满之前就得在：整体进度按本步各计数平均，
+    后出现的计数从 0 起，平均值掉下去要等它追上——12-05 Windows 实机清单 5–9 秒才收完，解包段整体停 9.6 秒）：
+      ① 起跑：清单部分先按估值报 0/估值（上一次出包的实收字节，没有记录用 MANIFEST_GUESS）；
+      ② 收到响应头有 Content-Length：清单部分换成它（替换，不累加）；
+      ③ 收清单时按实收往前走；实收到了 / 超过清单部分的总数先不报（不报满，后面还要加包），等清单收完再按实收抬；
+      ④ 清单收完（manifest_done）：清单部分 = 实收，再加上要下的各包字节（size(n, last=True)），之后照常报到满；实收写回缓存给下一次。
+    总数只在 ②④ 变，已完成只增不减。什么都没下到（清单取不到、也没包要下）：按起跑时报的总数报满，计数不悬着"""
+    def __init__(self, pre):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("_s2a_progress", Path(pre.c.engine) / "tools" / "progress.py")
+        self.mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(self.mod)
+        self.pre, self.done, self.last = pre, 0, False
+        self.lock = threading.Lock()   # 几个包同时下，各线程都来记
+        try:
+            guess = int(_manifest_bytes_file(pre.c).read_text().strip())
+        except (OSError, ValueError):
+            guess = 0
+        self.manifest = guess if guess > 0 else MANIFEST_GUESS   # 清单部分的总数（估值 → Content-Length → 实收）
+        self.packs = 0
+        self.ticker = self._new()
+
+    def _new(self):
+        return self.mod.Ticker(PREFETCH, self.manifest + self.packs, done=self.done, path=self.pre.progress)
+
+    def size(self, n, last=False):
+        """last=False：清单的 Content-Length（替换估值）；last=True：清单已收完，n = 要下的各包字节"""
+        with self.lock:
+            if not last:
+                if n > 0 and n != self.manifest:
+                    self.manifest = max(n, self.done)
+                    self.ticker = self._new()
+                return
+            self.last, self.packs = True, max(n, 0)
+            if self.manifest + self.packs <= 0:
+                return
+            self.ticker = self._new()
+            self.ticker.update(self.done)
+
+    def manifest_done(self, ok):
+        """清单收完：清单部分 = 实收；取到了就把实收写回缓存（下一次出包的估值）"""
+        with self.lock:
+            got = self.done
+        if ok and got > 0:
+            try:
+                p = _manifest_bytes_file(self.pre.c)
+                make_dirs(p.parent)
+                p.write_text(f"{got}\n", encoding="utf-8")
+            except OSError:
+                pass
+        with self.lock:
+            if got > 0:
+                self.manifest = got
+            elif not ok:   # 清单没取到、一个字节没收：清单部分算 0（不硬撑估值）
+                self.manifest = 0
+
+    def finish(self):
+        """后台跑完：计数没报满（什么都没下到）就按当时的总数报满，不悬在半路"""
+        with self.lock:
+            if self.manifest + self.packs <= 0:
+                self.manifest = max(self.ticker.total, 1)
+                self.done = self.manifest
+                self.ticker = self._new()
+
+    def __call__(self, n):
+        self.got(n)
+
+    def got(self, n):
+        if self.pre.stopped():
+            raise InterruptedError("出包已取消")  # 非玩家句
+        with self.lock:
+            self.done += n
+            # 收清单时实收到了 / 超过清单部分的总数：先不报（报了就是「收满」，后面加上包的字节又得倒回去），清单收完再按实收抬总数（manifest_done）
+            if self.last or self.done < self.manifest:
+                self.ticker.update(self.done)
+
+
+def start_prefetch(c, game, extraction, env):
+    """出包作业解包一开始调（build.ensure_extract prefetch=True）：起 Prefetch 记在 c 上，prepare 开头等它。出包页取消了 S 级优化 → 不下（prepare 也不查库）"""
+    if ((getattr(c, "r", None) or {}).get("sgrade") is False):
+        return None
+    c.patch_prefetch = Prefetch(c, game, extraction, (env or {}).get("S2A_PROGRESS"))
+    return c.patch_prefetch
+
+
 def prepare(c, game, extraction, env, target="mac"):
-    """出包作业在解包之后、改写之前调（build.prepare：Mac / ipa.build：target="ios"）：金手指与补丁都按真构建号查库，结果交改写阶段的环境变量。
+    """出包作业在解包之后、改写之前调（build.prepare：Mac / ipa.build：target="ios" / 安卓 pack/targets/android/adapter.build：target="android"）：金手指与补丁都按真构建号查库，结果交改写阶段的环境变量。
     出包页「S 级优化（Beta）」取消勾选（请求 sgrade = false，v0.4.0 维护者：缺省勾上、玩家可取消）= 这次出包不带社区补丁与金手指（原生方案）：
     不查库、改写阶段整体不编（S2A_CPATCH=none，pack/stage_rewrite.sh 也不再从本机补丁库目录兜底）；管线种子不是社区补丁，照带"""
     off = (getattr(c, "r", None) or {}).get("sgrade") is False
     c.sgrade_packed = None
+    pre = getattr(c, "patch_prefetch", None)
+    if pre is not None:   # 解包时已在后台取了清单、下了包（Prefetch）：等它做完，下面金手指、统一包、补丁记号都用它取的那份清单与缓存
+        c.patch_prefetch = None
+        pre.wait(c, (env or {}).get("S2A_PROGRESS"))
+    else:
+        _MANIFEST.pop(_base(), None)   # 这次出包现取一次云端清单，下面金手指、统一包、补丁记号共用（manifest）
     try:   # 记下这款这次出包的选择：老游戏补 S 级优化（pack/jobs/rewrite_refresh.py）按它决定补不补
         import layout
         layout.update_info(c, game["id"].upper(), sgradeOff=off)

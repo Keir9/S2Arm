@@ -12,13 +12,13 @@ sys.path.insert(0, str(HERE.parent))
 import overall  # noqa: E402
 
 
-def replay(name):
+def replay(name, counts=False):
     o, seq = overall.Overall(), []
     for line in (HERE / "fixtures" / name).read_text(encoding="utf-8").splitlines():
         e = json.loads(line)
         if e["type"] == "plan":
             o.plan(e["milestones"])
-        v = o.feed(e["type"], e["elapsed"], e["milestone"], e["state"])
+        v = o.feed(e["type"], e["elapsed"], e["milestone"], e["state"], **(dict(done=e["done"], total=e["total"], sub=True) if counts else {}))
         seq.append((e, v))
     return seq
 
@@ -89,6 +89,92 @@ class Replay(unittest.TestCase):
         self.assertEqual(o.feed("progress", 3.0, None, "running", 1, 2, 3214, 8191, sub=True), round((0 + 2 / 7) / 2, 4))
         self.assertEqual(o.feed("progress", 4.0, None, "running", 1, 2, 3, 7), round((0 + 3 / 7) / 2, 4))
         self.assertEqual(o.feed("stage", 5.0, None, "running", 2, 2), 0.5)
+
+    # ---- 12-05：没有历史（untimed）时，本步内按本步自己的进度条推（本机第一次出某种包，解包 79 秒整体一直 0%）。期望按事件手算 ----
+    UNTIMED = [{"id": i, "expected": None, "source": "none", "samples": 0} for i in ("unpack", "refresh", "direct", "ipa")]   # 4 步等权
+
+    def untimed(self):
+        o = overall.Overall()
+        o.plan(self.UNTIMED)
+        return o
+
+    def test_untimed_step_moves_by_its_own_counter_and_caps(self):
+        o = self.untimed()
+        self.assertEqual(o.feed("stage", 0.1, "unpack", "running"), 0.0)
+        self.assertEqual(o.feed("progress", 1.0, "unpack", "running", done=0, total=3855, sub=True), 0.0)
+        self.assertEqual(o.feed("progress", 2.0, "unpack", "running", done=1927.5, total=3855, sub=True), round((0 + 0.5) / 4, 4), "解包到一半：(0 + 50%) / 4")
+        self.assertEqual(o.feed("progress", 3.0, "unpack", "running", done=3855, total=3855, sub=True), round((0 + 0.95) / 4, 4), "本步计数满了也只到 STEP_CAP")
+        self.assertEqual(o.feed("stage", 4.0, "refresh", "running"), 0.25, "换步：前一步整算，本步从 0 起")
+        self.assertEqual(o.feed("progress", 5.0, "refresh", "running", done=50, total=200, sub=True), round((1 + 0.25) / 4, 4))
+        self.assertEqual(o.feed("progress", 6.0, "refresh", "running", done=100, total=200), round((1 + 0.5) / 4, 4), "作业自己的字节计数（非子计数）照认")
+        self.assertEqual(o.feed("result", 7.0, "refresh", "failed"), round((1 + 0.5) / 4, 4), "失败停在原处")
+
+    def test_mac_run_without_history_with_counts(self):
+        # 同一份全新数据目录的真实事件流，这回带上每条事件的 done / total：步内跟着本步计数走，不回退，成功才 100%
+        seq = replay("progress_mac_ipa_ok.jsonl", counts=True)
+        values = [v for _, v in seq if v is not None]
+        self.assertEqual(values, sorted(values), "整条进度只增不减")
+        at = lambda m, d, t: next(v for e, v in seq if e["milestone"] == m and e["done"] == d and e["total"] == t)
+        self.assertEqual(at("analyze", 92, 92), round((2 + 0.95) / 5, 4), "分析步 92/92：(2 + STEP_CAP) / 5")
+        self.assertEqual(at("direct", 1588, 3974), round((3 + 1588 / 3974) / 5, 4))
+        self.assertEqual(at("direct", 35, 100), round((3 + 0.95) / 5, 4), "前一个计数器满了、后一个才开始：停在高位不回退（取舍，见文件头）")
+        self.assertEqual(at("direct", 2, 5), 0.6, "小计数 2/5 不算")
+        self.assertEqual(seq[-1][1], 1.0)
+
+    def test_untimed_two_counters_in_one_step_never_go_back(self):
+        # 同一步里计数器 A 跑满、B 从 0 开始：本步取本步内最大值，整体不回退
+        o = self.untimed()
+        o.feed("stage", 0.1, "direct", "running")
+        self.assertEqual(o.feed("progress", 1.0, "direct", "running", done=3974, total=3974, sub=True), round((2 + 0.95) / 4, 4))
+        self.assertEqual(o.feed("progress", 2.0, "direct", "running", done=0, total=100, sub=True), round((2 + 0.95) / 4, 4), "B 从 0 开始不拉回")
+        self.assertEqual(o.feed("progress", 3.0, "direct", "running", done=60, total=100, sub=True), round((2 + 0.95) / 4, 4))
+        self.assertEqual(o.feed("stage", 4.0, "ipa", "running"), 0.75)
+        self.assertEqual(o.feed("progress", 5.0, "ipa", "running", done=10, total=40, sub=True), round((3 + 0.25) / 4, 4), "换步后本步从 0 重算（不沿用上一步的 95%）")
+        self.assertEqual(o.feed("result", 6.0, "ipa", "succeeded"), 1.0)
+
+    def test_untimed_small_counters_do_not_fill_the_step(self):
+        # 1/1、k/10、6/5 这类小计数（总数 < 20）不算本步完成度；之后的大计数照常推
+        o = self.untimed()
+        o.feed("stage", 0.1, "ipa", "running")
+        self.assertEqual(o.feed("progress", 1.0, "ipa", "running", done=1, total=1, sub=True), 0.75, "1/1 报满不把整步算完")
+        self.assertEqual(o.feed("progress", 2.0, "ipa", "running", done=6, total=5, sub=True), 0.75, "出包 6/5 越界也不算")
+        self.assertEqual(o.feed("progress", 3.0, "ipa", "running", done=19, total=19), 0.75, "总数 19 不认")
+        self.assertEqual(o.feed("progress", 4.0, "ipa", "running", done=5, total=20, sub=True), round((3 + 0.25) / 4, 4), "总数 20 认")
+
+    def test_untimed_parallel_counters_average(self):
+        # 12-05 Windows 安卓直连步：直连抽取 5961 项与 S2Arm 抽取 5963 项并行，前者先满。原先整体跟着先满的那个到 95% 停住（还剩十几秒）；
+        #   现在 = 本步出现过的各计数完成比例的平均（跑完的按满记）。期望手算，4 步等权，直连是第 3 步（前面 2 步）
+        o = self.untimed()
+        self.assertEqual(o.feed("stage", 0.1, "direct", "running"), 0.5)
+        a1 = round((2 + 1297 / 5961) / 4, 4)
+        self.assertEqual(o.feed("progress", 1.0, "direct", "running", done=1297, total=5961, sub=True, updates=[("A", 1297, 5961)]), a1)
+        self.assertEqual(o.feed("progress", 2.0, "direct", "running", done=0, total=5963, sub=True, updates=[("B", 0, 5963)]), a1,
+                         "B 刚出现：平均 (1297/5961 + 0) / 2 变小，整体不回退")
+        self.assertEqual(o.feed("progress", 3.0, "direct", "running", done=3947, total=5963, sub=True, updates=[("A", 5961, 5961), ("B", 3947, 5963)]),
+                         round((2 + (1 + 3947 / 5963) / 2) / 4, 4), "A 满、B 66%：本步按 (1 + 3947/5963) / 2，不是 A 一满就到 95%")
+        self.assertEqual(o.feed("progress", 4.0, "direct", "running", done=5000, total=5963, sub=True, updates=[("B", 5000, 5963)]),
+                         round((2 + (1 + 5000 / 5963) / 2) / 4, 4), "A 跑完不再出现，按满记")
+        self.assertEqual(o.feed("progress", 5.0, "direct", "running", done=5963, total=5963, sub=True, updates=[("B", 5963, 5963)]),
+                         round((2 + 0.95) / 4, 4), "都满：封 STEP_CAP")
+
+    def test_untimed_step_own_sequence_counter(self):
+        # 编排层按本步各子阶段报的「已做完几段 / 共几段」，名字同本步标签（准备资源，共 7 段）：总数不足 20 也认；别的小计数照旧不认。期望手算
+        o = overall.Overall()
+        o.plan([dict(m, label=l) for m, l in zip(self.UNTIMED, ("解包", "准备资源", "编译着色器库", "打安卓包"))])
+        o.feed("stage", 0.1, "refresh", "running")
+        self.assertEqual(o.feed("progress", 1.0, "refresh", "running", done=1, total=6, sub=True, updates=[("播种", 1, 6)]), 0.25, "播种 1/6 不认")
+        self.assertEqual(o.feed("progress", 2.0, "refresh", "running", done=1, total=7, sub=True, updates=[("准备资源", 1, 7)]), round((1 + 1 / 7) / 4, 4))
+        self.assertEqual(o.feed("progress", 3.0, "refresh", "running", done=6, total=7, sub=True, updates=[("准备资源", 6, 7), ("播种", 6, 6)]), round((1 + 6 / 7) / 4, 4))
+        o.feed("stage", 4.0, "direct", "running")
+        self.assertEqual(o.feed("progress", 5.0, "direct", "running", done=3, total=7, sub=True, updates=[("准备资源", 3, 7)]), 0.5, "别的步里同名小计数不认（标签是编译着色器库）")
+
+    def test_timed_ignores_counters(self):
+        # 有历史：仍按已用时 ÷ expected，计数器满了也不影响（原行为）
+        o = overall.Overall()
+        o.plan([{"id": "a", "expected": 10.0, "source": "history", "samples": 2}, {"id": "b", "expected": 30.0, "source": "history", "samples": 2}])
+        self.assertEqual(o.feed("stage", 1.0, "a", "running"), 0.0)
+        self.assertEqual(o.feed("progress", 3.0, "a", "running", done=100, total=100, sub=True), round(10 * (2 / 10) / 40, 4), "a 走了 2 秒：10 × 0.2 / 40，与计数满无关")
+        self.assertEqual(o.feed("progress", 50.0, "a", "running", done=1, total=100), round(10 * 0.95 / 40, 4), "超时封 STEP_CAP")
 
     def test_no_plan_no_overall(self):
         o = overall.Overall()

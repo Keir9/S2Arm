@@ -573,6 +573,29 @@ GLB(glTexParameterfv, void, GLenum target, GLenum what, const GLfloat *v) { @aut
     if (what == GL_TEXTURE_BORDER_COLOR) { memcpy(t->params.border, v, sizeof t->params.border); t->sampler = nil; return; }
     if (parameter(&t->params, what, v[0], 0, t)) t->sampler = nil;
 }}
+// GL 4.5 直接状态访问（DSA，§6.1 / §8.1 / §9.2）：Create* 建出来就是对象（不用先绑定），按名字改对象的入口不动当前绑定。
+//   实现：临时把名字放进对应绑定槽、调同名的非 DSA 实现、放回。绑定槽里只是名字，绘制时才解析，临时换不触发任何副作用。
+//   D-3G2E / D-KZ5B（Yoku's Island Express，桌面 GL 4.5）：这一族全部交空实现回 0，纹理 / 帧缓冲一个没建，有声黑屏
+GLenum gl_tex_target(GLuint name) { gl_texture *t = gl_name_get(&textures, name); return t ? t->target : 0; }
+GL(glCreateTextures, void, GLenum target, GLsizei n, GLuint *out) {
+    CTX(); if (gl_tex_slot(target) < 0) { unsupported("glCreateTextures", target); return; }
+    if (n < 0) { gl_set_error(GL_INVALID_VALUE); return; }
+    for (GLsizei i = 0; i < n; i++) { gl_texture *t = new_texture(); if (!t) { gl_set_error(GL_OUT_OF_MEMORY); return; } t->target = target; out[i] = gl_name_new(&textures, t); }
+}
+// 按名字的纹理入口：名字放进当前单元对应目标的槽、调非 DSA 实现、放回；不是纹理对象 / 还没定目标 → INVALID_OPERATION（规范）
+#define ON_TEX(name, call) do { gl_texture *t_ = gl_name_get(&textures, name); int s_ = t_ ? gl_tex_slot(t_->target) : -1;   \
+        if (s_ < 0) { gl_set_error(GL_INVALID_OPERATION); return; }                                                     \
+        GLenum target_ = t_->target; GLuint u_ = gl_cur->active_unit, keep_ = gl_cur->tex_unit[u_][s_]; (void)target_;    \
+        gl_cur->tex_unit[u_][s_] = name; call; gl_cur->tex_unit[u_][s_] = keep_; } while (0)
+GLB(glTextureStorage2D, void, GLuint tex, GLsizei levels, GLenum internal, GLsizei w, GLsizei h) { @autoreleasepool {
+    CTX(); ON_TEX(tex, gl_glTexStorage2D(target_, levels, internal, w, h)); }}
+GLB(glTextureSubImage2D, void, GLuint tex, GLint level, GLint x, GLint y, GLsizei w, GLsizei h, GLenum format, GLenum type, const void *data) { @autoreleasepool {
+    CTX(); ON_TEX(tex, gl_glTexSubImage2D(target_, level, x, y, w, h, format, type, data)); }}
+GLB(glCompressedTextureSubImage2D, void, GLuint tex, GLint level, GLint x, GLint y, GLsizei w, GLsizei h, GLenum format, GLsizei size, const void *data) { @autoreleasepool {
+    CTX(); ON_TEX(tex, gl_glCompressedTexSubImage2D(target_, level, x, y, w, h, format, size, data)); }}
+GLB(glTextureParameteri, void, GLuint tex, GLenum what, GLint value) { @autoreleasepool { CTX(); ON_TEX(tex, gl_glTexParameteri(target_, what, value)); }}
+GLB(glTextureParameterfv, void, GLuint tex, GLenum what, const GLfloat *v) { @autoreleasepool { CTX(); ON_TEX(tex, gl_glTexParameterfv(target_, what, v)); }}
+#undef ON_TEX
 GL(glTexEnvi, void, GLenum target, GLenum what, GLint value) { (void)target; (void)what; (void)value; }   // 固定管线纹理组合：着色器程序取代，无作用（规范）
 GL(glPixelStorei, void, GLenum what, GLint value) {
     CTX(); if (what == GL_UNPACK_ALIGNMENT) { if (value != 1 && value != 2 && value != 4 && value != 8) { gl_set_error(GL_INVALID_VALUE); return; } gl_cur->unpack_align = value; }

@@ -8,6 +8,7 @@
 #include "nvn_tex.h"
 #include "rp_exec.h"
 #include "rp_res.h"
+#include "replay_pre_cmd_fixture.h"
 #include "rp_shader.h"
 #include "rp_state.h"
 #include "nvn_unimpl.h"
@@ -15,6 +16,8 @@
 int g_s2a_logfd = 2, s2a_nvn_rast_flip;
 static struct rp_prog compute, graphics;
 int rp_shader_resolve_compute(const struct rp_prog **out) { *out = &compute; return 0; }
+// 独立夹具没有平台抓帧目录。
+const char *nvn_plat_dir(int which) { (void)which; return NULL; }
 int rp_shader_resolve(const struct rp_shader_req *req, const struct rp_prog **out) {
     (void)req;
     *out = &graphics;

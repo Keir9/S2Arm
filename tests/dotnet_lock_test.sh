@@ -61,4 +61,13 @@ for hk in graphics/gate.sh runtime/gate.sh; do
   ck "⑩ $hk 单独跑时接上 C# 编译锁（没有 S2A_DOTNET_LOCK 就自己编包装、导出 DOTNET / S2A_DOTNET_LOCK）" \
      'grep -q "S2A_DOTNET_LOCK=\$PWD/build/.dotnet_build.lock DOTNET=\$PWD/build/dotnet_lock/dotnet" "$H/$hk"'
 done
+# ⑪–⑬ 编译时限 S2A_DOTNET_TIMEOUT_S 从拿到锁后起算（12-05：npdm_isa_test「timeout 500」把等锁 250 秒算进去，门禁机满载时假红）
+: > $T/log; NAP=3 "$D" build & a=$!; sleep 0.3; t0=$SECONDS; NAP=1 S2A_DOTNET_TIMEOUT_S=2 "$D" build 2> /dev/null; r11=$?; dt=$((SECONDS - t0)); wait $a
+ck "⑪ 等锁约 3 秒 + 编 1 秒、时限 2 秒 → 不算超时（rc=${r11}，${dt} 秒）" '[ $r11 = 0 ] && [ $dt -ge 2 ]'
+: > $T/log; t0=$SECONDS; NAP=6 S2A_DOTNET_TIMEOUT_S=1 "$D" build 2> $T/e12; r12=$?; dt=$((SECONDS - t0))
+ck "⑫ 拿到锁后编 6 秒、时限 1 秒 → 退出 124、2 秒内停（rc=${r12}，${dt} 秒）" '[ $r12 = 124 ] && [ $dt -le 2 ] && grep -q "编译超过 1 秒" $T/e12 && ! grep -q "结束" $T/log'
+: > $T/log; NAP=6 S2A_DOTNET_LOCK= S2A_DOTNET_TIMEOUT_S=1 "$D" build 2> /dev/null; r13=$?
+ck "⑬ 不拿锁（S2A_DOTNET_LOCK 空）时限照样生效（rc=${r13}）" '[ $r13 = 124 ]'
+w14=$(cd "$H" && git grep -nE 'timeout +[0-9]+[smh]? +("?\$\{?DOTNET\}?"?|dotnet) +(build|publish|restore|test|pack|msbuild) ' -- '*.sh' 2> /dev/null)
+ck "⑭ 仓里不再用外层 timeout 包 dotnet 编译（改用 env S2A_DOTNET_TIMEOUT_S=<秒>）$( [ -n "$w14" ] && echo "：$(head -3 <<< "$w14" | tr '\n' ' ')")" '[ -z "$w14" ]'
 [ $bad = 0 ] && echo "C# 构建锁单测全过" || { echo "C# 构建锁单测有不通"; cat $T/log; exit 1; }

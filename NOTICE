@@ -125,6 +125,12 @@ BSD-2-Clause. 许可全文：该目录 LICENSE 与 lib/linkernsbypass/LICENSE。
 https://git.eden-emu.dev/moceure/BananaNative 分支 android 提交 3d43275）vendored；
 src/hook/adreno_binder_compat.c 来自 BananaNative（MIT）。只进安卓 APK，且只在选择外挂驱动时加载。
 
+安卓设备端出包环境组装（android/builder 下 12 个文件：build_payload.sh、build_payload_bin.sh、prebuilt_host.sh、
+prebuilt_vklib.sh、hostguest/plat_linux.c、hostguest/stubs_linux.c、hostguest/tool_main.c、shmredirect/libshmredirect.c、
+payload-tools/fix_globalization.py、guest_fix.py、patch_interp.py、two_piece.py）
+原作者 zFitness（https://github.com/zFitness/S2Arm-Builder ，a419eb1 的 packaging/），其后本仓有修改。
+Apache-2.0：作者书面同意直接使用，https://github.com/jhaizhou-ops/S2Arm/issues/2526#issuecomment-7457805209
+
 着色器清单数据（社区补丁统一包里 kind = pso 的 ext_<来源>.tsv：管线预建种子，只有着色器键与管线描述，不含游戏数据；
 由 tools/ext_pso_collect.py 按 tools/ext_pso_sources.tsv 定期从各来源取，每份首行记来源库与提交，出包时按本包直连库的键滤）
 nxnative（https://github.com/seedds/nxnative，dm/games/<程序号>/pso_manifest.tsv）

@@ -1689,13 +1689,36 @@ static uint64_t map_target_ok(uint64_t a, uint64_t n) {
     return 0;
 }
 #if defined(__ANDROID__) || defined(__OHOS__)
+static int guest_unmap_none(void) { static int v = -1; if (v < 0) { const char *e = getenv("S2A_GUEST_UNMAP_NONE"); v = e && *e == '1'; } return v; }
+static void bk_protect(uint64_t a, uint64_t n, int prot) {
+    if (n && mprotect((void *)a, n, prot))
+        die("Android guest 页背板改权限失败 errno=%d（%#llx+%#llx prot=%d）", errno, (unsigned long long)a, (unsigned long long)n, prot);
+}
+// 解除映射（两类平台同一套）：没被 NVN 别名引用的页保持读写，内容由事务里的打洞清零（backing_release_locked），「已解除」只记在 amask；
+//   客体再碰已解除的页读到 0、不缺页（真机上这是游戏的 bug，正常运行不依赖它），宿主侧访问者也不会撞上突然不可访问的页，
+//   所以无引用的 0x2D 不必停全体（physical_release_unshared_locked）。
+//   例外：仍被 NVN 长寿别名引用、要推迟打洞的页改成 PROT_NONE，挡住客体读写别名还在用的旧内容。
+//   只改权限不新建映射：会合并相邻段的内核把同权限的邻段合回去，不合并的内核同权限 mprotect 不切段。
+//   解除时必须把页显式改回读写：写跟踪（track.c s2a_track_backing_reset）在事务收尾把页记成可读写，前提是映射被重置。
+//   诊断开关 S2A_GUEST_UNMAP_NONE=1：照旧整段 PROT_NONE（客体野指针当场缺页），缺省关。
+static void unmap_pages_locked(uint64_t address, uint64_t size) {
+    if (guest_unmap_none()) { bk_protect(address, size, PROT_NONE); return; }
+    size_t page = plat_page_size();
+    uint64_t run = address; int run_ref = -1;
+    for (uint64_t p = address; p <= address + size; p += page) {
+        int ref = p < address + size ? backing_refs_checked(p, page, "解除") != 0 : -2;
+        if (ref == run_ref) continue;
+        if (run_ref >= 0) bk_protect(run, p - run, run_ref ? PROT_NONE : PROT_READ | PROT_WRITE);
+        run = p; run_ref = ref;
+    }
+}
 // 只在已持writers安全点、完成GPU before且目标属自有窗口时使用。
 // 新 guest 页一律映射到单一 memfd（pgoff = VA）：同一文件的相邻 pgoff 内核可以合并 VMA，
-// 逐页提交 1 万页仍是一段；PROT_NONE 占位也用同一 memfd，才能和两侧 RW 段合并。
+// 逐页提交 1 万页仍是一段。解除见 unmap_pages_locked。
 // 失败不回退匿名映射：回退会让「已换页」的语义分叉，直接中止。
 static void replace_pages_locked(uint64_t address, uint64_t size, int mapped) {
-    uint32_t prot = mapped ? (PLAT_PROT_READ | PLAT_PROT_WRITE) : 0;
-    int error = plat_backing_map((void *)address, size, prot, address);
+    if (!mapped) { unmap_pages_locked(address, size); return; }
+    int error = plat_backing_map((void *)address, size, PLAT_PROT_READ | PLAT_PROT_WRITE, address);
     if (error) die("Android guest 页背板映射失败 errno=%d（%#llx+%#llx，不回退匿名映射）",
                    error, (unsigned long long)address, (unsigned long long)size);
 }
@@ -1704,7 +1727,7 @@ static int physical_changes(uint64_t address, int mapping) {
     return (!!(*amask_at(address) & bit)) != mapping;
 }
 // 持 g_mu：这次 0x2C 是否只向“实际操作宿主页整页都还没有活子页”的页面增加新零页。
-// 只满足这个条件才能免全体停稳：没有旧内容要回写，也不替换任何邻居；0x2D 永不进入。
+// 只满足这个条件才能免全体停稳：没有旧内容要回写，也不替换任何邻居。0x2D 另见 physical_release_unshared_locked。
 static int physical_growth_empty_locked(uint64_t a, uint64_t size) {
     if (!size || ((a | size) & 0xfff) || a + size < a) return 0;
     if (a < L.alias_base || a + size > L.alias_base + L.alias_size) return 0;
@@ -1729,6 +1752,35 @@ static int physical_growth_empty_locked(uint64_t a, uint64_t size) {
 static int physical_growth_empty(uint64_t a, uint64_t size) {
     GMU_LOCK();
     int eligible = physical_growth_empty_locked(a, size);
+    GMU_UNLOCK();
+    return eligible;
+}
+// 持 g_mu：这次 0x2D 是否可以只串行、不停全体。全体停稳保护的是「宿主侧访问者正读写的页突然不可访问」；
+// 解除时没被 NVN 别名引用的页保持读写（unmap_pages_locked，两类平台同一套），
+// 只清子页掩码 / 写跟踪记账并打洞，任何线程此刻再碰这页都是游戏自己的竞态，读到旧值或零、不会崩，
+// 停全体换不来正确性。被引用的页要改 PROT_NONE、镜像开着要靠写者计数翻世代、诊断开关强制 PROT_NONE，
+// 这三种仍走全体停稳。引用只在 g_mu 下取且死页拒取：锁内复核 + 放锁窗口后复核（svc_mem_impl）即可封住。
+static int physical_release_unshared_locked(uint64_t a, uint64_t size) {
+    if (guest_unmap_none() || s2a_android_mirror_enabled()) return 0;
+    if (!size || ((a | size) & 0xfff) || a + size < a) return 0;
+    if (a < L.alias_base || a + size > L.alias_base + L.alias_size) return 0;
+    if (attr_any(a, a + size)) return 0;   // 借出中的源：svc_mem_impl 回 InvalidMemState，不在这里分流
+    size_t page = plat_page_size();
+    if (!page || (page & (page - 1)) || page < 0x1000) return 0;
+    int changed = 0;
+    for (uint64_t cursor = a, end = a + size; cursor < end;) {
+        if (!physical_changes(cursor, 0)) { cursor += 0x1000; continue; }
+        uint64_t first = cursor;
+        do { cursor += 0x1000; } while (cursor < end && physical_changes(cursor, 0));
+        if (first % page || (cursor - first) % page) return 0;
+        if (plat_backing_refs(first, cursor - first)) return 0;   // 有引用；查询出错也回 UINT32_MAX（fail-closed）→ 走原全体停稳路径
+        changed = 1;
+    }
+    return changed;
+}
+static int physical_release_unshared(uint64_t a, uint64_t size) {
+    GMU_LOCK();
+    int eligible = physical_release_unshared_locked(a, size);
     GMU_UNLOCK();
     return eligible;
 }
@@ -2208,9 +2260,9 @@ static int svc_mem_impl(int num, uint64_t *regs, uint64_t orig) {
             regs[0] = 0xD401; return 1;
         }
 #if (defined(__ANDROID__) || defined(__OHOS__))
-        // 预检后可能有另一条改表先占了这个宿主页/邻居。串行仍在本线程手里，映射尚未动：
+        // 预检后可能有另一条改表先占了这个宿主页/邻居（0x2C），或解除的页被别名引用了（0x2D）。串行仍在本线程手里，映射尚未动：
         // 撤销只串行 epoch，按原来的全体停顿路径重做；升级失败终止，绝不继续改表。
-        if (mapping && g_phys_fast && !physical_growth_empty_locked(a, size)) {
+        if (g_phys_fast && !(mapping ? physical_growth_empty_locked(a, size) : physical_release_unshared_locked(a, size))) {
             GMU_UNLOCK();
             int error = s2a_android_guest_writers_quiesce();
             if (error) {
@@ -2219,8 +2271,8 @@ static int svc_mem_impl(int num, uint64_t *regs, uint64_t orig) {
                 // 问题，不是客体地址错误：回 2 让 svc_mem 重新准入再做一轮（第 2 轮起直接走全体停稳），
                 // 超过上限才回 InvalidMemState。以前这里 die()，一次 2 s 到期就把整局 abort 掉。
                 if (g_phys_retry < S2A_PHYS_RETRY_MAX) return 2;
-                LOG("【红】MapPhysicalMemory 停世界升级 %d 轮都到期 errno=%d，回 InvalidMemState（映射未修改，不 abort）",
-                    S2A_PHYS_RETRY_MAX + 1, error);
+                LOG("【红】%sPhysicalMemory 停世界升级 %d 轮都到期 errno=%d，回 InvalidMemState（映射未修改，不 abort）",
+                    mapping ? "Map" : "Unmap", S2A_PHYS_RETRY_MAX + 1, error);
                 regs[0] = 0xD401; return 1;
             }
             GMU_LOCK();
@@ -2292,6 +2344,13 @@ static int svc_mem_impl(int num, uint64_t *regs, uint64_t orig) {
             if (backing_begin_locked(first, length, 0)) {
                 if (committed) die("Android物理页部分提交后无法启动下一事务，拒绝继续");
                 GMU_UNLOCK(); regs[0] = 0xD401; return 1;
+            }
+            // 只串行的解除：backing_begin_locked 放锁窗口里别名引用进来了（引用在 g_mu 下取，这页此刻还活着）。
+            // 本段一处未改，回滚后回 2 让 svc_mem 按全体停稳重做；解除幂等，已提交的段 physical_changes 会跳过。
+            if (!mapping && g_phys_fast && plat_backing_refs(first, length)) {
+                backing_end_locked(first, length, 0, 0);
+                GMU_UNLOCK();
+                return 2;
             }
             if (mapping) {
                 int pe = backing_prepare_locked(first, length);
@@ -2729,7 +2788,7 @@ int svc_mem(int num, uint64_t *regs, uint64_t orig) {
     // 0x02 SetMemoryPermission 也改表（宿主保护 + 权限账，审计 P1-10）：要与换页串行，但不替页，只取串行 epoch、不停全体
     int backing = num == 0x01 || num == 0x02 || num == 0x2C || num == 0x2D || num == 0x04 || num == 0x05 || num == 0x13 || num == 0x14 || num == 0x4c || num == 0x51 || num == 0x52;
     atomic_store_explicit(&g_mem_svc_live, 1, memory_order_relaxed);   // 游戏线程已在跑：此后改表要在 VM epoch 里（vm_mutation_check）
-    int fast = num == 0x2C && physical_growth_empty(regs[0], regs[1]);
+    int fast = (num == 0x2C && physical_growth_empty(regs[0], regs[1])) || (num == 0x2D && physical_release_unshared(regs[0], regs[1]));
     g_phys_retry = 0;
     int handled = 0;
     for (;;) {
@@ -2779,9 +2838,9 @@ int svc_mem(int num, uint64_t *regs, uint64_t orig) {
         }
     }
     if (handled != 2) break;
-    // 0x2C 全空宿主页的快路在落锁后条件变了、升级全停稳又到期：映射未改，重来一轮。
+    // 0x2C 全空宿主页 / 0x2D 无引用解除的快路在落锁后条件变了（升级全停稳又到期，或解除放锁窗口里进了引用）：映射未改，重来一轮。
     // 第二轮起 fast=0，直接取全体停稳 epoch（预算重新计一份），不再依赖只串行通道。
-    LOG("writer 停世界升级到期，映射未修改：重取 epoch 重试（第 %d/%d 轮）", g_phys_retry + 1, S2A_PHYS_RETRY_MAX);
+    LOG("writer 只串行快路未完成（停世界升级到期 / 解除放锁窗口进了引用）：按全体停稳重取 epoch 重试（第 %d/%d 轮）", g_phys_retry + 1, S2A_PHYS_RETRY_MAX);
     fast = 0;
     ++g_phys_retry;
     }

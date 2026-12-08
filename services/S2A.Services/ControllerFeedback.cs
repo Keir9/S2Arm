@@ -249,6 +249,9 @@ namespace S2A.Services
         }
 
         // Only the HID thread calls this; event wakes and heartbeats may share a native sample.
+        // 六轴（StartSixAxisSensor）或 Switch 2 Npad IMU（hid 320）任一在用
+        internal static bool IsMotionActive(NpadDevices npads) => npads != null && (npads.SixAxisActive || npads.Imu.Active);
+
         public void TickMotion(PlayerIndex player)
         {
             TickMouse(player);
@@ -270,7 +273,7 @@ namespace S2A.Services
                 }
             }
             // 六轴（StartSixAxisSensor）或 Switch 2 Npad IMU（hid 320）任一在用就读体感
-            bool enabled = _npads.SixAxisActive || _npads.Imu.Active;
+            bool enabled = IsMotionActive(_npads);
             if (enabled != _motionEnabled)
             {
                 _setMotionEnabled(enabled ? 1 : 0);
@@ -469,6 +472,18 @@ namespace S2A.Services
         private static readonly bool s_invertPitch = Environment.GetEnvironmentVariable("S2A_MOTION_INVERT_Y") == "1";
         private static readonly bool s_invertYaw = Environment.GetEnvironmentVariable("S2A_MOTION_INVERT_X") == "1";
 
+        // 体感诊断（#1671：一代 Joy-Con 的宿主坐标是否与 Joy-Con 2 原始坐标一致、静止误触发）：诊断码 DM_MOTION_LOG=1（开发用 S2A_MOTION_LOG=1）
+        //   打开后每位玩家每一路每秒一行：宿主换算后、写进游戏 IMU 前的加速度均值、扣零偏后的角速度均值与峰值、当前零偏、样式。
+        //   玩家按固定姿势顺序各停几秒，读数逐段对照预期轴向；不开时只多一次空引用判断
+        private static readonly MotionDiagLog s_motionLog =
+            Environment.GetEnvironmentVariable("DM_MOTION_LOG") == "1" || Environment.GetEnvironmentVariable("S2A_MOTION_LOG") == "1" ? new MotionDiagLog() : null;
+
+        private void MotionLogAdd(PlayerIndex player, int imuSensor, Vector3 accel, Vector3 gyro, GyroZeroDrift drift, ulong timestampUs)
+        {
+            string line = s_motionLog.Add((int)player, imuSensor, _npads.StyleOf(player).ToString(), accel, gyro, drift.Bias, drift.Learned, (long)timestampUs);
+            if (line != null) Console.Error.WriteLine(line);
+        }
+
         private void AddMotionState(PlayerIndex player, MotionSample sample, ref MotionInput motion, float[] orientation, GyroZeroDrift drift, int imuSensor)
         {
             if (s_invertPitch) sample.GyroX = -sample.GyroX;
@@ -480,6 +495,7 @@ namespace S2A.Services
             if (drift.Learned && !learned)
                 Console.Error.WriteLine($"[输入反馈] 陀螺零偏 player={(int)player} {(imuSensor == 1 ? "右" : "左")}路 学到 ({drift.Bias.X:F2},{drift.Bias.Y:F2},{drift.Bias.Z:F2}) 度/秒");
             Vector3 gyro = new(SixAxisSensorIc.ClampAngularRate(raw.X), SixAxisSensorIc.ClampAngularRate(raw.Y), SixAxisSensorIc.ClampAngularRate(raw.Z));
+            if (s_motionLog != null) MotionLogAdd(player, imuSensor, accel, gyro, drift, sample.TimestampUs);
             _npads.PushImu(player, accel, gyro, sample.TimestampUs, imuSensor);
             if (motion != null && (sample.TimestampUs < motion.TimeStamp || sample.TimestampUs - motion.TimeStamp > 250_000))
                 motion = null;

@@ -397,12 +397,12 @@ def shared_page_layout(native, golden, problems):
             android = target == 'android'
             expected = {'TEXT_END': 0xe10, 'RO_OFF': 0x2000, 'DATA_OFF': 0x3000,
                 # 映像结尾 0x4000；键页前至少留 0x1000 可写空余（#1628，FPSLocker 变量 / 金手指开关表）：
-                #   安卓无偏置 align16K(0x4000 + 0x1000) = 0x8000；苹果偏置 0x1000：align16K(0x4000 + 0x1000 + 0x1000) − 0x1000 = 0x7000（空余本就 0x3000）
-                'KEY_PAGE_OFF': 0x8000 if android else 0x7000,
-                'PATCH_OFF': 0x10000 if android else 0xf000, 'KEY_PAGE_SIZE': 0x4000}
+                #   data 0x3000 与 text 末同在第一个 16 KB 页 → 偏置 0x1000（苹果与安卓同，D-7WE4）：align16K(0x4000 + 0x1000 + 0x1000) − 0x1000 = 0x7000（空余本就 0x3000）
+                'KEY_PAGE_OFF': 0x7000,
+                'PATCH_OFF': 0xf000, 'KEY_PAGE_SIZE': 0x4000}
             for key, value in expected.items():
                 assert int(header[key], 16) == value, (target, key, header[key], hex(value))
-            assert int(header.get('LOAD_BIAS', '0'), 16) == (0 if android else 0x1000), (target, header)
+            assert int(header.get('LOAD_BIAS', '0'), 16) == 0x1000, (target, header)
             # 出包侧镜像（pack/cpatch.py module_layout，金手指开关表 / FPSLocker 变量按它放）：取各平台键页的较小者，
             #   苹果等于表头、安卓不超过表头；空余 ≥ 0x1000
             sys.path.insert(0, str(ROOT / 'pack')); import cpatch
@@ -410,7 +410,6 @@ def shared_page_layout(native, golden, problems):
             assert (mirror_key <= int(header['KEY_PAGE_OFF'], 16)) if android else (mirror_key == int(header['KEY_PAGE_OFF'], 16)), (target, hex(mirror_key), header['KEY_PAGE_OFF'])
             assert mirror_key - image_end >= 0x1000, (target, hex(image_end), hex(mirror_key))
             if android:
-                assert 'LOAD_BIAS' not in header, header
                 assert header['TARGET'] == 'android', header
                 assert header['REWRITE_ABI'] == 'android-sp-safe-v1', header
             else:
@@ -468,7 +467,7 @@ def shared_page_layout(native, golden, problems):
             problems += [e for e in [golden.check(f'far-separate/{target or "default"}', result.returncode, source, out)] if e]
         print('FAR separate-page control: succeed on all targets; full outputs checked against golden')
 
-        print('tiny shared-page NSO: Android zero bias; Apple/default/aliases retain 0x1000; full bytes checked against golden')
+        print('tiny shared-page NSO: every target (Android included) carries LOAD_BIAS 0x1000; full bytes checked against golden')
 
 # 单次改写的墙钟上限：只防卡死，不当性能判据。（当年 Python 改写器单跑合成 NSO 最慢约 10 秒，02_half_adr_ladder，本机 10-27），
 #   列车在 gate-host 上并行跑满时被拖过旧的 60 秒，抛 TimeoutExpired、外层报成「产物不符」（10-26 两次红都是这个，产物没有差）

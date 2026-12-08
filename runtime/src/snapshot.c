@@ -324,6 +324,7 @@ static uint64_t page_hash(const uint8_t *p) {   // 四路乘法异或，只求�
 }
 int s2a_snap_page_released(uint64_t hp) __attribute__((weak));   // svc_mem.c：游戏已释放、待清零的页（文件后备的懒清零）；不链 svc_mem 的单测没有
 static _Atomic int g_snap_abandoned;   // 看门狗放弃了这次存档（定义在看门狗一节）：游戏已解冻、内存权限已还原，存档线程不能再读游戏内存
+#include "snapalias.h"   // 读游戏内存走只读别名（D-KNAN：原页权限不动，宿主线程冻结期间改原页权限也不影响读）
 #include "snapfile.h"   // 后备文件里「已写回、不在内存里」的页按实际分配的块找（snap_file_mark），单测与宿主自检同一份
 static void snap_progress_tick(void) { s2a_snap_progress(NULL); }
 // 宿主自检（S2A_SNAP_EXTENT_SELFTEST=1，真机验证用）：起局时在临时目录跑一遍 s2a_snap_extent_selftest，结果进日志
@@ -338,7 +339,7 @@ static int dump_mem(FILE *f, uint64_t *raw_out, uint64_t *comp_out, int *nreg) {
     { int s2a_far_shadow_in_window(uint64_t *, uint64_t *); uint64_t fl, fh; if (s2a_far_shadow_in_window(&fl, &fh)) { sb[ns] = fl; sn[ns++] = fh - fl; } }   // 远端影子块按游戏地址另存（far.bin）
     span_t *sp = NULL; int nsp = 0, cap = 0; *nreg = 0;
     int s2a_guest_fd(void); int gfd = s2a_guest_fd(); uint64_t nfile = 0;   // vawin.c：客体内存文件后备的描述符（没开 = -1）
-    struct { uint64_t a, n; int prot; } *nr = NULL; int nnr = 0, cnr = 0;   // 临时加了读权限的段（存完原样还原）
+    int nnr = 0, afail = 0; snap_alias blk = {0};   // nnr：不可读段数（只记账）；afail：别名建不出、放弃这次存档；blk：扫描用的滑动别名块
     g_ext_n = g_ext_b = g_ext_old_nz = g_ext_new_nz = g_ext_miss = 0; g_ext_fallback = 0; { const char *e = getenv("S2A_SNAP_EXTENT_CHECK"); g_ext_check = e && *e == '1'; }
     g_dump_noread = 0; g_dump_noread_b = 0; g_dump_released = 0; g_ndup = 0;
     size_t hcap = 1 << 16, hn = 0; uint64_t *hk = calloc(hcap, 8), *hv = calloc(hcap, 8); double t_hash = 0;   // 去重表：页哈希 → 首次出现的页地址
@@ -350,13 +351,13 @@ static int dump_mem(FILE *f, uint64_t *raw_out, uint64_t *comp_out, int *nreg) {
         s2a_snap_progress(NULL);   // 看门狗：预扫描逐段报时刻（一款格斗大作 600 多段、约 60 GB 不可读段要临时加读并逐页查驻留，重负载下这一段超过 10 秒，原先没报、被当成卡住放弃）
         if (atomic_load(&g_snap_abandoned)) break;
         if (s2a_prot_is_code(info.protection, info.max_protection)) continue;
-        // 宿主为模拟游戏设的权限（MapMemory 期间的源页、SetMemoryPermission 设成不可访问的页）把页设成不可读，数据仍有用：冻结中临时加读、存完原样还原
-        //   （原先跳过这类页，恢复后是全零——一款 Switch 2 游戏切纤程时读到全零的上下文，崩在游戏自带的校验陷阱上）
+        // 宿主为模拟游戏设的权限（MapMemory 期间的源页、SetMemoryPermission 设成不可访问的页）把页设成不可读，数据仍有用：照存
+        //   （原先跳过这类页，恢复后是全零——一款 Switch 2 游戏切纤程时读到全零的上下文，崩在游戏自带的校验陷阱上）。
+        //   读一律经只读别名（snapalias.h），原页权限不动：原先冻结中给原页临时加读、存完还原，和宿主线程（写跟踪把 GPU 改过的页设不可访问）撞车，
+        //   加读之后被设回不可访问，压缩一读 SIGBUS（D-KNAN）
         int noread = !(info.protection & VM_PROT_READ);
-        if (noread && (!(info.max_protection & VM_PROT_READ) || mprotect((void *)lo, hi - lo, PROT_READ))) continue;
-        if (noread) { g_dump_noread++; g_dump_noread_b += hi - lo;
-            if (nnr == cnr) { cnr = cnr ? cnr * 2 : 64; nr = realloc(nr, sizeof *nr * (size_t)cnr); }
-            nr[nnr].a = lo; nr[nnr].n = hi - lo; nr[nnr].prot = info.protection; nnr++; }
+        if (noread && !(info.max_protection & VM_PROT_READ)) continue;
+        if (noread) { g_dump_noread++; g_dump_noread_b += hi - lo; nnr++; }
         (*nreg)++;
         size_t np = (size_t)((hi - lo) / pg); char *vec = malloc(np); if (!vec || mincore((void *)lo, hi - lo, vec)) { free(vec); continue; }
         // 文件后备窗口（S2A_GUEST_FILE，iPhone 缺省开；runtime/src/vawin.c 窗口映射在后备文件偏移 0）：写过的页被系统写回文件、撤出内存后，mincore 既不报
@@ -392,10 +393,18 @@ static int dump_mem(FILE *f, uint64_t *raw_out, uint64_t *comp_out, int *nreg) {
             // 游戏已释放、宿主还没清零的页（文件后备懒清零：设成不可访问、内容是作废的旧数据，再放出来时才清零）：语义上是零页，不存——
             //   原先它们按「不可读但有用」临时加读整段存进快照（iPhone 缺省开文件后备，小游戏释放过的堆全进了快照）
             if (noread && s2a_snap_page_released && s2a_snap_page_released(pa)) { g_dump_released++; continue; }
-            if (in_ranges(pa, sb, sn, ns) || page_zero((const uint8_t *)pa)) continue;
+            if (in_ranges(pa, sb, sn, ns)) continue;
+            const uint8_t *pp = snap_alias_at(&blk, pa, pg, lo, hi, CH); if (!pp) { afail = 1; break; }   // 经别名读（见 snapalias.h）
+            if (page_zero(pp)) continue;
             if (hk && hv) {   // 按内容去重（见 page_hash）
-                double th = now_s(); uint64_t h = page_hash((const uint8_t *)pa); size_t j = (size_t)(h * 0x9E3779B97F4A7C15ull >> 20) & (hcap - 1); int dup = 0;
-                while (hk[j]) { if (hk[j] == h && !memcmp((const void *)hv[j], (const void *)pa, pg)) { dup = 1; break; } j = (j + 1) & (hcap - 1); }
+                double th = now_s(); uint64_t h = page_hash(pp); size_t j = (size_t)(h * 0x9E3779B97F4A7C15ull >> 20) & (hcap - 1); int dup = 0;
+                while (hk[j]) {
+                    if (hk[j] == h) {   // 比对的那一页同样经别名读：在当前块里直接取，否则临时映一页
+                        int same = 0; uint64_t q = hv[j];
+                        if (q >= blk.lo && q + pg <= blk.lo + blk.n) same = !memcmp((const uint8_t *)blk.al + (q - blk.lo), pp, pg);
+                        else { snap_alias one; const uint8_t *qp = snap_alias_map(&one, q, pg); if (qp) { same = !memcmp(qp, pp, pg); snap_alias_unmap(&one); } }
+                        if (same) { dup = 1; break; } }
+                    j = (j + 1) & (hcap - 1); }
                 if (dup) { if (g_ndup == g_cdup) { g_cdup = g_cdup ? g_cdup * 2 : 4096; g_dup = realloc(g_dup, sizeof *g_dup * g_cdup); }
                            if (g_dup) { g_dup[g_ndup++] = (dup_t){pa, hv[j]}; t_hash += now_s() - th; continue; } }
                 else { hk[j] = h; hv[j] = pa;
@@ -409,37 +418,44 @@ static int dump_mem(FILE *f, uint64_t *raw_out, uint64_t *comp_out, int *nreg) {
             if (nsp && sp[nsp - 1].a + sp[nsp - 1].n == pa && sp[nsp - 1].n < CH) sp[nsp - 1].n += pg;
             else { if (nsp == cap) { cap = cap ? cap * 2 : 4096; sp = realloc(sp, sizeof *sp * (size_t)cap); } sp[nsp++] = (span_t){pa, pg}; }
         }
-        free(vec);
+        free(vec); snap_alias_unmap(&blk);
+        if (afail) break;
     }
+    if (afail) LOG("【红】即时存档：游戏内存建只读别名失败（地址空间不够或段不可读），放弃这次存档（游戏照常跑）");
     // 2) 并行压缩、按序写出（每批 64 段）
-    uint64_t raw = 0, comp = 0; int e = 0;
+    uint64_t raw = 0, comp = 0; int e = afail;
     for (int b0 = 0; b0 < nsp && !e; b0 += 64) {
         if (atomic_load(&g_snap_abandoned)) { e = 1; break; }   // 放弃后游戏在跑、不可读段已收回权限：再读会崩（原先接着压下一批，崩在 lz4 编码里）
-        int bn = nsp - b0 < 64 ? nsp - b0 : 64; uint8_t **out = calloc(64, sizeof *out); size_t *ol = calloc(64, sizeof *ol);
+        int bn = nsp - b0 < 64 ? nsp - b0 : 64; uint8_t **out = calloc(64, sizeof *out); size_t *ol = calloc(64, sizeof *ol); uint8_t *bad = calloc(64, 1);
         s2a_snap_progress(NULL);   // 看门狗：层内每批报一次时刻
         dispatch_apply((size_t)bn, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t k) {
-            span_t s = sp[b0 + (int)k]; out[k] = malloc(s.n + 4096);
-            ol[k] = out[k] ? compression_encode_buffer(out[k], s.n, (const uint8_t *)s.a, s.n, NULL, COMPRESSION_LZ4) : 0;
+            span_t s = sp[b0 + (int)k]; snap_alias al; const uint8_t *src = snap_alias_map(&al, s.a, s.n);   // 每段自己的只读别名（见 snapalias.h）
+            out[k] = src ? malloc(s.n + 4096) : NULL;
+            if (!out[k]) { bad[k] = 1; snap_alias_unmap(&al); return; }
+            ol[k] = compression_encode_buffer(out[k], s.n, src, s.n, NULL, COMPRESSION_LZ4);
+            if (!ol[k]) memcpy(out[k], src, s.n);   // 压不了：原样存（照旧按 cl = 段长写），数据先从别名拷出来，写盘时别名已放
+            snap_alias_unmap(&al);
         });
-        for (int k = 0; k < bn; k++) {
+        for (int k = 0; k < bn && !e; k++) if (bad[k]) { e = 1; LOG("【红】即时存档：游戏内存段 %#llx +%llu 建只读别名或分配缓冲失败，放弃这次存档（游戏照常跑）", (unsigned long long)sp[b0 + k].a, (unsigned long long)sp[b0 + k].n); }
+        for (int k = 0; k < bn && !e; k++) {
             span_t s = sp[b0 + k]; uint64_t cl = ol[k] ? ol[k] : s.n;
             e |= fwrite(&s.a, 8, 1, f) != 1 || fwrite(&s.n, 8, 1, f) != 1 || fwrite(&cl, 8, 1, f) != 1;
-            e |= fwrite(ol[k] ? out[k] : (const uint8_t *)s.a, 1, cl, f) != cl;
-            raw += s.n; comp += cl; free(out[k]);
+            e |= fwrite(out[k], 1, cl, f) != cl;
+            raw += s.n; comp += cl;
         }
-        free(out); free(ol);
+        for (int k = 0; k < bn; k++) free(out[k]);
+        free(out); free(ol); free(bad);
     }
     uint64_t z = 0; e |= fwrite(&z, 8, 1, f) != 1;
-    for (int i = 0; i < nnr; i++) mprotect((void *)nr[i].a, nr[i].n, (nr[i].prot & VM_PROT_WRITE ? PROT_WRITE : 0) | (nr[i].prot & VM_PROT_EXECUTE ? PROT_EXEC : 0));   // 还原（原先没有读）
     if (gfd >= 0) LOG("即时存档：客体内存文件后备 已写回文件、不在内存里的页 %llu 个按文件数据区补存（%.1f MB）；按块查：有数据 %llu 段 %.1f MB，兜底 %d 次", (unsigned long long)nfile, nfile * (double)pg / 1048576.0,
                       (unsigned long long)g_ext_n, g_ext_b / 1048576.0, g_ext_fallback);
     if (gfd >= 0 && g_ext_check) LOG("%s即时存档对照：旧方法（整段读回判零）非零页 %llu 个、新方法（按块查）标到其中 %llu 个、漏 %llu 个", g_ext_miss ? "【红】" : "",
                                       (unsigned long long)g_ext_old_nz, (unsigned long long)g_ext_new_nz, (unsigned long long)g_ext_miss);
-    if (nnr) LOG("即时存档：不可读的内存段 %d 段 %.1f MB 临时加读存进快照（游戏设的权限，恢复时照权限账收回）", nnr, g_dump_noread_b / 1048576.0);
+    if (nnr) LOG("即时存档：不可读的内存段 %d 段 %.1f MB 经只读别名存进快照（原页权限不动；游戏设的权限，恢复时照权限账收回）", nnr, g_dump_noread_b / 1048576.0);
     free(hk); free(hv);
     if (g_ndup) LOG("即时存档：游戏内存按内容去重 %zu 页（%.1f MB）只记引用不存数据（判重 %.2f s）", g_ndup, g_ndup * (double)pg / 1048576.0, t_hash);
     if (g_dump_released) LOG("即时存档：游戏已释放、待清零的页 %llu 个（%.1f MB）不存（语义上是零页）", (unsigned long long)g_dump_released, g_dump_released * (double)pg / 1048576.0);
-    free(nr); free(sp); *raw_out = raw; *comp_out = comp; return e ? -1 : 0;
+    free(sp); *raw_out = raw; *comp_out = comp; return e ? -1 : 0;
 }
 
 // ---------- 存 ----------

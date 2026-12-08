@@ -52,7 +52,11 @@ var endJobProbe = args.Length > 0 && args[0] == "--endjob-probe";
 var packMutexProbe = args.Length > 0 && args[0] == "--pack-mutex-probe";
 // --android-cards-probe <目录>：出包页安卓卡（Beta 小标 + 备注）六语截图，备注不截断、Beta 不挤行（AndroidCardsProbe.cs）
 var androidCardsProbe = args.Length > 0 && args[0] == "--android-cards-probe";
-if (androidCardsProbe || reportProbe || buildRouteProbe || dismissProbe || installActionProbe || detailsProbe || consoleProbe || updateExportProbe || walkProbe || confirmProbe || coverProbe || endJobProbe || packMutexProbe) args = args[1..];
+// --welcome-metal-probe <目录>：欢迎页缺 Metal 不堵门（只提示，放密钥 / 下一步照出，WelcomeMetalProbe.cs）
+var welcomeMetalProbe = args.Length > 0 && args[0] == "--welcome-metal-probe";
+// --android-entry-probe <目录>：安卓入口（游戏库导出… / 欢迎页下一步进出包页、批量出包安卓一栏，AndroidEntryProbe.cs）
+var androidEntryProbe = args.Length > 0 && args[0] == "--android-entry-probe";
+if (androidEntryProbe || welcomeMetalProbe || reportProbe || buildRouteProbe || dismissProbe || installActionProbe || detailsProbe || consoleProbe || updateExportProbe || walkProbe || confirmProbe || coverProbe || endJobProbe || packMutexProbe) args = args[1..];
 var outDir = args.Length > 0 ? args[0] : Path.Combine(
     Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
     ".s2arm/run/s2arm/cmdr/evidence/launcher/win");
@@ -82,6 +86,8 @@ if (endJobProbe) { Environment.Exit(EndJobProbe.Run(outDir)); }
 if (packMutexProbe) { Environment.Exit(PackMutexProbe.Run(outDir)); }
 if (walkProbe) { Environment.Exit(WalkProbe.Run(outDir)); }
 if (androidCardsProbe) { Environment.Exit(AndroidCardsProbe.Run(outDir)); }
+if (welcomeMetalProbe) { Environment.Exit(WelcomeMetalProbe.Run(outDir)); }
+if (androidEntryProbe) { Environment.Exit(AndroidEntryProbe.Run(outDir)); }
 
 // ── 统一夹具游戏（不用固定游戏名字符串以外的占位）────────────────────
 static LibraryGame MockGame(bool keysReady = true) => new(
@@ -126,13 +132,14 @@ SaveW("04_welcome_games_chosen", w => {
     SetW(w, "report", FakeReport(true));
     SetW(w, "pendingImportPaths", new[] { "/tmp/fe_fortune.nsz" });
 });
-// 新电脑第一次打开：别的都就绪、只差 Metal 编译器（玩家要自己去 Apple 官网装）——欢迎页第 1 步的分步说明与「打开官方页面」
+// 新电脑第一次打开：别的都就绪、只差 Metal 编译器（玩家要自己去 Apple 官网装；只有 iPhone / iPad 包才用，作业层记成只提示、ready=true）——
+//   欢迎页第 1 步打勾，Metal 那一项留作提示（分步说明与「打开官方页面」），放密钥照常往下走
 SaveW("04b_welcome_metal_missing", w => {
     SetW(w, "catalog", null);
     SetW(w, "report", EnvironmentReport.Parse(
-        "{\"schema\":1,\"ready\":false,\"checks\":[{\"id\":\"host\",\"name\":\"Windows 64位\",\"status\":\"ok\",\"ok\":true,\"message\":\"就绪\",\"code\":null,\"action\":null,\"blocking\":true}," +
-        "{\"id\":\"metal\",\"name\":\"官方Windows Metal编译器\",\"status\":\"missing\",\"ok\":false,\"message\":\"没装\",\"code\":\"metal_missing\",\"action\":\"install\",\"blocking\":true," +
-        "\"url\":\"https://developer.apple.com/download/all/?q=metal%20developer%20tools%20for%20windows\"}]}", 1));
+        "{\"schema\":1,\"ready\":true,\"checks\":[{\"id\":\"host\",\"name\":\"Windows 64位\",\"status\":\"ok\",\"ok\":true,\"message\":\"就绪\",\"code\":null,\"action\":null,\"blocking\":false}," +
+        "{\"id\":\"metal\",\"name\":\"Metal 编译器（出 iPhone / iPad 包用）\",\"status\":\"missing\",\"ok\":false,\"message\":\"没装\",\"code\":\"metal_missing\",\"action\":\"install\",\"blocking\":false," +
+        "\"url\":\"https://developer.apple.com/download/all/?q=metal%20developer%20tools%20for%20windows\"}]}", 0));
 });
 SaveW("05_welcome_oneclick", w => {
     SetW(w, "report", FakeReport(true));

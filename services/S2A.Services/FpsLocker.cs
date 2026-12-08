@@ -69,6 +69,7 @@ namespace S2A.Services
             public string Unit = "", Type = "", ValueType = "", CompareType = "", CompareValueType = "";   // Unit：所属那份帧率补丁的编号（cpatch.tsv 第一列）
             public List<JsonElement> Address = new(), CompareAddress;
             public JsonElement Value, CompareValue;
+            public double Fps;   // present_cap（#2580）：条件成立时交帧的帧率
         }
 
         public static List<Entry> Load(string json)
@@ -88,6 +89,7 @@ namespace S2A.Services
                     if (e.TryGetProperty("compare_type", out var ct)) x.CompareType = ct.GetString() ?? "";
                     if (e.TryGetProperty("compare_value_type", out var cvt)) x.CompareValueType = cvt.GetString() ?? "";
                     if (e.TryGetProperty("compare_value", out var cv)) x.CompareValue = cv.Clone();
+                    if (e.TryGetProperty("fps", out var fp) && fp.ValueKind == JsonValueKind.Number) x.Fps = fp.GetDouble();
                     list.Add(x);
                 }
             }
@@ -100,28 +102,56 @@ namespace S2A.Services
             foreach (var e in entries) { if (!units.TryGetValue(e.Unit, out var l)) units[e.Unit] = l = new(); l.Add(e); }
             var was = new Dictionary<string, int>();
             var process = new Cheats.GameProcess();
+            string capsFor = null;   // 已登记条件锁帧的那几份（选中集合变了才重登）
             int gen = 0;   // 从 0 起：冷起恢复局的写回发生在本线程进 Run 之前，起来时代数已是 1，也要按当前选档重写一遍
             while (!stop.WaitHandle.WaitOne(1000))
             {
                 // 即时存档恢复后游戏内存是存档那一刻的（存时开着 = 里面是 60 帧的值）：各份当作状态未知，按当前选档重写一遍（没选中 = 按 30 帧写回）
                 int g = Imports.s2a_cpatch_snap_gen();
                 if (g != gen) { gen = g; foreach (var u in units.Keys) was[u] = -1; }
+                var chosen = new List<string>();
                 foreach (var (unit, list) in units)
                 {
                     int pick;
                     try { pick = Imports.s2a_cpatch_fps_unit(unit); } catch (Exception) { return; }
+                    if (pick > 0) chosen.Add(unit);
                     was.TryGetValue(unit, out int last);
                     if (pick == 0 && last == 0) continue;
                     double target = Target(pick);
                     int ok = 0, skip = 0;
                     foreach (var e in list)
                     {
+                        if (e.Type == "present_cap") continue;   // 条件锁帧不写内存，下面按选中的份登记给原生层
                         try { if (Apply(process, e, target)) ok++; else skip++; }
                         catch (Exception) { skip++; }   // 地址没就绪 / 读写落空：这一条下一秒再试
                     }
                     if (pick != last) Console.Error.WriteLine($"FPSLocker：{unit} 按 {target} 帧写 {ok} 条（{skip} 条地址未就绪）");
                     was[unit] = pick;
                 }
+                string key = string.Join(",", chosen);
+                if (key != capsFor) { capsFor = key; RegisterCaps(entries, chosen); }
+            }
+        }
+
+        // 条件锁帧（#2580 01007EF00011E000 1.9.0 过场 30 帧影片）：选中那几份的 present_cap 登记给原生层（runtime/src/cpatch.c s2a_cpatch_fps_cond_add），
+        //   直连层每帧判条件、成立时按条件帧率交帧。条件地址只认 [MAIN, 偏移]（出包时 VARIABLE 已换成这个），别的写法记红一次、不登记
+        private static void RegisterCaps(List<Entry> entries, List<string> chosen)
+        {
+            try { Imports.s2a_cpatch_fps_cond_clear(); } catch (Exception) { return; }   // 旧原生核心没有这个入口：不做
+            foreach (var e in entries)
+            {
+                if (e.Type != "present_cap" || !chosen.Contains(e.Unit)) continue;
+                var ca = e.CompareAddress;
+                int op = e.CompareType switch { "==" => 0, "!=" => 1, "<" => 2, "<=" => 3, ">" => 4, ">=" => 5, _ => -1 };
+                (int size, int sgn) = e.CompareValueType switch { "uint8" => (1, 0), "int8" => (1, 1), "uint16" => (2, 0), "int16" => (2, 1), "uint32" => (4, 0), "int32" => (4, 1), _ => (0, 0) };
+                if (ca == null || ca.Count != 2 || ca[0].GetString() != "MAIN" || op < 0 || size == 0)
+                {
+                    Console.Error.WriteLine($"【红】FPSLocker：{e.Unit} 的条件锁帧写法不认（地址 {(ca == null ? "无" : string.Join(",", ca))}、比较 {e.CompareType}、类型 {e.CompareValueType}），不登记");
+                    continue;
+                }
+                int rc = Imports.s2a_cpatch_fps_cond_add((ulong)ca[1].GetInt64(), size, sgn, op, (long)Num(e.CompareValue), (int)e.Fps);
+                Console.Error.WriteLine(rc == 0 ? $"FPSLocker：{e.Unit} 条件锁帧已登记（主程序 +{ca[1].GetInt64():x} {e.CompareType} {Num(e.CompareValue)} 时 {e.Fps} 帧）"
+                                                : $"【红】FPSLocker：{e.Unit} 条件锁帧原生层不收（rc {rc}）");
             }
         }
 
@@ -298,7 +328,9 @@ namespace S2A.Services
         {
             private const string Lib = "s2a_native";
             [DllImport(Lib)] public static extern byte* s2a_cpatch_tables_dir();
-            [DllImport(Lib)] public static extern int s2a_cpatch_fps_unit([MarshalAs(UnmanagedType.LPUTF8Str)] string id);   // runtime/src/cpatch.c：这份选中档的目标帧率，没选中 0
+            [DllImport(Lib)] public static extern int s2a_cpatch_fps_unit([MarshalAs(UnmanagedType.LPUTF8Str)] string id);
+            [DllImport(Lib)] public static extern void s2a_cpatch_fps_cond_clear();   // runtime/src/cpatch.c：清掉已登记的条件锁帧（#2580）
+            [DllImport(Lib)] public static extern int s2a_cpatch_fps_cond_add(ulong mainOffset, int size, int signedValue, int op, long value, int fps);   // runtime/src/cpatch.c：这份选中档的目标帧率，没选中 0
             [DllImport(Lib)] public static extern int s2a_cpatch_snap_gen();   // runtime/src/cpatch.c：即时存档恢复次数
         }
     }

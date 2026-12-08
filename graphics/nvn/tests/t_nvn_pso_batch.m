@@ -41,6 +41,21 @@ int main(void) { @autoreleasepool {
     VERIFY(got == N, "② 只准命中归档地建管线 %d/%d", got, N);
     VERIFY(atomic_load(&g_par_written) - w0 == N && atomic_load(&g_par_write_failed) == f0, "③ 写成 +%llu（期望 70）、写失败 +%llu（期望 0）",
            (unsigned long long)(atomic_load(&g_par_written) - w0), (unsigned long long)(atomic_load(&g_par_write_failed) - f0));
+    {   // ③b Metal 不收进归档的管线不算写盘失败（12-05：iPhone 上片元写深度、没有深度附件的管线归档拒收，原先报成红行「写不进这一批」）：
+        //   片元写深度、颜色 R32Float、没有深度附件的渲染管线（运行时照样建得出），交写回。期望：写失败 +0；不进归档 + 写成 = 1（Metal 收不收由本机定，两条路都打出来）
+        NSString *src = @"#include <metal_stdlib>\nusing namespace metal;\nstruct V { float4 p [[position]]; };\nstruct F { float c [[color(0)]]; float d [[depth(any)]]; };\n"
+                        "vertex V vs(uint i [[vertex_id]]) { V o; o.p = float4(float(i & 1), float(i >> 1), 0, 1); return o; }\n"
+                        "fragment F fs(V in [[stage_in]]) { F o; o.c = in.p.x; o.d = 0.5; return o; }";
+        NSError *e = nil; id<MTLLibrary> lib = [g_dev newLibraryWithSource:src options:nil error:&e]; REQUIRE(lib);
+        MTLRenderPipelineDescriptor *rd = [MTLRenderPipelineDescriptor new]; rd.vertexFunction = [lib newFunctionWithName:@"vs"]; rd.fragmentFunction = [lib newFunctionWithName:@"fs"];
+        rd.colorAttachments[0].pixelFormat = MTLPixelFormatR32Float;   // 深度附件不设（Invalid）
+        id rps = [g_dev newRenderPipelineStateWithDescriptor:rd error:&e];
+        uint64_t wf = atomic_load(&g_par_write_failed), rf = atomic_load(&g_par_refused), ww = atomic_load(&g_par_written);
+        par_write_batch(@[@[@"t-depth-noatt", rd]]);
+        uint64_t dwf = atomic_load(&g_par_write_failed) - wf, drf = atomic_load(&g_par_refused) - rf, dww = atomic_load(&g_par_written) - ww;
+        VERIFY(dwf == 0 && drf + dww == 1, "③b 片元写深度、没有深度附件（运行时建得出：%s）：写失败 +%llu（期望 0）、不进归档 +%llu、写成 +%llu（两者合计期望 1）",
+               rps ? "是" : "否", (unsigned long long)dwf, (unsigned long long)drf, (unsigned long long)dww);
+    }
     // 11-23：写归档不再留 .writing；「不再写」只认版本先验与崩溃处理器的真崩记录（⑬ ⑭）。老版本留下的标记（被划掉 / 内存超限 / 挂起被杀都会留）起局删掉、照常写
     NSString *wflag = [g_par_dir stringByAppendingPathComponent:PAR_WRITING];
     char t3[] = "/tmp/t_pso_dead3.XXXXXX"; REQUIRE(mkdtemp(t3));   // 老版本的全机标记放临时目录（par_dead_cleanup 按目录删，不碰本机真实的 Application Support）

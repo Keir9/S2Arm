@@ -23,9 +23,12 @@ int dm_nvn2_driver_item(unsigned item, int *out) {   // 装作本游戏 sdk 的�
 }
 
 void *nvn2_vi_entry(const char *name);
+static uint64_t t_frames_fn(void);
 // 红桩被调到：子进程里调，期望非正常退出（die 中止），父进程不受影响
 static void *g_fake_sev; static int g_fake_autoclear = -1, g_fake_calls;
 static uint64_t fake_sev_attach(void *sev, int autoclear) { g_fake_sev = sev; g_fake_autoclear = autoclear; g_fake_calls++; return 1; }
+static uint64_t t_frames_val_shared;
+static uint64_t t_frames_fn(void) { return t_frames_val_shared; }
 static int dies(void *f) { fflush(stdout); fflush(stderr); pid_t p = fork(); if (!p) { ((uint64_t (*)(void))f)(); _exit(0); } int st = 0; waitpid(p, &st, 0); return !(WIFEXITED(st) && WEXITSTATUS(st) == 0); }
 // 子进程里按客人约定调别名建池（句柄值 1、个数 4）：信号 / 非 0 退出 = 「死了」（P1-145：句柄被当地址写）
 static int dies_alias(uint64_t (*f)(uint16_t, uint32_t)) { fflush(stdout); fflush(stderr); pid_t p = fork(); if (!p) { f(1, 4); _exit(0); } int st = 0; waitpid(p, &st, 0); return !(WIFEXITED(st) && WEXITSTATUS(st) == 0); }
@@ -324,11 +327,28 @@ int main(void) {
         int nav = 7; uint8_t avb[0x38]; CHECK(av && av(&nav, avb, 1, dp) != 0 && nav == 0);   // 表项布局未全核：回失败，不编
         uint32_t (*fno)(uint64_t *, const void *) = (uint32_t (*)(uint64_t *, const void *))nvn2_vi_entry("_ZN2nn2vi20GetLatestFrameNumberEPmPKNS0_5LayerE");
         uint64_t fn = 9; CHECK(fno && fno(&fn, ly) == 0 && fn == 0);                              // 单测不链 hle_nvn：帧数弱定义 0
+        // nn::vi::ListFrameHistory：count 0 是「问历史最多几项」，SDK 回容量 8（#2402 轨道双子星卡第一帧：原先回 0，
+        //   Unreal 5.6 的 Viewport Thread 以为没有帧历史，翻转确认永远不到 → GameThread timed out）。
+        //   count>0 按「已交出即已显示(status 2)」填条目，帧号 = 已上屏帧数，最新在前。帧数经 nvn2_vi_frames_register 注入（单测不链 hle_nvn）。
+        int (*hist)(void *, int, const void *) = (int (*)(void *, int, const void *))nvn2_vi_entry("_ZN2nn2vi16ListFrameHistoryEPNS0_9FrameInfoEiPKNS0_5LayerE");
+        nvn2_vi_frames_register(t_frames_fn);
+        CHECK(hist != NULL);
+        CHECK(hist(NULL, 0, ly) == 8);                          // 容量 8（没有帧时也一样，同 SDK 的 cbz w2 → mov w0,#8）
+        uint8_t fb[8 * 0x28]; memset(fb, 0, sizeof fb);
+        t_frames_val_shared = 0; CHECK(hist(fb, 8, ly) == 0);           // 还没上屏：空历史
+        t_frames_val_shared = 5;
+        CHECK(hist(fb, 8, ly) == 5);                            // 5 帧：5、4、3、2、1
+        CHECK(*(uint64_t *)(fb + 0x00) == 2);                   // 最新一项「已显示」
+        CHECK(*(uint64_t *)(fb + 0x08) == 5);                   // 帧号 = 已上屏帧数
+        CHECK(*(uint64_t *)(fb + 0x10) == 5 && *(uint64_t *)(fb + 0x18) == 5 && *(uint64_t *)(fb + 0x20) == 5);   // 三个 tick 非 0
+        CHECK(*(uint64_t *)(fb + 0x28 + 0x08) == 4);            // 第二项 4（最新在前）
+        CHECK(hist(fb, 2, ly) == 2);                            // 只要两项就填两项
+        CHECK(*(uint64_t *)(fb + 0x08) == 5 && *(uint64_t *)(fb + 0x28 + 0x08) == 4);
         CHECK(((void *(*)(const void *))nvn2_vi_entry("_ZN2nn2vi16GetInternalLayerEPKNS0_5LayerE"))(ly) == NULL);
         CHECK(nvn2_vi_entry("_ZN2nn2vi27InitializeWithVrrLfcEnabledEv"));   // void，同 Initialize
         static const char *const ok0[] = { "_ZN2nn2vi23SetDisplayHdrCapabilityEPNS0_7DisplayEb", "_ZN2nn2vi36SetDisplay120HzRefreshRateCapabilityEPNS0_7DisplayEb",
             "_ZN2nn2vi39SetLayerNextHdrAdjustableBezierMetadataEPNS0_5LayerEfff", "_ZN2nn2vi41ClearLayerNextHdrAdjustableBezierMetadataEPNS0_5LayerE", "_ZN2nn2vi37ClearLayerNextHdrContentGamutMetadataEPNS0_5LayerE",
-            "_ZN2nn2vi30InitializeCopyrightFramebufferEPvm", "_ZN2nn2vi27WriteToCopyrightFramebufferEPKvmiiiiNS0_10OriginModeE", "_ZN2nn2vi16ListFrameHistoryEPNS0_9FrameInfoEiPKNS0_5LayerE",
+            "_ZN2nn2vi30InitializeCopyrightFramebufferEPvm", "_ZN2nn2vi27WriteToCopyrightFramebufferEPKvmiiiiNS0_10OriginModeE",
             "_ZN2nn2vi16SetLayerUserDataEPNS0_5LayerEm" };
         for (unsigned i = 0; i < sizeof ok0 / sizeof *ok0; i++) { void *f = nvn2_vi_entry(ok0[i]); CHECK(f && !nvn2_red_of(f) && ((uint32_t (*)(void *, uint64_t, uint64_t))f)(ly, 0, 0) == 0); }
         // LayerCreationSettings 纯值对象、Set*LayerEnabled 转 am 服务：照原路径

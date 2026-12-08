@@ -130,13 +130,20 @@ static void *g_user;
 static _Atomic uint64_t g_tick;
 static int64_t g_last_vsync_ns;
 static uint64_t g_period_ns = 16666666;     // 帧回调路径下实测的 vsync 周期（初值 60Hz）
+static uint64_t g_cand_period_ns;           // 连续稳定周期候选（防单拍毛刺误判换刷）
+static int g_cand_hits;
+static _Atomic uint64_t g_live_period_ns;   // 已收敛的实测硬件 VSync 周期
+static uint64_t g_slot_locked_period_ns;
 static pthread_mutex_t g_state_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t  g_state_cv;
 static char g_start_why[160];
 // link 等拍记账（由 deliver 统一更新，见下）：拍数见 g_tick，槽位见 g_slot
 static pthread_mutex_t g_lk_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t  g_lk_cv;
-static int64_t g_slot;                                           // floor(最近一拍 target_at * 60)
+static int64_t g_slot;                                           // 60Hz 绝对槽位（经首拍居中相位修正，60Hz 居中 0.5 槽、120Hz 远离边界 0.25 槽）
+static int64_t g_wait_slot;                                      // 上一次 wait_tick 放行时的槽位
+static int64_t g_slot_phase_ns;
+static int g_slot_phase_set;
 
 static void conds_init(void) {
     pthread_condattr_t ca;
@@ -163,14 +170,55 @@ static void beat_post_next(void) {          // 只在节拍线程上调用
 // 等栅栏——这里只做原子/常数时间操作。槽位记账在派发层统一做：节拍源不论由谁
 // （link 助手还是别的契约消费者）开起来，link 的等拍计数都照走。
 static void deliver(double target_s, int64_t vsync_ns) {
+    uint64_t live_period = atomic_load_explicit(&g_live_period_ns, memory_order_relaxed);
     if (vsync_ns > 0) {
         int64_t d = vsync_ns - g_last_vsync_ns;
-        if (g_last_vsync_ns && d > 2000000 && d < 100000000) g_period_ns = (uint64_t)d;
+        if (g_last_vsync_ns && d > 2000000 && d < 100000000) {
+            uint64_t du = (uint64_t)d;
+            g_period_ns = du;
+            uint64_t diff_cand = g_cand_period_ns > du ? g_cand_period_ns - du : du - g_cand_period_ns;
+            if (g_cand_period_ns && diff_cand * 100ull <= g_cand_period_ns * 4ull) {
+                g_cand_period_ns = (g_cand_period_ns * 3ull + du) / 4ull;
+                if (++g_cand_hits >= 3) {
+                    live_period = g_cand_period_ns;
+                    atomic_store_explicit(&g_live_period_ns, live_period, memory_order_release);
+                }
+            } else {
+                g_cand_period_ns = du;
+                g_cand_hits = 1;
+            }
+        }
         g_last_vsync_ns = vsync_ns;
     }
     uint64_t n = atomic_fetch_add_explicit(&g_tick, 1, memory_order_relaxed) + 1;
     pthread_mutex_lock(&g_lk_mu);
-    int64_t s = (int64_t)(target_s * 60.0);
+    int64_t target_ns = (int64_t)(target_s * 1e9);
+    // 屏幕刷新率动态切换（如 120/144Hz ↔ 原生 60Hz）后重校准槽位相位，避免拍点贴边界抖动
+    if (live_period && g_slot_phase_set) {
+        uint64_t lp = g_slot_locked_period_ns;
+        uint64_t pdiff = lp > live_period ? lp - live_period : live_period - lp;
+        if (!lp || pdiff * 100ull > lp * 3ull) {
+            g_slot_phase_set = 0;
+        }
+    }
+    if (!g_slot_phase_set) {
+        // 拍在 60Hz 槽里的位置，和下面算槽号用同一张精确网格（1e9 / 60 ns）：原先按整数 16666667 取余，每槽差 1/3 ns、随开机时长累积，
+        //   开机 6 天约差 10 ms，超出 ±8.33 ms 裕度，相位对歪（12-05 开机 6 天的机器上 120Hz 用例必红）。r60 = 槽内偏移 × 60（单位 1/60 ns），
+        //   (t × 60) mod 1e9 = ((t mod 1e9) × 60) mod 1e9，全程整数不溢出
+        int64_t r60 = ((target_ns % 1000000000LL) * 60) % 1000000000LL;
+        if (r60 < 0) r60 += 1000000000LL;
+        const int64_t rem = r60 / 60;
+        // 原生 60Hz（周期 >= 14ms）居中对齐到 0.5 槽（±8.33ms 抗抖动裕度）；高刷屏（120Hz）对齐 0.25 槽（两拍落在 0.25 / 0.75）
+        const int64_t half_off = (live_period >= 14000000ull) ? 8333333LL : 4166667LL;
+        g_slot_phase_ns = rem - half_off;
+        g_slot_phase_set = 1;
+        g_slot_locked_period_ns = live_period;
+    }
+    // 槽位 = (target − phase) × 60 / 1e9 向零截断（同原式口径），整数精确算：原先经 double，(target − phase) × 60 超过 2^53
+    //   （开机约 1.74 天以后）就有纳秒级舍入误差，节拍压在槽边界附近时多算 / 少算一槽（12-05 开机 6 天的机器上 120Hz 用例必红）。
+    //   商与余数同号，两项之和正好是整体的向零截断；60 × 余数 < 6e10 不溢出
+    const int64_t sd = target_ns - g_slot_phase_ns;
+    int64_t s = (sd / 1000000000LL) * 60 + ((sd % 1000000000LL) * 60) / 1000000000LL;
     if (s > g_slot) g_slot = s;
     pthread_cond_broadcast(&g_lk_cv);
     pthread_mutex_unlock(&g_lk_mu);
@@ -251,7 +299,8 @@ int nvn_vsync_start(uint32_t hz, nvn_vsync_fn fn, void *user, char *why, size_t 
     }
     g_fn = fn; g_user = user; g_beat_looper = NULL; g_choreo = NULL;
     atomic_store_explicit(&g_tick, 0, memory_order_relaxed); g_last_vsync_ns = 0; g_period_ns = 16666666;
-    pthread_mutex_lock(&g_lk_mu); g_slot = 0; pthread_mutex_unlock(&g_lk_mu);   // 槽位记账重启归零：wait_tick 的「等 N 槽」从新局调用点起算（旧局槽位冻结在停局时刻，沿用会提前放行）
+    g_cand_period_ns = 0; g_cand_hits = 0; atomic_store_explicit(&g_live_period_ns, 0, memory_order_release);
+    pthread_mutex_lock(&g_lk_mu); g_slot = 0; g_wait_slot = 0; g_slot_phase_ns = 0; g_slot_phase_set = 0; g_slot_locked_period_ns = 0; pthread_mutex_unlock(&g_lk_mu);   // 槽位记账重启归零：wait_tick 的「等 N 槽」从新局调用点起算（旧局槽位冻结在停局时刻，沿用会提前放行）
     atomic_store_explicit(&g_stop, 0, memory_order_release); atomic_store_explicit(&g_beat_state, 0, memory_order_release);
     int rc = -1;
     if (pthread_create(&g_beat, NULL, beat_main, NULL)) { vs_why(why, why_size, "节拍线程创建失败"); goto out; }
@@ -339,14 +388,20 @@ int s2a_android_link_wait_tick(int vsyncs, uint64_t timeout_ns) {
     pthread_mutex_lock(&g_lk_mu);
     int ok = 0;
     if (vsyncs > 0) {                                            // 数 60Hz 槽位前进（60Hz 屏 1 拍≈1 槽，120Hz 屏 1 拍≈0.5 槽）
-        int64_t want = (g_slot ? g_slot : (int64_t)(vs_now_ns() * 60 / 1000000000)) + vsyncs;
+        int64_t base = g_wait_slot ? g_wait_slot : (g_slot ? g_slot : (int64_t)(vs_now_ns() * 60 / 1000000000));
+        int64_t want = base + vsyncs;
         while (!(ok = g_slot >= want)) if (pthread_cond_timedwait(&g_lk_cv, &g_lk_mu, &ts) == ETIMEDOUT) break;
+        if (ok || g_slot > g_wait_slot) g_wait_slot = g_slot;
     } else {                                                     // 等一拍实际显示拍
         uint64_t want = atomic_load(&g_tick) + 1;
         while (!(ok = atomic_load(&g_tick) >= want)) if (pthread_cond_timedwait(&g_lk_cv, &g_lk_mu, &ts) == ETIMEDOUT) break;
+        if (g_slot > g_wait_slot) g_wait_slot = g_slot;
     }
     pthread_mutex_unlock(&g_lk_mu);
     return ok;
 }
 
-void s2a_android_link_stop(void) { nvn_vsync_stop(); }
+void s2a_android_link_stop(void) {
+    nvn_vsync_stop();
+    atomic_store_explicit(&g_live_period_ns, 0, memory_order_release);
+}

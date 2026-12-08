@@ -3,8 +3,10 @@
 #include "rp_exec.h"
 #include "vk_die.h"
 #include "replay_pass_barrier_fixture.h"
+#include "replay_single_layer_fixture.h"
 #include "rp_state.h"
 #include "rp_res.h"
+#include "replay_view_track_fixture.h"
 #include "rp_shader.h"
 #include "nvn_unimpl.h"
 #include "nvn_dirty.h"
@@ -45,6 +47,7 @@ static nvn_gpu_shader shader(const char *dir,const char *name,nvn_gpu_stage stag
 }
 // Shader/pass/pool registration are controlled fixtures. The mirror allocator,
 // sync_write GPU exclusion, address resolver, draw implementation and Vulkan are real.
+const char *nvn_plat_dir(int which) { (void)which; return NULL; }
 int g_s2a_logfd=2,s2a_nvn_rast_flip;
 static alignas(4096) unsigned char guest[4096];
 static struct rp_prog prog;static p_set_rt target;static tex_t target_tex;
@@ -55,6 +58,7 @@ void __wrap_nvn_gpu_draw(nvn_gpu_cmd c,const nvn_gpu_draw_args *a){REQUIRE(!expe
 uint64_t nvn_ga2ca(uint64_t a){return a;}
 int nvn_dpool_base(const void *p,int t){(void)p;(void)t;return 0;}
 const prog_t *nvn_prog_snap_get(uint64_t s,uint8_t k[6][8],uint8_t *o,uint8_t t[6]){(void)s;(void)k;(void)o;(void)t;return NULL;}
+int rp_shader_resolve_compute(const struct rp_prog **out) { *out = NULL; return -1; }
 int rp_shader_resolve(const struct rp_shader_req *q,const struct rp_prog **o){(void)q;*o=&prog;return 0;}
 static int fixture_origin=1;
 int rp_depth_zero(void){return 0;}int rp_origin_lower_left(void){return fixture_origin;}
@@ -74,6 +78,7 @@ size_t nvn_dirty_page_size(void){return 4096;}uint64_t nvn_dirty_now(void){retur
 uint64_t nvn_dirty_mapping_generation(void){return 1;}int nvn_dirty_tracking_unreliable(void){return !g_track;}
 const void *nvn_dirty_span(const void *a,size_t n){(void)a;(void)n;return g_track?(const void *)guest:NULL;}
 long nvn_dirty_page_gens(const void *s,const void *a,size_t l,uint64_t *g,size_t n){(void)s;(void)a;(void)l;if(!g_track)return -1;for(size_t i=0;i<n;i++)g[i]=g_gen;return (long)n;}
+#include "replay_single_page_fixture.h"
 void nvn_dirty_protect(const void *a,size_t n){(void)a;(void)n;}
 void rp_view_pin_begin(void){}void rp_view_pin_end(void){}
 nvn_gpu_view rp_view_by_id(int i,nvn_gpu_cmd c,tex_t *t){(void)i;(void)c;if (t) memset(t, 0, sizeof *t);return NULL;}
@@ -86,6 +91,7 @@ nvn_gpu_pool_table rp_pool_table(nvn_gpu_cmd c,int samp,int base,uint32_t n,uint
 nvn_gpu_samp rp_sampler_for_query(void) { return NULL; }
 nvn_gpu_samp rp_samp_by_id(int i){(void)i;return NULL;}
 nvn_gpu_samp rp_samp_for_tex(int sid, int tid) { (void)tid; return rp_samp_by_id(sid); }   // #1072：替身不判过滤能力
+nvn_gpu_samp rp_samp_or_default(int sid, int tid) { return rp_samp_for_tex(sid, tid); }   // 同 rp_samp_for_tex：替身不给默认采样器（产品 rp_res.c 没登记的号绑默认采样器）
 nvn_gpu_samp rp_samp_for_const_handle(int sid, int tid, int pb, int pn) { (void)pb; (void)pn; return rp_samp_for_tex(sid, tid); }   // 同 rp_samp_for_tex：替身不给默认采样器
 uint32_t rp_fmt_caps(uint32_t f) { return nvn_gpu_format_caps(f); }
 int rp_tex_snap_by_id(int i,tex_t *t,view_t *v,int *h){(void)i;(void)t;(void)v;(void)h;return 0;}

@@ -156,6 +156,26 @@ int main(void) {
             CHECK(g_dsnap.valid == 0, "⑪ NVN_RB_TEXP(rw=1) 计算核保守失效深度快照");
             nvn_be_pool_del(dpool);
         }
+        {   // ⑫ DSNAP_SLOTS=8 在 4 槽 MRU 缓存全部钉住不同形状时，另 4 种形状交替取 10 轮不再重建也不逐出已钉缓存
+            dsnap_stale();
+            static const NSUInteger pin4[4][2] = {{111, 222}, {112, 222}, {113, 222}, {114, 222}};
+            static const NSUInteger extra4[4][2] = {{211, 222}, {212, 222}, {213, 222}, {214, 222}};
+            __strong id<MTLTexture> ptex[4];
+            for (int i = 0; i < 4; i++) {
+                ptex[i] = dsnap_storage(DS, pin4[i][0], pin4[i][1], 0, 1, 1); REQUIRE(ptex[i]);
+                g_dsnap_cache[i].valid = 1; g_dsnap_cache[i].snap = ptex[i];
+            }
+            for (int i = 0; i < 4; i++) REQUIRE(dsnap_storage(DS, extra4[i][0], extra4[i][1], 0, 1, 1) != nil);
+            uint64_t new_after_first = g_dsnap_new;
+            for (int r = 0; r < 9; r++) for (int i = 0; i < 4; i++) REQUIRE(dsnap_storage(DS, extra4[i][0], extra4[i][1], 0, 1, 1) != nil);
+            uint64_t churn = g_dsnap_new - new_after_first;
+            int kept = 0; for (int i = 0; i < 4; i++) kept += g_dsnap_cache[i].valid == 1 && g_dsnap_cache[i].snap == ptex[i];
+            dsnap_stale();
+            for (int i = 0; i < 4; i++) g_dsnap_cache[i].snap = nil;
+            CHECK(churn == 0 && kept == 4,
+                  "⑫ DSNAP_SLOTS=8 钉住 4 种缓存后再交替 4 种形状 10 轮：后续新建 %llu（期望 0）、缓存保留 %d/4（期望 4）",
+                  (unsigned long long)churn, kept);
+        }
         unlink(map); unlink(user);
     }
     printf("%s t_nvn_dsnap_slots: %u checks %u failures\n", failures ? "✗" : "✓", checks, failures);

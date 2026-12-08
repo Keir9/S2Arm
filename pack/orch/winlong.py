@@ -104,6 +104,40 @@ def _wrap(module, name, count):
     setattr(module, name, wrapper)
 
 
+def _open_keep_attrs(path, flags):
+    """open(..., 'w') 的打开方式：不截断地打开（OPEN_ALWAYS）再截成 0 字节，结果同「新建并覆盖」。
+    #2665：Windows 上 O_CREAT|O_TRUNC 就是 CREATE_ALWAYS，目标已存在且带隐藏 / 系统属性时一律拒写（Errno 13）；
+    路由器 / NAS 的 Samba 共享缺省把点开头的文件都标成隐藏，产物根放在共享上时改写 .root_base 等记录文件每次都被拒。
+    OPEN_ALWAYS + 截断没有这条限制，文件原有属性照留"""
+    if flags & os.O_CREAT and flags & os.O_TRUNC:
+        fd = os.open(path, flags & ~os.O_TRUNC, 0o666)
+        try:
+            os.ftruncate(fd, 0)
+        except BaseException:
+            os.close(fd)
+            raise
+        return fd
+    return os.open(path, flags, 0o666)
+
+
+def _wrap_open(module):
+    """内置 open：长路径前缀同 _wrap；写模式（w）没给 opener 时用 _open_keep_attrs，覆盖隐藏文件不被拒"""
+    original = module.open
+
+    def open(file, mode="r", *args, **kwargs):
+        converted = long_path(file)
+        if "w" in mode and "opener" not in kwargs and len(args) < 6 and not isinstance(file, int):
+            kwargs["opener"] = _open_keep_attrs
+        try:
+            return original(converted, mode, *args, **kwargs)
+        except OSError as e:
+            _name_paths(e, [file])
+            raise
+
+    open.__doc__ = original.__doc__
+    module.open = open
+
+
 def parse_table(text):
     rows = []
     for line in (text or "").splitlines():
@@ -253,7 +287,7 @@ def install():
         _wrap(os, name, 2)
     for name in ("exists", "lexists", "isfile", "isdir", "islink", "getsize", "getmtime", "getatime", "getctime", "isjunction"):
         _wrap(os.path, name, 1)
-    _wrap(builtins, "open", 1)
+    _wrap_open(builtins)
     io.open = builtins.open
     import _winapi
     _wrap(_winapi, "CopyFile2", 2)

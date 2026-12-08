@@ -279,7 +279,7 @@ public sealed partial class EnvironmentWindow
         catch (LibraryProtocolException error) { importError = error.Message; }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException or
             InvalidOperationException or System.ComponentModel.Win32Exception)
-        { importError = error.Message; }
+        { importError = ErrorText(error); }
         finally { EndJob(front); Render(); }
     }
 
@@ -364,7 +364,7 @@ public sealed partial class EnvironmentWindow
         catch (LibraryProtocolException error) { importError = error.Message; }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException or
             InvalidOperationException or System.ComponentModel.Win32Exception)
-        { importError = error.Message; }
+        { importError = ErrorText(error); }
         finally { EndJob(front); Render(); }
     }
 

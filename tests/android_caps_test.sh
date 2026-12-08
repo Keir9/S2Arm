@@ -108,7 +108,7 @@ def fixture(caps_first):
 for bad in ('plat\tapple', 'widen\t1', '# 包内能力清单（老格式）', None):
     root, stage = fixture(bad)
     try:
-        with unittest.mock.patch.object(mp, 'rewrite'), unittest.mock.patch.object(mp, 'stage_address_requirements', return_value='n'), \
+        with unittest.mock.patch.object(mp, 'rewrite', return_value=None), unittest.mock.patch.object(mp, 'stage_address_requirements', return_value='n'), \
              unittest.mock.patch.object(mp, 'stage_system_data', return_value=None):
             mp.entries_from_root(root, stage)
     except SystemExit as e:
@@ -116,14 +116,14 @@ for bad in ('plat\tapple', 'widen\t1', '# 包内能力清单（老格式）', No
     else:
         raise AssertionError(f'清单首行 {bad!r} 竟被安卓包收下')
 root, stage = fixture('plat\tandroid')
-with unittest.mock.patch.object(mp, 'rewrite'), unittest.mock.patch.object(mp, 'stage_address_requirements', return_value='n'), \
+with unittest.mock.patch.object(mp, 'rewrite', return_value=None), unittest.mock.patch.object(mp, 'stage_address_requirements', return_value='n'), \
      unittest.mock.patch.object(mp, 'stage_system_data', return_value=None):
     entries = mp.entries_from_root(root, stage)
 assert ('s2a_caps.tsv', root + '/s2a_caps.tsv') in entries, '安卓清单没进包'
 assert not os.path.exists(stage + '/widen_verified.tsv'), '只含 apple 行的标记被拷进安卓包'
 open(root + '/widen_verified.tsv', 'w').write('0100000000000F00\t' + 'a' * 32 + '\tmk7\tandroid\t2026-11-01\tx\n')
 os.makedirs(t + '/pmods2')
-with unittest.mock.patch.object(mp, 'rewrite'), unittest.mock.patch.object(mp, 'stage_address_requirements', return_value='n'), \
+with unittest.mock.patch.object(mp, 'rewrite', return_value=None), unittest.mock.patch.object(mp, 'stage_address_requirements', return_value='n'), \
      unittest.mock.patch.object(mp, 'stage_system_data', return_value=None):
     mp.entries_from_root(root, t + '/pmods2')
 assert os.path.exists(t + '/pmods2/widen_verified.tsv'), '安卓行标记没进包'

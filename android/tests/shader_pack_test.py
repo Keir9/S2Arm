@@ -273,7 +273,8 @@ module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 module.android_sdk_home = lambda _: '/sdk'
 source = {'S2A_VULKAN_PROFILE': '/profile.json',
-          'S2A_VULKAN_REFS': '/ref', 'S2A_ANDROID_BANNER': '/banner.jpg', 'UNRELATED_SECRET': 'not-forwarded'}
+          'S2A_VULKAN_REFS': '/ref', 'S2A_ANDROID_BANNER': '/banner.jpg', 'S2A_NCPU': '6',
+          'UNRELATED_SECRET': 'not-forwarded'}
 print(json.dumps(module.build_environment(source)))
 """
         result = subprocess.run([sys.executable, '-c', script, str(REPO),
@@ -284,6 +285,8 @@ print(json.dumps(module.build_environment(source)))
         self.assertEqual(env['S2A_VULKAN_REFS'], '/ref')
         # 启动器交来的商店横图要一路到 make_pack（12-04 真机：作业层交了、这里被白名单滤掉，.s2arm 里没有 banner.jpg）
         self.assertEqual(env['S2A_ANDROID_BANNER'], '/banner.jpg')
+        # App 按手机核数与进程数上限给的核数（PackPayload.MAX_LANES）要到 make_pack 以下的进程池
+        self.assertEqual(env['S2A_NCPU'], '6')
         self.assertNotIn('UNRELATED_SECRET', env)
 
     def test_bake_binds_to_the_installed_content_root(self):

@@ -22,6 +22,7 @@ import re
 import subprocess
 import sys
 from pathlib import Path
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from mut_red import red_exit   # noqa: E402
 
 CRASH = object()   # 期望表里的特殊项：进程被信号杀掉也算拦住（只给会越界写的变异体用）
 
@@ -188,7 +189,7 @@ def main():
         dirty_src = (ROOT / DIRTY).read_text(encoding='utf-8')
         pos = run_dirty('positive', dirty_src)
         if pos.returncode:
-            raise SystemExit('find_span 索引：正对照没过\n' + pos.stdout + pos.stderr)
+            red_exit('find_span 索引：正对照没过', pos)
         print('find_span 索引 正对照：', pos.stdout.strip().splitlines()[-1], flush=True)
         for i, (name, edits, want) in enumerate(dirty_mutations):
             expect_red(name, run_dirty('m%d' % i, mutate(dirty_src, edits, name)), want)
@@ -198,7 +199,7 @@ def main():
         pool_build_others()
         ppos = run_pool('positive', entry_src)
         if ppos.returncode:
-            raise SystemExit('池查找备忘：正对照没过\n' + ppos.stdout + ppos.stderr)
+            red_exit('池查找备忘：正对照没过', ppos)
         print('池查找备忘 正对照：', [l for l in ppos.stdout.splitlines() if '项检查' in l][-1:], flush=True)
         for i, (name, edits, want) in enumerate(pool_mutations):
             expect_red(name, run_pool('m%d' % i, mutate(entry_src, edits, name)), want)

@@ -80,6 +80,21 @@ uint64_t nvn_dirty_mapping_generation(void){return 1;}int nvn_dirty_tracking_unr
 const void *nvn_dirty_span(const void *a,size_t n){(void)n;return untracked?NULL:a;}
 long nvn_dirty_page_gens(const void *s,const void *a,size_t l,uint64_t *g,size_t n){(void)s;(void)a;(void)l;if(untracked){return -1;}for(size_t i=0;i<n;i++){g[i]=1;}return (long)n;}
 void nvn_dirty_protect(const void *a,size_t n){(void)a;(void)n;}
+int nvn_dirty_tracked(const void *addr, size_t len) {
+    return len && !untracked && rp_pool_find((uintptr_t)addr, len, NULL, NULL);
+}
+int nvn_dirty_since(const void *addr, size_t len, uint64_t stamp) {
+    return len && (!nvn_dirty_tracked(addr, len) || stamp < nvn_dirty_now());
+}
+long nvn_dirty_written_pages(const void *span, const void *addr, size_t len, uint64_t stamp,
+                             uint64_t *bits, size_t nbits) {
+    (void)span;
+    if (!len) return 0;
+    if (!nbits || !nvn_dirty_tracked(addr, len)) return -1;
+    // This fixture registers one aligned page at generation 1.
+    bits[0] = stamp < nvn_dirty_now();
+    return 1;
+}
 void rp_view_pin_begin(void){}void rp_view_pin_end(void){}
 nvn_gpu_view rp_view_by_id(int i,nvn_gpu_cmd c,tex_t *t){(void)i;(void)c;if (t) memset(t, 0, sizeof *t);return NULL;}
 nvn_gpu_view rp_view_by_id_decl(int i,uint8_t t,uint8_t k,int e,nvn_gpu_cmd c,tex_t *o){(void)i;(void)t;(void)k;(void)e;(void)c;if (o) memset(o, 0, sizeof *o);return NULL;}
@@ -88,6 +103,7 @@ void rp_decl_probe_begin(void){} int rp_decl_probe_end(void){return 0;}
 nvn_gpu_pool_table rp_pool_table(nvn_gpu_cmd c,int samp,int base,uint32_t n,uint8_t dtt,uint8_t dcls,const char **why){(void)c;(void)samp;(void)base;(void)n;(void)dtt;(void)dcls;if(why)*why="pool_table_unresolved";return NULL;}   // 本夹具不出整池数组
 nvn_gpu_samp rp_samp_by_id(int i){(void)i;return NULL;}
 nvn_gpu_samp rp_samp_for_tex(int sid, int tid){(void)tid;return rp_samp_by_id(sid);}
+nvn_gpu_samp rp_samp_or_default(int sid, int tid) { return rp_samp_for_tex(sid, tid); }   // 同 rp_samp_for_tex：替身不给默认采样器（产品 rp_res.c 没登记的号绑默认采样器）
 nvn_gpu_samp rp_samp_for_const_handle(int sid, int tid, int pb, int pn){(void)pb;(void)pn;return rp_samp_for_tex(sid,tid);}   // 同 rp_samp_for_tex：替身不给默认采样器
 // 夹具不提供查询采样器；请求该能力时返回不可用。
 nvn_gpu_samp rp_sampler_for_query(void) { return NULL; }
@@ -104,6 +120,7 @@ void rp_pass_slot_size(int i,uint32_t *w,uint32_t *h){(void)i;*w=*h=1;}void rp_p
 int rp_pass_parked(void){return 0;}void rp_pass_prepare_draw(nvn_gpu_cmd c,uint32_t color_write_mask){(void)c;(void)color_write_mask;} void rp_pass_want_layered(nvn_gpu_cmd c, int layered) { (void)c; (void)layered; }void rp_pass_land_reads(nvn_gpu_cmd c,const rp_pass_read *ts,int n){(void)c;(void)ts;(void)n;}
 void rp_pass_force_feedback(void) {}   // 高级混合每笔强制重拍（rp_draw.c）：本夹具不链 rp_pass.c，同 rp_pass_prepare_draw 补桩
 int rp_pass_begin(nvn_gpu_cmd c){(void)c;return 0;}void rp_pass_flush(nvn_gpu_cmd c){(void)c;}
+void rp_pass_end(nvn_gpu_cmd c) { rp_pass_flush(c); }
 // 数后端录了几道 vkCmdPipelineBarrier：后端经 vkGetDeviceProcAddr 取入口（nvn_vk_dq.inc），在这里换成计数的那一份。
 // 两级录制（nvk_dq，缺省开）下真实 vkCmd* 稍后在录制线程上执行：回放函数返回时观察器可能还没跑。所以只在真实 vkCmd 入口里
 // 按发生顺序记快照（开命令缓冲 B / 传输写 T / 派发 D，各带当时的屏障数），最终提交、fence 完成之后再算，不在中途读计数、不加 drain。

@@ -40,6 +40,21 @@ int main(int argc, char **argv) {
     // ---- 左右马达（11-16）：分不分侧、单侧 / 合成的强度与锐度。期望手算：强度 = 最大振幅；锐度 = (按振幅加权的频率 − 160) / 160 × 0.5 + 0.3，夹在 0–1 ----
     check(s2a_hp_split(true, true), "同时支持左右 → 分两路");
     check(!s2a_hp_split(true, false) && !s2a_hp_split(false, true) && !s2a_hp_split(false, false), "缺一侧 → 合成一路（退回）");
+    {   // 左右用哪个 locality（#2697）：系统 LeftHandle / RightHandle 优先；没有就认分体手柄报的 "JoyCon (L)" / "JoyCon (R)"；缺一侧合成一路
+        int o[2];
+        const char *pad[] = {"JoyCon (R)", "JoyCon (L)", "All", "Default"};   // #2697 日志原样：第三方分体手柄一对
+        s2a_hp_pick_sides(pad, 4, "Left Handle", "Right Handle", o);
+        check(o[0] == 1 && o[1] == 0, "分体手柄只报 JoyCon (L) / (R) → 左 = 下标 1、右 = 下标 0");
+        const char *both[] = {"JoyCon (L)", "Right Handle", "JoyCon (R)", "Left Handle"};
+        s2a_hp_pick_sides(both, 4, "Left Handle", "Right Handle", o);
+        check(o[0] == 3 && o[1] == 1, "两套都报 → 用系统 LeftHandle / RightHandle");
+        const char *half[] = {"JoyCon (L)", "Right Handle", "Default"};
+        s2a_hp_pick_sides(half, 3, "Left Handle", "Right Handle", o);
+        check(o[0] == -1 && o[1] == -1, "两套各缺一侧，不混搭 → 合成一路");
+        const char *one[] = {"Default", "All"};
+        s2a_hp_pick_sides(one, 2, "Left Handle", "Right Handle", o);
+        check(o[0] == -1 && o[1] == -1, "只有 Default / All → 合成一路");
+    }
     {   float a, sh;
         const float lo[2] = {0.2f, 0}, hi[2] = {0, 0.8f}, lz[2] = {160, 160}, hz[2] = {320, 320};
         s2a_hp_mix(2, lo, hi, lz, hz, &a, &sh);   // 合成：强度 0.8；频率 (0.2×160 + 0.8×320) / 1.0 = 288 → (128/160)×0.5 + 0.3 = 0.7

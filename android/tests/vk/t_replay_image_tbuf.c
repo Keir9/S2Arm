@@ -49,6 +49,7 @@ int nvn_dirty_tracking_unreliable(void) { return 0; }
 uint64_t nvn_dirty_now(void) { return 1; }
 const void *nvn_dirty_span(const void *a, size_t n) { (void)a; (void)n; return NULL; }
 long nvn_dirty_page_gens(const void *s, const void *a, size_t n, uint64_t *g, size_t cap) { (void)s; (void)a; (void)n; (void)g; (void)cap; return -1; }
+#include "replay_single_page_fixture.h"
 void nvn_dirty_protect(const void *a, size_t n) { (void)a; (void)n; }
 void rp_view_pin_begin(void) {}
 void rp_view_pin_end(void) {}
@@ -62,6 +63,7 @@ nvn_gpu_pool_table rp_pool_table(nvn_gpu_cmd c,int samp,int base,uint32_t n,uint
 nvn_gpu_samp rp_samp_by_id(int id) { (void)id; return NULL; }
 // 这些隔离夹具只发 TBUF，不提供普通采样器；格式能力仍查真实后端。
 nvn_gpu_samp rp_samp_for_tex(int sid, int tid) { (void)tid; return rp_samp_by_id(sid); }
+nvn_gpu_samp rp_samp_or_default(int sid, int tid) { return rp_samp_for_tex(sid, tid); }   // 同 rp_samp_for_tex：替身不给默认采样器（产品 rp_res.c 没登记的号绑默认采样器）
 nvn_gpu_samp rp_samp_for_const_handle(int sid, int tid, int pb, int pn) { (void)pb; (void)pn; return rp_samp_for_tex(sid, tid); }   // 同 rp_samp_for_tex：替身不给默认采样器
 // 夹具不提供查询采样器；请求该能力时返回不可用。
 nvn_gpu_samp rp_sampler_for_query(void) { return NULL; }

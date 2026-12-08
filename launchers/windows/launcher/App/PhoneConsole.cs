@@ -40,8 +40,18 @@ public sealed partial class EnvironmentWindow
     private sealed record PushFailed(string Device, string Message, IReadOnlyList<PhoneOverview.PushFailure> Games, Func<Task> Retry);
     private PushFailed? consolePushFailed;
     private bool ConsoleUpdating => consoleJob is not null;
-    private bool ConsoleSelected => phoneOverview is not null && selectedGame == ConsoleId;
+    private bool ConsoleSelected => ConsoleShown && selectedGame == ConsoleId;
     private PhoneOverview.Phone? ConsolePhone => phoneOverview?.Pick(consoleDevice);
+    /// <summary>总控台里的安卓手机：adb 认出的（任何状态都算）；安卓出包关着（S2A_ANDROID_EXPORT=0）不算（同 Mac consoleAndroidPhones）</summary>
+    private List<(string Serial, string State, string Model)> ConsoleAndroidPhones => androidEnabled ? androidPhones : [];
+    /// <summary>总控台出不出：有 iPhone 总览（作业 phoneOverview 回了）或 adb 认出了安卓手机，任一就出——只有安卓手机的玩家也看得到自己的手机</summary>
+    private bool ConsoleShown => phoneOverview is not null || ConsoleAndroidPhones.Count > 0;
+    /// <summary>没有 iPhone、只有安卓手机：总控台整页给安卓（不拿「连上 iPhone 开始」介绍卡当主页）</summary>
+    private bool ConsoleAndroidOnly => ConsolePhone is null && ConsoleAndroidPhones.Count > 0;
+    /// <summary>总控台这台安卓手机：选了推到哪台就是哪台 &gt; 只连着一台可用的 &gt; 列表第一台</summary>
+    private (string Serial, string State, string Model)? ConsoleAndroidPhone =>
+        ConsoleAndroidPhones.FirstOrDefault(p => p.Serial == AndroidPhone) is { Serial: not null } hit ? hit : ConsoleAndroidPhones.Count > 0 ? ConsoleAndroidPhones[0] : null;
+    private static string AndroidPhoneName((string Serial, string State, string Model) p) => p.Model.Length > 0 ? p.Model : p.Serial;
 
     private async Task RefreshPhoneOverviewAsync(bool probe = false)
     {
@@ -52,6 +62,7 @@ public sealed partial class EnvironmentWindow
             var job = await PackJobClient.RunAsync(PackRequest("phoneOverview", "", extra), null, CancellationToken.None);
             // 作业没成（现查超时、作业层报错）：保持上次的值（同 Mac loadPhoneOverview 失败只记日志）。原先置空，首位 S2Arm 行和总控台
             //   整块消失、页面跳回第一款；成功但作业层说开关关着 / 没有 phones 时 Parse 给 null，那才是真没有
+            if (probe && adbPresent()) _ = LoadAndroidPhonesAsync(games: true);   // 现查连着谁时安卓手机（adb）一起查：总控台有任一手机就出；没有 adb 不问（不触发下载，同 Mac）
             if (job.Report.Succeeded) phoneOverview = PhoneOverview.Parse(job.Report.Result);
             else Console.Error.WriteLine($"S2Arm phoneOverview: {job.Report.State} {job.Report.FailureCode} {job.Report.Message}");
             if (phoneOverview is not null && phoneOverview.Phones.All(p => p.Device != consoleDevice)) consoleDevice = null;
@@ -313,8 +324,16 @@ public sealed partial class EnvironmentWindow
         line.Children.Add(new Border { Width = 72, Height = 72, CornerRadius = new CornerRadius(12), Background = Brush.Parse("#202024"),
             Child = new TextBlock { Text = "📱 S2Arm", FontWeight = FontWeight.Bold, FontSize = 13, Foreground = Ink, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center } });
         var detail = new StackPanel { Spacing = 5, VerticalAlignment = VerticalAlignment.Center };
-        detail.Children.Add(Label(ConsolePhone is { } p && p.Name.Length > 0 ? p.Name : "S2Arm", 18));
-        detail.Children.Add(Muted(ConsoleStatusText(), 13));
+        if (ConsoleAndroidOnly && ConsoleAndroidPhone is { } android)   // 没有 iPhone、只有安卓手机：写连着的那台安卓手机
+        {
+            detail.Children.Add(Label(AndroidPhoneName(android), 18));
+            detail.Children.Add(Muted(Tf("console.status.android", AndroidPhoneName(android)), 13));
+        }
+        else
+        {
+            detail.Children.Add(Label(ConsolePhone is { } p && p.Name.Length > 0 ? p.Name : "S2Arm", 18));
+            detail.Children.Add(Muted(ConsoleStatusText(), 13));
+        }
         Grid.SetColumn(detail, 1); line.Children.Add(detail);
         // 按钮写「打开」（走查：原先和游戏共用「选择这款游戏」，这一行是手机不是游戏）
         var open = Action("console.row.open", () => { selectedGame = ConsoleId; _ = RefreshPhoneOverviewAsync(probe: true); Render(); });
@@ -334,10 +353,94 @@ public sealed partial class EnvironmentWindow
     }
 
     /// <summary>选中首位时大图区的整页</summary>
+    /// <summary>总控台的安卓（Beta）手机一区：勾的游戏逐款出安卓包、出好推到选的这台（StartAndroidExport，一款一单排队；
+    /// 作业层判两件套没变就只推不重出）。手机来自 androidDevices（adb），和 iPhone 互不影响。
+    /// games：只有安卓手机时这一区自带游戏勾选（上面没有 iPhone 的游戏同步）。这台手机上装了哪些游戏：作业层回了（androidDevices 带 games: true，
+    /// 每台 games）就列名字、出包版本、和游戏库一不一致；没回（旧作业层）写一句「暂时看不到」（同 Mac consoleAndroidSection）</summary>
+    private Control ConsoleAndroid(bool games)
+    {
+        if (!androidProbed) { androidProbed = true; _ = LoadAndroidPhonesAsync(games: true); }
+        var box = new StackPanel { Spacing = 8 };
+        box.Children.Add(WrappedMuted(T(games ? "console.android.onlyNote" : "console.android.note"), 12.5));
+        box.Children.Add(AndroidPhoneRow(null, games: true));
+        if (ConsoleAndroidPhone is { } phone)
+        {
+            var installed = androidInstalled.GetValueOrDefault(phone.Serial);
+            if (installed is null)
+            {
+                var unknown = WrappedMuted(T("console.android.installedUnknown"), 12.5);
+                AutomationId(unknown, "console.android.installedUnknown");
+                box.Children.Add(unknown);
+            }
+            else if (installed.Count == 0) box.Children.Add(WrappedMuted(T("console.android.installedNone"), 12.5));
+            else
+            {
+                box.Children.Add(Muted(T("console.android.installedTitle"), 12.5));
+                foreach (var g in installed)
+                {
+                    var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10 };
+                    var name = g.Name.Length > 0 ? g.Name : catalog?.Games.FirstOrDefault(x => string.Equals(x.Id, g.GameId, StringComparison.OrdinalIgnoreCase))?.Name ?? g.GameId;
+                    row.Children.Add(new TextBlock { Text = name, MinWidth = 180, MaxWidth = 320, Foreground = Ink, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis });
+                    if (g.PackedBy.Length > 0) row.Children.Add(new TextBlock { Text = Tf("console.android.packedBy", g.PackedBy), Foreground = Brush.Parse("#8A8A92"), FontSize = 12, VerticalAlignment = VerticalAlignment.Center });
+                    if (g.MatchesLibrary is { } same)
+                        row.Children.Add(new TextBlock { Text = T(same ? "console.android.matches" : "console.android.differs"), Foreground = Brush.Parse(same ? "#30D158" : "#FF9F0A"), FontSize = 12.5, VerticalAlignment = VerticalAlignment.Center });
+                    Avalonia.Automation.AutomationProperties.SetAutomationId(row, "console.android.installed." + g.GameId);
+                    box.Children.Add(row);
+                }
+            }
+        }
+        if (games)
+            foreach (var game in (catalog?.Games ?? []).Where(g => !g.Hidden))
+            {
+                var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10 };
+                var check = new CheckBox { IsChecked = consoleSelection.Contains(game.Id) };
+                check.IsCheckedChanged += (_, _) => { if (check.IsChecked == true) consoleSelection.Add(game.Id); else consoleSelection.Remove(game.Id); Render(); };
+                row.Children.Add(check);
+                row.Children.Add(new TextBlock { Text = game.Name, MinWidth = 180, MaxWidth = 320, Foreground = Ink, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis });
+                Avalonia.Automation.AutomationProperties.SetAutomationId(row, "console.android.game." + game.Id.ToUpperInvariant());
+                box.Children.Add(row);
+            }
+        var picked = (catalog?.Games ?? []).Where(g => !g.Hidden && consoleSelection.Contains(g.Id)).ToList();
+        var push = Action("console.android.push", () =>
+        {
+            var serial = AndroidPhone;
+            foreach (var g in picked) StartAndroidExport(g, serial, watch: false);
+            Render();
+        }, picked.Count > 0 && AndroidPhone is not null && picked.All(g => !PhoneBlockedFor(g)));
+        push.Content = T("console.android.push").Replace("{0}", picked.Count.ToString());
+        AutomationId(push, "console.android.push");
+        box.Children.Add(push);
+        return box;
+    }
+
+    /// <summary>⑥ 帮助：重看第一次的引导、故障报修（同顶栏那颗）</summary>
+    private Control ConsoleHelp()
+    {
+        var help = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 12 };
+        help.Children.Add(Action("console.help.guide", () => { welcomeHome = true; Render(); }));
+        help.Children.Add(Action("console.help.report", () => _ = UploadDiagnosticsAsync(null, null, () => "")));
+        return help;
+    }
+
     private Control ConsolePanel()
     {
         var phone = ConsolePhone;
         var page = new StackPanel { Spacing = 16 };
+        if (phone is null && ConsoleAndroidOnly && ConsoleAndroidPhone is { } android)
+        {   // 只有安卓手机（没有 iPhone）：页顶这台安卓手机，安卓一区自带游戏勾选，iPhone 介绍放下面一区（同 Mac consoleAndroidPanel）
+            var top = new StackPanel { Spacing = 4 };
+            top.Children.Add(Label(AndroidPhoneName(android), 24));
+            top.Children.Add(Muted(T("console.section.android"), 13));
+            page.Children.Add(top);
+            page.Children.Add(ConsoleSection("console.section.android", ConsoleAndroid(games: true)));
+            var intro = new StackPanel { Spacing = 8 };
+            intro.Children.Add(WrappedMuted(T("console.intro.body"), 13));
+            intro.Children.Add(Action("console.intro.start", () => _ = ConsoleIntroStartAsync()));
+            page.Children.Add(ConsoleSection("console.status.introduce", intro));
+            page.Children.Add(ConsoleSection("console.section.help", ConsoleHelp()));
+            Avalonia.Automation.AutomationProperties.SetAutomationId(page, "console.android.panel");
+            return Card(page, 24);
+        }
         if (phone is null)   // 只在 Mac / 电脑上玩的人：三句介绍 +「连上 iPhone 开始」，不出空表和灰按钮
         {
             page.Children.Add(Label(T("console.status.introduce"), 28));
@@ -384,7 +487,7 @@ public sealed partial class EnvironmentWindow
             cur.Children.Add(Action("console.choose.change", () => { consoleChooseError = ""; consoleRechoose = true; Render(); }));
             app.Children.Add(cur);
         }
-        if (phone.External) app.Children.Add(WrappedMuted(T("console.external.note"), 12));
+        if (phone.External) app.Children.Add(WrappedMuted(T(phone.SameAccount ? "console.sameAccount.note" : "console.external.note"), 12));
         if (actions.FirstOrDefault(a => a is PhoneOverview.Act.InstallShell or PhoneOverview.Act.UpdateShell or PhoneOverview.Act.RenewShell or PhoneOverview.Act.ExportShellIpa) is { } appAction)
         {
             var appRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 12 };
@@ -511,12 +614,9 @@ public sealed partial class EnvironmentWindow
             sync.Children.Add(fail);
         }
         page.Children.Add(ConsoleSection("console.section.sync", sync));
+        if (androidEnabled) page.Children.Add(ConsoleSection("console.section.android", ConsoleAndroid(games: false)));
 
-        // ⑥ 帮助：重看第一次的引导、故障报修（同顶栏那颗）
-        var help = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 12 };
-        help.Children.Add(Action("console.help.guide", () => { welcomeHome = true; Render(); }));
-        help.Children.Add(Action("console.help.report", () => _ = UploadDiagnosticsAsync(null, null, () => "")));
-        page.Children.Add(ConsoleSection("console.section.help", help));
+        page.Children.Add(ConsoleSection("console.section.help", ConsoleHelp()));
         Avalonia.Automation.AutomationProperties.SetAutomationId(page, "console.panel");
         return Card(page, 24);
     }

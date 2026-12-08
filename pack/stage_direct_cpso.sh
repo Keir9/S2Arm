@@ -13,6 +13,7 @@
 #   设备混合管线首遇先查它（nvn_hybrid.inc hybrid_get），命中直接特化、不在设备上后台建基础管线。与计算管线同目标对、同一个缓存目录（store/cpso/：键带各自格式号，不会互相命中；直连缓存回收照样认得）、同一次提交；
 #   放同一段：输入（直连库 + 目标对 + metal-tt 版本）与产物目录都相同，分两段只多一份键和一次产物根提交。
 #   plan 能出的对全部随包，不设体积上限（11-20 维护者：玩家玩着不卡更重要；原先原件 10% 预算见 graphics/tools/direct/base_pipelines.py 文件头）。
+# S2A_PSO_STRICT=1（维护方测试出包道设，玩家道不设）：推不出目标架构不再打黄照出，报红退 1 拒出（12-06：11-24 起测试包推不出架构只打黄，一个月测试包全缺基础管线没人发现）。
 # 不出：安卓（S2A_PACK_PLAT=android）、Vulkan / OpenGL / 运行时现编空库（没有 Metal 库容器 b-<链>/lib.idx）。
 set -u
 G=${1:?款}; H=$(cd "$(dirname "$0")" && pwd); R=$(cd "$H/.." && pwd); source "$H/roots.sh"; source "$H/stage_keyfiles.sh"; source "$H/srcs.sh"; stage_deps_on || exit 1; SELF=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")
@@ -30,7 +31,7 @@ S2A_TC_QUIET=1 source "$R/tools/toolchain.sh" > /dev/null 2>&1 || soft "统一�
 SDK=iphoneos; [ "$PLAT" = macos ] && SDK=macosx
 TTV=${S2A_METAL_TT:+fake}; [ -n "$TTV" ] || TTV=$(xcrun -sdk "$SDK" metal-tt -version 2> /dev/null | head -1)
 [ -n "$TTV" ] || soft "xcrun -sdk $SDK 找不到 metal-tt（要完整的 Xcode）"
-PAIRS=$("$PY" "$R/pack/jobs/archs.py" pairs "$PLAT" pso 2> "${TMPDIR:-/tmp}/cpso_pairs.$$") || { e=$(tail -1 "${TMPDIR:-/tmp}/cpso_pairs.$$" | cut -c1-200); rm -f "${TMPDIR:-/tmp}/cpso_pairs.$$"; soft "推不出目标 GPU 架构（pack/jobs/archs.py：${e}）"; }
+PAIRS=$("$PY" "$R/pack/jobs/archs.py" pairs "$PLAT" pso 2> "${TMPDIR:-/tmp}/cpso_pairs.$$") || { e=$(tail -1 "${TMPDIR:-/tmp}/cpso_pairs.$$" | cut -c1-200); rm -f "${TMPDIR:-/tmp}/cpso_pairs.$$"; [ "${S2A_PSO_STRICT:-0}" = 1 ] && { echo "【红】$G 计算管线归档出不了：推不出目标 GPU 架构（pack/jobs/archs.py：${e}）；本单要求随包管线必出（S2A_PSO_STRICT=1），拒出"; exit 1; }; soft "推不出目标 GPU 架构（pack/jobs/archs.py：${e}）"; }
 rm -f "${TMPDIR:-/tmp}/cpso_pairs.$$"
 # 按系统大版本分目录（12-02：iOS 27 设备不认 26 目标的归档，测试 iPhone 实测）：iPhone 包每个大版本一份 pipelines.ios<大版本>/，设备按自己的大版本取
 #   （pso_archive.h par_bundle_dir，没有自己那份退回 pipelines/）；Mac 包只给出包这台 Mac，照旧单个 pipelines/（多个大版本时取最高）

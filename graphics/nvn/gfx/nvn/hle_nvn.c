@@ -22,9 +22,11 @@
 #include "nvn_program_pins.h"
 #include "nvn2.h"
 #include "nvn_key.h"   // Switch 1 着色器键的控制段口径（第 2 代置零两段易变字段）
+#include "nvn_ctl.h"   // 控制段两种布局（NVN1 / NVN2）的代码长、控制段长、阶段：SetShaders / Bind 共用
 #include "nvn2_cmd.h"   // NVN2 推常量 / DLSS 的记录格式与对象布局
 #include "nvn_hmap.h"   // 虚拟池按池指针查（g_vph）
 #include "nvn_drvscan.h"   // nvn_drv_nvrm_recode：NvColorFormat 换成游戏自带驱动的编码
+#include "nvn_host_wait_lock.h"   // 取提交锁：争用时登记安全等待，先放锁再撤销登记（xq_lock）
 #include "nvn_gpu_busy.h"   // GPU 忙累计：拿到第一笔逐帧读数之前 s2a_gpu_busy_ms 报 -1（没有读数）
 #include <dlfcn.h>
 #include "../../../../runtime/include/s2a_lowva.h"   // #1143：安卓的虚拟池预留记进低区账（vpool_lv）
@@ -1335,10 +1337,7 @@ extern int s2a_source_pending_control_copy(uint64_t prog_serial, uint32_t stage,
 extern int s2a_source_has(const uint8_t key[8]) __attribute__((weak));
 extern void s2a_source_drop_pending_stage(uint64_t prog_serial, uint32_t stage) __attribute__((weak));   // 源已存好：释放该阶段的自持控制段
 
-// Control +0x20 是该控制段的自描述长度：>=0x880 用 0x880；SDK 10 的 0x850 段只用它自己的长度。
-static uint32_t prog_control_len(const void *control) { return nvn_key_ctl_len(control); }   // 与键同一口径（nvn_key.h）
-
-// keys_hash 的“给定字节”版本：同一 control‖code 顺序，供 Bind 时用自持的 control 补算 key。
+// keys_hash 的“给定字节”版本（只用于 Switch 1：NVN2 的键在 Bind 时走 keys_hash 的 nvn2_key 分支）：同一 control‖code 顺序，供 Bind 时用自持的 control 补算 key。
 static int keys_hash_parts(const void *control, uint32_t nctl, const void *code, uint32_t ncode, uint8_t out[8]) {
     if (!control || !code || !nctl || !ncode) return 0;
     if (nctl > NVN_KEY_CTL_MAX) return 0;
@@ -1351,21 +1350,6 @@ static int keys_hash_parts(const void *control, uint32_t nctl, const void *code,
     CC_SHA256_Final(md, &hc);
     memcpy(out, md, 8);
     return 1;
-}
-
-// NVN 阶段序号（0 vs / 1 fs / 2 gs / 3 tcs / 4 tes / 5 cs），从**调用方保证可读**的
-// control/code 字节读定；认不出返回 -1。SetShaders 时 control 有效、code 在已映射池时算；
-// Bind 时只用自持的 pending control + 当时已映射的 code，绝不重新解引用 guest control。
-static int prog_stage_index_parts(const void *control, uint32_t nctl, const void *code, uint32_t ncode) {
-    if (!control || !code || nctl < 0x708 || ncode < 4 || ncode >= (1u << 24)) return -1;
-    const uint8_t *cd = (const uint8_t *)code;
-    static const uint8_t gfx_magic[4] = { 0x78, 0x56, 0x34, 0x12 };
-    if (memcmp(cd, gfx_magic, 4)) return 5;   // 不是图形头 = compute
-    if (ncode < 0x34) return -1;               // 图形头还没到 stage 字段
-    uint32_t w; memcpy(&w, cd + 0x30, 4);
-    int t = (int)((w >> 10) & 0xf);
-    if (t == 0 && (w & 0x1f) == 1) t = 1;
-    switch (t) { case 1: return 0; case 5: return 1; case 4: return 2; case 2: return 3; case 3: return 4; default: return -1; }
 }
 #endif
 
@@ -1587,13 +1571,13 @@ uint64_t nvn_prog_set_ns(uint64_t serial) {
     uint64_t ns = atomic_load_explicit(&e[1], memory_order_relaxed);
     return atomic_load_explicit(&e[0], memory_order_acquire) == serial ? ns : 0;
 }
-#if !defined(__ANDROID__) && !defined(__OHOS__)
 // 控制段只在 SetShaders 这次调用里保证有效（游戏之后可以复用那块内存），键却有留到首用（prog_key）才算的：Switch 2 阶段一律首用才算（代码区到首次绘制前还会变），
 //   Switch 1 阶段在代码区还不在已登记内存池时也是。原先首用时读游戏的控制段指针，读到的可能已是别的数据：
 //   0.5.7 iPhone 奥日2（Switch 1）+0x700 成了一个地址、+0x704 成了 0x76，键对不上库、代码长度取成 118 字节，现编越界；
 //   一款 Switch 2 游戏 108 支现编失败里 98 支的「控制段」连 NVN2 魔数都没有，宿主按 Switch 1 硬读（#1520 当成「新版控制段没认出」）。
 //   这里按内容去重拷一份自持，首用算键、首遇现编、补齐 / 输出类型变体都读它。同一份只存一份、不释放：总量以不同着色器数为界，程序快照也可能还引用着它。
-//   （DM_NVN_SHDUMP 诊断档一直整份拷控制段，所以开转存复现不出来；安卓走自己的自持控制段 s2a_source_hold_pending）
+//   （DM_NVN_SHDUMP 诊断档一直整份拷控制段，所以开转存复现不出来）。两端共用：安卓 Bind 给 Switch 2 阶段首用算键（keys_hash）读的也是这一份；
+//   安卓另把控制段交给源快照（s2a_source_hold_pending），那份到程序 Finalize 就放
 // 弱链接[nvntest]：s2a_snap_conv_fread（runtime/src/snapshot.c 提供，经 snapfmt.h snap_fread 用：快照布局变了按字段转；图形单测不链宿主）
 // 弱链接[nvntest]：s2a_snap_handout_blob（runtime/src/snapshot.c 提供；图形单测不链宿主，链接行按这行放行未定义）
 void s2a_snap_handout_blob(const void *p, uint32_t n) __attribute__((weak));
@@ -1613,15 +1597,19 @@ static const void *ctl_intern(const void *ctl, uint32_t n) {
     if (fresh && s2a_snap_handout_blob) s2a_snap_handout_blob(e->bytes, (uint32_t)sizeof e->bytes);
     return e ? e->bytes : ctl;
 }
+// 这一阶段控制段的实际字节数（调用方已核控制段指针是地址）：NVN2 = 读得到的 0xe0 / 0xd8（有没有段尾；0 = 读不了），NVN1 = +0x20 自描述长度（0x760..0x880，nvn_key.h 与键同一口径）
+static uint32_t prog_ctl_bytes(const void *control, int v2) {
+    uint64_t a = (uint64_t)(uintptr_t)control;
+    if (v2) return shader_bytes_readable(a, NVN2_CTL_COPY) ? NVN2_CTL_COPY : shader_bytes_readable(a, NVN2_CTL_MIN) ? NVN2_CTL_MIN : 0;
+    return nvn_key_ctl_len(control);
+}
 // 要首用才算键的这一阶段，控制段该自持多少字节（0 = 不自持：已在 SetShaders 算出键、控制段指针不是地址或读不了）
 static uint32_t ctl_hold_len(const NVNshaderData *sd, int keyed) {
     if (!sd->control || (uint64_t)(uintptr_t)sd->control >= (1ull << 47)) return 0;
     uint64_t a = (uint64_t)(uintptr_t)sd->control;
-    if (nvn2_on() && shader_bytes_readable(a, 8) && nvn2_ctl(sd->control))
-        return shader_bytes_readable(a, NVN2_CTL_COPY) ? NVN2_CTL_COPY : shader_bytes_readable(a, 0xd8) ? 0xd8 : 0;
+    if (nvn2_on() && shader_bytes_readable(a, 8) && nvn2_ctl(sd->control)) return prog_ctl_bytes(sd->control, 1);
     return !keyed && shader_bytes_readable(a, 0x880) ? 0x880 : 0;
 }
-#endif
 NVN(nvnProgramSetShaders, NVNboolean, NVNprogram *p, int n, const NVNshaderData *sd) {
     prog_t *o = (prog_t *)p;
     if (n < 0 || n > 6) { LOG("【红】 ProgramSetShaders stage count %d", n); return 0; }
@@ -1644,40 +1632,40 @@ NVN(nvnProgramSetShaders, NVNboolean, NVNprogram *p, int n, const NVNshaderData 
     for (int i = 0; i < n; i++) {
         if (keys_hash(&sd[i], 1, k->key[i])) { k->ok |= (uint8_t)(1u << i); miss_once(k->key[i], sd[i].data, sd[i].control); nvn_be_shader_prefetch(k->key[i]); memcpy(pre_keys[i], k->key[i], 8); }   // S2Arm: a key missing from the map is translated on the device now (graphics/nvn/host_adapt.m)
         else { uint8_t early[8]; if (keys_hash_early(&sd[i], early)) { nvn_be_shader_prefetch(early); memcpy(pre_keys[i], early, 8); } }   // S2Arm #674: stages keyed at first use
-#if !defined(__ANDROID__) && !defined(__OHOS__)
         // 首用才算键的阶段（Switch 2 一律；Switch 1 代码区还不在已登记内存池时），控制段先自持一份（ctl_intern）
         { uint32_t hl = ctl_hold_len(&sd[i], k->ok >> i & 1); if (hl) o->sd[i].control = ctl_intern(sd[i].control, hl); }
-#endif
 #if defined(__ANDROID__) || defined(__OHOS__)   // Android 直连的阶段 / 源快照 / 按 serial 记 key；Apple 回放不读这些，保持 main 原行为
         // 阶段只在 control 仍有效、code 已映射的本次调用内读定；code 未映射时留给 Bind
         // 用自持 control + 当时的 code 补算，Bind 不碰 guest control。
+        // 代码长 / 控制段长 / 阶段按控制段布局读（nvn_ctl.h）：Switch 2 控制段只有 0xd8 / 0xe0 字节，按 Switch 1 读 +0x704 读出控制段之外（#2538）
+        int v2 = sd[i].control && (uintptr_t)sd[i].control < (1ull << 47) && nvn2_on() && nvn2_ctl(sd[i].control);
+        uint32_t nctl = sd[i].control && (uintptr_t)sd[i].control < (1ull << 47) ? prog_ctl_bytes(sd[i].control, v2) : 0;
         if (sd[i].control && (uintptr_t)sd[i].control < (1ull << 47)) {
-            uint32_t ncode = 0; memcpy(&ncode, (const uint8_t *)sd[i].control + 0x704, 4);
+            uint32_t ncode = nvn_ctl_code_len(sd[i].control, v2);
             void *mb; uint64_t mo;
             if (ncode && ncode < (1u << 24) && sd[i].data && (uintptr_t)sd[i].data < (1ull << 47) &&
                 nvn_be_addr(sd[i].data, ncode, &mb, &mo)) {
-                int st = prog_stage_index_parts(sd[i].control, prog_control_len(sd[i].control),
-                                                (const void *)(uintptr_t)sd[i].data, ncode);
+                int st = nvn_ctl_stage(sd[i].control, nctl, v2, (const void *)(uintptr_t)sd[i].data, ncode);
                 if (st >= 0) k->stage[i] = (uint8_t)st;
             }
         }
         {
             uint32_t ncode = 0;
             if (sd[i].control && (uintptr_t)sd[i].control < (1ull << 47))
-                memcpy(&ncode, (const uint8_t *)sd[i].control + 0x704, 4);
+                ncode = nvn_ctl_code_len(sd[i].control, v2);
             int st_res = (k->stage[i] == 0xff) ? -1 : k->stage[i];
             src_diag("setshaders", (int)i, st_res, k->key[i], (const void *)(uintptr_t)sd[i].data, ncode,
                      sd[i].control, (int)((k->ok >> i) & 1));
         }
         if (dm_shader_survey) dm_shader_survey(k->key[i], sd[i].data, sd[i].control);   // S2Arm: direct runtime bundle survey (Android)
         if (sd[i].control && (uintptr_t)sd[i].control < (1ull << 47)) {
-            uint32_t nctl = prog_control_len(sd[i].control);
-            // F4.2：control 只在本次调用内有效，先自持；key 已算出时立刻存完整源。
+            // F4.2：control 只在本次调用内有效，先自持（实际长度：NVN2 0xd8 / 0xe0，NVN1 自描述长度）；key 已算出时立刻存完整源。
             // 代码尚未映射（key 没算出来）时留给 Bind 用当时的 code + 这份 control 补算，不在这里存零键。
-            if (s2a_source_hold_pending)
+            // Switch 2 阶段在这里一律不算键（keys_hash：首用才算），源快照留给 Bind。
+            if (s2a_source_hold_pending && nctl)
                 (void)s2a_source_hold_pending(o->serial, (uint32_t)i, sd[i].control, nctl);
             if (s2a_source_keep && sd[i].data && ((k->ok >> i) & 1)) {
-                uint32_t ncode = 0; memcpy(&ncode, (const uint8_t *)sd[i].control + 0x704, 4);
+                uint32_t ncode = nvn_ctl_code_len(sd[i].control, v2);
                 if (ncode && ncode < (1u << 24)) {
                     if (s2a_source_keep(k->key[i], (uint32_t)i, (const void *)(uintptr_t)sd[i].data, ncode,
                                         sd[i].control, nctl) == 0 && k->stage[i] != 0xff && s2a_source_drop_pending_stage)
@@ -1991,6 +1979,9 @@ static void put_hdr(uint8_t *p, uint32_t op, uint32_t size) { op_hdr h = {op, si
 // Released recordings wait SH_QUAR_FRAMES presented frames (or until more than SH_QUAR_CAP bytes wait) before their blocks are reused: the replay keeps record pointers within a
 // submission and the game only re-records memory the GPU is done with, so this is a margin, not a requirement
 #define SH_QUAR_FRAMES 2
+// 跨帧重叠（回放 nvk_sync_lag=6）时游戏比显卡领先一帧：它「以为显卡做完了」就覆盖旧录制的时刻也早一帧，隔离期要相应加长。
+//   回放核心在启用重叠时把它调大（rp_exec.c）；0 = 用 SH_QUAR_FRAMES。同步自 S2Harmony
+int s2a_hle_cmdshadow_quar_frames;
 #define SH_QUAR_CAP (256ull << 20)
 typedef struct sblk { struct sblk *next; uint32_t cls, pad; } sblk;   // block header; records follow
 typedef struct { uintptr_t lo, hi; } siv;
@@ -2102,7 +2093,7 @@ static void sh_free_rec(srec *r) {   // g_sh_mu held: blocks back to their class
 }
 static void sh_pump(void) {   // g_sh_mu held: reuse the blocks of recordings released long enough ago
     uint64_t f = dm_nvn_frame_count();
-    while (g_sh_qhead && (g_sh_qhead->frame + SH_QUAR_FRAMES <= f || g_sh_qbytes > SH_QUAR_CAP)) {
+    while (g_sh_qhead && (g_sh_qhead->frame + (uint64_t)(s2a_hle_cmdshadow_quar_frames > 0 ? s2a_hle_cmdshadow_quar_frames : SH_QUAR_FRAMES) <= f || g_sh_qbytes > SH_QUAR_CAP)) {
         srec *r = g_sh_qhead; g_sh_qhead = r->next; if (!g_sh_qhead) g_sh_qtail = NULL;
         g_sh_qbytes -= r->bytes; sh_free_rec(r);
     }
@@ -2554,33 +2545,39 @@ NVN(nvnCommandBufferBindProgram, void, NVNcommandBuffer *c, const NVNprogram *p,
                 uint8_t pctl[0x880];   // 自描述 control 的最大长度
                 const uint8_t *ctl = NULL;
                 uint32_t nctl = 0;
+                int v2 = 0;
                 {
                     uint32_t pn = 0;
+                    // 自持长度按控制段布局核（nvn_ctl.h）：Switch 2 控制段 0xd8 / 0xe0 字节，按 Switch 1 的 0x760 下限会整支丢
                     if (s2a_source_pending_control_copy && s2a_source_pending_control_copy(snap.serial, i, pctl, sizeof pctl, &pn) &&
-                        pn >= 0x760 && pn <= sizeof pctl) {
-                        ctl = pctl; nctl = pn;
+                        pn >= 8 && pn <= sizeof pctl) {
+                        v2 = nvn2_on() && nvn2_ctl(pctl);
+                        if (pn >= nvn_ctl_min_len(v2)) { ctl = pctl; nctl = pn; }
                     }
                 }
-                if (!ctl || nctl < 0x708) continue;   // 只用 SetShaders 自持的 control；guest control 已可能失效
-                uint32_t ncode = 0; memcpy(&ncode, ctl + 0x704, 4);
+                if (!ctl) continue;   // 只用 SetShaders 自持的 control；guest control 已可能失效
+                uint32_t ncode = nvn_ctl_code_len(ctl, v2);
                 if (!ncode || ncode >= (1u << 24)) continue;
                 void *mb; uint64_t mo;
                 int mapped = nvn_be_addr(sd->data, ncode, &mb, &mo);
                 if (stage[i] == 0xff && mapped) {
-                    int st = prog_stage_index_parts(ctl, nctl, (const void *)(uintptr_t)sd->data, ncode);
+                    int st = nvn_ctl_stage(ctl, nctl, v2, (const void *)(uintptr_t)sd->data, ncode);
                     if (st >= 0) { stage[i] = (uint8_t)st; completed = 1; }
                 }
                 if (((kok >> i) & 1) == 0) {
                     // key 在 SetShaders 没算出来：用当时的 code + 自持 control 补算（与 keys_hash 同一字节顺序）。
+                    //   Switch 2：SetShaders 一律不算键（代码区到首用前还会变），这里就是首用，走与苹果首用同一条 keys_hash（nvn2_key 规则）；
+                    //   Switch 1：keys_hash_parts（第 2 代键）
                     if (!mapped) continue;   // 代码仍不在已映射池：保持缺失
                     uint8_t key[8];
-                    if (!keys_hash_parts(ctl, nctl, (const void *)(uintptr_t)sd->data, ncode, key)) continue;
+                    if (v2) { NVNshaderData hs = *sd; hs.control = ctl; if (!keys_hash(&hs, 0, key)) continue; }
+                    else if (!keys_hash_parts(ctl, nctl, (const void *)(uintptr_t)sd->data, ncode, key)) continue;
                     memcpy(keys[i], key, 8);
                     kok |= (uint8_t)(1u << i);
                     completed = 1;
                     static _Atomic int noted;
                     if (atomic_fetch_add(&noted, 1) < 8)
-                        LOG("[nvn] bind: stage %u key completed from the control held at SetShaders (code was unmapped then)", i);
+                        LOG("[nvn] bind: stage %u key completed from the control held at SetShaders (%s)", i, v2 ? "Switch 2: keyed at first use" : "code was unmapped then");
                 } else if (s2a_source_has && s2a_source_has(keys[i])) {
                     prog_source_pin(snap.serial, p, keys[i]);
                     if (stage[i] != 0xff && s2a_source_drop_pending_stage) s2a_source_drop_pending_stage(snap.serial, i);   // 源已在、阶段已知：自持控制段冗余（阶段没认出时 Bind 还要靠它补）
@@ -2976,17 +2973,14 @@ __attribute__((weak)) void nvn_be_finish_wait(uint64_t fence) { (void)fence; }
 // 提交锁的等待要对停世界可见（#2495）：安卓上持锁的回放线程会在回放安全点（nvn_plat_safepoint）停驻、仍持着锁，
 //   等这把锁的游戏线程阻塞在宿主互斥量上——既不在游戏代码上应答停世界信号，也没登记安全等待，停世界只能等到预算耗尽 abort
 //   （0100CD4012DCA000：nvnQueueSubmitCommands 等锁，4 次 × 2 秒全超时）。拿不到锁时先登记「宿主侧安全等待」
-//   （等锁期间不碰游戏内存），拿到后过返回屏障再往下走。没有这类事务的平台不链这两个函数（弱符号为空），等同直接加锁
+//   （等锁期间不碰游戏内存），等锁空出来。没有这类事务的平台不链这两个函数（弱符号为空），等同直接加锁。
+//   撤销登记（wait_end）要过返回屏障、取回虚拟核：有停世界时在那里停驻、核被占时在那里等。所以先放锁再撤销、撤销后重新 trylock——
+//   持着锁撤销 = 持着提交锁停驻，别的线程重取这把锁（没登记的那一下）就回不了安全点，停世界 2 秒到期（S2Harmony H-STW2S，同修 #388）；见 nvn_host_wait_lock.h
 // 弱链接[host,ios,nvntest]：s2a_android_guest_host_wait_begin（安卓运行时 android/native/runtime/fault/thread_android.inc 提供）
 // 弱链接[host,ios,nvntest]：s2a_android_guest_host_wait_end（同上）
 void s2a_android_guest_host_wait_begin(void) __attribute__((weak));
 void s2a_android_guest_host_wait_end(void) __attribute__((weak));
-static void xq_lock(void) {
-    if (!pthread_mutex_trylock(&g_sub_mu)) return;
-    if (s2a_android_guest_host_wait_begin) s2a_android_guest_host_wait_begin();
-    pthread_mutex_lock(&g_sub_mu);
-    if (s2a_android_guest_host_wait_end) s2a_android_guest_host_wait_end();
-}
+static void xq_lock(void) { nvn_host_wait_lock(&g_sub_mu, s2a_android_guest_host_wait_begin, s2a_android_guest_host_wait_end); }   // nvn_host_wait_lock.h
 static void xq_unlock(void) { pthread_mutex_unlock(&g_sub_mu); }
 // 提交锁给回放核心（graphics/nvn/replay/rp_entry.c）：ReadTexels 读 GPU 内容要开一段旁路段，开段 / 交段与栅栏值分配都归提交线程，
 //   和 nvnQueueSubmitCommands 串行。苹果后端不调它（nvn_mtl.m 的读回走自己的旧队列），对苹果没有行为变化
@@ -3595,6 +3589,8 @@ static uint64_t g_frame;
 static uint64_t g_acq_wait_ns, g_pq_wait_ns;   // Accumulated display-link wait / wait for the present queue to return inside acquire, recorded per frame at present (there can be several acquires within one frame)
 static uint64_t g_fs_start, g_fs_wait;   // frame step (fstep_tick): when the first acquire after a present returned (the frame's start, 0 = none yet), and its pacing wait
 uint64_t dm_nvn_frame_count(void) { return g_frame; }
+// 把真实帧数登记给 nvn2.c（nvn2.c 内的弱定义会遮蔽本强定义，vi::GetLatestFrameNumber / ListFrameHistory 必须走这里，见 nvn2_vi_frames_register）
+__attribute__((constructor)) static void nvn2_frames_reg(void) { nvn2_vi_frames_register(dm_nvn_frame_count); }
 extern uint64_t g_t0_ns;   // Host process start point (main.c; same base as the UIMSG timestamps)
 // The thread that presented last owns the frame pacing below. Another thread acquiring a swapchain texture (a loader drawing one frame of its
 // own) does not sleep out the pacer: it only waits until the present thread has processed this texture's previous present. 10-31 TMNT (0100BB8017F24000):
@@ -4281,9 +4277,12 @@ void nvn_present_itv_cap(int cap) {
     if (cap < 0) cap = 0;
     if (atomic_exchange(&g_itv_cap, cap) != cap) LOG("[nvn] 出图间隔上限 %d（%s）", cap, cap ? "社区帧率补丁开着（改 sdk 里驱动交帧的一类，或 FPSLocker 配置：真机 NX-FPS 插件锁游戏设的间隔），直连层按补丁意图交帧" : "不封，跟游戏设的间隔");
 }
+// FPSLocker 条件锁帧（runtime/src/cpatch.c s2a_cpatch_itv_cond，#2580）：补丁作者要的「过场退回 30」此刻成立时回那条的间隔，否则 0；没链运行时（图形单测）为 0
+__attribute__((weak)) int s2a_cpatch_itv_cond(void) { return 0; }
 static int game_itv(const win_t *o) {
     int v = o->interval > 0 ? o->interval : 1, cap = atomic_load(&g_itv_cap);
-    return cap > 0 && v > cap ? cap : v;
+    int r = cap > 0 && v > cap ? cap : v, c = s2a_cpatch_itv_cond();
+    return c > r ? c : r;   // 条件成立：按补丁要的低帧率交（不比游戏自己设的更快）
 }
 static int present_itv(const win_t *o) {   // vsyncs per frame that presentation follows
     int c = fps_step_cap(), k = atomic_load(&g_fs_k);
@@ -5512,7 +5511,11 @@ NVN(nvnDeviceGetTextureHandle, NVNtextureHandle, const NVNdevice *d, int tex, in
 // Handle for texel fetches only (Monster Hunter Rise): a fetch reads the texture descriptor and no sampler, so the handle is the texture ID with sampler ID 0
 NVN(nvnDeviceGetTexelFetchHandle, NVNtextureHandle, const NVNdevice *d, int tex) { (void)d; return (NVNtextureHandle)(uint64_t)(uint32_t)tex; }
 // Counter timestamps are 19.2 MHz GPU ticks (nvn_mtl.m gpu_ticks: ns × 12 / 625); convert back to ns. They used to be returned as is, about 52 times smaller than GetCurrentTimestampInNanoseconds, so subtracting one from the other gave garbage
-NVN(nvnDeviceGetTimestampInNanoseconds, uint64_t, const NVNdevice *d, const NVNcounterData *c) { (void)d; return c->timestamp * 625 / 12; }
+// 读到 0 = 游戏自己清过、这一次的报告还没写回：真机上它等过同步才读，读不到 0；我们让游戏领先显卡（nvk_sync_lag），先等那一条写回（有界，见回放核心）。同步自 S2Harmony #336
+__attribute__((weak)) void nvn_be_report_settle(const void *rec) { (void)rec; }   // 弱默认：没有回放核心的构建（Metal）不等
+NVN(nvnDeviceGetTimestampInNanoseconds, uint64_t, const NVNdevice *d, const NVNcounterData *c) { (void)d;
+    if (!__atomic_load_n(&c->timestamp, __ATOMIC_ACQUIRE)) nvn_be_report_settle(c);
+    return __atomic_load_n(&c->timestamp, __ATOMIC_ACQUIRE) * 625 / 12; }
 // Current GPU time (ns): the same clock as the counter timestamps -- the guest clock (guest_ns, nvn_mtl.m gpu_ticks)
 NVN(nvnDeviceGetCurrentTimestampInNanoseconds, uint64_t, const NVNdevice *d) { (void)d; return guest_ns(); }
 NVN(nvnDeviceRegisterFastClearColor, NVNboolean, NVNdevice *d, const float *c, NVNformat f) { (void)d; (void)c; (void)f; return 1; }

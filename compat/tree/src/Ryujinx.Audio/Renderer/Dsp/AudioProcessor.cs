@@ -422,7 +422,10 @@ namespace Ryujinx.Audio.Renderer.Dsp
                 }
                 else
                 {
-                    wake = Math.Min(wake, timeNow + (buffered - S2ADepthFrames + 1) * 1_000_000_000L / Constants.TargetSampleRate);
+                    // Output depth on real backends (e.g. Apple AudioQueue) steps down in period-sized chunks, not single samples:
+                    // without a floor, buffered == S2ADepthFrames sleeps 1 sample (20.8 us) per iteration (~48k wakeups/s).
+                    long drainNs = Math.Max((buffered - S2ADepthFrames + 1) * 1_000_000_000L / Constants.TargetSampleRate, increment / 2);
+                    wake = Math.Min(wake, timeNow + drainNs);
                 }
 
                 if (buffered < S2ADepthFrames + 2 * period)

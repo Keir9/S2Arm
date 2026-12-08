@@ -31,6 +31,7 @@ nvn_gpu_view rp_view_by_id_decl(int id, uint8_t dtt, uint8_t dcls, int elem, nvn
     (void)dtt; (void)dcls; (void)elem; (void)c; (void)t_out; return id == 7 ? g_src_view : NULL;
 }
 nvn_gpu_samp rp_samp_for_tex(int sid, int tid) { return sid == 3 && tid == 7 ? g_samp : NULL; }
+nvn_gpu_samp rp_samp_or_default(int sid, int tid) { return rp_samp_for_tex(sid, tid); }   // 同 rp_samp_for_tex：替身不给默认采样器（产品 rp_res.c 没登记的号绑默认采样器）
 uint32_t rp_fmt_caps(uint32_t f) { return nvn_gpu_format_caps(f); }
 int rp_origin_lower_left(void) { return g_origin_ll; }
 const p_set_rt *rp_pass_target(void) { return &g_rt; }

@@ -51,8 +51,12 @@ def overlay_names(root):
 
 def link(src, dst):
     os.makedirs(os.path.dirname(dst), exist_ok=True)
+    if os.environ.get('S2A_CONSUME') == '1':   # 一键出包 --consume（输出目录用完即弃）：软链真实文件——安卓 App 建不了硬链接（SELinux 拒），退普通复制会整份多占一遍
+        os.symlink(os.path.realpath(src), dst); return
     try: os.link(os.path.realpath(src), dst)
-    except OSError: shutil.copy2(src, dst)
+    except OSError as e:   # 不静默：建不了硬链接就整份多占一遍盘，打一行黄写明哪份、为什么（失败不许悄悄退回整拷）
+        print(f'【黄】{os.path.basename(src)} 建不了硬链接（{e.strerror or e}），整份复制一份（{os.path.getsize(src) / 1e9:.2f} GB）', file=sys.stderr, flush=True)
+        shutil.copy2(src, dst)
 
 
 def prefixes(rows):

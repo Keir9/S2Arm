@@ -225,6 +225,11 @@
 "vpad.menu.stickTuning.note" = "死區 / 外圈 / 回應指數";
 "vpad.menu.sticks" = "搖桿";
 "vpad.menu.title" = "遊戲設定";
+"vpad.warm.progress" = "背景預熱 %1$@/%2$@";
+"vpad.warm.title" = "背景預熱";
+"vpad.warm.etaSeconds" = "，約 %ld 秒";
+"vpad.warm.etaMinutes" = "，約 %ld 分鐘";
+"vpad.warm.first" = " + 首遇 %ld";
 "vpad.rumble" = "遊戲震動";
 "vpad.rumble.level.0" = "弱";
 "vpad.rumble.level.1" = "較弱";

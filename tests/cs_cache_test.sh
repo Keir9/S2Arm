@@ -8,7 +8,7 @@
 set -u; H=$(cd "$(dirname "$0")/.." && pwd); T=$(mktemp -d); bad=0; trap 'rm -rf "$T"' EXIT
 ck() { if eval "$2"; then echo "通 $1"; else echo "不通 $1"; bad=1; fi; }
 REAL=${DOTNET:-$HOME/.dotnet/dotnet}; [ -x "$REAL" ] || REAL=$(command -v dotnet)
-R=$T/repo; mkdir -p "$R/tools" "$R/app" "$T/bin"; cp "$H/tools/cs_cache.sh" "$H/tools/csproj_closure.py" "$R/tools/"
+R=$T/repo; mkdir -p "$R/tools" "$R/app" "$T/bin"; cp "$H/tools/cs_cache.sh" "$H/tools/csproj_closure.py" "$H/tools/plock.sh" "$H/tools/flock_hold.py" "$R/tools/"
 cat > "$T/bin/dotnet" <<EOF
 #!/bin/bash
 case "\${1:-}" in build|publish) echo x >> "$T/count";; esac

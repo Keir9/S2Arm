@@ -55,7 +55,7 @@ enum { BLK_SHIFT = 10, BLK = 1 << BLK_SHIFT, NBLK = 256, MAX_RANGE = BLK * NBLK 
 // 脏页追加日志（#1501 A②）：本模块里不配置就不记（g_log_enabled 初值 0），须在任何池登记前 nvn_dirty_log_configure。
 // 安卓 nvk_session 按开关 debug.s2a.nvk_buf_dirtylog 配置，缺省开、设 0 关；苹果侧不调 configure，日志不启用。
 // 一页从只读变可写（缺页 / 宿主写前解除）就追加一条 [a, b)（宿主页对齐的地址），在 mprotect 之前发布——写入必然晚于这条事件。
-// 两次加保护之间一页最多产生一次事件，所以「镜像上次同步后被写过的页」= 它的游标之后的事件，消费方按事件数付钱，不按范围页数。
+// 两次加保护之间每页的解防事件覆盖「镜像上次同步后可能被写过的页」；局部 ENOMEM 改整段重试时事件可以重叠。
 // 缺页路径里只有原子操作：条目预分配（总量有上限 g_log_bytes），写者 fetch_add 取槽、先清 seq 再写区间、最后发布 seq = 下标 + 1。
 // 读者按 seqlock 读（见 nvn_dirty_log_read）；环绕（游标落后超过容量）、跟踪不可靠、换底、与别的池重叠、池销毁时判不可用，调用方退回逐页核对。
 typedef struct dirty_log {
@@ -196,9 +196,11 @@ static _Atomic uint64_t g_mp_calls, g_mp_pages, g_mp_ticks;
 // 而且恢复读写、甚至整段恢复都不合并——碎片永久留下，世界跑几分钟就把 vm.max_map_count 吃满。
 // 安卓在第一次纹理上传前由 fd_apply_chunk_kb() 设成 1 MiB（debug.s2a.chunk_kb 可调）。
 static _Atomic uint32_t g_chunk_pages = 0;
-// 跟踪不可靠：任何一次 mprotect 失败都会置位。置位后所有查询走保守路径（整张视为脏 /
-// 代际返回 -1），不再只靠“旧代际比较”判断——否则失败后仍会认为内容没变而漏传。
+// 未恢复的 mprotect 失败才永久置位，之后所有查询走保守路径。
 static _Atomic int g_track_unreliable;
+// 局部解防返回 ENOMEM 后可能已有页可写。退还认领前开始保守查询，
+// 直到整段重试结束。多个重试可并发，分别进出。
+static _Atomic unsigned g_local_fault_unprotects;
 static int g_log_enabled;      // g_slot_mu；只能在没有活池时设置（追加日志），缺页路径不读取此变量。
 // 映射代际：换底/重建后自增，供纹理缓存判定“旧句柄/旧保护状态已失效，必须重新验证并重新加保护”。
 static _Atomic uint64_t g_mapping_gen = 1;
@@ -213,18 +215,27 @@ int nvn_dirty_log_configure(int enabled) {
     pthread_mutex_unlock(&g_slot_mu);
     return ok;
 }
-int nvn_dirty_tracking_unreliable(void) { return atomic_load(&g_track_unreliable); }   // This module's mprotect: call count, pages covered, time spent (clock ticks, safe in the page-fault path too)
+int nvn_dirty_tracking_unreliable(void) {
+    return atomic_load(&g_local_fault_unprotects) || atomic_load(&g_track_unreliable);
+}
 static _Atomic uint64_t g_mp_fails;
 static _Atomic int g_mp_fail_logged;
-// 返回 mprotect 的结果：失败时必须由调用方决定“不推进状态、不声称已处理”。
+// 返回 0 或具体 errno：失败时必须由调用方决定“不推进状态、不声称已处理”。
 // 之前忽略返回值，失败后照样把页面记成已解除保护并声称异常已处理，会导致写异常反复触发。
 // 单测钩子（默认 NULL）：记录实际 mprotect 区间，或注入失败。生产路径不设钩子，零开销。
 int (*nvn_dirty_mp_hook)(void *addr, size_t len, int prot);
 enum mp_cause { MP_FAULT, MP_PROACTIVE, MP_REARM };
 static int mp(uintptr_t a, size_t len, int prot, enum mp_cause cause) {
-    if (nvn_dirty_mp_hook && nvn_dirty_mp_hook((void *)a, len, prot) != 0) {
-        atomic_fetch_add(&g_mp_fails, 1);
-        return -1;   // 注入失败：按真失败处理
+    if (nvn_dirty_mp_hook) {
+        int saved = errno;
+        errno = 0;
+        int failed = nvn_dirty_mp_hook((void *)a, len, prot);
+        int error = errno;
+        errno = saved;
+        if (failed) {
+            atomic_fetch_add(&g_mp_fails, 1);
+            return error ? error : EIO;
+        }
     }
 #if NVN_LONGFRAME_DIAG
     static const enum nvn_lf_event classes[] = {NVN_LF_MP_FAULT, NVN_LF_MP_PROACTIVE, NVN_LF_MP_REARM};
@@ -235,6 +246,7 @@ static int mp(uintptr_t a, size_t len, int prot, enum mp_cause cause) {
 #endif
     uint64_t t = dirty_tick();
     int rc = mprotect((void *)a, len, prot);
+    int error = rc ? errno : 0;
     const uint64_t elapsed = dirty_tick() - t;
     atomic_fetch_add(&g_mp_ticks, elapsed); atomic_fetch_add(&g_mp_calls, 1); atomic_fetch_add(&g_mp_pages, len >> g_shift);
 #if NVN_LONGFRAME_DIAG
@@ -244,13 +256,12 @@ static int mp(uintptr_t a, size_t len, int prot, enum mp_cause cause) {
     }
 #endif
     if (rc != 0) {
-        int e = errno;
         atomic_fetch_add(&g_mp_fails, 1);
         if (!atomic_exchange(&g_mp_fail_logged, 1))
             LOG("【红】 dirty-page tracking: mprotect(%p, %zu, prot=%d) 失败 errno=%d；页面状态不推进，也不声称异常已处理（VMA 压力下 mmap/mprotect 可能返回 ENOMEM）",
-                (void *)a, len, prot, e);
+                (void *)a, len, prot, error);
     }
-    return rc;
+    return error;
 }
 
 static uint64_t g_tb_num, g_tb_den;   // obtained when the first pool is registered (the fault path only multiplies and divides)
@@ -400,23 +411,37 @@ static int unprotect_span_pages(range_t *r, uintptr_t first, uintptr_t last, enu
         k++;
     }
     uintptr_t begin = r->base + (first << g_shift), end = r->base + ((last + 1) << g_shift);
-    {   // 追加日志：在页变可写之前发布（mprotect 失败时这条是多余的，只会让消费方多同步一次；失败本身会置「跟踪不可靠」）
+    {   // 局部解防和整段重试各自在变可写前追加 [begin, end)，重复覆盖只会让消费方多核对。
         dirty_log *lg = atomic_load_explicit(&r->log, memory_order_acquire);
         if (lg) log_append(lg, begin, end);
     }
-    if (mp(begin, end - begin, PROT_READ | PROT_WRITE, cause) != 0) {
-        // 失败：不推进代际，按认领前状态回退，并标记跟踪不可靠（跨 VMA 的 mprotect 可能部分成功，不能假定整段未变）
+    // 写代号在变可写之前发布：mprotect 落地后别的线程写这页不再缺页，若代号等到之后才推，空窗里的写就在「代号没变」时已进内存——
+    //   查询（nvn_dirty_since_span 不看 BUSY）说没写过，打包贴图后台哈希据此定 PH_OK、哈希收进了新字节，之后按哈希判「没变」不重传，GPU 一直是旧内容（无声坏图）。
+    //   提前推只会让失败回退的这段多一次保守重传。
+    const uint64_t g = atomic_fetch_add(&g_now, 1) + 1;
+    for (uintptr_t k = first; k <= last; k++) atomic_store(&r->gen[k], g);
+    last_max(r, g);
+    int error = mp(begin, end - begin, PROT_READ | PROT_WRITE, cause);
+    if (error) {
+        const int retry = cause == MP_FAULT && error == ENOMEM &&
+                          (begin != r->base || end != r->end) && !atomic_load(&r->aliases);
+        if (retry) atomic_fetch_add(&g_local_fault_unprotects, 1);
+        else atomic_store(&g_track_unreliable, 1);
+        // 按认领前状态回退。跨 VMA 的 mprotect 可能已改过局部页，重试期间仍禁止读旧代际。
         for (uintptr_t k = first; k <= last; k++) {
             uint8_t st = atomic_load(&r->state[k]);
             if (st == PG_BUSY) atomic_store(&r->state[k], PG_PROT);
             else if (st == PG_BUSY_WRITABLE) atomic_store(&r->state[k], PG_NONE);
         }
-        atomic_store(&g_track_unreliable, 1);
-        return 0;
+        // 局部改保护可能需要拆 VMA。退还本段认领后，用同一套逐页认领把独占登记区一次恢复可写。
+        // 整段不再扩大。即使重试在认领时超时，也要在退出保守查询前置永久标记。
+        if (!retry) return 0;
+        int recovered = unprotect_span_pages(r, 0, ((r->end - r->base) >> g_shift) - 1, cause);
+        if (!recovered) atomic_store(&g_track_unreliable, 1);
+        atomic_fetch_sub(&g_local_fault_unprotects, 1);
+        return recovered;
     }
-    const uint64_t g = atomic_fetch_add(&g_now, 1) + 1;
-    for (uintptr_t k = first; k <= last; k++) { atomic_store(&r->gen[k], g); atomic_store(&r->state[k], PG_NONE); }
-    last_max(r, g);
+    for (uintptr_t k = first; k <= last; k++) atomic_store(&r->state[k], PG_NONE);
     return 1;
 }
 // mprotect 作用于宿主页，而页代际属于各自的槽。共享范围只解除本次请求的页，
@@ -458,7 +483,7 @@ static int release_page(range_t *r, uintptr_t p, _Atomic uint64_t *count) {
         if (st == PG_NONE) return atomic_load(&r->gen[p]) != 0;   // already writable (another thread just unprotected it) -> re-execute; pages never protected are not ours
         if (st == PG_PROT) {
             if (!unprotect_chunk(r, p))
-                return 0;   // 失败已回退状态并置“跟踪不可靠”，不能声称已处理
+                return 0;   // 未确认解防成功，不能声称已处理
             if (count) atomic_fetch_add(count, 1);
             return 1;
         }
@@ -745,7 +770,7 @@ int nvn_dirty_since_span(const void *span, const void *addr, size_t len, uint64_
     range_t *r = (range_t *)span; uintptr_t a0 = (uintptr_t)addr;   // the kept handle still holds the span (a slot reused by another pool over the same memory is as good): no scan
     if (!r || !atomic_load_explicit(&r->live, memory_order_acquire) || a0 < r->base || a0 + len > r->end) r = find_span(a0, len);
     if (!r) return 1;   // When untracked, conservatively treat as dirty: better to upload more than to show stale content
-    if (atomic_load(&g_track_unreliable)) return 1;   // 有保护失败过：一律视为脏，不靠旧代际比较
+    if (nvn_dirty_tracking_unreliable()) return 1;   // 整段重试在途或保护失败未恢复：不能靠旧代际跳过上传
     if (atomic_load(&r->last) <= stamp) return 0;   // nothing in the whole range written after the stamp (马车世界缺口 ①：稀疏贴图每次提交按物理段查，段多的池不再逐页扫)
     uintptr_t a = (uintptr_t)addr, p = (a - r->base) >> g_shift, q = (a + len - 1 - r->base) >> g_shift;
     for (uintptr_t i = p; i <= q; i++) if (atomic_load(&r->gen[i]) > stamp) return 1;   // The generation of the last write before upload is <= the stamp; any later write must be > the stamp
@@ -758,7 +783,7 @@ long nvn_dirty_page_gens(const void *span, const void *addr, size_t len, uint64_
     range_t *r = (range_t *)span; uintptr_t a = (uintptr_t)addr;
     if (!r || !atomic_load_explicit(&r->live, memory_order_acquire) || a < r->base || a + len > r->end) r = find_span(a, len);
     if (!r) return -1;
-    if (atomic_load(&g_track_unreliable)) return -1;   // 保守：调用方按“整张需要上传”处理
+    if (nvn_dirty_tracking_unreliable()) return -1;   // 保守：调用方按“整张需要上传”处理
     uintptr_t p = (a - r->base) >> g_shift, q = (a + len - 1 - r->base) >> g_shift;
     if (q - p + 1 > n) return -1;
     for (uintptr_t i = p; i <= q; i++) gens[i - p] = atomic_load(&r->gen[i]);
@@ -772,8 +797,8 @@ long nvn_dirty_written_pages(const void *span, const void *addr, size_t len, uin
     range_t *r = (range_t *)span; uintptr_t a = (uintptr_t)addr;
     if (!r || !atomic_load_explicit(&r->live, memory_order_acquire) || a < r->base || a + len > r->end) r = find_span(a, len);
     if (!r) return -1;
-    // 跟踪不可靠（曾发生 mprotect 失败）：位图不再可信，返回“未知”，调用方必须整张上传。
-    if (atomic_load(&g_track_unreliable)) return -1;
+    // 代际此刻不可用：返回“未知”，调用方必须整张上传。
+    if (nvn_dirty_tracking_unreliable()) return -1;
     uintptr_t p = (a - r->base) >> g_shift, q = (a + len - 1 - r->base) >> g_shift; size_t n = q - p + 1;
     if (n > nbits) return -1;
     memset(bits, 0, (n + 63) / 64 * sizeof *bits);
@@ -783,6 +808,7 @@ long nvn_dirty_written_pages(const void *span, const void *addr, size_t len, uin
 // ---- 追加日志的读面（调用方：回放核心 rp_buf.c 的池镜像，持自己的锁；不进信号路径）----
 static dirty_log *log_usable(const void *span) {
     range_t *r = (range_t *)span;
+    // 只在未恢复时作废。局部解防和整段重试期间，日志已在各自 mprotect 前覆盖相应范围。
     if (!r || !atomic_load_explicit(&r->live, memory_order_acquire) || atomic_load(&g_track_unreliable)) return NULL;
     dirty_log *lg = atomic_load_explicit(&r->log, memory_order_acquire);
     return lg && !atomic_load(&lg->bad) ? lg : NULL;
@@ -815,8 +841,9 @@ int nvn_dirty_log_read(const void *span, uint64_t ident, uint64_t *cursor, void 
 }
 int nvn_dirty_page_armed(const void *span, const void *addr) {
     range_t *r = (range_t *)span; uintptr_t a = (uintptr_t)addr;
-    if (!r || !atomic_load_explicit(&r->live, memory_order_acquire) || a < r->base || a >= r->end || atomic_load(&g_track_unreliable)) return 0;
-    return atomic_load(&r->state[(a - r->base) >> g_shift]) == PG_PROT;
+    if (!r || !atomic_load_explicit(&r->live, memory_order_acquire) || a < r->base || a >= r->end) return 0;
+    // 部分解防后回退到 PG_PROT 的页可能实际可写。日志消费者此时保留旧页位，下次继续核对。
+    return atomic_load(&r->state[(a - r->base) >> g_shift]) == PG_PROT && !nvn_dirty_tracking_unreliable();
 }
 void nvn_dirty_slot_stats(int *live, int *used_slots, uint64_t *adds_total) {
     int n = atomic_load(&g_nr), active = 0;

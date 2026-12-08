@@ -109,6 +109,7 @@ int nvn_refl_from_json(NSDictionary *j, nvn_refl *o, char *err, int errlen) {
                 r->rw = [b[@"elem"] containsString:@"access::write"] || [b[@"elem"] containsString:@"access::read_write"]; }   // an image pool (the shader writes through it): nvn_mtl.m pool_fit / pool_mark_writes
             else if ([k isEqualToString:@"samp_pool"]) { r->kind = NVN_RB_SAMPP; o->bindless = o->pool = 1; }
             else if ([k isEqualToString:@"tex_c2a"] || [k isEqualToString:@"samp_c2a"]) {   // an array of the driver table's handles (nvn_refl.h TEXA / SAMPA)
+                if (!n && [ty isKindOfClass:[NSString class]] && ![ty hasPrefix:@"array<"]) n = 1;   // 单个（D-8B28：绑定式取样读 c2 分离采样器表里的一个字），同一元素一个
                 if (n < 1 || n > 32) FAIL("B binding %s: array of %d", nm.UTF8String, n);
                 r->kind = [k isEqualToString:@"tex_c2a"] ? NVN_RB_TEXA : NVN_RB_SAMPA; r->n = (uint8_t)n; r->off = (uint16_t)[b[@"off"] intValue];
                 if (r->kind == NVN_RB_TEXA) dummy_kind(el, &r->dtt, &r->dpf);

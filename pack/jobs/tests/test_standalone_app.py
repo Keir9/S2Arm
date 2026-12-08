@@ -33,6 +33,8 @@ G1, G2, G3 = "0100000000010000", "0100000000020000", "0100000000030000"
 TEAM = "ABCDE12345"
 SHELL_BID = "io.s2arm.games.abcde12345"
 APP1 = "io.s2arm.games.abcde12345.0100000000010000"
+KEEP1 = "io.s2arm.games.app.0100000000010000"   # #2714 显式描述文件保留的原包名（组装时写进包里的那个）
+EXPLICIT = f"{TEAM}.com.acme.one"
 
 
 def ctx(t, **r):
@@ -122,6 +124,25 @@ class Bundle(unittest.TestCase):
             with self.subTest(appid=appid), use_devcert(self.c, distribution=True, appid=appid):
                 self.assertEqual(install.app_bundle(self.c, types.SimpleNamespace(), G1), want)
 
+    def test_explicit_profile_keeps_original_bundle_when_many(self):
+        # #2714：显式描述文件一次推多款 → 每款原包名、fixed 假；只推一款维持描述文件那一个包名（fixed 真）。
+        #   反例：通配描述文件推多款也还是按款的 io.s2arm.games.<团队>.<号>（多款这一条只管显式）
+        ph = types.SimpleNamespace(key="UDID1")
+        with use_devcert(self.c, distribution=True, appid=EXPLICIT):
+            self.assertEqual(install.app_bundle(self.c, ph, G1), ("com.acme.one", TEAM, True))
+            self.assertEqual(install.app_bundle(self.c, ph, G1, many=True), (KEEP1, TEAM, False))
+        with use_devcert(self.c, distribution=True):
+            self.assertEqual(install.app_bundle(self.c, ph, G1, many=True), (APP1, TEAM, False))
+
+    def test_explicit_profile_keeps_bundle_already_on_phone(self):
+        # 这款上次已按原包名装在这台手机上：单款再推 / 续签也保留（不换回描述文件的包名把它顶成另一个 App）；记录是描述文件那个包名就照旧
+        ph = types.SimpleNamespace(key="UDID1")
+        with use_devcert(self.c, distribution=True, appid=EXPLICIT):
+            layout.save_device(self.c, "UDID1", dict(apps={G1: dict(bundleId=KEEP1)}))
+            self.assertEqual(install.app_bundle(self.c, ph, G1), (KEEP1, TEAM, False))
+            layout.save_device(self.c, "UDID1", dict(apps={G1: dict(bundleId="com.acme.one")}))
+            self.assertEqual(install.app_bundle(self.c, ph, G1), ("com.acme.one", TEAM, True))
+
 
 class PutApp(unittest.TestCase):
     def setUp(self):
@@ -171,7 +192,7 @@ class PutApp(unittest.TestCase):
                 calls["push"].append((self.bid, g)); return 3, 30
         return Ph()
 
-    def run_put(self, gid=G1, ph=None, sid="SID2"):
+    def run_put(self, gid=G1, ph=None, sid="SID2", many=False):
         import ipa as packer
         import rewrite_refresh
         import sgrade_bf
@@ -185,12 +206,12 @@ class PutApp(unittest.TestCase):
             return ipa, [g], sid
         with patch.object(install, "ios_pack", lambda c, g: self.pack), patch.object(packer, "assemble", assemble), \
                 patch.object(packer, "program_locks", lambda c, g: contextlib.nullcontext()), patch.object(rewrite_refresh, "refresh_ios", lambda c, g: None), \
-                patch.object(sgrade_bf, "rechain_ios", lambda c, g: "skip"), patch.object(install, "push_mods", lambda c, ph, g, m: {"m1": "fp"}), \
+                patch.object(sgrade_bf, "rechain_ios", lambda c, g, mode="now": "skip"), patch.object(install, "push_mods", lambda c, ph, g, m: {"m1": "fp"}), \
                 patch.object(install, "snapshot_phone_saves", lambda c, ph, g: self.calls["snap"].append((ph.bid, ph.standalone, g)) or
                              ({g[0]: self.saves[ph.bid]} if ph.bid in self.saves else {})), \
                 patch.object(install, "installed_s2arm", lambda c, ph: [dict(bundleId=b, team=TEAM) for b in self.others]), \
                 patch.object(install, "app_meta", lambda c, g: (self.gdir, "Game One", "1.2.0")):
-            return install.put_app(self.c, gid, ph or self.ph, steps=False)
+            return install.put_app(self.c, gid, ph or self.ph, steps=False, many=many)
 
     def test_writes_apps_only(self):
         layout.save_device(self.c, "UDID1", dict(shellId="SID2", bundleId=SHELL_BID, games={G2: dict(pack="pb")}))
@@ -337,6 +358,40 @@ class PutApp(unittest.TestCase):
         self.assertEqual((sorted(rec["apps"]), rec["shellId"], rec["games"]), ([G1], "", {}))
         self.assertTrue(out["bundleFixed"])
         self.assertIn("app_bundle_fixed", [d["code"] for d in self.c.diagnostics])
+
+    def test_explicit_profile_many_keeps_each_app(self):
+        # #2714：显式描述文件一次推多款——按原包名签装，不问「会顶掉」、不黄字 app_bundle_fixed，通用壳的记录不碰（它没被顶掉）
+        layout.save_device(self.c, "UDID1", dict(shellId="SID2", bundleId="com.acme.one", games={G2: {}}, apps={G3: dict(bundleId="com.acme.one")}))
+        with use_devcert(self.c, distribution=True, bundle="com.acme.one", appid=EXPLICIT):
+            out = self.run_put(many=True)
+        self.assertEqual(self.calls["install"][0][0], KEEP1)
+        rec = layout.load_device(self.c, "UDID1")
+        self.assertEqual((rec["apps"][G1]["bundleId"], rec["apps"][G3]["bundleId"], rec["shellId"], rec["games"]), (KEEP1, "com.acme.one", "SID2", {G2: {}}))
+        self.assertFalse(out.get("bundleFixed"))
+        self.assertNotIn("app_bundle_fixed", [d["code"] for d in self.c.diagnostics])
+
+    def test_kept_bundle_rejected_names_the_check(self):
+        # #2714 规则 3：保留原包名被设备验签拒 → 照实报是哪项校验拒的（app_kept_bundle_rejected），不预检不拦截；
+        #   反例：认不出原因的照原样报；同样的拒装原文、不是保留原包名（通配描述文件）照旧 app_other_signer
+        raw = {"MismatchedApplicationIdentifierEntitlement": "装不上 iPhone：ERROR: MismatchedApplicationIdentifierEntitlement (0xe8008016)",
+               "0xe8008015": "装不上 iPhone：ERROR: 0xe8008015 A valid provisioning profile for this executable was not found."}
+        for check, text in raw.items():
+            def boom(ipa, games, steps=True, bid=None, text=text): raise install.Failure(text, code="device_install_failed")
+            self.ph.install = boom
+            with self.subTest(check=check), use_devcert(self.c, distribution=True, bundle="com.acme.one", appid=EXPLICIT), self.assertRaises(Failure) as e:
+                self.run_put(many=True)
+            self.assertEqual(e.exception.code, "app_kept_bundle_rejected")
+            self.assertIn(check, str(e.exception)); self.assertIn("Game One", str(e.exception)); self.assertIn(KEEP1, str(e.exception))
+        def locked(ipa, games, steps=True, bid=None): raise install.Failure("装不上 iPhone：device is locked", code="device_locked")
+        self.ph.install = locked
+        with use_devcert(self.c, distribution=True, bundle="com.acme.one", appid=EXPLICIT), self.assertRaises(Failure) as e:
+            self.run_put(many=True)
+        self.assertEqual(e.exception.code, "device_locked")
+        def other(ipa, games, steps=True, bid=None): raise install.Failure(raw["MismatchedApplicationIdentifierEntitlement"], code="app_other_signer")
+        self.ph.install = other
+        with use_devcert(self.c, distribution=True), self.assertRaises(Failure) as e:
+            self.run_put(many=True)
+        self.assertEqual(e.exception.code, "app_other_signer")
 
     def test_push_fails_after_app_installed(self):
         # 资源推到一半失败：App 已经装上，失败结果要能说「App 已装上，资源没推完」（main.app_installed_result）
@@ -552,11 +607,11 @@ class ConsoleActionsPerLayout(unittest.TestCase):
         import ipa as packer
         self.c.r = dict(gameIds=[G1, G2])
         with patch.object(install, "push_phone", lambda c: self.ph), patch.object(install, "phone_for", lambda c: self.ph), \
-                patch.object(install, "put_app", lambda c, g, ph, steps=True: self.log.append(("put_app", g))), \
+                patch.object(install, "put_app", lambda c, g, ph, steps=True, many=False: self.log.append(("put_app", g, many))), \
                 patch.object(install, "push_game", lambda c, g, ph, steps=True: self.log.append(("push_game", g))), \
                 patch.object(packer, "phone_lock", lambda c: contextlib.nullcontext()), patch("core.preempt_jobs", lambda *a, **k: None):
             out = install.push_selected(self.c)
-        self.assertEqual(self.log, [("put_app", G1), ("push_game", G2)])
+        self.assertEqual(self.log, [("put_app", G1, True), ("push_game", G2)], "一次推两款：put_app 带 many（#2714 显式描述文件按款保留原包名）")
         self.assertEqual(out["done"], 2)
 
     def test_push_selected_only_standalone_skips_shell_owner(self):
@@ -565,10 +620,10 @@ class ConsoleActionsPerLayout(unittest.TestCase):
         self.c.r = dict(gameIds=[G1])
         def owner(c): raise Failure("这台 iPhone 上装着不止一个 S2Arm", code="phone_app_choice_required")
         with patch.object(install, "push_phone", owner), patch.object(install, "phone_for", lambda c: self.ph), \
-                patch.object(install, "put_app", lambda c, g, ph, steps=True: self.log.append(("put_app", g, ph is self.ph))), \
+                patch.object(install, "put_app", lambda c, g, ph, steps=True, many=False: self.log.append(("put_app", g, ph is self.ph, many))), \
                 patch.object(packer, "phone_lock", lambda c: contextlib.nullcontext()), patch("core.preempt_jobs", lambda *a, **k: None):
             out = install.push_selected(self.c)
-        self.assertEqual((self.log, out["done"]), ([("put_app", G1, True)], 1))
+        self.assertEqual((self.log, out["done"]), ([("put_app", G1, True, False)], 1), "只推一款：不带 many（维持描述文件那一个包名）")
 
     def test_remove_standalone_uninstalls_that_app(self):
         import ipa as packer

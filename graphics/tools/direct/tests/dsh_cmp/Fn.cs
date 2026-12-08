@@ -29,6 +29,7 @@ static class Fn
                     "ubo_sampler" => DshCompiler.UboSampler(S(0)) is { } us ? new List<object> { us.Reg, us.Off, us.Sid } : null,
                     "user_locs" => DshCompiler.UserLocs(S(0), S(1)),
                     "c2_array" => DshCompiler.C2Array(S(0), S(1)),
+                    "samp_table_tex" => DshCompiler.SampTableTex(S(0)),
                     "reflect" => DshCompiler.Reflect(S(0), S(1), a[2].AsObject()),
                     "drv_reads" => DshCompiler.DrvReads(S(0)),
                     "unfillable" => DshCompiler.Unfillable((PyDict)Py.FromJson(a[0]), a.Count > 1 ? S(1) : null),
@@ -57,7 +58,7 @@ static class Fn
                     "roll_vb_copy" => DshCompiler.RollVbCopy(S(0)),
                     "geo_tf" => DshCompiler.GeoTf("k", a[0].AsArray(), a[1].AsObject()),
                     "vin_variant" => DshVin.Variant(S(0)) is var (vb, vm2) ? new List<object> { vb, vm2 } : null,
-                    "vs_pull" => DshPull.Variant(S(0)) is var (pb, pm) ? new List<object> { pb, pm } : null,   // 拉取式顶点输入变体 _bp → [MSL 或 null, {entry, entry_z, slot, inputs} 或原因串]（t_vs_pull.py）
+                    "vs_pull" => DshPull.Variant(S(0)) is var (pb, pm) ? new List<object> { pb, pm } : null,   // 拉取式顶点输入变体 _bp → [MSL 或 null, {entry main0_d, depth runtime, slot, inputs} 或原因串]（t_vs_pull.py）
                     "tex_color_only" => DshTaint.ColorOnlyTex(S(0), a[1].AsArray()).Cast<object>().ToList(),   // 采样结果只进颜色 RGB 的贴图槽（Taint.cs）
                     "fetch_variant" => DshFetch.Variant(S(0), a[1].AsArray(), (bool)a[2]) is var (fb, fm) ? new List<object> { fb, fm } : null,
                     "ft_masks" => DshFt.Masks((PyDict)Py.FromJson(a[0]), Pairs(a[1])).Select(m => (object)new List<object> { m.U, m.S }).ToList(),
@@ -112,7 +113,7 @@ static class Fn
                     // tests/ampere_isa（Switch 2 Ampere 指令单测）：一支合成的 NVN2 着色器照出包（DshCompiler.Compile）出一遍。参数 [阶段, 代码区十六进制, 控制段十六进制, 答案 JSON 或 null]；
                     //   返回 [_b.metal 原文, _b.json 原文]，翻不过返回 ["fail", 状态, 原因]（负对照要看到原因原文）
                     "ampere_compile" => AmpereCompile(tmp, S(0), H(1), H(2), a[3] == null ? null : S(3), nx),
-                    // 同上、按出包开（PackOut）：另回拉取式顶点输入变体 [_b.metal, _bp.metal 或 null, _bp.json 或 null]（t_vs_pull.py：Dsh.cs 出包那条路真接上了 DshPull）
+                    // 同上、按出包开（PackOut）：另回拉取式顶点输入变体 [_b.metal, _bp.metal 或 null, _bp.json 或 null]（t_vs_pull.py：出包翻译写出的 _b.metal 经 DshPull 出得了拉取版，同 Build.cs PullBuild）
                     "ampere_compile_pack" => AmpereCompilePack(tmp, S(0), H(1), H(2), nx),
                     _ => throw new ArgumentException("不认识的函数 " + fn),
                 };
@@ -146,7 +147,9 @@ static class Fn
         {
             try { DshCompiler.Compile(key, stage, code, ctl, o, nx ?? new CliSpvCross(), t, t); }
             catch (DshError de) { return new List<object> { "fail", de.Status, de.Detail }; }
-            return new List<object> { R("_b.metal"), R("_bp.metal"), R("_bp.json") };
+            var b = R("_b.metal");   // _bp 不在翻译里出（12-06）：同出库层 Build.cs PullBuild，从翻译写出的 _b.metal 现生成
+            var (pv, pi) = b == null ? (null, "no _b.metal") : DshPull.Variant(b);
+            return new List<object> { b, pv, pv != null ? Py.Dumps(new PyDict { ["pull"] = pi }) : (string)pi == "no stage input" ? null : Py.Dumps(new PyDict { ["pull_fail"] = pi }) };
         }
         finally { DshCompiler.PackOut = was; }
         string R(string n) => DshCompiler.PackFiles != null && DshCompiler.PackFiles.TryGetValue(key + n, out var x) ? x : null;   // 出包时产物进 PackFiles（BuildXlate.cs 同样从它取）

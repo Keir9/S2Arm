@@ -38,6 +38,7 @@ __attribute__((weak)) void s2a_logcon_flush(void) {}
 #include <unistd.h>
 // 日志落盘的唯一出口（11-07 Switch2 线 84，维护者令）：s2a_log_line（LOG）与直连层 MLOG 都经它写。logcap.c 给强定义：同一条红行只记前 8 条、之后每秒一行汇总计数，
 //   host.log 到 64 MB 滚动（留开头 8 MB + 最新 16 MB）；这里的弱定义是只链部分源码的单测用的直写
+void s2a_log_text(const char *line);   // logcap.c：给不引本头的原生代码写一行宿主日志（同 LOG 格式）
 #ifdef S2A_LOGCAP_IMPL
 void s2a_log_out(int fd, const char *p, size_t n);
 #else
@@ -179,6 +180,7 @@ void s2a_low_files(const char *when);       // Mach 低区 + 窗口尾部文件�
 #endif
 void s2a_lowva_crash_note(void);   // 崩溃现场打一行低区账（不拿锁）
 void s2a_fatal_note(const char *text);   // 安卓 / 鸿蒙：本线程现场注记（致命行出自本线程时行尾带 doing=）；NULL 清掉（crash_android_fatal.inc）
+void s2a_fatal_pipe_note(uint64_t a, uint64_t b, int compute);   // 安卓 / 鸿蒙 / 苹果：最近绑定的管线环（runtime/src/fatal_pipe_ring.inc）（图形 a = vs、b = fs 程序键；计算 a = cs），致命行尾带 recent=（任何线程）
 void *s2a_lowva_test_mutex(void);   // 单测：账本锁（验 note 无锁）
 // 低区账判定纯函数（lowva.c，单测直接代实数）：可选申请的保留量 / 比例上限 / 缺口（0 = 够）
 uint64_t s2a_lowva_opt_reserve(uint64_t learned, uint64_t t);

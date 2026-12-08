@@ -123,11 +123,11 @@ out = pathlib.Path(sys.argv[sys.argv.index('--out') + 1]) / 'android-delivery'
 (out / 'pack').mkdir()
 (out / 'pack/game.img').write_bytes(b'S2AIMG01')
 (out / 'pack/manifest.json').write_text('{}')
-print(json.dumps(dict(program=str(out / 'program'), pack=str(out / 'pack'))))
+print(json.dumps(dict(program=str(out / 'program'), pack=str(out / 'pack'), img=str(out / 'pack/game.img'))))
 PYFIX
 rm -f $T/refresh.log $T/ipa.log
 o7a=$(OC --from-extract $R/x --target android --out $T/o7a --events $T/android.events); r7a=$?
-ev7a=$(python3 -c 'import json,sys; a=[json.loads(x) for x in open(sys.argv[1])]; r=a[-1]; print(r.get("ok") and r.get("program", "").endswith("program") and r.get("pack", "").endswith("pack") and "apk" not in r)' "$T/android.events" 2>/dev/null)
+ev7a=$(python3 -c 'import json,sys; a=[json.loads(x) for x in open(sys.argv[1])]; r=a[-1]; print(r.get("ok") and r.get("program", "").endswith("program") and r.get("pack", "").endswith("pack") and r.get("img", "").endswith("pack/game.img") and "apk" not in r)' "$T/android.events" 2>/dev/null)
 ck "⑦ Android 使用共享刷新并交付程序与 IMG 形态资源包（rc=${r7a}）" '[ $r7a = 0 ] && [ "$(cat $T/refresh.log)" = "PLAT=android WPKG=0 WAUTO=0" ] && [ ! -e $T/ipa.log ] && [ -f $T/o7a/android-delivery/program/main.patched.bin ] && [ -f $T/o7a/android-delivery/pack/game.img ] && [ "$ev7a" = True ]'
 rm -f $T/refresh.log $T/ipa.log
 o7s=$(OC --from-extract $R/x --target android --out $T/o7s --install-serial fixture); r7s=$?

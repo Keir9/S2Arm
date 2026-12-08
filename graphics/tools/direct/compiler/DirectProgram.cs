@@ -18,13 +18,27 @@ namespace S2A.DirectCompiler
         public readonly byte[] Code, Control, C1;
         public readonly uint ConstantBufferUse;
         public readonly string CodeSource, ControlSource, C1Source;
+        // Switch 2（NVN2）程序：控制段是 NVN2 的（graphics/tools/direct/nvn2/Nvn2Control.cs）。机器码是 Ampere 的，交翻译器的 Ampere 前端（TranslationFlags.Ampere）；
+        //   Code 只留指令区（+0x38，图形阶段含 0x80 字节 SPH v4），c1 常量段等代码区尾巴不进翻译器（同出库链 Dsh.cs Nvn2Job）。CodeSource 仍是请求里整段代码的摘要
+        public readonly bool Ampere;
 
         public DirectStage(string stage, byte[] code, byte[] control, byte[] c1, uint cbUse)
         {
-            Stage = stage; Code = code; Control = control; C1 = c1; ConstantBufferUse = cbUse;
+            Stage = stage; Control = control; C1 = c1; ConstantBufferUse = cbUse;
             CodeSource = "code:sha256:" + Sha256Hex(code);
             ControlSource = "control:sha256:" + Sha256Hex(control);
             C1Source = "c1:sha256:" + Sha256Hex(c1);
+            Ampere = S2A.Direct.Nvn2Control.Is(control);
+            if (Ampere)
+            {
+                if (control.Length < 0xbc)
+                    throw new DirectCompileException("MISSING_FACT", stage + ": NVN2 control segment is shorter than 0xbc");
+                uint instructions = S2A.Direct.Nvn2Control.InstructionBytes(control);
+                if (instructions == 0 || instructions % 8 != 0 || instructions > code.Length || (stage != "cs" && instructions <= 0x80))
+                    throw new DirectCompileException("CONTROL_INVALID", $"{stage}: NVN2 instruction bytes 0x{instructions:x} do not fit the 0x{code.Length:x}-byte code area");
+                code = code.AsSpan(0, (int)instructions).ToArray();
+            }
+            Code = code;
         }
 
         public static string Sha256Hex(byte[] bytes) => Convert.ToHexStringLower(Sha256.HashData(bytes));

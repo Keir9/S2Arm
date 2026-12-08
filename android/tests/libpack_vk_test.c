@@ -390,11 +390,52 @@ static void c0_patch_spv(uint32_t *w, size_t nw, int what) {
 
 #include "libpack_fout_cases.h"
 
+// Pin the inode across atomic publication, then shorten that same inode in place.
+static void shard_lifetime(void) {
+    struct trec rec = {.key = 1, .kind = 1, .len = 3};
+    const uint8_t *payload[] = {(const uint8_t *)"old"};
+    size_t lengths[] = {3};
+    uint8_t key[8] = {0,0,0,0,0,0,0,1};
+    char path[400], replacement[400], why[192] = "";
+    snprintf(path, sizeof path, "%s/lib.000.pak", g_dir);
+    snprintf(replacement, sizeof replacement, "%s/replacement", g_dir);
+    struct s2a_libpack *lp = NULL;
+    CHECK(mk_pack(&rec, 1, payload, lengths, 1) == 0, "write inode fixture");
+    CHECK(s2a_libpack_open(&lp, g_dir) == 1, "open inode fixture");
+    int original = open(path, O_RDWR), next = open(replacement, O_CREAT | O_TRUNC | O_WRONLY, 0600);
+    CHECK(original >= 0 && next >= 0 && write(next, "new", 3) == 3, "write replacement shard");
+    if (next >= 0) close(next);
+    CHECK(rename(replacement, path) == 0, "publish replacement");
+    uint8_t *bytes = NULL;
+    size_t len = 0;
+    CHECK(s2a_libpack_get(lp, key, 1, &bytes, &len, why, sizeof why) == S2A_LIBPACK_HIT &&
+          len == 3 && !memcmp(bytes, "old", 3), "open pack sees original inode after rename");
+    free(bytes);
+    CHECK(original >= 0 && ftruncate(original, 1) == 0, "truncate opened shard in place");
+    CHECK(s2a_libpack_get(lp, key, 1, &bytes, &len, why, sizeof why) == S2A_LIBPACK_REJECT &&
+          bytes == NULL && len == 0 && strstr(why, "shard"), "shortened open shard rejects with empty outputs");
+    free(bytes);
+    CHECK(original >= 0 && ftruncate(original, 0) == 0, "truncate whole mapped page");
+    if (original >= 0) close(original);
+    CHECK(s2a_libpack_get(lp, key, 1, &bytes, &len, why, sizeof why) == S2A_LIBPACK_REJECT &&
+          !bytes && !len, "empty open shard rejects before touching its mapped page");
+    free(bytes);
+    s2a_libpack_close(lp);
+    lp = NULL;
+    CHECK(s2a_libpack_open(&lp, g_dir) == 1, "reopen published replacement");
+    CHECK(s2a_libpack_get(lp, key, 1, &bytes, &len, why, sizeof why) == S2A_LIBPACK_HIT &&
+          len == 3 && !memcmp(bytes, "new", 3), "reopened library sees new inode");
+    free(bytes);
+    s2a_libpack_close(lp);
+}
+
 int main(void) {
     const char *tmp = getenv("TMPDIR"); if (!tmp || !*tmp) tmp = "/tmp";
     char tmpl[TMPL_CAP];
     if (snprintf(tmpl, sizeof tmpl, "%s/libpack_vk_test.XXXXXX", tmp) >= (int)sizeof tmpl || !mkdtemp(tmpl)) return 1;
     snprintf(g_dir, sizeof g_dir, "%s", tmpl);
+
+    shard_lifetime();
 
     // ---- 缺席目录 / 坏 lib.idx ----
     {

@@ -568,6 +568,16 @@ VK(vkGetPhysicalDeviceQueueFamilyProperties, void, VkPhysicalDevice pd, uint32_t
     if (!*n) return;
     *n = 1; p[0] = (VkQueueFamilyProperties){VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT, 16, 64, {1, 1, 1}};   // every VkQueue is the same serial Metal queue
 }
+// 可当存储图像的格式（D-A5CS：原先一个都不报，Godot 4.3 的渲染目标 R8G8B8A8 带存储用途，查不到就不建颜色图、整局黑屏）。宿主建图像时存储用途已映射 ShaderWrite、
+//   R32 整数加 ShaderAtomic（vkCreateImage），这里只如实报：未压缩的颜色 / 整数格式都能写，除去 Apple GPU 不能着色器写的 sRGB 与 16 位紧排、RGB9E5
+static int fmt_storage(const fmt_t *f) {
+    if (f->kind != K_COLOR && f->kind != K_INT) return 0;
+    switch (f->pf) {
+    case MTLPixelFormatInvalid: case MTLPixelFormatRGBA8Unorm_sRGB: case MTLPixelFormatBGRA8Unorm_sRGB:
+    case MTLPixelFormatB5G6R5Unorm: case MTLPixelFormatABGR4Unorm: case MTLPixelFormatRGB9E5Float: return 0;
+    default: return 1;
+    }
+}
 VK(vkGetPhysicalDeviceFormatProperties, void, VkPhysicalDevice pd, VkFormat format, VkFormatProperties *p) {
     (void)pd; memset(p, 0, sizeof *p);
     const fmt_t *f = fmt_of(format); if (!f) return;
@@ -580,6 +590,7 @@ VK(vkGetPhysicalDeviceFormatProperties, void, VkPhysicalDevice pd, VkFormat form
         if (f->kind == K_COLOR) t |= VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT;
         p->bufferFeatures |= VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT;
     }
+    if (fmt_storage(f)) t |= VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | (f->pf == MTLPixelFormatR32Uint || f->pf == MTLPixelFormatR32Sint ? VK_FORMAT_FEATURE_STORAGE_IMAGE_ATOMIC_BIT : 0);
     if (f->kind == K_DEPTH || f->kind == K_DS || f->kind == K_STENCIL) t |= VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT;
     p->optimalTilingFeatures = t;
     p->linearTilingFeatures = f->kind == K_COLOR || f->kind == K_INT ? t : 0;
@@ -739,8 +750,9 @@ VK(vkCreateBuffer, VkResult, VkDevice d, const VkBufferCreateInfo *ci, const VkA
     (void)d; (void)a; VkBuffer b = obj_alloc(sizeof *b, O_BUFFER); b->size = ci->size; b->usage = ci->usage; *out = b; return VK_SUCCESS;
 }
 VK(vkDestroyBuffer, void, VkDevice d, VkBuffer b, const VkAllocationCallbacks *a) { (void)d; (void)a; obj_free(b); }
+static VkDeviceSize buf_req_size(VkBuffer b) { return (b->size + 255) & ~255ull; }   // 报给游戏的内存需求大小：缓冲声明大小按 256 向上取整
 VK(vkGetBufferMemoryRequirements, void, VkDevice d, VkBuffer b, VkMemoryRequirements *r) {
-    (void)d; r->alignment = 256; r->size = (b->size + 255) & ~255ull; r->memoryTypeBits = 7;   // 256: Metal's constant-buffer offset alignment on the Mac
+    (void)d; r->alignment = 256; r->size = buf_req_size(b); r->memoryTypeBits = 7;   // 256: Metal's constant-buffer offset alignment on the Mac
 }
 VK(vkGetBufferMemoryRequirements2, void, VkDevice d, const VkBufferMemoryRequirementsInfo2 *i, VkMemoryRequirements2 *r) {
     h_vkGetBufferMemoryRequirements(d, i->buffer, &r->memoryRequirements); dedicated_req(r->pNext);
@@ -755,7 +767,9 @@ VKB(vkBindBufferMemory2, VkResult, VkDevice d, uint32_t n, const VkBindBufferMem
 VK(vkCreateBufferView, VkResult, VkDevice d, const VkBufferViewCreateInfo *ci, const VkAllocationCallbacks *a, VkBufferView *out) {
     (void)d; (void)a;
     // P1-45：偏移 / 范围越出缓冲（规范：offset < size；range 不是整段时 offset + range ≤ size）——不建，回失败码、交空句柄（vkCreateBufferView 只有内存类失败码，取设备内存那条）
-    VkDeviceSize bsz = ci->buffer->size;
+    //   界按报出去的内存需求大小算（D-A5CS：Godot 4.3 拿分配大小当视图范围，64 字节的缓冲我们报 256，按声明大小卡就回失败、整套渲染目标建不出）；
+    //   这 256 字节都在游戏绑的内存里，读写不出界
+    VkDeviceSize bsz = buf_req_size(ci->buffer);
     if (ci->offset >= bsz || (ci->range != VK_WHOLE_SIZE && (!ci->range || ci->range > bsz - ci->offset))) {
         RED1("vkCreateBufferView 越界：偏移 %llu 范围 %llu，缓冲 %llu 字节：回 VK_ERROR_OUT_OF_DEVICE_MEMORY", (unsigned long long)ci->offset, (unsigned long long)ci->range, (unsigned long long)bsz);
         *out = VK_NULL_HANDLE; return VK_ERROR_OUT_OF_DEVICE_MEMORY;

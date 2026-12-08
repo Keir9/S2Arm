@@ -69,7 +69,8 @@ BOOL s2a_ios_cpatch_result_ok(NSArray<NSString *> *st);   // ios/game_options.m
     S2ACPatchItem *it = g.items[ip.row];
     cell.textLabel.text = it.title;
     NSString *lic = it.license.length && ![it.license hasPrefix:@"none"] ? it.license : S2AL(@"cpatch.license.none");   // 出包表里「没声明」写作空或 none(未声明)
-    // 缺省开 = 出包时在 graphics/cpatch/verified.tsv 里（我方验过本款这一份，pack/stage_rewrite.sh）；其余是社区未经验证、缺省关
+    // 界面标签：defaultOn = 出包表「缺省开」列，只表示我方验过（graphics/cpatch/verified.tsv，仓库里还没有这个文件，所以现在都标「未验证」）；
+    //   运行时开不开不看这一列：玩家没选过时满屏 / 帧率类照开（runtime/src/cpatch.c），画面不对的补丁在出包时由 pack/patch_quality.tsv 剔除
     NSString *tag = it.defaultOn ? S2AL(@"cpatch.tag.verified") : S2AL(@"cpatch.tag.unverified");
     cell.detailTextLabel.text = [NSString stringWithFormat:S2AL(@"cpatch.item.detail"), it.name, tag, lic, it.followsFps60 ? S2AL(@"cpatch.item.followsFps") : it.followsFullscreen ? S2AL(@"cpatch.item.followsFullscreen") : @""];
     NSArray<NSString *> *st = s2a_ios_cpatch_status_for(nil)[it.ident];

@@ -22,13 +22,14 @@ available, the builder fails rather than using the checkout. The Docker builder
 explicitly uses `/cache` for its persistent volume.
 
 The source cache is content addressed at
-`$S2A_BUILD_CACHE/codecs/sources/<sha256>.tar.gz` and verified on every build.
+`$S2A_BUILD_CACHE/codecs/sources/<sha256>.tar.gz` (dav1d: `.tar.xz`, the only
+upstream format) and verified on every build.
 Artifact manifests verify the library, headers and notices before reuse; corrupt
 or incomplete cache entries fail explicitly. Each codec has an independent
 recipe key containing its source SHA, exact NDK/compiler identity, ABI/API and
 recipe. libavc also includes CMake identity/options, the shared `cache.sh` and
 `build.sh` helper layer, and shim C/header bytes, so helper-side flag/toolchain
-changes cannot silently reuse an old archive. Opus/VPX keys do not include the
+changes cannot silently reuse an old archive. Opus/VPX/dav1d keys do not include the
 libavc recipe or the dispatcher. `--cache-keys` prints the keys without building;
 `--check-sources` verifies all prepared source archives without a compiler or
 network access. A build with a missing shim source fails instead of publishing a
@@ -142,7 +143,8 @@ are separate. Passing original cropped SPS as the requested coded-size native
 contract is a negative test; the production Nvdec path uses its real reconstructed
 uncropped SPS and compares all 1088 rows against the independent reference.
 
-To seed an offline build, place `opus-1.6.1.tar.gz`, `libvpx-1.17.0.tar.gz` and
+To seed an offline build, place `opus-1.6.1.tar.gz`, `libvpx-1.17.0.tar.gz`,
+`dav1d-1.5.4.tar.xz` and
 `libavc-d380d04a78c6c08702e36aca86d0fd4baee390f9.tar.gz` in one local directory,
 then run the explicit preparation command against the cache used by the build.
 Sources may also be imported into the Docker cache volume using the fixed build

@@ -35,6 +35,7 @@ static pthread_cond_t g_pause_cv = PTHREAD_COND_INITIALIZER;
 static _Atomic int g_frz;
 static _Atomic unsigned android_vm_epoch;
 static _Atomic(thr_t *) android_vm_owner;
+static _Atomic int android_vm_current_serial_only;   /* 生产停车函数读它；本夹具只发全体停稳 epoch，恒 0 */
 static pthread_once_t android_wait_pause_once = PTHREAD_ONCE_INIT;
 static int android_wait_pause_enabled;
 static thr_t *g_wait;

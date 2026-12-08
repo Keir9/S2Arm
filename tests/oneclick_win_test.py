@@ -28,7 +28,9 @@ from unittest.mock import patch
 R = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(R))
 from pack.orch import oneclick_win, install_win   # noqa: E402
-oneclick_win.LINUX = False   # 这些单测按 Windows / Mac 的编排写：Linux 开发机上钉回非 Linux，免得走进 Darling 分支
+oneclick_win.LINUX = False   # 本文件的用例按 Windows / Mac 两支写（门禁机是 Linux 也一样）；Linux 出包机的用例自己显式打开（LinuxAndroid）
+# 环境自检子进程按 Windows / Mac 两支跑：门禁机是 Linux 时 oneclick_win.LINUX 为真、会走只出安卓那支，子进程里先关掉再进 main（同本文件导入后那行）
+ONECLICK_NONLINUX = [sys.executable, '-X', 'utf8', '-c', 'import sys; from pack.orch import oneclick_win as o; o.LINUX = False; sys.exit(o.main())']
 
 
 def pkg(t, base, name, ver=0, isa='aarch64', size=1, disp='1.0'):
@@ -66,7 +68,7 @@ class Pick(unittest.TestCase):
 class Check(unittest.TestCase):
     def test_missing_fonts_is_75(self):
         env = dict(os.environ, S2A_FONTS='/nonexistent/fonts', PYTHONUTF8='1')
-        p = subprocess.run([sys.executable, '-X', 'utf8', '-m', 'pack.orch.oneclick_win', '--check', '--target', 'mac'], cwd=R, capture_output=True, text=True, env=env)
+        p = subprocess.run([*ONECLICK_NONLINUX, '--check', '--target', 'mac'], cwd=R, capture_output=True, text=True, env=env)
         self.assertEqual(p.returncode, 75)
         self.assertIn('❌ fonts', p.stdout)
         self.assertGreaterEqual(len([l for l in p.stdout.splitlines() if l[:1] in '✅❌']), 9)
@@ -80,7 +82,7 @@ class Check(unittest.TestCase):
                 if ver:
                     f = b / 'glslangValidator'; f.write_text(f'#!/bin/sh\necho "Glslang Version: 11:{ver}"\n'); f.chmod(0o755)
                 env = dict(os.environ, PATH=f'{b}:/usr/bin:/bin', PYTHONUTF8='1')
-                p = subprocess.run([sys.executable, '-X', 'utf8', '-m', 'pack.orch.oneclick_win', '--check', '--target', 'mac'], cwd=R, capture_output=True, text=True, env=env)
+                p = subprocess.run([*ONECLICK_NONLINUX, '--check', '--target', 'mac'], cwd=R, capture_output=True, text=True, env=env)
                 line = [l for l in p.stdout.splitlines() if l[2:].startswith('glslang：')]
                 self.assertEqual([l[:1] for l in line], ['✅' if ok else '❌'], f'{ver}：{line}')
 
@@ -90,7 +92,7 @@ class Check(unittest.TestCase):
                 b = Path(d, ver); b.mkdir(); f = b / 'zstd'
                 f.write_text(f'#!/bin/sh\necho "*** Zstandard CLI (64-bit) v{ver}, by Yann Collet ***"\n'); f.chmod(0o755)
                 env = dict(os.environ, PATH=f'{b}:/usr/bin:/bin', PYTHONUTF8='1')
-                p = subprocess.run([sys.executable, '-X', 'utf8', '-m', 'pack.orch.oneclick_win', '--check', '--target', 'mac'], cwd=R, capture_output=True, text=True, env=env)
+                p = subprocess.run([*ONECLICK_NONLINUX, '--check', '--target', 'mac'], cwd=R, capture_output=True, text=True, env=env)
                 line = [l for l in p.stdout.splitlines() if l[2:].startswith('zstd-cli：')]
                 self.assertEqual([l[:1] for l in line], ['✅' if ok else '❌'], f'{ver}：{line}')
 
@@ -100,7 +102,7 @@ class MetalPath(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix='metal 中文 空格 ')
         self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name)
+        self.root = Path(temporary.name).resolve()   # 相对 PATH 按 os.getcwd() 补全，getcwd 给的是真实路径（Mac 的 /var → /private/var）：期望也用真实路径，单跑不靠别的用例先改过临时目录
         self.tools = self.root / 'PATH 工具'
         self.tools.mkdir()
         for tool in ('metal', 'metallib'):
@@ -189,6 +191,31 @@ for t in ('metal', 'metallib'): sys.stdout.flush(); subprocess.run([os.path.join
                     run.timing.close()
         self.assertNotIn('S2A_METAL_BIN', os.environ, '目录只传给本次编译，不改调用者环境')
 
+    def test_direct_without_library_returns_none(self):
+        """12-05 D-SGRF：没有可抽着色器的款，直连库工具正常退出却不建输出目录 → direct 回 None（按不带直连库出包），
+        不再把不存在的路径交给组工作根建联接（「联接目标不存在」）；建了目录 → 回该目录。期望手写"""
+        repo = self.root / 'repo'
+        script = repo / 'graphics/tools/direct/direct_lib.py'
+        script.parent.mkdir(parents=True)
+        script.write_text('import os, sys\nif os.environ.get("MAKE_LIB") == "1": os.makedirs(sys.argv[2])\n', encoding='utf-8')
+        cur = self.root / 'cur'
+        cur.mkdir()
+        for make, name in (('0', 'none'), ('1', 'built')):
+            env = {k: v for k, v in os.environ.items() if k not in ('S2A_DIRECT_CACHE_ROOT', 'S2A_DIRECT_CACHE')}
+            env['MAKE_LIB'] = make
+            with self.subTest(make=make), patch.dict(os.environ, env, clear=True), patch.object(oneclick_win, 'R', repo), \
+                 patch.object(oneclick_win, 'WIN', False), patch.object(oneclick_win, 'prebuilt', return_value=self.root / 'unused.dll'):
+                run = oneclick_win.Run(self.root / name)
+                try:
+                    got = oneclick_win.direct(run, cur, 'android', 1)
+                    if make == '0':
+                        self.assertIsNone(got)
+                    else:
+                        self.assertEqual(got, run.out / 'direct')
+                        self.assertTrue(got.is_dir())
+                finally:
+                    run.timing.close()
+
     @unittest.skipIf(os.name == 'nt', 'Mac 子进程环境回归仅在 POSIX 宿主运行')
     def test_mac_does_not_export_windows_directory(self):
         repo = self.root / 'mac-repo'
@@ -205,6 +232,26 @@ for t in ('metal', 'metallib'): sys.stdout.flush(); subprocess.run([os.path.join
                 oneclick_win.direct(run, cur, 'mac', 1)
             finally:
                 run.timing.close()
+
+
+class RefreshStep(unittest.TestCase):   # 「准备资源」一步的步序计数（pack/jobs/overall.py ④）：名字同作业层里程碑标签，共几段按阶段清单数
+    def test_name_matches_milestone_label(self):
+        sys.path.insert(0, str(R / 'pack/jobs')); import milestones
+        self.assertEqual(oneclick_win.REFRESH_STEP, dict((m[0], m[1]) for m in milestones.MILESTONES)['refresh'])
+        self.assertEqual(oneclick_win.REFRESH_STEP, milestones.ANDROID_LABELS['refresh'][0])
+
+    def test_units_and_spans(self):
+        # 期望手写：iOS / Mac = 播种 1 + 八个轻阶段 8 = 9；安卓（pack/targets/android/target.json）= 播种 1 + 不在链上的 sysdata、aoc、caps、romfsidx、nacp 5
+        #   + 链上 direct_lib 之前的 direct_profile 1 = 7；直连链关着就不算 direct_profile = 6。每次调用接着上一次的已做完往下报；没设 run.span 不加参数
+        self.assertEqual(oneclick_win.refresh_units('ios'), 9)
+        self.assertEqual(oneclick_win.refresh_units('android'), 7)
+        pkg = oneclick_win.android_package()
+        with patch.object(oneclick_win, 'android_package', return_value=type('P', (), {'refresh_plan': staticmethod(pkg.refresh_plan), 'direct_enabled': staticmethod(lambda: False)})):
+            self.assertEqual(oneclick_win.refresh_units('android'), 6)
+        run = type('Run', (), {})(); run.span = [0, 7]
+        self.assertEqual([oneclick_win.step_span(run, n) for n in (1, 5, 1)],
+                         [['--step-progress', '准备资源,0,7'], ['--step-progress', '准备资源,1,7'], ['--step-progress', '准备资源,6,7']])
+        self.assertEqual(oneclick_win.step_span(type('Run', (), {})(), 1), [])
 
 
 class RmtreeLoud(unittest.TestCase):
@@ -967,9 +1014,15 @@ class AndroidDirect(unittest.TestCase):
         def prebuilt(name): raise Stop(name)
         oneclick_win.prebuilt = prebuilt
         run = oneclick_win.Run(self.t / 'o', None)
-        with contextlib.redirect_stdout(io.StringIO()):
+        ios, android = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(ios):
             self.assertIsNone(self.saved['direct'](run, self.cur, 'ios', 1, 'X'))     # 苹果目标没 Metal：不出库
+        with contextlib.redirect_stdout(android):
             with self.assertRaises(Stop): self.saved['direct'](run, self.cur, 'android', 1, 'X')   # 安卓：过了 Metal 闸，走到取 dsx
+        # 环境检查里 Metal 只提示、不挡（winenv IPA_ONLY）：出 iPhone 包那一步照样说清缺什么、后果、怎么补；安卓一句都不提
+        self.assertIn('【黄】没找到 Metal 开发工具', ios.getvalue())
+        self.assertIn('装好 Metal 开发工具后重新出包', ios.getvalue())
+        self.assertNotIn('Metal', android.getvalue())
     def test_direct_enabled_reads_target_json(self):
         import importlib.util
         spec = importlib.util.spec_from_file_location('pkg_t', R / 'pack/targets/android/package.py'); pkg = importlib.util.module_from_spec(spec); spec.loader.exec_module(pkg)
@@ -978,6 +1031,74 @@ class AndroidDirect(unittest.TestCase):
         f.write_text(json.dumps({'stages': [{'id': 'direct', 'enabled': True}]})); self.assertTrue(pkg.direct_enabled(f))
         self.assertTrue(pkg.direct_enabled(self.t / 'missing.json'))   # 读不出：缺省开
         self.assertTrue(pkg.direct_enabled())   # 仓库现行声明是开的
+
+
+class LinuxAndroid(unittest.TestCase):
+    """⑫ Linux 出包机（只出安卓）走本文件的 Python 编排：解包后同 Windows 判游戏解码器 / GLSLC（没有 Mac 宿主工具模式）；直连翻译库取预编 dsx/libdsx.so、
+    没有就按 graphics/dsx/Makefile 现编 linux/libdsx.so；环境自检不核 Metal / glslang / spirv-cross（苹果离线库才用），C# 件核 dsh_vklib 不核 dsh_batch。期望手写"""
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp()); self.addCleanup(lambda: __import__('shutil').rmtree(self.t, ignore_errors=True))
+        self.saved = {n: getattr(oneclick_win, n) for n in ('WIN', 'LINUX')}
+        self.addCleanup(lambda: [setattr(oneclick_win, n, v) for n, v in self.saved.items()])
+
+    def test_decoder_gates_run_on_linux(self):
+        x = self.t / 'ex'; (x / 'exefs').mkdir(parents=True); (x / 'exefs/main').write_bytes(b'm'); (x / 'unpack.tsv').write_text('title_id\t0100abcd00000000\n')
+        def run_main(win, linux):
+            calls = []
+            stubs = dict(WIN=win, LINUX=linux, env_items=lambda target, shell: [('python', True, '')],
+                         host_decoder_gate=lambda run, x: calls.append('decoder'), glslc_gate=lambda run, x: calls.append('glslc'),
+                         stages=lambda run, game, x, src, own=False: self.t, android_chain=lambda run, game, cur, jobs, tid: (cur, None),
+                         product=lambda run, cur, dlib, w=None: self.t, android=lambda run, root: (self.t / 'program', self.t / 'pack'))
+            with contextlib.ExitStack() as st, contextlib.redirect_stdout(io.StringIO()):
+                st.enter_context(patch.dict(os.environ))   # main() 把 TMP / TEMP / TMPDIR 指到工作目录（isolate_temp）：用例结束还原，不漏给后面的用例
+                st.callback(setattr, tempfile, 'tempdir', tempfile.tempdir)
+                for k, v in stubs.items(): st.enter_context(patch.object(oneclick_win, k, v))
+                rc = oneclick_win.main(['--from-extract', str(x), '--out', str(self.t / f'out{win}{linux}'), '--target', 'android'])
+            return rc, calls
+        self.assertEqual(run_main(False, True), (0, ['decoder', 'glslc']))
+        print('【负对照开始】', flush=True); self.addCleanup(print, '【负对照结束】', flush=True)
+        self.assertEqual(run_main(False, False), (0, []))   # 负对照：改前的判法（只认 WIN）= Mac 那支，Linux 上不判解码器
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX 子进程')
+    def test_direct_uses_libdsx_so(self):
+        repo = self.t / 'repo'; script = repo / 'graphics/tools/direct/direct_lib.py'; script.parent.mkdir(parents=True)
+        script.write_text('import os, sys\nopen(os.path.join(os.path.dirname(sys.argv[2]), "dsx.txt"), "w").write(os.environ.get("DSX_LIB", "无"))\n', encoding='utf-8')
+        cur = self.t / 'cur'; cur.mkdir()
+        pre = self.t / 'Prepare/dsx/libdsx.so'
+        env = {k: v for k, v in os.environ.items() if k not in ('S2A_DIRECT_CACHE_ROOT', 'S2A_DIRECT_CACHE')}
+        def direct(name, linux, prebuilt):
+            made = []
+            real_sh = oneclick_win.Run.sh
+            def sh(run, args, log, **kw):
+                if args[0] == 'make': made.append([str(a) for a in args]); return 0
+                return real_sh(run, args, log, **kw)
+            with patch.dict(os.environ, env, clear=True), patch.object(oneclick_win, 'R', repo), patch.object(oneclick_win, 'WIN', False), \
+                 patch.object(oneclick_win, 'LINUX', linux), patch.object(oneclick_win, 'prebuilt', lambda rel, ident=None: prebuilt.get(rel)), \
+                 patch.object(oneclick_win.Run, 'sh', sh), contextlib.redirect_stdout(io.StringIO()):
+                run = oneclick_win.Run(self.t / name)
+                try: oneclick_win.direct(run, cur, 'android', 1)
+                finally: run.timing.close()
+            return (run.out / 'dsx.txt').read_text(), made
+        self.assertEqual(direct('pre', True, {'dsx/libdsx.so': pre}), (str(pre), []))
+        self.assertEqual(direct('src', True, {}), (str(repo / 'build/dsx/linux/libdsx.so'),
+                                                   [['make', '-s', '-C', str(repo / 'graphics/dsx'), f'ROOT={repo}', str(repo / 'build/dsx/linux/libdsx.so')]]))
+        print('【负对照开始】', flush=True); self.addCleanup(print, '【负对照结束】', flush=True)
+        self.assertEqual(direct('mac', False, {'dsx/libdsx.so': pre}), ('无', []))   # 负对照：改前 Linux 走 Mac 那支，不给 DSX_LIB（直连库按 build/dsx/libdsx.dylib 找）
+
+    def test_env_items_android_only(self):
+        pre = self.t / 'Prepare'
+        def names(win, linux):
+            with patch.object(oneclick_win, 'WIN', win), patch.object(oneclick_win, 'LINUX', linux), patch.dict(os.environ, {'S2A_PREBUILT_TOOLS': str(pre)}):
+                return {row[0]: row[2] for row in oneclick_win.env_items('android', None)}
+        got = names(False, True)
+        self.assertEqual(set(got) & {'metal', 'glslang', 'spirv-cross', 'clang++'}, set())
+        self.assertIn('dsh_vklib', got['prebuilt-dotnet']); self.assertNotIn('dsh_batch', got['prebuilt-dotnet'])
+        self.assertIn('dsx/libdsx.so', got['clang'])
+        self.assertIn('官方源码编', got['zstd-cli'])
+        print('【负对照开始】', flush=True); self.addCleanup(print, '【负对照结束】', flush=True)
+        old = names(True, False)   # 负对照：Windows 判法（改前 Linux 只能走它或 Mac 那支）→ 苹果几项都在、核 dsh_batch 与 dsx.dll
+        self.assertTrue({'metal', 'glslang', 'spirv-cross'} <= set(old))
+        self.assertIn('dsh_batch', old['prebuilt-dotnet']); self.assertIn('dsx/dsx.dll', old['clang'])
 
 if __name__ == '__main__':
     unittest.main()

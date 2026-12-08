@@ -6,13 +6,14 @@
 #   这里在出包机上按设备同一描述离线编好，设备首遇先查随包归档（MTL4Archive 只查不编），命中直接按本笔颜色状态特化，不再后台建。
 #   做法照上游参考实现（MIT）pso_offline.py：每对一个基础管线、Metal 4 管线脚本（.mtl4-json）交 metal-tt。
 # 描述 = 设备 nvn_mtl.m m4_render_desc(d, 拉取顶点, 片元, 无顶点描述, unspec=1)，混合管线只给能用拉取管线的笔建，所以这些字段离线就定得下：
-#   顶点 = <键>_bp 库（容器种类 55，逐键编、入口不带前缀）里的 pull.entry（反射写死 main0，nvn_mtl.m pull_refl_ok）；
+#   顶点 = <键>_bp 库（容器种类 55，逐键编、入口不带前缀）里的 pull.entry（新包 {main0_d, depth runtime}，旧翻译器出的 {main0}；同设备 nvn_mtl.m pull_refl_ok）；
 #   片元 = 库段（种类 0）里 fn_prefix + entry（设备 fs->plib / fs->fn）；函数声明了函数常量的，套一层特化描述、常量全取缺省（设备 spec_probe_fn 同规则：按库里原函数判）；
 #   8 个颜色附件全部留空（Unspecialized；设备 spec_probe_color unspec 同，不再按本笔画布把没绑的写 Invalid——离线不知道画布，写了也对不上）；
 #   不带顶点描述、没有深度 / 模板格式（Metal 4 描述本来就没有）；光栅采样数 1、alpha-to-coverage / alpha-to-one 关、图元拓扑类未指定（写层号的顶点才指定，混合管线不收）。
 #   离线不枚举、交给设备的维度：多重采样（2 / 4 / 8）、开 alpha-to-coverage / alpha-to-one 的笔——描述不同，查归档不中，照旧后台建；
-#   近平面 0 深度模式（游戏调 nvnDeviceSetDepthMode，出包时不知道）的入口 main0_z：文件名带入口名，这里只出 main0（NVN 缺省的 GL 模式），设什么模式的游戏都不会拿错。
-# 文件名 = 设备 hybrid_get 现算：「p」+ sha256("<顶点键>_b\t<片元键>_b\t<顶点入口>") 前 20 字节十六进制，扩展名 .mtl4archive（与计算管线的 .metalarchive 分开：
+#   深度模式不再是一个维度：拉取库只有一个入口 main0_d，深度模式（游戏调 nvnDeviceSetDepthMode，出包时不知道）由设备每笔写进布局块的深度位定（Pull.cs），
+#   GL 与近平面 0 两种游戏查的是同一份；文件名带入口名，入口取自反射 pull.entry（旧翻译器的库只有 main0 / main0_z，照旧只出 main0）。
+# 文件名 = 设备 hybrid_pkg_name 现算：「p」+ sha256("<顶点键>_b\t<片元键>_b\t<拉取入口>") 前 20 字节十六进制，扩展名 .mtl4archive（与计算管线的 .metalarchive 分开：
 #   那种是 Metal 3 MTLBinaryArchive，pso_archive.h par_open_dir 只收 .metalarchive；这种是 Metal 4 MTL4Archive，设备 newArchiveWithURL 打开）。
 # iPhone 包（--plat ios）逐对 lzfse 压缩，文件名再加 .lzfse、不留原样（11-19 实测真实基础管线 lzfse 后约 53%）；设备首遇当场解这一份（nvn_hybrid.inc hybrid_pkg_open：
 #   Foundation 解压 → 临时文件 → 打开 → 立即删，真机 0.41–0.51 ms / 对）。Mac 包（--plat macos）不压：盘位宽裕，省掉设备上写临时文件。
@@ -57,7 +58,6 @@ from progress import Ticker   # 出包进度（S2A_PROGRESS）：这段原先没
 FORMAT = 'base-pipelines 2'   # 改了产物形状（描述、文件名、脚本格式、压缩）就加一，旧缓存全部不中（2：iPhone 逐对 lzfse，缓存存压过的）
 K_B, K_JSON, K_BP = 0, 1, 55   # 库容器种类：库段、反射、拉取式顶点库（graphics/nvn/lib_pack_core.inc）
 PULL_SLOT = 16                 # 布局块槽 = VB_SLOT(0)（nvn_hybrid.inc PULL_SLOT），反射 pull.slot 不是它设备不用
-ENTRY = 'main0'
 EXT = '.mtl4archive'
 WARM = 's2a_warm'   # 首查预热对的文件名（设备 nvn_hybrid.inc hybrid_pkg_warm 同名）：<WARM>.metallib + <WARM>.mtl4archive[.lzfse]
 WARM_SRC = ('#include <metal_stdlib>\nusing namespace metal;\n'   # 无输入、无绑定，只为让设备开局查中一次（函数名设备同名）
@@ -67,7 +67,15 @@ COLOR = ('pixel_format', 'write_mask', 'blending_state', 'alpha_blend_operation'
          'destination_rgb_blend_factor', 'source_alpha_blend_factor', 'source_rgb_blend_factor')
 
 
-def bkey(vs, fs, entry=ENTRY):
+def pull_entry(p):
+    """反射 pull → 设备会用的拉取入口（nvn_mtl.m pull_refl_ok + nvn_hybrid.inc pull_entry）：{main0_d, depth runtime} → main0_d；旧翻译器的 {main0} → main0；
+    槽不是 PULL_SLOT 或认不出 → None（设备不用这支的拉取库）"""
+    if not isinstance(p, dict) or p.get('slot') != PULL_SLOT: return None
+    if p.get('entry') == 'main0_d' and p.get('depth') == 'runtime': return 'main0_d'
+    return 'main0' if p.get('entry') == 'main0' and 'depth' not in p else None
+
+
+def bkey(vs, fs, entry):
     """设备 hybrid_get 的随包文件名（不含扩展名）：vs / fs 是 16 位键"""
     return 'p' + hashlib.sha256(f'{vs}_b\t{fs}_b\t{entry}'.encode()).hexdigest()[:40]
 
@@ -168,12 +176,12 @@ def plan(lib, pairs):
         return js[k]
     for v, f in pairs:
         vj, fj = refl(v), refl(f)
-        p = vj.get('pull') if isinstance(vj, dict) else None   # 没有反射 = 设备载不出这支顶点，更没有拉取库
-        if not (isinstance(p, dict) and p.get('slot') == PULL_SLOT and p.get('entry') == ENTRY) or (int(v, 16), K_BP) not in lib.records:
+        entry = pull_entry(vj.get('pull')) if isinstance(vj, dict) else None   # 没有反射 = 设备载不出这支顶点，更没有拉取库
+        if not entry or (int(v, 16), K_BP) not in lib.records:
             left['顶点没有拉取库'] += 1; continue
         if vj.get('writes_layer') or vj.get('entry_layer'): left['写层号'] += 1; continue   # 设备 layer_out：pull_fn 不给
         if not isinstance(fj, dict) or (int(f, 16), K_B) not in lib.records or not fj.get('entry'): left['片元不在库里'] += 1; continue
-        jobs.append((v, f, ENTRY, (fj.get('fn_prefix') or '') + fj['entry']))
+        jobs.append((v, f, entry, (fj.get('fn_prefix') or '') + fj['entry']))
     return jobs, left
 
 

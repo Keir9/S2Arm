@@ -44,6 +44,8 @@ public sealed class PrivateJobRequest : IDisposable
             created = true;
             file.Write(Encoding.UTF8.GetBytes(json));
             file.Flush(flushToDisk: true);
+            if (!OperatingSystem.IsWindows())
+                File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
             return new(path);
         }
         catch { if (created) File.Delete(path); throw; }

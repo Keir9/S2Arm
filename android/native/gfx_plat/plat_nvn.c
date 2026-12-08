@@ -23,7 +23,8 @@ void nvn_plat_log(int level, const char *cls, const char *text) {
     __android_log_print(prio, "S2Arm", "%snvk %s: %s", level == NVN_PLAT_LOG_RED ? "【红】" : "", cls ? cls : "", text ? text : "");
     // 调试入口开着时同一行也写进本局的宿主日志文件（标准错误已接到 host-*.log）。系统日志在真机上会整段丢掉某个进程的行
     // （一晚上遇到五次「游戏在跑、logcat 里这个进程 0 行」，宿主日志文件完好），读数不能只押在它上面。
-    if (s2a_debug_entries_open()) {
+    // 红行不看调试入口、一律进宿主日志：设备丢失这类报告只进 logcat 时，真机 logcat 整段丢行，宿主日志里一行没有（片头停帧那局 host.log 0 行 nvk）
+    if (level == NVN_PLAT_LOG_RED || s2a_debug_entries_open()) {
         // 托管层也往同一个 fd 写。stdio 能把一条长行分段；让头、正文和换行共用一次追加。
         const char *prefix = level == NVN_PLAT_LOG_RED ? "[s2a] 【红】nvk " : "[s2a] nvk ";
         struct iovec parts[] = {
@@ -70,6 +71,12 @@ extern void s2a_android_guest_host_safepoint_quiesce(void (*)(void)) __attribute
 void nvn_plat_safepoint_quiesce(void (*quiesce)(void)) {
     if (s2a_android_guest_host_safepoint_quiesce) s2a_android_guest_host_safepoint_quiesce(quiesce); else nvn_plat_safepoint();
 }
+// 宿主阻塞段（nvn_plat.h）：驱动编管线时本线程登记安全等待，停世界不等它（驱动编一条计算管线可超过 2 秒的停稳预算，
+//   以前整局主动中止）；结束时撤销登记、有事务就停到事务结束。
+extern void s2a_android_guest_host_wait_begin(void) __attribute__((weak));
+extern void s2a_android_guest_host_wait_end(void) __attribute__((weak));
+void nvn_plat_host_block_begin(void) { if (s2a_android_guest_host_wait_begin) s2a_android_guest_host_wait_begin(); }
+void nvn_plat_host_block_end(void) { if (s2a_android_guest_host_wait_end) s2a_android_guest_host_wait_end(); }
 
 const char *nvn_plat_dir(int which) {
     if (which == NVN_PLAT_DIR_CACHE) return nvk_session_cache_dir();

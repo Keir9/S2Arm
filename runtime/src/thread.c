@@ -989,6 +989,8 @@ static void set_qos(qos_class_t want) {
     pthread_get_qos_class_np(pthread_self(), &got, &rp);
     if (rc || got != want) { static _Atomic int n; if (!atomic_fetch_add(&n, 1)) LOG("【红】游戏线程 QoS 设 %#x 失败：rc=%d 读回 %#x", want, rc, got); }
 }
+#elif defined(__ANDROID__)
+int s2a_android_set_thread_nice(int nice_value) __attribute__((weak));
 #endif
 #if defined(__APPLE__)
 // 时钟抢占 tramp 的专用栈（#515）：tramp 是 C 代码，原先跑在被抢线程的游戏栈上、只从原 sp 往下让 256 字节。游戏可以把活数据留在 sp 以下
@@ -1033,6 +1035,8 @@ static void *thread_main(void *p) {
     thr_t *t = p;
 #if defined(__APPLE__)
     set_qos(guest_qos(0, t->mask));
+#elif defined(__ANDROID__)
+    if (s2a_android_set_thread_nice) s2a_android_set_thread_nice(t->mask == (1ull << 3) ? 4 : 2);
 #endif
     thread_bind_host(t);
     glock(); while (!t->started && !atomic_load(&g_session_stop)) thread_condition_wait(t, &t->cv, NULL); pthread_mutex_unlock(&G);
@@ -1287,6 +1291,8 @@ uint32_t s2a_thread_main_init(void) {
     set_qos(guest_qos(1, 7));
     atomic_store(&g_main_mach, pthread_mach_thread_np(pthread_self()));   // 心跳读它的调度档 / 当前优先级（s2a_guest_main_sched）
     if (wg_on() && g_wg_mode != 2) wg_join_self("游戏主线程");
+#elif defined(__ANDROID__)
+    if (s2a_android_set_thread_nice) s2a_android_set_thread_nice(0);
 #endif
     thread_bind_host(t);
 #if (defined(__ANDROID__) || defined(__OHOS__))
@@ -1927,6 +1933,8 @@ static void *preempt_watchdog(void *a) {
     // （gate-host 高负载下 t_thread ⑫ 偶发红就是这个）。设成与游戏主线程同档的最高用户 QoS，保证不被挪能效核。
 #if defined(__APPLE__)
     s2a_qos_set_self(S2A_QOS_PREEMPT_WATCHDOG);
+#elif defined(__ANDROID__)
+    if (s2a_android_set_thread_nice) s2a_android_set_thread_nice(0);
 #endif
     long per_ns = 500000;              // 周期缺省 0.5 ms；量抢占延迟分布 / 调优时可用 S2A_PREEMPT_PERIOD_US 配（微秒）
     const char *pv = getenv("S2A_PREEMPT_PERIOD_US");
@@ -2106,6 +2114,21 @@ static _Atomic int g_unpaired_n;   // 回客体时发现 DM_BLOCK 未配对的�
 //   重新制造环路（外层宿主函数还持着锁时取核），比原本的 bug 更隐蔽。
 //   纯宿主线程（无槽）走尾跳、根本不进这里；下面的 thread_current_or_null 是双保险。
 //   先 park 再取核，同 svc_exit：park 内先 core_release 再等恢复，反了就是暂停期间白占一个核。
+// 门里的暂停停靠点（gate.c：读计数器门、自旋闸返回前调；#2253 D-J8E3 PICO PARK 2）：按计数器忙等的游戏线程几乎全部时间在门块 / 宿主
+//   （s2a_tick_wait 满 2 ms 后睡）里，暂停方 Mach 挂起只收停在模块原代码上的现场（门块借着 x29 / x30），2 秒内撞不上就判死——
+//   0.7.1 iPad 上 SuspendThread 重试 74035 次，最后一次挂在门块返回点（pc = lr，补丁区）。这里认 SetThreadActivity 暂停（与生命周期冻结，
+//   同 s2a_guest_return），自己停进 pause_park；上下文取门帧（thr_context3 的门帧分支：pmach 在恢复时已清），pc = 原指令 + 4 =
+//   门返回后接着执行的位置，计数器值已写进目标寄存器（调用方在算完之后调）。停完恢复原来的门帧记录（这条线程不在系统调用里，svc_regs
+//   之前那份照旧给下一次系统调用前的读者）。即时存档冻结不在这里停（park_at 1 / 2 是系统调用入口 / 出口语义），同 s2a_guest_return
+void s2a_gate_stop(uint64_t *regs, uint64_t orig) {
+    thr_t *t = thread_current_or_null(); if (!t) return;
+    if (!atomic_load(&t->pause) && !(atomic_load(&g_frz) && !atomic_load(&g_snap_frz))) return;
+    uint64_t *sr = t->svc_regs, sp = t->svc_pc; int had = t->held_core != 0;
+    t->svc_regs = regs; t->svc_pc = orig; t->park_at = 0;
+    pause_park(t);
+    t->svc_regs = sr; t->svc_pc = sp;
+    if (had) core_acquire(t);
+}
 void s2a_guest_return(void) {
     if (!lazy_core()) return;
     thr_t *t = thread_current_or_null(); if (!t) return;
@@ -3016,6 +3039,8 @@ static void *snap_thread_main(void *arg) {
     snap_thr_rec *r = &g_snap_thr[(uintptr_t)arg]; thr_t *t = g_snap_t[(uintptr_t)arg];
 #if defined(__APPLE__)
     set_qos(guest_qos(t->is_main, t->mask));
+#elif defined(__ANDROID__)
+    if (s2a_android_set_thread_nice) s2a_android_set_thread_nice(t->is_main ? 0 : (t->mask == (1ull << 3) ? 4 : 2));
 #endif
     if (pthread_setspecific(g_keythr, t)) die("恢复线程 TSD 失败");
     { char nm[24]; snprintf(nm, sizeof nm, "nx-%llu", (unsigned long long)t->id); pthread_setname_np(nm); }
@@ -3396,8 +3421,10 @@ static int svc_thread_impl(thr_t *me, int num, uint64_t *regs) {
         // 还没进游戏代码：算在系统调用里（调度计数不把「已启动、未到 thread_main 取核」的空窗记成不持核在跑），游戏入口线程进门 svc_exit 取核时清
         atomic_store(&t->in_svc, 1);
         t->entry = regs[1]; t->arg = regs[2]; t->stack_top = regs[3] & ~0xFull;
-        t->prio = (int)regs[4]; t->core = (int)regs[5]; t->mask = t->core >= 0 ? 1ull << t->core : 7;
-        if (hz_core() && t->core == -2) { t->core = g_def_core; t->mask = 1ull << g_def_core; }
+        // 理想核 -2 = 进程缺省核：照 Ryujinx Syscall.CreateThread / Horizon 建线程时就换成 NPDM 缺省核，不存 -2（D-X7FR：原先只在 S2A_HZ_CORE 下换，平时存 -2，
+        //   游戏随后 SetThreadCoreMask(-3 不改理想核, 0x7) 拿 -2 查掩码 → InvalidCombination 0xE801、起局即 Break）。掩码在没开 S2A_HZ_CORE 时仍放宽到全部核（调度不模拟）
+        t->prio = (int)regs[4]; t->core = (int)regs[5] == -2 ? g_def_core : (int)regs[5]; t->mask = (int)regs[5] >= 0 ? 1ull << t->core : 7;
+        if (hz_core() && (int)regs[5] == -2) t->mask = 1ull << g_def_core;
         t->base_prio = t->prio;
         glock(); t->handle = h_new(S2A_OBJ_THREAD, t, 0); if (t->handle) { t->id = g_next_id++; t->all = g_all; g_all = t; } pthread_mutex_unlock(&G);
         if (!t->handle) { pthread_cond_destroy(&t->cv); free(t); regs[0] = R_OUT_OF_RES; return 1; }
@@ -3460,7 +3487,7 @@ static int svc_thread_impl(thr_t *me, int num, uint64_t *regs) {
         regs[0] = t ? 0 : R_BAD_HANDLE; pthread_mutex_unlock(&G); return 1; }
     case 0x0E: { glock(); thr_t *t = h_obj((uint32_t)regs[2], S2A_OBJ_THREAD);
                  regs[0] = t ? 0 : R_BAD_HANDLE; regs[1] = t ? (uint64_t)(uint32_t)t->core : 0; regs[2] = t ? t->mask : 0; pthread_mutex_unlock(&G); return 1; }
-    case 0x0F: {  // SetThreadCoreMask(w0, w1 理想核, x2 掩码)：-1 = 用进程缺省、-2/-3 = 不改理想核；宿主只记账
+    case 0x0F: {  // SetThreadCoreMask(w0, w1 理想核, x2 掩码)：-1 = 不指定、-2 = 进程缺省核、-3 = 不改理想核；宿主只记账
         // 校验照 Ryujinx Syscall.SetThreadCoreMask（-2 的「改成进程缺省核 + 只许该核」语义属调度，留在批 D）：
         //   掩码超出 NPDM 允许核 → InvalidCpuCore；掩码 0 → InvalidCombination；理想核 ≥ 核数时只许 -1 / -3，否则 InvalidCpuCore；理想核不在掩码里 → InvalidCombination
         // 回错时记一行（D-577X / D-NMED：起局即以 0xE801 中止，日志里没有参数，分不出是哪条校验）：参数、NPDM 允许核 / 缺省核、核数；-3 那条另带线程原理想核
@@ -3482,6 +3509,7 @@ static int svc_thread_impl(thr_t *me, int num, uint64_t *regs) {
             int *pc = t->pinned ? &t->pin_core : &t->core;   // 钉核期间只改钉前存的那份，解钉时生效（Ryujinx 同）
             //   原理想核是 -1 时，Ryujinx 的 1UL << -1 与 Horizon（arm64 移位按 64 取模）都查第 63 位 → 实际总是 InvalidCombination，照抄
             if (c == -3 && !(m >> (*pc & 63) & 1)) { int oc = *pc; pthread_mutex_unlock(&G); CM_REJECT(0xE801, "不改理想核（-3），原理想核不在新掩码里", oc); return 1; }
+            if (c == -2) c = g_def_core;   // -2 同建线程：换成进程缺省核（Ryujinx Syscall.SetThreadCoreMask）；掩码在没开 S2A_HZ_CORE 时照游戏给的记
             if (c >= 0 || c == -1) *pc = c;
             if (m) { if (t->pinned) t->pin_mask = m; else t->mask = m; } }
         pthread_mutex_unlock(&G);

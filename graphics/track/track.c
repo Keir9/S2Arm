@@ -113,6 +113,22 @@ static _Atomic uint64_t g_faults, g_preps, g_events, g_mprotects, g_heals, g_rac
 static uint8_t *_Atomic g_snapc[MAXCHUNK]; static _Atomic uint64_t g_slot_bits[MAXCHUNK][CHUNK / 64]; static int g_maxchunk = MAXCHUNK;
 static _Atomic uint64_t g_snap_live, g_snap_peak, g_snap_chunks, g_snap_freed; static _Atomic uint8_t g_chunk_used[MAXCHUNK];
 static inline uint8_t *snap_at(unsigned k) { return atomic_load(&g_snapc[k / CHUNK]) + (size_t)(k % CHUNK) * SUB; }
+// 快照池的块放宿主高位区（12-05 D-634Z：iPhone 6 GB 起局低区只剩 86 MB、最大一块 20 MB，32 MB 的第一块 mmap(NULL) 失败，nninitStartup 里 abort）。
+//   高位区 = 窗口外、GC 用不上的宿主地址（原生层 s2a_host_hi_range，直连库段同法：graphics/nvn/lib_pack.inc lp_map）：带地址提示 mmap、核落点，
+//   不在区里就放掉、退回 mmap(NULL)。区间在 init_once 里取一次存下（取它要 dlsym，缺页 / 信号路径里只能用存下的数）；取不到（单测 / 回放、没占窗口）= 只走低区。
+//   g_snap_low：哪些块落在低区，只这些记低区账
+static uint64_t g_hi_lo, g_hi_top; static _Atomic uint8_t g_snap_low[MAXCHUNK];
+static uint8_t *snap_chunk_map(int *low) {
+    size_t len = (size_t)CHUNK * SUB; *low = 0;
+    if (g_hi_top > g_hi_lo && len <= g_hi_top - g_hi_lo) {
+        void *m = mmap((void *)(uintptr_t)g_hi_lo, len, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0); uint64_t a = (uint64_t)(uintptr_t)m;
+        if (m != MAP_FAILED && a >= g_hi_lo && a + len <= g_hi_top) return m;
+        if (m != MAP_FAILED) munmap(m, len);
+    }
+    void *m = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    if (m == MAP_FAILED) return NULL;
+    *low = 1; return m;
+}
 static _Atomic uint64_t g_psnaps, g_pfull, g_psame, g_pruns, g_pbytes, g_ucw_hit, g_ucw_inter, g_restore_b;
 // 诊断 S2A_TRACK_READFLUSH=1（缺省关）：含 GPU 改过子页（act & want）的页设不可读，游戏代码读也先回写（Ryujinx 原版语义：NONE 级读写都拦）。
 // 缺省只拦写（「精确地址免读回」：CPU 读 GPU 改过的数据拿到的是回写前的字节）——客体拿到 GPU 结果靠凑巧有一次写触发整页回写（八方2：GPU 线程写信号量顺带回写同页）。
@@ -255,9 +271,9 @@ static void (*g_lowva_note)(int, int64_t); static int g_lowva_id;   // 低区账
 static int slot_get(void) {
     for (int c = 0; c < g_maxchunk; c++) {
         if (!atomic_load(&g_snapc[c])) {
-            uint8_t *p = mmap(NULL, (size_t)CHUNK * SUB, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0); if (p == MAP_FAILED) return -1;
+            int low; uint8_t *p = snap_chunk_map(&low); if (!p) return -1;
             uint8_t *exp = NULL;
-            if (atomic_compare_exchange_strong(&g_snapc[c], &exp, p)) { atomic_fetch_add(&g_snap_chunks, 1); if (g_lowva_note) g_lowva_note(g_lowva_id, (int64_t)CHUNK * SUB); }
+            if (atomic_compare_exchange_strong(&g_snapc[c], &exp, p)) { atomic_fetch_add(&g_snap_chunks, 1); atomic_store(&g_snap_low[c], (uint8_t)low); if (low && g_lowva_note) g_lowva_note(g_lowva_id, (int64_t)CHUNK * SUB); }
             else munmap(p, (size_t)CHUNK * SUB);
         }
         for (unsigned w = 0; w < CHUNK / 64; w++) { uint64_t b = atomic_load(&g_slot_bits[c][w]);
@@ -1037,12 +1053,18 @@ static void init_once(void) {
     { const char *e = getenv("S2A_GPU_READFLUSH"); g_walias = e && *e == '1'; }
     { const char *e = getenv("S2A_TRACK_EMUL_STORE"); if (!(e && *e == '0')) { ebm_alloc(); atomic_store(&g_es_on, 1); TLOG("拦写模拟：开（缺省；S2A_TRACK_EMUL_STORE=0 关）——写到 GPU 改过子页、不碰 GPU 改过字节的写在缺页里替游戏做，不回写不等 GPU"); } }
     uintptr_t pg = (uintptr_t)getpagesize(); unsigned subs = (unsigned)(pg / SUB); if (subs > 8 || subs < 1 || (pg & (pg - 1)) || pg % SUB) FATAL("宿主页 %#lx 不支持", (unsigned long)pg);
-    { uint8_t *p = mmap(NULL, (size_t)CHUNK * SUB, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0); if (p == MAP_FAILED) FATAL("快照池分配失败");
-      atomic_store(&g_snapc[0], p); atomic_store(&g_snap_chunks, 1); }
+    { int (*hi)(uint64_t *, uint64_t *) = (int (*)(uint64_t *, uint64_t *))dlsym(RTLD_DEFAULT, "s2a_host_hi_range");   // 宿主高位区（见 snap_chunk_map）
+      uint64_t lo = 0, top = 0; if (hi && hi(&lo, &top) > 0) { g_hi_lo = lo; g_hi_top = top; } else g_hi_lo = g_hi_top = 0; }
+    int low0; { uint8_t *p = snap_chunk_map(&low0);
+      if (!p) { uint64_t t = 0, b = 0; void (*holes)(uint64_t *, uint64_t *) = (void (*)(uint64_t *, uint64_t *))dlsym(RTLD_DEFAULT, "s2a_low_holes"); if (holes) holes(&t, &b);
+        FATAL("快照池分配失败：%llu MB 一块，高位区 %#llx-%#llx 放不下、低区空洞合计 %llu MB 最大一块 %llu MB", (unsigned long long)(CHUNK * SUB >> 20),
+              (unsigned long long)g_hi_lo, (unsigned long long)g_hi_top, (unsigned long long)(t >> 20), (unsigned long long)(b >> 20)); }
+      atomic_store(&g_snapc[0], p); atomic_store(&g_snap_low[0], (uint8_t)low0); atomic_store(&g_snap_chunks, 1); }
     { const s2a_lowva_api *(*get)(void) = (const s2a_lowva_api *(*)(void))dlsym(RTLD_DEFAULT, "s2a_lowva");   // 低区账（原生层）：取不到（单测 / 回放）不记账
-      if (get) { const s2a_lowva_api *a = get(); if (!g_lowva_note) g_lowva_id = a->user("写跟踪快照池", NULL, NULL); a->note(g_lowva_id, (int64_t)CHUNK * SUB); g_lowva_note = a->note; } }
+      if (get) { const s2a_lowva_api *a = get(); if (!g_lowva_note) g_lowva_id = a->user("写跟踪快照池", NULL, NULL); if (low0) a->note(g_lowva_id, (int64_t)CHUNK * SUB); g_lowva_note = a->note; } }
     g_shift = (uintptr_t)__builtin_ctzl(pg); g_subs = subs; g_pg = pg;   // g_pg 最后写：缺页路径以它判「已初始化」
-    TLOG("精确写跟踪：宿主页 %#lx，子页 %#llx，%u 子页 / 页，快照槽每块 %d、按需增到 %d 块", (unsigned long)pg, SUB, subs, CHUNK, g_maxchunk);
+    TLOG("精确写跟踪：宿主页 %#lx，子页 %#llx，%u 子页 / 页，快照槽每块 %d、按需增到 %d 块；首块在%s（宿主高位区 %#llx-%#llx）", (unsigned long)pg, SUB, subs, CHUNK, g_maxchunk,
+         atomic_load(&g_snap_low[0]) ? "低区" : "高位区", (unsigned long long)g_hi_lo, (unsigned long long)g_hi_top);
 }
 void s2a_track_prepare(void) {
     pthread_mutex_lock(&g_mu); init_once(); pthread_mutex_unlock(&g_mu);
@@ -1712,6 +1734,9 @@ int s2a_track_sub_state(uint64_t addr) {
          | (atomic_load(&l->watch[LI(pn)]) & b ? 4 : 0) | (atomic_load(&l->act[LI(pn)]) & b ? 8 : 0);
 }
 // 单测：把快照池块数上限压小（验槽满退回）；只在第一次 reprotect 之前或块数不超过已有时调
+#ifdef S2A_TRACK_TEST
+uintptr_t s2a_track_test_snap_base(int c, int *low) { *low = atomic_load(&g_snap_low[c]); return (uintptr_t)atomic_load(&g_snapc[c]); }   // 快照池第 c 块地址与是否在低区（单测）
+#endif
 void s2a_track_test_snap_chunks(int n) { g_maxchunk = n < 1 ? 1 : n > MAXCHUNK ? MAXCHUNK : n; }
 
 int s2a_track_reset_session(void) {
@@ -1730,8 +1755,8 @@ int s2a_track_reset_session(void) {
     for (int c = 0; c < MAXCHUNK; c++) {
         uint8_t *p = atomic_load(&g_snapc[c]);
         if (p && munmap(p, (size_t)CHUNK * SUB)) { int e = errno; pthread_mutex_unlock(&g_mu); return e; }
-        if (p && g_lowva_note) g_lowva_note(g_lowva_id, -(int64_t)CHUNK * SUB);
-        atomic_store(&g_snapc[c], NULL);
+        if (p && atomic_load(&g_snap_low[c]) && g_lowva_note) g_lowva_note(g_lowva_id, -(int64_t)CHUNK * SUB);
+        atomic_store(&g_snapc[c], NULL); atomic_store(&g_snap_low[c], 0);
         for (int w = 0; w < CHUNK / 64; w++) atomic_store(&g_slot_bits[c][w], 0);
         atomic_store(&g_chunk_used[c], 0);
     }

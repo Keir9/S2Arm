@@ -14,7 +14,10 @@ public static class JobReportClient
         info.Environment["S2A_REPORT_EXTRA"] = extraJson;
         var game = gameId is null ? "" : " --game \"%S2A_UI_GAME%\"";
         var scope = operations.Count == 0 ? "" : " --operations \"%S2A_UI_OPERATIONS%\"";
-        info.Arguments = "/d /v:off /s /c \"\"%S2A_UI_RUNTIME%\\s2arm_env.cmd\" && cd /d \"%S2A_UI_ENGINE%\" && python -X utf8 pack/jobs/main.py report --private-root \"%S2A_UI_PRIVATE%\"" + game + scope + "\"";
+        var gameLinux = gameId is null ? "" : " --game \"$S2A_UI_GAME\"";
+        var scopeLinux = operations.Count == 0 ? "" : " --operations \"$S2A_UI_OPERATIONS\"";
+        info.Arguments = EnvironmentProbe.Arguments("python -X utf8 pack/jobs/main.py report --private-root \"%S2A_UI_PRIVATE%\"" + game + scope,
+            "python3 -X utf8 pack/jobs/main.py report --private-root \"$S2A_UI_PRIVATE\"" + gameLinux + scopeLinux);
         using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         try
         {

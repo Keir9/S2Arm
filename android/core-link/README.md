@@ -30,6 +30,8 @@ python3 android/core-link/link_symbols.py [--mode diagnostic|game|all] \
 - 缺一个入口就逐条打【红】点名符号和 C# 引用处（文件:行），退出非零；同一符号多个
   强定义也报红。`s2a_opus` / `s2a_vpx` 的第三方 `opus_*` / `vpx_*` 入口来自
   `codecs/build.sh` 抓取的归档，静态检查只核对本仓库 shim 的 `s2a_*` 包装。
+  `libs2a_dav1d.a`（AV1）没有 C# 入口，只被直连视频解码按弱符号引用，不在本检查里；
+  链接输入里有它时由 `CodecArchives.cmake` 的 `s2a_android_codec_force_shims` 加 `-u s2a_av1_open` 强制取入。
   `NativeLibrary.GetExport/TryGetExport` 是运行时查找，不是静态链接判据，报告里只计数。
 - 有 NDK 29 + CMake 时，再生成一个只含引用（和 C# 导出占位）的探针 C 文件，把
   生产原生源清单链成 `libs2arm_android.so`，用 `ld.lld -z defs` 的 undefined symbol

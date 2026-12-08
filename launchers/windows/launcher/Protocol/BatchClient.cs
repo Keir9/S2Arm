@@ -18,7 +18,8 @@ public sealed record BatchItem(string GameId, string Name, IReadOnlyList<string>
 }
 
 /// <summary>按款数的汇总（batch.py summary）；Done = 没有还没出完的、也没暂停。</summary>
-public sealed record BatchSummary(int Total, int Completed, int Failed, int Cancelled, int Pending, bool Done);
+/// <param name="Unsent">包出好了、只是没推上手机的款数（已含在 Completed 里；batch.py summary 出包与推送分开算）</param>
+public sealed record BatchSummary(int Total, int Completed, int Failed, int Cancelled, int Pending, bool Done, int Unsent = 0);
 
 /// <summary>后端给出的下一步：哪款的哪个平台。</summary>
 public sealed record BatchStep(string GameId, string Platform);
@@ -27,7 +28,7 @@ public sealed record BatchStep(string GameId, string Platform);
 /// <summary>batch.py show / 各命令打印的批次。</summary>
 public sealed record BatchState(IReadOnlyList<BatchItem> Items, string? Location, string? Paused, BatchStep? Next, BatchSummary Summary)
 {
-    public static readonly string[] Platforms = ["iphone", "mac"];
+    public static readonly string[] Platforms = ["iphone", "mac", "appletv", "android"];   // 同 pack/jobs/batch.py PLATFORMS：原先只认两种，批里带安卓整页读不出
     public static readonly string[] States = ["pending", "running", "completed", "failed", "cancelled"];
 
     /// <summary>还没出完的款数（还有平台没出的 + 取消的；暂停着时失败的也算，等「重试」）：顶栏「上次还有 N 款没出完」（同 Mac，审计 P1-168）。</summary>
@@ -65,7 +66,7 @@ public sealed record BatchState(IReadOnlyList<BatchItem> Items, string? Location
         if (!root.TryGetProperty("summary", out var s) || s.ValueKind != JsonValueKind.Object) throw new FormatException("批次缺 summary。");
         int Count(string key) => s.TryGetProperty(key, out var v) && v.ValueKind == JsonValueKind.Number ? v.GetInt32() : 0;
         var summary = new BatchSummary(Count("total"), Count("completed"), Count("failed"), Count("cancelled"), Count("pending"),
-            s.TryGetProperty("done", out var d) && d.ValueKind == JsonValueKind.True);
+            s.TryGetProperty("done", out var d) && d.ValueKind == JsonValueKind.True, Count("unsent"));
         return new(list, Text(batch, "location"), Text(batch, "paused"), next, summary);
     }
 

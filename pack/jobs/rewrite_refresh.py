@@ -37,8 +37,9 @@ MODULE = re.compile(r"(main|sdk|subsdk[0-9])")
 SGRADE_TABLES = ("cpatch.tsv", "cpatch_rows.tsv", "cpatch_excluded.tsv")   # 随包表（runtime/src/cpatch.c 读 cpatch.tsv）+ 改写用的补丁行表：一起换，kit 里的配方才与产物一致（按配方现建 kit 要用它，11-16）；另有 cheat-src.*（金手指原文随包）
 OUTPUTS = ("patched.bin", "fixups.tsv", "gates.tsv", "sites.tsv", "gaps.tsv", "widen.tsv", "code_patch.tsv")
 # 受这次（或往后）改写器修复影响的必改点类别：x18_spdyn（11-11 栈指针动态改写修复）、pacga（11-17 确定性指针认证：较新 Switch 2 SDK
-#   切纤程把 pacga 校验值存进内存，宿主密钥每进程不同，即时快照换进程恢复后校验不过；改写器把它换成固定密钥实现）
-AFFECTED = re.compile(r"'(?:x18_spdyn|pacga)':\s*(\d+)")
+#   切纤程把 pacga 校验值存进内存，宿主密钥每进程不同，即时快照换进程恢复后校验不过；改写器把它换成固定密钥实现）、
+#   pac_* / ldra（12-06 指针认证去密钥 #2542 / #2612：签名 / 认证 / 带认证的返回跳转取数全部换成不依赖密钥的普通指令）
+AFFECTED = re.compile(r"'(?:x18_spdyn|pacga|pac_[a-z_]+|ldra)':\s*(\d+)")
 # 分配器初始化闸（11-20，改写器 sdk_sainit，宿主 svc_mem.c s2a_sainit_gate）：sdk 里 StandardAllocator 初始化入口挂门，窗口放不下
 #   开局大区时宿主把预留压小。几乎每款 sdk 都有这几个导出，但只有出包静态认出开局大区的款（addr_need.tsv「别名区GB」> 0）用得上：
 #   只有这些款算受影响、换 sdk 产物，并按同一套识别重出地址表（多一行「大区来源」，宿主据此不弹「地址不够」页）；其余款不换
@@ -113,20 +114,23 @@ def rewriter_bin(c):
     return path
 
 
-def original_exefs(c, game, work):
+def original_exefs(c, game, work, kit=None):
     """这款的原始 exefs 目录；取不到（原件不在 / 不是 NSP、XCI）→ None。
-    顺序：共用解包目录 → 这款的 Mac 运行版本自带的 exefs/（出过 Mac 版的款，原件删了 / 外接盘没插也能补 S 级优化）→ 从原件只解 exefs"""
+    顺序：共用解包目录 → 这款的 Mac 运行版本自带的 exefs/（出过 Mac 版的款，原件删了 / 外接盘没插也能补 S 级优化）→ 从原件只解 exefs。
+    给了 kit：只认和它同一构建的原始程序（programs.build_matches），别的版本的一律跳过，原件解出来是别的版本也不用、不存 → None"""
     from build import extract_valid, shared_dir
     from library import selected_packages, source_path
+    import programs
     import sgrade
+    ok = lambda d: d is not None and (kit is None or programs.build_matches(d, kit))
     saved = sgrade.saved_program(c, game["id"])   # 出包时存下的原始程序（pack/jobs/sgrade.py）：有就不用回原件
-    if saved:
+    if ok(saved):
         return saved
-    if extract_valid(c, game):
+    if extract_valid(c, game) and ok(shared_dir(c, game) / "extract/exefs"):
         return shared_dir(c, game) / "extract/exefs"
     try:
         mac = layout.image_mac(c, game["id"], create=False) / "exefs"
-        if (mac / "main").is_file() and (mac / "main.npdm").is_file():
+        if (mac / "main").is_file() and (mac / "main.npdm").is_file() and ok(mac):
             return mac
     except (OSError, Failure):
         pass
@@ -136,9 +140,11 @@ def original_exefs(c, game, work):
     #   调用方（check_and_update 外层只接 Failure / OSError / SubprocessError）按这一款「没补上」记，不让整轮升级作业崩掉
     try:
         if formats and formats <= {"nup"}:
-            return _original_nup_exefs(c, game, packages, work)
+            x = _original_nup_exefs(c, game, packages, work)
+            return x if ok(x) else None
         if formats and formats <= {"dump", "extract", "loose"}:
-            return _original_tree_exefs(c, game, packages, work)
+            x = _original_tree_exefs(c, game, packages, work)
+            return x if ok(x) else None
     except (ValueError, RuntimeError, KeyError, IndexError, struct.error) as e:
         raise Failure(str(e)) from e
     if any(p.get("format") for p in packages if p.get("format") not in (None, "nsp", "xci", "nsz", "xcz")):
@@ -160,7 +166,7 @@ def original_exefs(c, game, work):
         work / "exefs.log",
         c.env(),
     )
-    if not (out / "exefs/main").is_file():
+    if not (out / "exefs/main").is_file() or not ok(out / "exefs"):   # 导入的原件不是出这份 kit 的那一版：不用、不存
         return None
     return sgrade.save_program(c, game["id"], out / "exefs") or out / "exefs"   # 从原件解出来的存一份，下次不用回原件
 
@@ -525,6 +531,10 @@ def sgrade_rewrite(c, game, base, exefs, target, work, plain=False):
 
 
 SGRADE_CACHE_KEEP = 6   # S 级改写产物缓存留几份（按最近用到排，多的删最旧的）
+# 不进 S 级改写缓存键的 kit 文件（12-07）：改写器 / 出表 / 补丁库都不读，每次出包或装机却会变——seed.txt 是出包来源标签（解包路径 + 种子号 + 时刻），
+#   sgrade_state.json 是装机补完 S 级后才写进 kit 的状态，save-identity.json 是存档身份。原先连它们一起哈希，同一程序同一补丁库换一次产物就不命中
+#   （真机测试链同一款缓存条目之间只差 seed.txt，每局整份重改）
+SGRADE_KEY_SKIP = ("seed.txt", "sgrade_state.json", "save-identity.json")
 
 
 def sgrade_cached(c, game, base, exefs, target, work, key, tid, plain=False):
@@ -538,7 +548,8 @@ def sgrade_cached(c, game, base, exefs, target, work, key, tid, plain=False):
             h.update(b"x/" + p.name.encode() + b"\0" + p.read_bytes() + b"\0")
     skip = tuple("." + e for e in OUTPUTS)
     for p in sorted(Path(base).iterdir()):
-        if p.is_file() and not p.name.endswith(skip) and not p.name.startswith(("cpatch", "cheat-src.")) and p.suffix != ".log" and not p.name.endswith((".rw", ".rwold")):
+        if p.is_file() and not p.name.endswith(skip) and not p.name.startswith(("cpatch", "cheat-src.")) and p.suffix != ".log" and not p.name.endswith((".rw", ".rwold")) \
+                and p.name not in SGRADE_KEY_SKIP:
             h.update(b"b/" + p.name.encode() + b"\0" + p.read_bytes() + b"\0")
     top = Path(c.private) / "cache" / "sgrade"; d = top / h.hexdigest()[:24]
     meta = d / "done.json"
@@ -718,14 +729,17 @@ def check_and_update(c, gid, kit, target, rid, ignore_rewriter=False):
     info = layout.game_info(c, gid)
     side = info.get("ios") or {}
     key = ios_key(c, gid, rid)
-    if _current(side.get("rewriterId"), side.get("sgradeKey"), rid, key, ignore_rewriter) and side.get("tablesId", "") == tables_id(c, game_bid(c, gid), gid):
+    import programs
+    kb = programs.kit_main_build(kit)[:16].upper()   # 记录里的构建号与 kit 的对不上（旧版拿错配的原始程序改过）：不算「没变」，按 kit 的构建重核
+    if _current(side.get("rewriterId"), side.get("sgradeKey"), rid, key, ignore_rewriter) and side.get("tablesId", "") == tables_id(c, game_bid(c, gid), gid) \
+            and (not kb or not side.get("mainBid") or side["mainBid"].upper() == kb):
         return "skip"
     game = next((g for g in c.catalog()["games"] if g["id"].upper() == gid.upper()), None)
     if game is None or not (kit / "main.patched.bin").is_file():
         return "unavailable"
     with tempfile.TemporaryDirectory(dir=c.private) as tmp:
         work = Path(tmp)
-        exefs = original_exefs(c, game, work)
+        exefs = original_exefs(c, game, work, kit=kit)
         if exefs is None:
             return "unavailable"
         bid = (Path(exefs) / "main").read_bytes()[0x40:0x48].hex().upper()

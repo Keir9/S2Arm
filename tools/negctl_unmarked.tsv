@@ -32,7 +32,6 @@ android/tests/libpack_tbuf_withdraw_test.py	11-23 存量，待加标记
 android/tests/nvk_compile_stop_test.py	11-23 存量，待加标记
 android/tests/nvk_flag_cache_test.sh	11-23 存量，待加标记
 android/tests/nvk_shader_alias_test.py	11-23 存量，待加标记
-android/tests/nvk_shader_pool_test.py	11-23 存量，待加标记
 android/tests/nvk_shown_timing_test.sh	11-23 存量，待加标记
 android/tests/nvk_shutdown_test.py	11-23 存量，待加标记
 android/tests/run_dq_queue.sh	11-23 存量，待加标记

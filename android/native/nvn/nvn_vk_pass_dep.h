@@ -15,11 +15,14 @@
 
 // 此前的、还没对顶点阶段可见的写（按来源分）
 enum {
-    NVK_PD_W_XFER    = 1u << 0,   // 传输写：拷贝 / 上传 / 填充，可能写进顶点 / 索引 / 间接参数 / 常量缓冲，或贴图
-    NVK_PD_W_COMPUTE = 1u << 1,   // 计算派发的存储缓冲 / 存储图像写（含间接参数）
-    NVK_PD_W_GSTORE  = 1u << 2,   // 图形着色器的存储缓冲 / 存储图像写、变换反馈
-    NVK_PD_W_ATTACH  = 1u << 3,   // 渲染通道的附件写（只可能被当贴图采样读到）
+    NVK_PD_W_XFER     = 1u << 0,   // 写缓冲的传输：缓冲拷贝 / 图像回读到缓冲 / 填充 / 更新，可能写进顶点 / 索引 / 间接参数 / 常量 / 纹理缓冲
+    NVK_PD_W_COMPUTE  = 1u << 1,   // 计算派发的存储缓冲 / 存储图像写（含间接参数）
+    NVK_PD_W_GSTORE   = 1u << 2,   // 图形着色器的存储缓冲 / 存储图像写、变换反馈
+    NVK_PD_W_ATTACH   = 1u << 3,   // 渲染通道的附件写（只可能被当贴图采样读到）
+    NVK_PD_W_XFER_IMG = 1u << 4,   // 只写图像的传输：缓冲到图像 / 图像拷贝 / blit / 清图 / 解析（图像各有独占内存、不和缓冲别名，只可能被当贴图读到）
 };
+// 只可能被当贴图 / 图像读到的写：顶点前阶段不采样图像、也不写，就不用为它们补屏障（开通道时可以先不补，留到通道里遇到 pd_prefrag 的笔）
+#define NVK_PD_W_IMG_ONLY (NVK_PD_W_ATTACH | NVK_PD_W_XFER_IMG)
 
 // 本通道顶点前各阶段的用法
 enum {
@@ -38,8 +41,8 @@ static inline int nvk_pd_need_vertex_barrier(uint32_t pending_writes, uint32_t u
     // 传输 / 计算 / 图形存储写：缓冲和图像都可能写到，顶点前任何读都算
     if (pending_writes & (NVK_PD_W_XFER | NVK_PD_W_COMPUTE | NVK_PD_W_GSTORE))
         if (use & (NVK_PD_U_VTX_INPUT | NVK_PD_U_INDIRECT | NVK_PD_U_VS_TEX | NVK_PD_U_VS_BUF)) return 1;
-    // 附件写只会以贴图的形式被读到
-    if ((pending_writes & NVK_PD_W_ATTACH) && (use & NVK_PD_U_VS_TEX)) return 1;
+    // 附件写、只写图像的传输只会以贴图的形式被读到
+    if ((pending_writes & NVK_PD_W_IMG_ONLY) && (use & NVK_PD_U_VS_TEX)) return 1;
     return 0;
 }
 

@@ -46,7 +46,7 @@ static int child(const char *mode) {
     tex_t rt; memset(&rt, 0, sizeof rt);
     if (!sx && !xf) {
         pr->sh[1] = tf ? shader(@"f_cb", "ffffffffffffffff_b", 1, fb) : shader(@"f_one", "ffffffffffffffff_b", 1, nil);
-        NvShader *h = th ? shader(@"h_cb", "5555555555555555_b", 3, fb) : shader(@"h_iso", "4444444444444444_b", 3, nil); h->tess_ocp = 1;
+        NvShader *h = th ? shader(@"h_cb", "5555555555555555_b", 3, fb) : shader(@"h_iso", "4444444444444444_b", 3, nil); h->tess_ocp = 1; h->pkg_lib = 1;   // 库来自包的库目录（同生产 shader_load 的 dir == g_msl_dir）：其余域核按包载入，不走设备现编外壳的兜底目录（D-KZH5）
         h->tess_variants = @{@"isolines": @{@"library": @"4444444444444444_b", @"flags": @0u, @"output_control_points": @1u}, @"triangles": @{@"library": th ? @"5555555555555555_b" : @"4444444444444444_b_t1", @"flags": @0u, @"output_control_points": @1u}};
         pr->sh[3] = h; pr->sh[4] = shader(@"d0", "dddddddddddddddd_b", 4, nil); pr->tess_dom = 1; REQUIRE(tess_init());
         rt.magic = MAGIC('T', 'E', 'X', 0); rt.serial = nvn_new_serial(); rt.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .width = 8, .height = 8, .depth = 1, .levels = 1};

@@ -10,8 +10,7 @@ set -u
 G=${1:?款}; C=${2:-}
 if [ -n "$C" ] && [ -z "${PACK_FP_IN_WT:-}" ]; then
   W=${S2A_PACK_FP_WT:-$HOME/.s2arm/wt/packq_fp}; T=$(cd "$(dirname "$0")/.." && pwd); LK=$W.lock; w0=$SECONDS
-  until mkdir "$LK" 2> /dev/null; do p=$(cat "$LK/pid" 2> /dev/null); [ -n "$p" ] && ! kill -0 "$p" 2> /dev/null && rm -rf "$LK"; [ $((SECONDS - w0)) -ge 600 ] && exit 1; sleep 2; done
-  echo $$ > "$LK/pid"; trap 'rm -rf "$LK"' EXIT
+  source "$T/tools/plock.sh"; PLOCK_POLL_S=2 plock_take "$LK.flock" 600 || exit 1   # 内核文件锁（tools/plock.sh）：持锁者退出（含 kill -9）内核即放锁；原 mkdir 锁在「建了锁目录、还没写 pid」时被杀会让后来者永远干等
   if [ -d "$W" ]; then git -C "$W" checkout -q --detach "$C" 2> /dev/null || exit 1; else git -C "$T" worktree add -q --detach "$W" "$C" 2> /dev/null || exit 1; fi
   ( cd "$W" && PACK_FP_IN_WT=1 bash tools/pack_fp.sh "$G" ); exit $?
 fi

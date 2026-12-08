@@ -75,6 +75,19 @@ def lookup_tests():
             sys.exit("负对照没红：不接管的 direct_session.c 也过了 direct/switch2，这条测试证明不了接线")
         lines = [x for x in p.stderr.strip().splitlines() if x.startswith("FAIL")]
         sys.stdout.write("负对照红（符合预期）：" + (lines[0] if lines else "退出码 %d" % p.returncode) + "\n")
+        # 负对照二：只去掉 codec 入口那一问（vi / nv 照接）——nn::codec 视频初始化回到 sdk 原路径（要 gsv 会话、锁空指针，D-EVGS / D-MY45），必须红在 codec 那几行
+        codec_marker = "    if (!f && s2a_codec_entry) f = s2a_codec_entry(name);\n"
+        if text.count(codec_marker) != 1:
+            raise RuntimeError("codec 入口调用点 marker 变了：" + codec_marker.strip())
+        mutated2 = tmp / "direct_session_no_codec.c"
+        mutated2.write_text(text.replace(codec_marker, "    (void)s2a_codec_entry;   /* 负对照：不问 codec 入口 */\n"))
+        cbin = tmp / "ns2-lookup-no-codec"
+        build(mutated2, cbin)
+        p = subprocess.run([str(cbin), "direct", "switch2"], timeout=20, capture_output=True, text=True)
+        lines = [x for x in p.stderr.strip().splitlines() if x.startswith("FAIL")]
+        if p.returncode == 0 or not lines or "_ZN2nn5codec" not in lines[0]:
+            sys.exit("codec 负对照没红在 codec 行：不问 codec 入口的 direct_session.c 结果 rc=%d %s" % (p.returncode, lines[:1]))
+        sys.stdout.write("codec 负对照红（符合预期）：" + lines[0] + "\n")
 
 
 if wiring_only:

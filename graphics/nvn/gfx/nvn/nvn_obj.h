@@ -381,13 +381,19 @@ void nvn_be_pkg_stats(uint64_t *uploads, uint64_t *reuploads);
 uint64_t nvn_be_pkg_miss(void);
 uint64_t nvn_be_pkg_same(void);
 void nvn_be_pkg_gpu_stats(uint64_t *writes, uint64_t *kept, uint64_t *partial);
+uint64_t nvn_be_upload_bytes(void);   // 贴图内容交给后端的字节，进程累计（长帧行「上传 MB」）
+void nvn_be_create_ns(uint64_t *lib_ns, uint64_t *pso_ns);   // 现编墙钟进程累计：程序 / 管线（长帧行「现编毫秒」）
 uint64_t nvn_be_upload_ns_take(void);   // Take and zero: time spent uploading packaged textures on the submit thread since last time   // DM_NVN_DIRTYCHECK diagnostic: number of missed detections   // Packaged textures: number of first uploads, number of re-uploads due to pool content changes
 uint64_t nvn_be_upload_gpu_ns_take(void);   // Take and zero: GPU execution time of upload command buffers (sum of GPUEndTime − GPUStartTime)
+uint64_t rp_sync_pipelines_ns(void);   // 同上那批管线各自建造墙钟合计（纳秒，进程累计）
 uint64_t rp_sync_pipelines_created(void);   // 新回放层后端：前台成功创建的图形和计算管线，进程累计
 // 进程累计。Metal 数提交时现场加载的库，新回放层数提交时取用的现编程序（含 worker 交付）；图形 + 计算管线只数前台现场创建。
 void nvn_be_create_stats(uint64_t *lib, uint64_t *pso);
 // CPU texture read: starting at level / layer0, written into dst with row / img byte strides
 void nvn_be_read_texels(const tex_t *t, unsigned level, unsigned layer0, const NVNcopyRegion *r, uint8_t *dst, size_t row, size_t img);
+// 本线程之后的 nvn_be_read_texels：线性存储、内容归 GPU 的贴图也走 GPU 拷出（on = 1）。只给诊断读回用（帧录读「只在 GPU 上的贴图」），
+//   游戏线程上的 ReadTexels 不开：照旧拒，正式游戏行为不变。同步自 S2Harmony（实现在 replay/rp_entry.c）
+void nvn_be_read_texels_linear_gpu(int on);
 // Descriptor pool registration (texture ID / sampler ID → object snapshot), program release
 void nvn_be_reg_tex(int id, const tex_t *t, const view_t *v);
 void nvn_be_unreg_tex_range(int base, int n);   // 贴图池销毁时清它那段编号的登记（hle_nvn.c dpool_finalize）

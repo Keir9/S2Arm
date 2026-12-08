@@ -167,9 +167,9 @@ def save(out, cache, k):
         lic = os.path.join(tmp, "licenses"); os.makedirs(lic)
         for f in glob.glob(os.path.join(out, "assets", "licenses", "dotnet-runtime-*")):
             shutil.copy2(f, lic)
-        # link.txt 里本次 $out 的绝对路径换成占位（每次门禁的临时目录都不同）；codec 那三行由 codecs/build.sh 每次现追加，不存
+        # link.txt 里本次 $out 的绝对路径换成占位（每次门禁的临时目录都不同）；codec 那四行由 codecs/build.sh 每次现追加，不存
         lt = os.path.join(tmp, "static", "link.txt")
-        lines = [l for l in open(lt, encoding="utf-8").read().splitlines() if not re.search(r"libs2a_(opus|vpx|avc)\.a$", l)]
+        lines = [l for l in open(lt, encoding="utf-8").read().splitlines() if not re.search(r"libs2a_(opus|vpx|dav1d|avc)\.a$", l)]
         forms = sorted({out, os.path.realpath(out)}, key=len, reverse=True)   # /var 与 /private/var 两种写法都认
         def mark(l):
             for f in forms:

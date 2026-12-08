@@ -20,6 +20,7 @@
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
+#include "nvn_vk_warm_draw.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -45,6 +46,7 @@ struct nvk_prog_rec {
     uint8_t c1_ok;                          // 位 i = 阶段 i 的 c1 完整（口径同 views[st].c1_bytes >= 0x100）
     uint8_t lp_ok;                          // 2 = 记录时可用出包预编库；旧的 0/1 保守走现编
     uint8_t lp_ssbo_window;                 // 非对齐程序已用过带窗口补偿的库，预热也必须核对补偿合同
+    uint8_t alias;                          // 1 = 同内容组的变体（不是代表）：代表与管线之后再预热发布（省真实绘制首遇时的读盘 + 建程序）
     // c1 整段（位 st 有效时 c1_len[st] 在 [MIN, MAX]）。只截前 0x100 字节会让预热建出后段全 0 的程序、以同一身份发布给真实绘制
     //   （八方旅人调色 LUT 读到第 2304 字节 → 场景整幅黑）。指针：note 的调用方传自己的字节（只在调用期间读）；
     //   清单里的记录（take 拿到的、note 存下的）指向本模块的只读副本——只追加、按内容去重、进程内不释放，记录按值拷贝随便传。
@@ -56,6 +58,7 @@ struct nvk_prog_rec {
     //   take 拿到的记录这里是 NULL。没有它（或解不开、与 identity 对不上）的 note 不进表。
     const uint8_t *input;
     uint32_t input_len;
+    struct nvk_warm_draw draw;  // 仅载入计划使用，从已解码规范输入提取
 };
 
 // 读清单：不按翻译器 / 设备 / directABI 整份拒（文件头设备键只作标注），逐条按本机 profile + 本局闭包重算身份，
@@ -85,6 +88,8 @@ int nvk_prog_warm_remap(const uint8_t old_id[32], uint8_t new_id[32]);
 // 预热带游标：1 = 取到一条（游标推进）；0 = 没有更多。
 int nvk_prog_warm_take(struct nvk_prog_rec *out);
 int nvk_prog_warm_pending(void);
+int nvk_prog_warm_take_alias(struct nvk_prog_rec *out);   // 变体尾档：代表全部取完后按热点序给；1 = 取到
+int nvk_prog_warm_alias_pending(void);
 
 // 准备一条并发布（返回前结果已对真实 draw 可见，要么已发布要么失败）：
 //   0 = 已发布到 g_progs（同身份早已发布也算 0）
@@ -100,6 +105,7 @@ int nvk_prog_warm_touch(const uint8_t identity[32]);   // 清单里有这个身�
 
 // 同步落盘（Stop / 会话收尾）。失败只计数，不影响收尾。
 void nvk_prog_warm_save(void);
+int nvk_prog_warm_save_periodic(void);   // 只写有载荷变化的清单，成功落盘返回 1
 
 // 预热线程退出后收拢后台在途工作（后台构建/发布一律不得越过这一步进会话收尾）。
 // 返回 0 = 已静；1 = 预算内没静（已记红，调用方按保留会话处理）。线程：收尾线程。

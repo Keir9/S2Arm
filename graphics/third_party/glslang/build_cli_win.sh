@@ -20,8 +20,11 @@ ID=$( { cat "$0"; echo "$VER $SHA"; clang++ --version | head -1; } | sha256sum |
 OUT=$C/win-cli-$VER-$ID; EXE=$OUT/glslangValidator.exe
 [ -s "$EXE" ] && { cygpath -m "$EXE"; exit 0; }
 # 几单同时首编同一键时排队
-until mkdir "$C/.lock-win" 2> /dev/null; do p=$(cat "$C/.lock-win/pid" 2> /dev/null || true); [ -n "$p" ] && ! kill -0 "$p" 2> /dev/null && rm -rf "$C/.lock-win"; sleep 0.5; done
-echo $$ > "$C/.lock-win/pid"; trap 'rm -rf "$C/.lock-win"' EXIT
+#   锁目录先在临时名下写好 pid、再原子改名成 .lock-win（mv -T：目标已在就失败）：锁目录一出现就带 pid。原先 mkdir 成功到写 pid 之间被杀，
+#   锁目录里没有 pid、后来者判不了死活、永远干等。Windows 的 Python 没有 fcntl，用不了 tools/plock.sh 的内核文件锁
+until t=$(mktemp -d "$C/.lock-win.t.XXXXXX") && echo $$ > "$t/pid" && mv -T "$t" "$C/.lock-win" 2> /dev/null; do
+  rm -rf "$t"; p=$(cat "$C/.lock-win/pid" 2> /dev/null || true); [ -n "$p" ] && ! kill -0 "$p" 2> /dev/null && rm -rf "$C/.lock-win"; sleep 0.5; done
+trap 'rm -rf "$C/.lock-win"' EXIT
 if [ ! -s "$EXE" ]; then
   TGZ=$(s2a_source_fetch "glslang-$VER.tar.gz" "https://github.com/KhronosGroup/glslang/archive/refs/tags/$VER.tar.gz" "$SHA") || { echo "🔴 glslang：取不到源码包" >&2; exit 1; }
   W=$OUT.tmp; rm -rf "$W"; mkdir -p "$W/src"

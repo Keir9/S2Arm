@@ -22,6 +22,7 @@ extension S2ArmLauncherModel {
             if let o, !o.phones.contains(where: { $0.device == consoleDevice }) { consoleDevice = nil }
             seedConsoleSelection()
         } catch { NSLog("S2Arm phoneOverview: %@", String(describing: error)) }
+        if probe, adbPresent() { await refreshAndroidPhones(games: true) }   // 现查连着谁时安卓手机（adb）一起查：总控台有任一手机就出；没有 adb 不问（不触发下载）
     }
 
     /// 介绍卡「连上 iPhone 开始」（11-19 自签走查结构 5：从连着的手机上实际装了什么出发）：先现查连着的手机（probe）；
@@ -46,14 +47,16 @@ extension S2ArmLauncherModel {
         case chooseApp                               // ① 同一台手机上装着不止一个 S2Arm：选用哪一个（作业 phoneChooseApp）；选过了也能「换一个」
     }
 
-    /// 这台手机显示哪些按钮。别的工具装的：按作业给的 actions（认不得的丢掉；作业没给按四个缺省），绝不出安装 / 续签 / 更新 S2Arm；
+    /// 这台手机显示哪些按钮。别的工具装的：按作业给的 actions（认不得的丢掉；作业没给按四个缺省），绝不出安装 / 续签 / 更新 S2Arm——
+    ///   同一个 Apple ID 在另一台电脑上装的（sameAccount，#2461）例外：作业给了「更新 S2Arm」就出；
     ///   其余：① 安装 / 更新 / 续签 一颗 + 交签名身份，② 更新所选
     ///   装着不止一个、玩家还没选（needsChoice）：只出「选用哪个 S2Arm」；选过了、候选不止一个：末尾加「换一个」
     func consoleActions(_ p: PhoneOverview.Phone) -> [ConsoleAction] {
         if p.needsChoice { return [.chooseApp] }
         let change: [ConsoleAction] = p.candidates.count > 1 ? [.chooseApp] : []
         if p.installedBy == .external {
-            let shell: Set<ConsoleAction> = [.installShell, .updateShell, .renewShell, .updateSelected, .chooseApp]
+            var shell: Set<ConsoleAction> = [.installShell, .updateShell, .renewShell, .updateSelected, .chooseApp]
+            if p.sameAccount { shell.remove(.updateShell) }
             let given = p.actions.compactMap(ConsoleAction.init).filter { !shell.contains($0) }
             return (given.isEmpty ? [.exportShellIpa, .pushS2arm, .exportS2arm, .handOverIdentity] : given) + change
         }
@@ -146,6 +149,7 @@ extension S2ArmLauncherModel {
         case notConnected(lastSeen: Date?)   // 问过 USB、没连
         case chooseApp                       // 装着不止一个 S2Arm、玩家还没选用哪一个
         case externalApp                     // 手机上的 S2Arm 是别的工具（AltStore / SideStore…）装的：没有我们的签名时刻与壳号，不判没装 / 有新版 / 到期
+        case sameAccountApp                  // 同一个 Apple ID 在另一台电脑上用启动器装的（#2461）：这台没有它的签名记录，点「更新 S2Arm」原地覆盖
         case notInstalled
         case appOutdated
         case expired
@@ -159,7 +163,7 @@ extension S2ArmLauncherModel {
         if consoleUpdating { let p = consoleProgress; return .updating(done: p.done, total: p.total) }
         if case .some(.none) = p.online { return .notConnected(lastSeen: p.lastSeen) }
         if p.needsChoice { return .chooseApp }
-        if p.installedBy == .external { return .externalApp }
+        if p.installedBy == .external { return p.sameAccount ? .sameAccountApp : .externalApp }
         if !p.installed { return .notInstalled }
         if !p.shellCurrent { return .appOutdated }
         let days = p.expiresAtEstimate.map { Self.daysLeft(until: $0, now: now) }

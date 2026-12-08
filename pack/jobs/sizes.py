@@ -93,13 +93,13 @@ def export_files(c, gid):
 def categories(c, gid, d=None, state=None):
     """这一款的四类（字节）；没有文件夹 → 四类 0。state：总览一次量全库时传同一份去重状态（各款与公共件之间也只算一次）"""
     import programs
-    from library import _build_entries, game_caches, wire_shaders
+    from library import _build_entries, game_caches, shared_compiler_caches, wire_shaders
     gid = gid.upper()
     d = d if d is not None else layout.find_game(c, gid)
     out = dict.fromkeys(CATEGORIES, 0)
     if d is None:
         return out
-    shared = {c.work_root / "cache" / "air", c.work_root / "cache" / "pso", c.work_root / "run" / "gal_dl_cache"}   # 各款共用的编库缓存：不归任何一款
+    shared = set(shared_compiler_caches(c, gid))   # 各款共用的编库缓存：不归任何一款
     res = [d / "image", *export_files(c, gid)]
     prog = [layout.program_store(c, gid), programs.cache(c, gid)]
     cache = [*_build_entries(c, gid), *(d / n for n in CACHE_NAMES), *(p for p in game_caches(c, gid) if p not in shared), wire_shaders(c, gid)]   # 整个 build（含出包日志）也在：与 _build_entries 重叠的去重只算一次
@@ -141,7 +141,7 @@ def for_catalog(c, gid, games):
 # 公共件的位置（P3 把引擎副本、日志、工具缓存挪进默认位置之前的旧位置照样算进来；挪完旧位置不存在，不会重复算）：
 #   hosts     <默认位置>/hosts（Mac 宿主、iPhone 壳、引擎副本）+ <私有目录>/engines（引擎副本旧位置）
 #   ipa       <默认位置>/S2Arm.ipa、S2Arm.previous.ipa
-#   toolCache <默认位置>/tool-cache + 工作目录 cache/、run/（跨游戏工具缓存、按程序号的翻译 / 直连缓存）
+#   toolCache 各存放位置的 tool-cache（#2660 起工具缓存跟着游戏所在库走）+ 工作目录 cache/、run/（跨游戏工具缓存、按程序号的翻译 / 直连缓存）
 #   temp      各存放位置的 temp/
 #   logs      <默认位置>/logs + <私有目录>/logs、jobs（任务日志与记录）
 SHARED = ("hosts", "ipa", "toolCache", "temp", "logs")
@@ -169,7 +169,7 @@ def _shared_paths(c):
         # tool-cache 就是现在的工作目录（core.Context.work_root），旧位置（私有目录 / 库内 .s2arm-work 的 cache、run）没迁完时也算；
         #   去掉落在别项里面的，免得同一份量两遍（Windows 实跑：W = L/tool-cache 时总览报成两倍）
         #   <私有目录>/tools 是「准备引擎工具」按源码身份编出的读取工具（toolchain.reader），同属跨游戏工具缓存；漏算时外接盘 3 款实测总览少 7.9%
-        "toolCache": _outermost([L / "tool-cache", W / "cache", W / "run", P / "cache", P / "run", P / "tools", L / ".s2arm-work" / "cache", L / ".s2arm-work" / "run"]),
+        "toolCache": _outermost([*(root / "tool-cache" for _, root, ok in layout.locations(c) if ok), L / "tool-cache", W / "cache", W / "run", P / "cache", P / "run", P / "tools", L / ".s2arm-work" / "cache", L / ".s2arm-work" / "run"]),
         "temp": temps,
         "logs": [L / "logs", P / "logs", P / "jobs"],
     }

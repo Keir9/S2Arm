@@ -255,6 +255,11 @@
 "vpad.menu.stickTuning.note" = "Zona muerta / Saturación externa / Exponente de respuesta";
 "vpad.menu.sticks" = "Sticks";
 "vpad.menu.title" = "Ajustes del juego";
+"vpad.warm.progress" = "Preparando sombreadores %1$@/%2$@";
+"vpad.warm.title" = "Preparando sombreadores";
+"vpad.warm.etaSeconds" = ", unos %ld s";
+"vpad.warm.etaMinutes" = ", unos %ld min";
+"vpad.warm.first" = " + %ld de primer uso";
 "vpad.rumble" = "Vibración del juego";
 "vpad.rumble.level.0" = "Débil";
 "vpad.rumble.level.1" = "Algo débil";

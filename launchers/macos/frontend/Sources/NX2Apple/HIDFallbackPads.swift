@@ -9,7 +9,13 @@ import IOKit.hid
 final class HIDFallbackPads {
     private var manager: IOHIDManager?
     private var present: [IOHIDDevice] = []
-    private var onNames: (([String]) -> Void)?
+    private var onNames: (([Device]) -> Void)?
+    /// 一只接着的兜底手柄：名字 + 设备 id（同 Gen1HIDWatcher.deviceID：序列号或 loc-LocationID；#2697 用它认出被当一代 Joy-Con 半只的那几只）
+    struct Device: Equatable { let name: String; let id: String? }
+    /// 面板与分配玩家用的名字（纯函数，单测）：去掉已按一代 Joy-Con 半只认的设备（#2697：报 0x2009 的分体手柄，宿主不再把它当一只 Pro 占位）
+    static func names(_ devices: [Device], gen1: Set<String>) -> [String] {
+        devices.filter { $0.id.map { !gen1.contains($0) } ?? true }.map(\.name)
+    }
 
     /// 名字带「Pro Controller」（大小写不敏感，同宿主 s2a_hidg_is_pro）：宿主走 Switch Pro 协议那一支，面板按 Pro 样式手柄画
     static func isPro(_ name: String) -> Bool { name.range(of: "Pro Controller", options: .caseInsensitive) != nil }
@@ -23,7 +29,7 @@ final class HIDFallbackPads {
     }
 
     /// 一直看接上的 HID 手柄（启动器开着就开）；接上 / 断开就报一次现在的全部设备名
-    func observe(_ handler: @escaping ([String]) -> Void) {
+    func observe(_ handler: @escaping ([Device]) -> Void) {
         onNames = handler
         guard manager == nil else { publish(); return }
         let m = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))
@@ -48,7 +54,9 @@ final class HIDFallbackPads {
         onNames?(present.compactMap { device in
             let name = IOHIDDeviceGetProperty(device, kIOHIDProductKey as CFString) as? String ?? ""
             let vendor = (IOHIDDeviceGetProperty(device, kIOHIDVendorIDKey as CFString) as? NSNumber)?.intValue ?? 0
-            return Self.hostReads(name: name, vendor: vendor) ? name : nil
+            let serial = IOHIDDeviceGetProperty(device, kIOHIDSerialNumberKey as CFString) as? String
+            let location = (IOHIDDeviceGetProperty(device, kIOHIDLocationIDKey as CFString) as? NSNumber)?.uint32Value
+            return Self.hostReads(name: name, vendor: vendor) ? Device(name: name, id: Gen1HIDWatcher.deviceID(serial: serial, location: location)) : nil
         })
     }
     deinit {

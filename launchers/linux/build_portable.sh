@@ -11,7 +11,7 @@
 #
 #   launchers/linux/build_portable.sh [输出目录]        # 默认 build/linux/portable
 #
-# 产物（给 bundle_linux.py 用）：
+# 产物（给 bundle_ios.py 用）：
 #   <输出>/launcher/            dotnet publish 输出
 #   <输出>/Prepare/             Binaries/Prepare（含 devpush）
 #   <输出>/impactor/plumesign-linux-x86_64
@@ -111,8 +111,8 @@ if [ ! -d "$OUT/src/build/rewriter-deps" ]; then
 fi
 if [ ! -f "$OUT/Prepare/prepare.json" ]; then
     say "编预编工具（Prepare）"
-    rm -rf "$OUT/Prepare"   # 上一次中途失败的半成品（bundle_prepare_linux.py 要求空目录）
-    python3.12 launchers/linux/bundle_prepare_linux.py "$OUT/Prepare"
+    rm -rf "$OUT/Prepare"   # 上一次中途失败的半成品（bundle_prepare_ios.py 要求空目录）
+    python3.12 launchers/linux/bundle_prepare_ios.py "$OUT/Prepare"
 else
     say "Prepare 已存在，跳过（要重编先删 $OUT/Prepare）"
 fi
@@ -272,7 +272,7 @@ print(f"最高 glibc 门槛：{manifest['glibcFloor']}")
 PY
 
 say "🟢 完成。接下去打包："
-echo "  launchers/linux/bundle_linux.py <目标> --launcher \"$OUT/launcher\" --prepare \"$OUT/Prepare/Binaries/Prepare\" --impactor \"$OUT/impactor\" --usbmuxd \"$OUT/usbmuxd\" --ca \"$OUT/ca/cacert.pem\" --tools \"$OUT/tools\" ..."
+echo "  launchers/linux/bundle_ios.py <目标> --launcher \"$OUT/launcher\" --prepare \"$OUT/Prepare/Binaries/Prepare\" --impactor \"$OUT/impactor\" --usbmuxd \"$OUT/usbmuxd\" --ca \"$OUT/ca/cacert.pem\" --tools \"$OUT/tools\" ..."
 echo "  并把 \"$OUT/zstd\" 换进 Runtime/zstd/zstd"
 echo "  打包前把 impactor.BUNDLED_LINUX 的 SHA-256 改成："
 python3 - "$OUT" <<'PY'

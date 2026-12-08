@@ -177,14 +177,14 @@ class PushGameTests(JobCase):
         import host_update
         seen = []
         self.c.r = dict(self.c.r, gameId=GID.lower())
-        with mock.patch.object(install, "refresh_local", lambda c, g: seen.append(("local", g))), \
+        with mock.patch.object(install, "refresh_local", lambda c, g, game_page=False: seen.append(("local", g, game_page))), \
                 mock.patch.object(install, "update_mac_lib", lambda c, g: seen.append(("mac", g))), \
                 mock.patch.object(install, "push_phone", lambda c: self.fail("更新不该找设备")), \
                 mock.patch.object(install, "phone_for", lambda c: self.fail("更新不该找设备")), \
                 mock.patch.object(install, "phone_signing", lambda c, ph: self.fail("更新不该签名")), \
                 mock.patch.object(host_update, "game_reasons", lambda c, g: ["shaderMiss"] if g == GID else ["x"]):
             r = install.update_game(self.c)
-        self.assertEqual(seen, [("local", GID), ("mac", GID)])
+        self.assertEqual(seen, [("local", GID, True), ("mac", GID)], "游戏页来的：黄字可以叫玩家点那里的按钮")
         self.assertEqual(r, dict(gameId=GID, reasons=["shaderMiss"]))
         self.assertEqual(self.ph.calls, [])
 
@@ -193,25 +193,26 @@ class PushGameTests(JobCase):
         self.c.r = dict(self.c.r, gameId="0100000000099000")
         def none(c, g):
             raise install.Failure("这款游戏还没出 iPhone 包", code="job_failed")
-        with mock.patch.object(install, "ios_pack", none), mock.patch.object(install, "refresh_local", lambda c, g: self.fail("没做过 iPhone 版不该重编")):
+        with mock.patch.object(install, "ios_pack", none), mock.patch.object(install, "refresh_local", lambda c, g, game_page=False: self.fail("没做过 iPhone 版不该重编")):
             with self.assertRaises(install.Failure):
                 install.update_game(self.c)
 
     def test_update_incomplete_is_said_not_silent(self):
         """11-21：「更新这款」做不齐时照实给黄字（update_incomplete），不静默。#1961：着色器库重编不了分三种说——没装工具 / 原料不在但原件在
         （facts.action = repack，前端接着从原件整款重出）/ 原件也不在（relinkSource，前端画「重新添加原件…」）；宿主约定号变了要整款重出，
-        原件在 → repack、不在 → relinkSource；约定号变了又没原料时只给一条要重出的（重出一次两样都解决）。期望手写"""
+        原件在 → repack、不在 → relinkSource；约定号变了又没原料时只给一条要重出的（重出一次两样都解决）。
+        facts.why 说为什么要重出（约定号变了 hostAbi / 缺原料 shaderSource），前端按它出建议句。期望手写"""
         import sgrade_bf, host_update
         layout.save_device(self.c, self.ph.key, dict(shellId="S1", bundleId=self.ph.bid, games={GID: dict(pack="P1")}))
-        for label, rechain, have, abi, want, action in (
-                ("没装工具", "no_tools", True, host_update.HOST_ABI, [install.UPDATE_SHADER_NO_TOOLS], None),
-                ("没原料·原件在", "no_source", True, host_update.HOST_ABI, [install.UPDATE_NEEDS_REPACK_SOURCE], "repack"),
-                ("没原料·原件也不在", "no_source", False, host_update.HOST_ABI, [install.UPDATE_NEEDS_SOURCE], "relinkSource"),
-                ("约定号变了", "skip", True, host_update.HOST_ABI + 1, [install.UPDATE_NEEDS_REPACK], "repack"),
-                ("约定号变了·原件不在", "skip", False, host_update.HOST_ABI + 1, [install.UPDATE_NEEDS_REPACK_NO_SOURCE], "relinkSource"),
-                ("约定号变了·又没原料", "no_source", True, host_update.HOST_ABI + 1, [install.UPDATE_NEEDS_REPACK], "repack"),
-                ("都齐", "updated", True, host_update.HOST_ABI, [], None)):
-            with self.subTest(label), mock.patch.object(sgrade_bf, "rechain_ios", lambda c, g, r=rechain: r), \
+        for label, rechain, have, abi, want, action, why in (
+                ("没装工具", "no_tools", True, host_update.HOST_ABI, [install.UPDATE_SHADER_NO_TOOLS], None, None),
+                ("没原料·原件在", "no_source", True, host_update.HOST_ABI, [install.UPDATE_NEEDS_REPACK_SOURCE_ELSEWHERE], "repack", "shaderSource"),
+                ("没原料·原件也不在", "no_source", False, host_update.HOST_ABI, [install.UPDATE_NEEDS_SOURCE_ELSEWHERE], "relinkSource", "shaderSource"),
+                ("约定号变了", "skip", True, host_update.HOST_ABI + 1, [install.UPDATE_NEEDS_REPACK_ELSEWHERE], "repack", "hostAbi"),
+                ("约定号变了·原件不在", "skip", False, host_update.HOST_ABI + 1, [install.UPDATE_NEEDS_REPACK_NO_SOURCE_ELSEWHERE], "relinkSource", "hostAbi"),
+                ("约定号变了·又没原料", "no_source", True, host_update.HOST_ABI + 1, [install.UPDATE_NEEDS_REPACK_ELSEWHERE], "repack", "hostAbi"),
+                ("都齐", "updated", True, host_update.HOST_ABI, [], None, None)):
+            with self.subTest(label), mock.patch.object(sgrade_bf, "rechain_ios", lambda c, g, mode="now", r=rechain: r), \
                     mock.patch.object(install, "sources_present", lambda c, g, h=have: h), \
                     mock.patch.object(layout, "program_info", lambda c, g, a=abi: dict(hostAbi=a)), \
                     mock.patch.object(install, "update_mac_lib", lambda c, g: False):
@@ -220,6 +221,48 @@ class PushGameTests(JobCase):
                 got = [d for d in self.c.job["diagnostics"] if d.get("code") == "update_incomplete"]
                 self.assertEqual([d.get("message") or d.get("summary") for d in got], want)
                 self.assertEqual([(d.get("facts") or {}).get("action") for d in got], [action] if want else [])
+                # facts.why = 为什么要整款重出（前端按它出那一句建议，不写死「提速」）：约定号变了 hostAbi 优先，单缺原料 shaderSource
+                self.assertEqual([(d.get("facts") or {}).get("why") for d in got], [why] if want else [])
+
+    def test_game_page_update_points_at_its_buttons(self):
+        """游戏页「更新这款」（updateGame → refresh_local(game_page=True)）那里有「重新出包」「重新添加原件…」：黄字照旧是叫玩家点按钮的那四句。期望手写"""
+        import sgrade_bf, host_update
+        self.c.r = dict(self.c.r, gameId=GID)
+        for label, rechain, have, abi, want in (
+                ("没原料·原件在", "no_source", True, host_update.HOST_ABI, install.UPDATE_NEEDS_REPACK_SOURCE),
+                ("没原料·原件也不在", "no_source", False, host_update.HOST_ABI, install.UPDATE_NEEDS_SOURCE),
+                ("约定号变了", "skip", True, host_update.HOST_ABI + 1, install.UPDATE_NEEDS_REPACK),
+                ("约定号变了·原件不在", "skip", False, host_update.HOST_ABI + 1, install.UPDATE_NEEDS_REPACK_NO_SOURCE)):
+            with self.subTest(label), mock.patch.object(sgrade_bf, "rechain_ios", lambda c, g, mode="now", r=rechain: r), \
+                    mock.patch.object(install, "sources_present", lambda c, g, h=have: h), \
+                    mock.patch.object(layout, "program_info", lambda c, g, a=abi: dict(hostAbi=a)), \
+                    mock.patch.object(install, "update_mac_lib", lambda c, g: False), \
+                    mock.patch.object(host_update, "game_reasons", lambda c, g: []):
+                self.c.job["diagnostics"] = []
+                install.update_game(self.c)
+                got = [d.get("summary") for d in self.c.job["diagnostics"] if d.get("code") == "update_incomplete"]
+                self.assertEqual(got, [want])
+
+    def test_export_paths_never_point_at_missing_buttons(self):
+        """导出 / 推送（refresh_local 不在游戏页）没有「重新出包」「重新添加原件…」按钮：那里出的黄字不许叫玩家点这两颗按钮，
+        改指去游戏页点「更新这款」（那里按作业结果给建议 + 按钮）。四种要重出 / 找原件的情形逐一核。期望手写"""
+        import sgrade_bf, host_update
+        layout.save_device(self.c, self.ph.key, dict(shellId="S1", bundleId=self.ph.bid, games={GID: dict(pack="P1")}))
+        for label, rechain, have, abi in (("没原料·原件在", "no_source", True, host_update.HOST_ABI),
+                                          ("没原料·原件也不在", "no_source", False, host_update.HOST_ABI),
+                                          ("约定号变了", "skip", True, host_update.HOST_ABI + 1),
+                                          ("约定号变了·原件不在", "skip", False, host_update.HOST_ABI + 1)):
+            with self.subTest(label), mock.patch.object(sgrade_bf, "rechain_ios", lambda c, g, mode="now", r=rechain: r), \
+                    mock.patch.object(install, "sources_present", lambda c, g, h=have: h), \
+                    mock.patch.object(layout, "program_info", lambda c, g, a=abi: dict(hostAbi=a)), \
+                    mock.patch.object(install, "update_mac_lib", lambda c, g: False):
+                self.c.job["diagnostics"] = []
+                install.push_game(self.c, GID, self.ph, steps=False)
+                got = [d.get("summary") for d in self.c.job["diagnostics"] if d.get("code") == "update_incomplete"]
+                self.assertEqual(len(got), 1)
+                self.assertNotIn("点「重新出包」", got[0], "导出 / 推送没有「重新出包」按钮")
+                self.assertNotIn("点「重新添加原件…」", got[0], "导出 / 推送没有「重新添加原件…」按钮")
+                self.assertIn("到游戏页点「更新这款」", got[0], "指去游戏页")
 
     def test_pushes_this_game_only_never_installs(self):
         layout.save_device(self.c, self.ph.key, dict(shellId="S1", bundleId=self.ph.bid, games={"0100000000020000": dict(pack="Q")}))
@@ -232,6 +275,17 @@ class PushGameTests(JobCase):
         self.assertEqual(r["games"], [GID])
         self.assertEqual(r["unpackPending"], "已送到手机，打开 S2Arm 时自动装好。", "推了程序包、App 没开：不说已装好")
 
+
+    def test_test_chain_skips_import_wait(self):
+        # 12-07：内部真机测试链（S2A_TEST_CHAIN=1）推完不等 App 导入（紧接着冷起 App，起局时核用的程序目录）。期望手写：
+        #   await_import 一次都不调；结果照实说「已送到手机」（不说装好）、带这次推的程序目录 programDir 给起局核对
+        layout.save_device(self.c, self.ph.key, dict(shellId="S1", bundleId=self.ph.bid, games={}))
+        def boom(*a, **k):
+            raise AssertionError("测试链不该等导入")
+        with mock.patch.object(install, "await_import", boom), mock.patch.dict("os.environ", {"S2A_TEST_CHAIN": "1"}):
+            r = install.push_game(self.c, GID, self.ph, steps=False)
+        self.assertEqual(r["unpackPending"], "已送到手机，打开 S2Arm 时自动装好。")
+        self.assertEqual(r["programDir"], self.prog["dir"])
 
     def test_pushes_even_when_record_says_same_pack(self):
         # 11-18 真机：记录里这款资源包号已是 P2（推过），手机上的 game.img 却不在（删 App 重装 / 手机上删过）→ 原先按记录跳过、推 0 个文件、起局卡「资源包不完整」。
@@ -248,7 +302,7 @@ class PushGameTests(JobCase):
         layout.save_device(self.c, self.ph.key, dict(shellId="S1", bundleId=self.ph.bid, games={}))
         for result in ("updated", "no_source"):
             order = []
-            with mock.patch.object(sgrade_bf, "rechain_ios", lambda c, g, r=result: order.append(("rechain", g)) or r), \
+            with mock.patch.object(sgrade_bf, "rechain_ios", lambda c, g, mode="now", r=result: order.append(("rechain", g)) or r), \
                     mock.patch("rewrite_refresh.refresh_ios", lambda c, gs: order.append(("refresh", list(gs)))), \
                     mock.patch.object(install, "push_programs", lambda *a, **k: order.append(("programs",)) or {GID: self.prog}):
                 r = install.push_game(self.c, GID, self.ph, steps=False)

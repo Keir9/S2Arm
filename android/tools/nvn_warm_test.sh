@@ -7,7 +7,9 @@
 #   ⑤ Stop（慢落盘 3 秒）：返回 1、记「未完成」、耗时远小于这次落盘——落盘归预热线程，交互线程绝不做文件 IO；
 #      到点后后台继续写完（旧文件在此之前保留）；
 #   ⑥ 没有预热线程（开关关 / 线程起不来）：落盘归一次性 saver，Stop 同样有界；
-#   ⑦ 负对照：把持久化挪回 Stop 调用线程 → ⑤ 必须变红（复现复核的 900.1 毫秒）。
+#   ⑦ 负对照：把持久化挪回 Stop 调用线程 → ⑤ 必须变红（复现复核的 900.1 毫秒）；
+#   ⑧ 宿主读的进度 s2a_warm_progress：phase / total / done / rate / pending_first 按闸逐段核对；
+#   ⑨ 读进度与预热并发，TSan 0 告警；负对照：done 漏数失败的程序行 → ⑧ 必须变红。
 # 蓝本：graphics/nvn/gfx/nvn/nvn_mtl.m warm_start / pso_pend（后台清单预热、首帧不等）；合同见 nvn_warm.h。
 set -euo pipefail
 repo="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -19,11 +21,39 @@ CFLAGS=(-std=gnu11 -O1 -Wall -Wextra -Werror -pthread -D_GNU_SOURCE
   -I "$repo/graphics/nvn/replay" -I "$repo/graphics/nvn/gfx/nvn" -I "$repo/graphics/nvn/gfx/nvn/include")
 cc_bin="${CC:-cc}"
 "$cc_bin" "${CFLAGS[@]}" -o "$tmp/t" "$android/tests/nvn_warm_test.c" "$android/native/nvn/nvn_warm.c"
-NVK_TEST_PERIODIC=1 "$tmp/t"                 # ① ② ③ ④（默认：快落盘）
-NVK_TEST_PERIODIC=1 NVK_TEST_LONGFRAME=1 "$tmp/t"  # 周期落盘与收尾均有诊断行
+NVK_TEST_PERIODIC=1 "$tmp/t"                 # 纯热度不刷定期落盘日志，停局仍保存
+NVK_TEST_PERIODIC=1 NVK_TEST_PERIODIC_PUBLISH=1 NVK_TEST_LONGFRAME=1 "$tmp/t"  # 管线载荷落盘及诊断行
 NVK_WARM_OFF=1 "$tmp/t"                      # ⑦ 开关关 + 无预热线程时的快落盘（saver）
 NVK_WARM_SLOW_SAVE_US=3000000 "$tmp/t"        # ⑤ 慢落盘：Stop 必须有界
 NVK_WARM_OFF=1 NVK_WARM_SLOW_SAVE_US=3000000 "$tmp/t"   # ⑥ 没有预热线程 + 慢落盘
+NVK_TEST_PROGRESS=1 "$tmp/t"                 # ⑧ 进度读数
+"$cc_bin" "${CFLAGS[@]}" -g -fsanitize=thread -o "$tmp/tsan" "$android/tests/nvn_warm_test.c" "$android/native/nvn/nvn_warm.c"
+# Linux 上关地址随机化再跑：mmap_rnd_bits 调高的内核（WSL2 为 32）上 TSan 的影子内存映射会撞上，程序起不来；只改本进程，不动系统设置
+tsan_run=(); [ "$(uname -s)" = Linux ] && tsan_run=(setarch "$(uname -m)" -R)
+TSAN_OPTIONS="halt_on_error=1 exitcode=66" NVK_TEST_PROGRESS_RACE=1 ${tsan_run[@]+"${tsan_run[@]}"} "$tmp/tsan"   # ⑨ 读进度与预热并发：有告警就以 66 退出
+
+# ---- 负对照：done 漏数失败的程序行（⑧ 第二批含固定失败的 3 号，done 停在 5 等不到 6，必须变红）----
+python3 - "$android/native/nvn/nvn_warm.c" "$tmp/nvn_warm_done_neg.c" <<'PY'
+import sys, pathlib
+src, dst = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+s = src.read_text()
+needle = "atomic_load(&g_prog_built) + atomic_load(&g_prog_failed) + "
+assert s.count(needle) == 1, "负对照锚点失效：warm_rows_done 的求和式不唯一（改结构后要同步这里）"
+dst.write_text(s.replace(needle, "atomic_load(&g_prog_built) + ", 1))
+PY
+"$cc_bin" "${CFLAGS[@]}" -o "$tmp/neg_done" "$android/tests/nvn_warm_test.c" "$tmp/nvn_warm_done_neg.c"
+ulimit -c 0 || true
+set +e
+( NVK_TEST_PROGRESS=1 "$tmp/neg_done" > "$tmp/neg_done.out" 2>&1 ) 2>/dev/null
+neg_done_rc=$?
+set -e
+if [ "$neg_done_rc" -eq 0 ]; then
+  cat "$tmp/neg_done.out"
+  echo "【红】负对照没有变红：done 漏数失败行后进度用例仍然通过（用例没有守住 done 的计数）"
+  exit 1
+fi
+echo "负对照红（预期），进度用例的断言落在了 done 计数上："
+grep -E '再发 4 张|Assertion' "$tmp/neg_done.out" | head -3 || true
 
 # ---- 负对照：持久化挪回 Stop 调用线程（复核报的形态）----
 # 在 nvk_warm_stop 入口直接落盘并置完成标志：落盘就成了交互线程上的同步文件 IO，⑤ 必须变红。

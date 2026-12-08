@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 # 可编程混合（#674，graphics/dsx/gal_colorround.c 直连版，经 dsh_cmp --fn color_round 调）进成批合编（C# Unity.Src，graphics/tools/direct/dsh/batch/Unity.cs）。
 # 期望按契约手写：
-#   ① 两支改过的片元拼一批：每个开关常量声明行（s2a_pb<n>_c，函数常量编号 110 + n）在批里只出现一次、在 using namespace metal; 之后、各键命名空间之外
-#      （各键各声明一次即同编号的函数常量声明两次，Metal 编不过）
+#   ① 两支改过的片元拼一批：每个开关常量声明行（s2a_pb<n>_c，函数常量编号 110 + n）、每个混合状态常量声明行（s2a_pbr<n>_c / s2a_pba<n>_c，编号 40 + 2n / 41 + 2n，#1369）
+#      在批里只出现一次、在 using namespace metal; 之后、各键命名空间之外（各键各声明一次即同编号的函数常量声明两次，Metal 编不过；
+#      只有一键时编得过，但常量名成了 n<键>::s2a_pbr<n>_c，宿主按 s2a_pbr<n>_c 找不到、不特化，片元按方程 0 / 系数 0 混合出全零——#2253 黑块）
 #   ② 批源码用 xcrun metal 编得过
-# 反证：未补 UG 之前声明行留在各键命名空间里，① 计数为 2、② 报重复的函数常量。用法：t_pblend_unity.py
+# 反证：未补 UG 之前声明行留在各键命名空间里，① 计数为 2、② 报重复的函数常量（混合状态两行：12-04 15df7192e 加、UG 漏补，0.7.0 出的包即此）。用法：t_pblend_unity.py
 import os, subprocess, sys, tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__)); R = os.path.abspath(os.path.join(HERE, '../../../..')); sys.path.insert(0, HERE); import dshfn
@@ -15,6 +16,7 @@ FS = (HEAD + 'struct main0_out\n{\n    float4 m_0 [[color(0)]];\n    float4 m_1 
 FS1 = FS.replace('    float4 m_1 [[color(1)]];\n', '').replace('    out.m_1 = in.m_0.wzyx;\n', '')
 D0 = 'constant bool s2a_pb0_c [[function_constant(110)]];'
 D1 = 'constant bool s2a_pb1_c [[function_constant(111)]];'
+ST = [f'constant uint s2a_pb{c}{n}_c [[function_constant({40 + 2 * n + (c == "a")})]];' for n in (0, 1) for c in 'ra']   # 混合状态：附件 0 两行、附件 1 两行
 fails = []
 def ck(what, cond):
     print(('✓ ' if cond else '✗ ') + what)
@@ -24,6 +26,7 @@ r = dshfn.batch([('color_round', [FS]), ('color_round', [FS1])], dsx=dshfn.DSX)
 if any('ok' not in x for x in r): print('✗ dsh_cmp --fn color_round 报错：', [x.get('err') for x in r]); sys.exit(1)
 a, b = (x['ok'] for x in r)
 ck('前提：改写后两支都带附件 0 的开关常量、只有第一支带附件 1 的', a.count(D0) == 1 and b.count(D0) == 1 and a.count(D1) == 1 and D1 not in b)
+ck('前提：混合状态常量同上（附件 0 两支都有、附件 1 只第一支有）', all(a.count(d) == 1 for d in ST) and all(b.count(d) == 1 for d in ST[:2]) and not any(d in b for d in ST[2:]))
 
 with tempfile.TemporaryDirectory(prefix='t_pblend_unity_') as td:
     args = []
@@ -36,6 +39,8 @@ with tempfile.TemporaryDirectory(prefix='t_pblend_unity_') as td:
     ck(f'① 开关常量声明各一次（附件 0：{u.count(D0)} 次，附件 1：{u.count(D1)} 次）', u.count(D0) == 1 and u.count(D1) == 1)
     ck('① 声明在 using namespace metal; 之后、第一个键命名空间之前',
        D0 in u and u.index('using namespace metal;') < u.index(D0) and first_ns > 0 and u.index(D0) < first_ns and u.index(D1) < first_ns)
+    ck(f'① 混合状态常量声明各一次、在第一个键命名空间之前（{[u.count(d) for d in ST]} 次）',
+       all(u.count(d) == 1 and u.index('using namespace metal;') < u.index(d) < first_ns for d in ST))
     m = subprocess.run(['xcrun', '-sdk', 'macosx', 'metal', '-c', o, '-o', os.path.join(td, 'u.air')], capture_output=True, text=True)
     ck('② 批源码编得过' + ('' if not m.returncode else '：' + m.stderr.strip()[-300:]), m.returncode == 0)
 

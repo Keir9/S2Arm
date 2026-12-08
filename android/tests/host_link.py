@@ -40,13 +40,19 @@ MAX_ROUNDS = 12   # 补链轮数上限：每轮至少补进一个文件，正常
 #   目标文件相同：按（参数, 源路径）找已有条目，条目里记着这次编译实际读过的全部文件（-MD 依赖表）和各自的内容摘要，
 #   全部一致才复用，任一变了（变异改的是 .c 或拷出来的头文件）就重编——头文件也在键里，改头文件的变异不会拿到旧目标文件。
 #   只在本进程内有效（进程退出整目录删掉），不跨进程、不落仓库。S2A_HOST_LINK_NOCACHE=1 关闭（对照用）。
+#   调用方可以多线程并行 run()（变异体用线程池）：目标文件名取自加锁的递增序号，一个文件只有一个编译进程写；
+#   若按缓存条目数取名，两条线程同时未命中会拿到同一个名字，GNU as 原地写目标文件，另一条线程的 nm / 链接读到半个文件。
 import atexit as _atexit
 import hashlib as _hashlib
+import itertools as _itertools
 import shutil as _shutil
+import threading as _threading
 _OBJ_CACHE = {}          # (编译参数, 源绝对路径, cwd, env) → [条目 {deps: [(路径, 摘要)], obj, out, err}]
 _OBJ_DIR = None
 _HASH_MEMO = {}          # (路径, mtime_ns, size) → 摘要：同一份没动过的头文件只读一次
 _OBJ_STATS = {'hit': 0, 'miss': 0}
+_OBJ_SEQ = _itertools.count()
+_OBJ_LOCK = _threading.Lock()   # 管目标文件目录的惰性创建与序号分配
 
 
 def _digest(path):
@@ -246,8 +252,8 @@ def run(cmd, *, check=False, capture_output=False, text=None, timeout=None, cwd=
                         emit(subprocess.CompletedProcess(base, 0, ent['out'], ent['err']))
                     return ent['obj'], 0
             _OBJ_STATS['miss'] += 1
-            m = sum(len(v) for v in _OBJ_CACHE.values())
-            obj = os.path.join(_obj_dir(), f'{m:05d}-{Path(src).stem}.o')
+            with _OBJ_LOCK:
+                obj = os.path.join(_obj_dir(), f'{next(_OBJ_SEQ):05d}-{Path(src).stem}.o')
             dep = obj[:-2] + '.d'
             r = subprocess.run(base + ['-MD', '-MF', dep, '-c', src, '-o', obj], capture_output=True, text=True,
                                timeout=timeout, cwd=cwd, env=env)

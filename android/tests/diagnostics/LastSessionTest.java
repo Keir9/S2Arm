@@ -36,6 +36,11 @@ public final class LastSessionTest {
     }
 
     public static void main(String[] args) throws IOException {
+        expect("first usable boot count", "first", LastSession.bootRelation(-1, 0));
+        expect("same boot", "same", LastSession.bootRelation(6, 6));
+        expect("device boot count advanced", "advanced", LastSession.bootRelation(6, 8));
+        expect("unavailable setting", "unknown", LastSession.bootRelation(6, -1));
+        expect("counter moved backwards", "unknown", LastSession.bootRelation(6, 0));
         Path dir = Files.createTempDirectory("s2a-last-session-");
         try {
             File d = dir.toFile();

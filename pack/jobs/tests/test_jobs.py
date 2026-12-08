@@ -302,6 +302,31 @@ class JobsTests(unittest.TestCase):
             build.ensure_extract(self.c, self.game(packages=[base, dlc]), [base, dlc], {}, logs)
             self.assertEqual(len(calls), 2, "所选包变了（加 DLC）要重解，不能认旧解包")
 
+    def test_ensure_extract_starts_patch_prefetch_after_clearing_old_extract(self):
+        # 解包同时提前下载社区补丁（patches.start_prefetch）：prefetch=True 才起；起的时候旧解包已删（后台读构建号不能读到上一次的 exefs/main），且在读取器开跑之前
+        import unittest.mock as um, build, toolchain, patches
+        base = self.package("base"); game = self.game(packages=[base]); order = []
+        x = layout.build_dir(self.c, "0100000000000000") / "extract"
+        (x / "exefs").mkdir(parents=True); (x / "exefs/main").write_bytes(b"old")
+        def run(args, log=None, env=None, cwd=None, on_line=None, timeout=None, ok_codes=(0,)):
+            args = [str(a) for a in args]; self.c.last_rc = 0
+            if "--npdm-isa" in args:
+                on_line("aarch64"); return
+            order.append("run")
+            for f in ("exefs/main.npdm", "ctl/control.nacp", "romfs/a.bin"):
+                (x / f).parent.mkdir(parents=True, exist_ok=True); (x / f).write_bytes(b"n")
+        def start(c, g, extraction, env):
+            order.append(("prefetch", extraction == x, (x / "exefs/main").exists()))
+        logs = self.root / "logs"; logs.mkdir()
+        import milestones as ms
+        ms.plan(self.c, 1, "build_dual")
+        with um.patch.object(toolchain, "reader", return_value="reader.dll"), um.patch.object(self.c, "run", run), um.patch.object(patches, "start_prefetch", start):
+            build.ensure_extract(self.c, game, [base], {}, logs, valid=False, prefetch=True)
+            self.assertEqual(order, [("prefetch", True, False), "run"])
+            order.clear()
+            build.ensure_extract(self.c, game, [base], {}, logs, valid=True)
+            self.assertEqual(order, [], "没要提前下载（如只解包的作业）就不起")
+
     def test_nup_extract_goes_through_ns2_nup(self):
         # ③ Switch 2 NUP（导入记 format=nup）：共用解包走 pack/ns2_nup.py --to-extract（真跑：展开 + ns2_dump 整理），不调读取器解密、不要 prod.keys；
         #   产物与 nx_unpack 解包同形（exefs/main.npdm、ctl/control.nacp、unpack.tsv 程序号、aoc/），中间导出目录不留。只桩程序位数判定（nx_unpack --npdm-isa，要 .NET）
@@ -2696,6 +2721,28 @@ class JobsTests(unittest.TestCase):
             self.c.stage_progress(progress, 0)
         counters = recheck.call_args.args[1]
         self.assertEqual((counters["直连库·翻译与收尾"]["done"], counters["直连库·翻译与收尾"]["total"]), (20000, 99084))
+
+    def test_stage_progress_overall_counts_every_counter_read_that_second(self):
+        # 12-05 Windows 安卓直连步：同一秒读到两个并行计数（直连抽取已满、S2Arm 抽取 1000/5963），主计数只是后一个。
+        #   整单进度按两个的平均算（overall.py ③）：4 步等权、直连第 3 步 → (2 + (1 + 1000/5963) / 2) / 4；只看主计数会是 (2 + 1000/5963) / 4
+        self.c.overall.plan([{"id": i, "expected": None, "source": "none", "samples": 0} for i in ("unpack", "refresh", "direct", "android")])
+        self.c.milestone = "direct"
+        progress = self.root / "progress.tsv"
+        progress.write_text("1\t直连库·直连抽取\t5961\t5961\n2\t抽取·S2Arm\t1000\t5963\n", encoding="utf-8")
+        self.c.stage_progress(progress, 0)
+        self.assertEqual(self.c.job["overall"], round((2 + (1 + 1000 / 5963) / 2) / 4, 4))
+        last = json.loads(self.c.events.read_text(encoding="utf-8").splitlines()[-1])
+        self.assertEqual((last["done"], last["total"]), (1000, 5963))
+        self.assertNotIn("updates", last, "各计数只给整单进度算，不进事件")
+
+    def test_byte_counter_is_shown_in_bytes(self):
+        # 名字以（字节）结尾的计数（解包时提前下载社区补丁，patches.PREFETCH）按字节显示：事件 unit = B（前端按字节格式化）；（MB）照旧 MB、其余「项」
+        progress = self.root / "progress.tsv"
+        for name, unit in (("下载社区补丁（字节）", "B"), ("解包·资源镜像（MB）", "MB"), ("抽取·S2Arm", "项")):
+            progress.write_text(f"1\t{name}\t300\t900\n", encoding="utf-8")
+            with patch.object(self.c, "emit") as emit:
+                self.c.stage_progress(progress, 0)
+            self.assertEqual(emit.call_args.kwargs["unit"], unit, name)
 
     def test_protocol_has_ordered_events_and_measured_counters(self):
         self.c.begin("phase", 2, 5)

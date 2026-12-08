@@ -9,7 +9,7 @@ H=$(cd "$(dirname "$0")" && pwd); ROOT=$(cd "$H/.." && pwd)
 OUT=$ROOT/build/nx_unpack_fail_test; rm -rf "$OUT"; mkdir -p "$OUT"
 PKG=$ROOT/pack/nx_unpack/nx_unpack.csproj
 [ -f "$PKG" ] || { echo "不通 找不到 $PKG"; exit 1; }
-timeout 500 dotnet build "$PKG" -c Release --artifacts-path "$OUT/art" -v quiet -nologo > "$OUT/build.log" 2>&1 || { tail -20 "$OUT/build.log"; echo "不通 编译（期望编过）"; exit 1; }
+env S2A_DOTNET_TIMEOUT_S=500 dotnet build "$PKG" -c Release --artifacts-path "$OUT/art" -v quiet -nologo > "$OUT/build.log" 2>&1 || { tail -20 "$OUT/build.log"; echo "不通 编译（期望编过）"; exit 1; }
 B=$(find "$OUT/art/bin" -name nx_unpack.dll | head -1); [ -n "$B" ] || { echo "不通 没找到 nx_unpack.dll"; exit 1; }
 
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT

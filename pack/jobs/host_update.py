@@ -407,6 +407,9 @@ def phone_overview(c):
                      lastSeen=rec.get("at") if isinstance(rec.get("at"), (int, float)) else None, canSign=_can_sign(rec), games=games, apps=_app_rows(rec, sid))
         if external:   # 别的工具装的：给它自己的一套按钮，不出「安装 S2Arm」（会新建证书、顶掉玩家 AltStore 的证书）
             phone["actions"] = list(EXTERNAL_PHONE_ACTIONS)
+            import install
+            if install.same_account_app(c, ext):   # 其实是同一个 Apple ID 在另一台电脑上用启动器装的（#2461）：这台更新是同包名原地覆盖，照给「更新 S2Arm」
+                phone.update(sameAccount=True, signMode="appleId", actions=["updateShell"] + phone["actions"])
             if online and online.get(key) and ext:
                 phone["certImported"] = _cert_imported(c, key, rec, ext)
         if choose:   # 装着不止一个、玩家还没选：只给「选用哪个 S2Arm」，不替玩家挑、不出安装

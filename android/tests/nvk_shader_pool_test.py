@@ -62,6 +62,68 @@ def main():
         host_link.run(base + list(extra_flags) + [str(p) for p in src] + [strip, '-lm', '-o', str(exe)], check=True, timeout=60)
         return subprocess.run([str(exe), *args], capture_output=True, text=True, timeout=30, env=env)
 
+    if sys.argv[1:] == ['--binding-index']:
+        exe = out/'binding-index'
+        tests = ROOT/'android/tests'
+        host_link.run(base + ['-include', str(tests/'spirv_index_alloc.h'), str(tests/'spirv_binding_index_test.c'),
+                              *map(str, libs), str(native/'nvn/nvn_vk_program_result.c'), strip, '-lm', '-o', str(exe)],
+                      check=True, timeout=60)
+        corpus = sorted((ROOT/'compat/tree/src').rglob('*.spv'))
+        assert corpus, "missing checked-in SPIR-V corpus"
+        result = subprocess.run([str(exe), *map(str, corpus)], capture_output=True, timeout=30)
+        (out/'binding-index.txt').write_bytes(result.stdout)
+        sys.stderr.buffer.write(result.stderr)
+        if result.returncode:
+            return result.returncode
+        assert result.stdout == (tests/'golden/spirv_binding_build.txt').read_bytes()
+        return 0
+
+    if sys.argv[1:] == ['--fill-facts']:
+        identity = out/'fill-facts.bin'
+        result = run('fill-facts', ROOT/'android/tests/fill_facts_test.c',
+                     args=('--fill-facts', str(identity)), extra_flags=('-DS2A_TEST_FILL_FACTS',))
+        sys.stdout.write(result.stdout)
+        sys.stderr.write(result.stderr)
+        if result.returncode:
+            return result.returncode
+        assert identity.read_bytes() == bytes.fromhex((ROOT/'android/tests/golden/fill_facts_identity.hex').read_text(encoding='ascii'))
+        return 0
+
+    if sys.argv[1:] == ['--lp-prepared']:
+        cases = [('scalar', 'sampler2D tex', '', 'texture(tex, uv)'),
+                 ('array', 'sampler2D tex[2]', '', 'texture(tex[int(gl_FragCoord.x) & 1], uv)'),
+                 ('alias', 'sampler2D tex', 'layout(set=0,binding=10) uniform sampler2D aliasTex;',
+                  'texture(tex, uv) + texture(aliasTex, uv)')]
+        fixtures = []
+        for shape, sampler, extra, sample in cases:
+            glsl = out / f'prepared-{shape}.frag'
+            spv = out / f'prepared-{shape}.spv'
+            glsl.write_text(f"""#version 450
+layout(set=0,binding=4) uniform {sampler};
+layout(set=0,binding=16,std430) readonly buffer Constant {{ float bias; }};
+layout(location=0) out vec4 color;
+{extra}
+void main() {{
+    vec2 uv = gl_FragCoord.xy + vec2(bias);
+    color = {sample};
+}}
+""")
+            command = ['glslc', '--target-env=vulkan1.1'] if shutil.which('glslc') else [
+                'glslangValidator', '-V', '--target-env', 'vulkan1.1']
+            subprocess.run([*command, str(glsl), '-o', str(spv)], check=True)
+            fixtures.append((str(spv), shape))
+        flags = ['-fsanitize=address,undefined']
+        first = run('libpack-prepared', original, args=('--lp-prepared',), extra_flags=flags)
+        results = [first]
+        arms = [('--lp-prepared-off',), *(('--lp-prepared', *fixture) for fixture in fixtures)]
+        for args in arms:
+            results.append(subprocess.run([str(out / 'libpack-prepared'), *args],
+                                          capture_output=True, text=True, timeout=30))
+        for result in results:
+            print(result.stdout, end='')
+            print(result.stderr, end='', file=sys.stderr)
+        return int(any(result.returncode for result in results))
+
     if sys.argv[1:] == ['--fu-reflection']:
         import base64
         exe = out/'graphics-fu-reflection'
@@ -100,6 +162,95 @@ def main():
         mut_res = subprocess.run([str(mut_exe), readonly_b64, '0'], capture_output=True, text=True, timeout=30)
         assert mut_res.returncode != 0 and 'FAIL: final module read-only proof' in mut_res.stderr, (mut_res.returncode, mut_res.stdout, mut_res.stderr)
         print('PASS: loaded image read, store, atomic across live and LibPack graphics programs (+ default negative control)')
+        return 0
+
+    if sys.argv[1:] in (['--warm-fout'], ['--warm-fout-mutants']):
+        shader = ROOT/'android/tests/vk/shaders/libpack_warm_fout.frag'
+        binary = out/'warm-fout.spv'
+        cmd = ['glslc', '--target-env=vulkan1.1'] if shutil.which('glslc') else ['glslangValidator', '-V', '--target-env', 'vulkan1.1']
+        subprocess.run([*cmd, str(shader), '-o', str(binary)], check=True)
+        c1 = out/'warm-fout-c1.spv'
+        subprocess.run([*cmd, '-DTEST_C1=1', str(shader), '-o', str(c1)], check=True)
+        unsupported = out/'warm-fout-unsupported.spv'
+        subprocess.run([*cmd, '-DTEST_UNSUPPORTED=1', str(shader), '-o', str(unsupported)], check=True)
+        pipe = native/'nvn/nvn_vk_pipe_warm.c'
+
+        def build_warm(exe, shader_src, pipe_src):
+            host_link.run(base + ['-DS2A_TEST_WARM_FOUT', str(ROOT/'android/tests/nvk_shader_pool_test.c'),
+                                  str(shader_src), *map(str, libs), str(pipe_src),
+                                  strip, '-lm', '-o', str(exe)], check=True, timeout=60)
+
+        def warm_run(exe, case, mode, env, **kwargs):
+            module = c1 if case == 'c1' else binary
+            if case == 'incompatible' and mode == 'load':
+                module = unsupported
+            return subprocess.run([str(exe), '--warm-fout', str(module), mode, case],
+                                  env=env, timeout=30, **kwargs)
+
+        exe = out/'warm-fout'
+        build_warm(exe, original, pipe)
+        cases = ('mixed', 'signed', 'partial', 'zero', 'points', 'triangles', 'c1',
+                 'missing', 'conflict', 'topology-conflict', 'representative', 'incompatible')
+        for case in cases:
+            with tempfile.TemporaryDirectory(dir=out) as cache:
+                env = dict(os.environ, S2A_PW_TEST_DIR=cache)
+                for mode in ('save', 'load'):
+                    print(f'warm-fout {case} {mode}', flush=True)
+                    warm_run(exe, case, mode, env, check=True)
+        if sys.argv[1] == '--warm-fout':
+            return 0
+
+        # Save with the real producer; only the next process loads the mutated implementation.
+        mutants = (
+            (pipe, 'if (nvk_warm_topology(d.prim) != draw->topology) goto done;', '',
+             'topology-conflict', 'foreign topology cannot prove a write mask'),
+            (pipe, 'found = g.by_program && lo && !memcmp(g.by_program[lo - 1]->prog_identity, identity, 32);',
+             'found = 1;', 'missing', 'absent recipe cannot prove a zero write mask'),
+            (pipe, 'if (found) *writes = mask;', 'if (found) *writes = mask;\n    found = found && mask;',
+             'zero', 'recorded zero write mask is proved'),
+            (pipe, 'mask |= channels;', 'mask |= 15u << (4 * i);',
+             'partial', 'recipe preserves the exact written components'),
+            (pipe, '(fi.kind == NVN_FMT_SINT) != !!(draw->sint_slots & bit)) goto done;',
+             '(fi.kind == NVN_FMT_SINT) != !!(draw->sint_slots & bit)) continue;',
+             'conflict', 'contradictory numeric classes invalidate all matching recipes'),
+            (original, '} else libpack_mark_bad(rec->identity,', '    libpack_mark_bad(rec->identity, NULL);\n        } else libpack_mark_bad(rec->identity,',
+             'incompatible', 'first draw retries the library after warm rejection'),
+            (original, 'return lib_check_outputs(e, writes, types, 0);', 'return lib_check_outputs(e, writes, types, 1);',
+             'incompatible', 'warm rejection does not report a foreground output mismatch'),
+            (original, 'return lib_check_outputs(e, writes, types, 0);',
+             'return lib_check_outputs(e, writes, types, 0) || e->prog.lib_sourced;',
+             'incompatible', 'known Uint recipe refuses a float module that cannot be adapted'),
+            (original, 'draw = &rec->draw;', 'draw = NULL;',
+             'mixed', 'startup module has the expected output classes'),
+            (original, 'draw->sint_slots & bit ? "Sint" : "Float"', 'draw->sint_slots & bit ? "Uint" : "Float"',
+             'signed', 'publish saved program at startup'),
+            (original, 'struct warm_rep_key key = {.draw = e->draw};',
+             'struct warm_rep_key key = {.draw = {.topology = e->draw.topology}};',
+             'representative', 'same handles with different numeric classes retain separate representatives'),
+            (original, 'if (rec->c1_ok & (1u << st)) { views[st].c1', 'if (0) { views[st].c1',
+             'c1', 'publish saved program at startup'),
+        )
+        for source, before, after, case, expected in mutants:
+            src = source.read_text()
+            if src.count(before) != 1:
+                raise AssertionError(f'{case}: mutation anchor changed in {source.name}: {before}')
+            with tempfile.TemporaryDirectory(dir=out) as cache:
+                folder = Path(cache)
+                mutated = folder/source.name
+                mutated.write_text(src.replace(before, after))
+                mutant_exe = folder/'mutant'
+                build_warm(mutant_exe, mutated if source == original else original,
+                           mutated if source == pipe else pipe)
+                env = dict(os.environ, S2A_PW_TEST_DIR=cache)
+                warm_run(exe, case, 'save', env, check=True)
+                result = warm_run(mutant_exe, case, 'load', env, capture_output=True, text=True)
+                if result.returncode != 1 or f'FAIL: {expected}' not in result.stderr.splitlines():
+                    raise AssertionError(f'{case}: expected "{expected}", got rc={result.returncode}\n'
+                                         f'{result.stdout}{result.stderr}')
+                print('【负对照开始】', flush=True)
+                print(f'{case} load rc={result.returncode}, 命中断言：FAIL: {expected}', flush=True)
+                print('【负对照结束】', flush=True)
+        print(f'PASS: {len(cases)} warm save/load cases and {len(mutants)} targeted mutations')
         return 0
 
     if sys.argv[1:] == ['--lp-output']:
@@ -269,7 +420,7 @@ def main():
         for name, old, new, expected in (
             ('mask-0x3', 'lrc = s2a_libpack_program_v1(lp, keys, stages, &g,', 'lrc = s2a_libpack_program_v1(lp, keys, 0x3, &g,',
              'hit from the library, compiler not called'),
-            ('no-topology', '.topology = facts ? facts->gfx.topology : NULL,', '.topology = NULL,',
+            ('no-topology', '.topology = draw ? nvk_topology_name(draw->topology) : NULL,', '.topology = NULL,',
              'hit from the library, compiler not called'),
             # 取库入口的闸（nvk_shader.c libpack_fetch）：放 0x1 / 0x3 / 0x7。去掉 0x7u：三段（含几何）程序被挡在库外，必须红；
             #   去掉 0x1u：只有顶点的深度程序被挡在库外，必须红在 VS-only 那一例
@@ -453,7 +604,7 @@ def main():
         return 0
 
     if sys.argv[1:] == ['--graphics-image-mutants']:
-        # 负对照（#999）：图形阶段存储图像的接线各改坏一处，graphics_image_layout_test 必红。
+        # 负对照（#999 / #698 图形半边）：图形阶段存储图像与存储缓冲 UBO 来源的接线各改坏一处，graphics_image_layout_test 必红。
         #   解析的几处改的是 nvn_vk_program_result.c（拷贝顶替原文件进链接）；声明那处改的是 nvk_shader.c（测试里的 #include 指到拷贝）
         test_c = ROOT/'android/tests/graphics_image_layout_test.c'
         parse_text = (native/'nvn/nvn_vk_program_result.c').read_text(encoding='utf-8')
@@ -470,6 +621,20 @@ def main():
             ('build-decl-tbuf-only', 'shader', decl, 'if (le->cls == NVN_GPU_RES_IMAGE_TBUF) sampled_decl(', 'image 0: cls 5 reg 0 target 0 class 0 format 0'),
             ('build-over16-unchecked', 'shader', 'if (binding_over_16bit(b, views[st].key ? views[st].key : identity, b->stage)) { e->failed = 1; break; }', '',
              'binding 65536 is refused by the named over-16-bit check'),
+            # #698 图形半边：存储缓冲的 UBO 来源撤掉 / 错映射，graphics_image_layout_test 的 UBOA / UBOP 用例必红
+            ('build-uboa-slot-unmapped', 'shader', '        e->src_kind = NVN_RB_UBOA;', '        e->src_kind = NVN_RB_SBUFP;',
+             'UBO slot/offset storage maps to NVN_RB_UBOA'),
+            ('build-ubop-slot-unmapped', 'shader', '        e->src_kind = NVN_RB_UBOP;', '        e->src_kind = NVN_RB_SBUFP;',
+             'uboPtr storage maps to NVN_RB_UBOP'),
+            # NVN2 推常量槽：c[24 + k] 的映射撤掉 / 槽号错一位，push slot 用例必红
+            ('build-push-unmapped', 'shader', '{ e->src_kind = NVN_RB_PUSH; e->src_reg = (uint16_t)(b->slot - NVN2_PUSH_BANK); }', 'return 0;',
+             'push slot 24 maps to NVN_RB_PUSH reg 0'),
+            ('build-push-storage-unmapped', 'shader', '        e->src_kind = NVN_RB_SBUFQ;\n', '        e->src_kind = NVN_RB_UBOA;\n',
+             'push slot 1 + 16 storage maps to NVN_RB_SBUFQ reg 1 off 16'),
+            ('parse-push-storage-unchecked', 'parse', '(has_cb_slot && cb_slot != 24 + push_slot) || ', '',
+             'push storage source 0 is refused at parse'),
+            ('build-push-reg-off', 'shader', 'e->src_reg = (uint16_t)(b->slot - NVN2_PUSH_BANK); }', 'e->src_reg = (uint16_t)(b->slot - NVN2_PUSH_BANK + 1); }',
+             'push slot 24 maps to NVN_RB_PUSH reg 0'),
         ]
         for name, which, old, new, expected in cases:
             text = parse_text if which == 'parse' else shader_text
@@ -544,10 +709,10 @@ def main():
             result = subprocess.run([str(exe), path, *extra], capture_output=True, text=True, timeout=30)
             assert result.returncode == 1 and 'FAIL: BUFFER layout must be TBUF' in result.stderr, result.stderr
         print('NEGATIVE CONTROL PASS: removing TBUF layout fails graphics and compute assertions')
-        type_anchor = 'else if (dim == 5 && !arrayed && !ms) target = NVN_TEXTURE_TARGET_BUFFER;'
+        type_anchor = 'case 5: target = NVN_TEXTURE_TARGET_BUFFER; break;'
         assert code.count(type_anchor) == 1
         mutated = out/'tbuf-withdraw-type.c'
-        mutated.write_text(code.replace(type_anchor, type_anchor.replace('dim == 5', '0 && dim == 5')))
+        mutated.write_text(code.replace(type_anchor, 'case 5: return;'))
         for mode, path in [('--execute-tbuf', gfx_result), ('--execute-compute-tbuf', cs_result)]:
             result = run('tbuf-withdraw-type', mutated, args=(mode, profile, closure, src_dir, path))
             assert result.returncode == 1 and 'FAIL: real' in result.stderr and 'declared TBUF layout' in result.stderr, result.stderr
@@ -818,7 +983,7 @@ def main():
         print(f'PASS: {len(changes)} negative controls')
         return 0
     if sys.argv[1:]:
-        raise ValueError('usage: nvk_shader_pool_test.py [--withdraw | --fact-wide-mutants | --gs-libpack-mutants | --cs-libpack-mutants | --lp-gate-mutants | --compute-warm-mutants | --diag-mutants | --live-compile-mutants | --graphics-image-mutants | --cs-ubo-sampler-mutants]'
+        raise ValueError('usage: nvk_shader_pool_test.py [--withdraw | --fact-wide-mutants | --gs-libpack-mutants | --lp-prepared | --cs-libpack-mutants | --lp-gate-mutants | --compute-warm-mutants | --diag-mutants | --live-compile-mutants | --graphics-image-mutants | --cs-ubo-sampler-mutants]'
                          '（其余参数是 gs_compiler_chain_test.py / tbuf_compiler_chain_test.py 的子命令）')
     # 存储图像的声明（数值类 + SPIR-V Image Format）落程序记录：生产 sampled_decl，手搭 SPIR-V
     exe = out/'image-decl'

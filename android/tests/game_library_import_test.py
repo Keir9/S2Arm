@@ -24,7 +24,7 @@ STUBS = {
  public static int myPid() {throw new AssertionError("save import unexpectedly called");} }''',
 'android/os/Environment.java': '''package android.os; public class Environment { public static boolean allFiles=true;
  public static boolean isExternalStorageManager(){return allFiles;} public static java.io.File getExternalStorageDirectory(){return new java.io.File("/storage/emulated/0");} }''',
-'android/Manifest.java': '''package android; public class Manifest { public static class permission { public static final String READ_EXTERNAL_STORAGE="android.permission.READ_EXTERNAL_STORAGE"; } }''',
+'android/Manifest.java': '''package android; public class Manifest { public static class permission { public static final String READ_EXTERNAL_STORAGE="android.permission.READ_EXTERNAL_STORAGE", POST_NOTIFICATIONS="android.permission.POST_NOTIFICATIONS"; } }''',
 'android/provider/Settings.java': '''package android.provider; public class Settings { public static final String ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION="a", ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION="b"; }''',
 'android/content/ClipData.java': '''package android.content; import android.net.Uri; public class ClipData {
  public static ClipData newRawUri(CharSequence label,Uri uri){throw new AssertionError("diagnostic share unexpectedly called");} }''',
@@ -50,7 +50,7 @@ STUBS = {
  public static final int MODE_PRIVATE=0; private static final java.util.Map<String,SharedPreferences> prefs=new java.util.HashMap<>();
  public SharedPreferences getSharedPreferences(String name,int mode){if(mode!=MODE_PRIVATE)throw new AssertionError("unexpected preference mode");
   String key=root.getAbsolutePath()+"/"+name; return prefs.computeIfAbsent(key,k->new MemoryPreferences());}
- public final String getString(int id,Object... args){if(id>=7&&id<=15||id>=113&&id<=115||id>=134&&id<=138||id>=193&&id<=197)return "L"+id;   // 游戏库页面文案（115：导入进度；134–138：原地使用；193–197：装好的玩家句与原地核对进度）
+ public final String getString(int id,Object... args){if(id>=7&&id<=15||id>=113&&id<=115||id>=134&&id<=138||id>=193&&id<=197||id==9001)return "L"+id;   // 游戏库页面文案（115：导入进度；134–138：原地使用；193–197：装好的玩家句与原地核对进度；9001：面板「✕ 关闭」）
   if(id>=100&&id<113||id>=130&&id<=133)return id==100?"PLAYER_ERR "+java.util.Arrays.toString(args):"E"+id;   // PlayerError 玩家文案（130–133：原地读取的报错）；116–118 保存诊断不许被要
   throw new AssertionError("diagnostic string unexpectedly requested");}
  private static class MemoryPreferences implements SharedPreferences {
@@ -81,14 +81,17 @@ STUBS = {
 'android/util/Log.java': '''package android.util; public class Log { public static final int DEBUG=3; public static int d(String a,String b){return 0;} public static boolean isLoggable(String a,int b){return false;} public static final java.util.List<String> messages=new java.util.concurrent.CopyOnWriteArrayList<>(); public static final java.util.concurrent.BlockingQueue<String> queue=new java.util.concurrent.LinkedBlockingQueue<>(); public static int i(String a,String b){messages.add(b);queue.add(b);return 0;} public static int w(String a,String b,Throwable t){return 0;} public static int e(String a,String b){messages.add(b);queue.add(b);return 0;} }''',
 'android/util/DisplayMetrics.java': '''package android.util; public class DisplayMetrics { public float density=1; }''',
 'android/content/res/Resources.java': '''package android.content.res; public class Resources { public android.util.DisplayMetrics getDisplayMetrics(){return new android.util.DisplayMetrics();} }''',
-'android/os/Bundle.java': '''package android.os; public class Bundle { public String getString(String k){return null;} public void putString(String k,String v){} public boolean getBoolean(String k){return false;} public void putBoolean(String k,boolean v){} }''',
+'android/os/Bundle.java': '''package android.os; public class Bundle {
+ private final java.util.Map<String,Object> values=new java.util.HashMap<>();
+ public String getString(String k){return (String)values.get(k);} public void putString(String k,String v){values.put(k,v);}
+ public boolean getBoolean(String k){return Boolean.TRUE.equals(values.get(k));} public void putBoolean(String k,boolean v){values.put(k,v);} }''',
 'android/content/Intent.java': '''package android.content; import android.net.Uri; import java.util.*; public class Intent {
  public static final String ACTION_OPEN_DOCUMENT_TREE="android.intent.action.OPEN_DOCUMENT_TREE", ACTION_SEND="android.intent.action.SEND", EXTRA_STREAM="android.intent.extra.STREAM";
  public static final String ACTION_OPEN_DOCUMENT="android.intent.action.OPEN_DOCUMENT", ACTION_CREATE_DOCUMENT="android.intent.action.CREATE_DOCUMENT", CATEGORY_OPENABLE="android.intent.category.OPENABLE", EXTRA_TITLE="android.intent.extra.TITLE";
  public static final String ACTION_VIEW="android.intent.action.VIEW"; public String getAction(){return null;}
  public <T> T getParcelableExtra(String k,Class<T> c){return null;}
  public static final int FLAG_GRANT_READ_URI_PERMISSION=1; private final Map<String,String> values=new HashMap<>();
- public Intent(){} public Intent(String s){} public Intent(String s,Uri u){} public Intent(Intent i){values.putAll(i.values);}
+ public Intent(){} public Intent(Context c,Class<?> k){} public Intent(String s){} public Intent(String s,Uri u){} public Intent(Intent i){values.putAll(i.values);}
  public Intent putExtra(String k,String v){values.put(k,v);return this;} public Intent putExtra(String k,boolean v){values.put(k,String.valueOf(v));return this;} public void removeExtra(String k){values.remove(k);}
  public String getStringExtra(String k){return values.get(k);} public boolean hasExtra(String k){return values.containsKey(k);} public Uri getData(){return null;}
  public Intent setType(String type){throw new AssertionError("diagnostic share unexpectedly called");}
@@ -97,14 +100,14 @@ STUBS = {
  public void setClipData(ClipData value){throw new AssertionError("diagnostic share unexpectedly called");}
  public static Intent createChooser(Intent intent,CharSequence title){throw new AssertionError("diagnostic share unexpectedly called");}
  public Intent addCategory(String category){throw new AssertionError("diagnostic save unexpectedly called");} }''',
-'android/view/View.java': '''package android.view; public class View { public static final int VISIBLE=0, GONE=8; public void setBackgroundColor(int c){} public void setPadding(int a,int b,int c,int d){} private int vis; public void setVisibility(int v){vis=v;} public int getVisibility(){return vis;} public interface OnClickListener {void onClick(View v);} public void setEnabled(boolean enabled){throw new AssertionError("diagnostic export unexpectedly called");}
+'android/view/View.java': '''package android.view; public class View { public View(){} public View(android.content.Context c){} public void setOnClickListener(OnClickListener l){} public static final int VISIBLE=0, GONE=8; public void setBackgroundColor(int c){} public void setPadding(int a,int b,int c,int d){} private int vis; public void setVisibility(int v){vis=v;} public int getVisibility(){return vis;} public interface OnClickListener {void onClick(View v);} public void setEnabled(boolean enabled){throw new AssertionError("diagnostic export unexpectedly called");}
  private static int nextId=1; private int id; public static int generateViewId(){return nextId++;} public void setId(int v){id=v;} public int getId(){return id;}
  public Object layoutParams; public void setLayoutParams(Object p){layoutParams=p;} }''',
 'android/widget/TextView.java': '''package android.widget; import android.view.View; import android.content.Context; import java.util.concurrent.*;
  public class TextView extends View { public static final BlockingQueue<String> messages=new LinkedBlockingQueue<>();
  public volatile String text; public int textId; public TextView(Context c){} public void setText(String s){text=s;messages.add(s);} public void setText(int i){textId=i;} public void setTextSize(float f){} public void setTextColor(int c){} }''',
 'android/widget/Button.java': '''package android.widget; import android.content.Context; import android.view.View;
- public class Button extends TextView { public Button(Context c){super(c);} public void setOnClickListener(View.OnClickListener l){}
+ public class Button extends TextView { public Button(Context c){super(c);} public void setAllCaps(boolean b){} public void setOnClickListener(View.OnClickListener l){}
  public boolean performClick(){throw new AssertionError("button click unexpectedly performed");} }''',   # 上局提示的「故障报修…」转点 App 设置那颗钮；导入用例里不该点到
 'android/widget/CompoundButton.java': '''package android.widget; import android.content.Context;
  public class CompoundButton extends Button { public interface OnCheckedChangeListener {void onCheckedChanged(CompoundButton button,boolean checked);}
@@ -127,10 +130,19 @@ STUBS = {
  public static class LayoutParams { public LayoutParams(int w,int h){} public LayoutParams(int w,int h,int g){} }
  public FrameLayout(Context c){} public final java.util.List<View> children=new java.util.ArrayList<>(); public void addView(View v){children.add(v);} public void addView(View v,LayoutParams p){children.add(v);} }''',
 'org/s2arm/android/LibraryShelf.java': '''package org.s2arm.android; import android.content.Context; import android.view.View; import java.io.File;
- final class LibraryShelf extends View { interface Listener { void play(String titleId); void openGameSettings(); void openControllers(); void openSettings(); void refreshImports(); void importHelp(); }
+ final class LibraryShelf extends View { interface Listener { void play(String titleId); void openGameSettings(); void openControllers(); void openSettings(); void refreshImports(); void importHelp(); void packOnPhone(); void longPress(String titleId); }
  static final java.util.List<String> added=new java.util.ArrayList<>();
- LibraryShelf(Context c,Listener l){} void addGame(String titleId,String name,File art){added.add(titleId);} void setReady(String titleId,boolean ready){} String selectedId(){return null;} void refreshPlaytime(){}
- void select(String titleId){} }''',
+ static Listener listener;
+ LibraryShelf(Context c,Listener l){listener=l;} void addGame(String titleId,String name,File art){added.add(titleId);} void setReady(String titleId,boolean ready){} String selectedId(){return null;} void refreshPlaytime(){}
+ void select(String titleId){} void removeGame(String titleId){added.remove(titleId);} }'''
+,
+# 长按「删除游戏」的菜单与确认框（只编译：删除逻辑在 GameInstallTest.uninstallKeepsSaves 里测）
+'android/view/ViewGroup.java': '''package android.view; public class ViewGroup extends View { }''',
+'android/R.java': '''package android; public final class R { public static final class layout { public static final int simple_list_item_1=17367043; } }''',
+'android/widget/ListAdapter.java': '''package android.widget; public interface ListAdapter { }''',
+'android/widget/ArrayAdapter.java': '''package android.widget; import android.content.Context; import android.view.View; import android.view.ViewGroup;
+ public class ArrayAdapter<T> implements ListAdapter { public ArrayAdapter(Context c,int res,java.util.List<T> items){}
+  public boolean areAllItemsEnabled(){return true;} public boolean isEnabled(int p){return true;} public View getView(int p,View c,ViewGroup g){return new View();} }''',
 # 首次进入游戏库的引导（Dialog + Canvas，另有 first_run_guide_test）：这里当作已看过，不弹
 'org/s2arm/android/FirstRunGuide.java': '''package org.s2arm.android; final class FirstRunGuide {
  static FirstRunGuide showIfFirst(android.app.Activity a){return null;} void dismiss(){} }''',
@@ -141,8 +153,16 @@ STUBS = {
  public Activity(){super(testRoot);} public void onCreate(Bundle b){} protected void onResume(){} protected void onPause(){} protected void onNewIntent(Intent i){}
  protected void onActivityResult(int a,int b,Intent i){} protected void onSaveInstanceState(Bundle b){} protected void onDestroy(){} public Intent getIntent(){return intent;} public void setIntent(Intent i){intent=i;}
  public Resources getResources(){return new Resources();} public void setContentView(View v){} public void startActivityForResult(Intent i,int n){}
- public void startActivity(Intent i){} public void runOnUiThread(Runnable r){r.run();} public boolean isDestroyed(){return false;} public boolean isFinishing(){return false;}
- public int checkSelfPermission(String p){return 0;} public void requestPermissions(String[] p,int r){} public void onRequestPermissionsResult(int r,String[] p,int[] g){} }''',
+ public final java.util.List<Intent> started=new java.util.ArrayList<>();
+ public void startActivity(Intent i){started.add(i);} public void runOnUiThread(Runnable r){r.run();} public boolean isDestroyed(){return false;} public boolean isFinishing(){return false;}
+ public int permissionResult=0, requests, requestCode; public String[] requestedPermissions;
+ public int checkSelfPermission(String p){return permissionResult;}
+ public void requestPermissions(String[] p,int r){requests++;requestedPermissions=p;requestCode=r;}
+ public void onRequestPermissionsResult(int r,String[] p,int[] g){}
+ public android.window.OnBackInvokedDispatcher getOnBackInvokedDispatcher(){return new android.window.OnBackInvokedDispatcher();} }''',
+'android/window/OnBackInvokedCallback.java': '''package android.window; public interface OnBackInvokedCallback { void onBackInvoked(); }''',
+'android/window/OnBackInvokedDispatcher.java': '''package android.window; public class OnBackInvokedDispatcher { public static final int PRIORITY_DEFAULT=0;
+ public void registerOnBackInvokedCallback(int priority, OnBackInvokedCallback cb){} public void unregisterOnBackInvokedCallback(OnBackInvokedCallback cb){} }''',
 'android/os/Looper.java': '''package android.os; public class Looper { public static Looper getMainLooper(){return new Looper();} }''',
 'android/os/Handler.java': '''package android.os; public class Handler { public Handler(Looper l){} public boolean postDelayed(Runnable r,long ms){return true;} public void removeCallbacks(Runnable r){} }''',
 'android/content/DialogInterface.java': '''package android.content; public interface DialogInterface {
@@ -153,11 +173,12 @@ STUBS = {
  public void setOnDismissListener(DialogInterface.OnDismissListener listener){throw new AssertionError("save dialog unexpectedly called");}
  public void show(){throw new AssertionError("save dialog unexpectedly called");}
  public static class Builder { public Builder(Context c){}
-  public Builder setTitle(int id){return this;} public Builder setMessage(CharSequence m){return this;}
+  public Builder setTitle(int id){return this;} public Builder setTitle(CharSequence t){return this;} public Builder setAdapter(android.widget.ListAdapter a,DialogInterface.OnClickListener l){return this;} public Builder setMessage(CharSequence m){return this;}
   public Builder setPositiveButton(int id,DialogInterface.OnClickListener l){return this;} public Builder setNegativeButton(int id,DialogInterface.OnClickListener l){return this;}
   public AlertDialog create(){throw new AssertionError("save dialog unexpectedly called");}
   public AlertDialog show(){return new AlertDialog();} } }''',
-'org/s2arm/android/R.java': '''package org.s2arm.android; public class R { public static class string { public static final int import_game=1, fps_overlay_show=2, export_diagnostics=3, export_diagnostics_running=4, export_diagnostics_failed=5, export_diagnostics_done=6,
+'org/s2arm/android/R.java': '''package org.s2arm.android; public class R { public static class string { public static final int panel_close=9001, import_game=1, fps_overlay_show=2, export_diagnostics=3, export_diagnostics_running=4, export_diagnostics_failed=5, export_diagnostics_done=6,
+ library_delete=9101, library_delete_cancel=9102, library_delete_title=9103, library_delete_message=9104, library_delete_busy_playing=9105, library_delete_busy_import=9106, library_deleted=9107, library_delete_failed=9108,
  library_game_starting=7, library_current_game=8, library_switch_title=9, library_switch_message=10, library_switch_confirm=11, library_switch_waiting=12, library_switch_timeout=13, library_launch_failed=14, library_switch_cancel=15, player_err_fmt=100, player_err_import=101, player_err_start=102, player_err_no_space=103, player_err_no_space_next=104, player_err_apk=105, player_err_apk_next=106, player_err_access=107, player_err_access_next=108, player_err_pack=109, player_err_pack_next=110, player_err_other=111, player_err_other_next=112, player_err_vulkan10=990, player_err_vulkan10_next=991, library_title=113, library_more=114, import_progress=115,
  save_diagnostics=116, save_diagnostics_done=117, save_diagnostics_failed=118,
  player_err_all_files=130, player_err_all_files_next=131, player_err_in_place=132, player_err_in_place_next=133,
@@ -173,7 +194,7 @@ STUBS = {
  mods_err_io=198, export_save_write_failed=199, export_save_other=200, settings_app_section=201, settings_game_section=202, report_problem=203,
  import_games=204, import_refresh=205, import_how=206, import_how_title=207, import_how_text=208, import_dismiss=209, import_running=210, import_opening=211,
  import_missing_img=212, import_missing_s2arm=213, import_pair_mismatch=214, import_format_unsupported=215, import_abi_mismatch=216, import_app_too_old=217,
- import_no_space=218, import_bad_file=219, import_failed_other=220, import_pack_too_old=221, import_no_space_need=222, import_game_running=223, import_version_mismatch=224, library_image_missing_title=225, library_image_missing_text=226; } }''',
+ import_no_space=218, import_bad_file=219, import_failed_other=220, import_pack_too_old=221, import_no_space_need=222, import_game_running=223, import_version_mismatch=224, library_image_missing_title=225, library_image_missing_text=226, library_unusable_title=227, library_unusable_app_text=228, library_unusable_broken_text=229, odpack_entry=230, odpack_beta_note=231; } }''',
 'org/s2arm/android/NativeBridge.java': '''package org.s2arm.android; final class NativeBridge {
  static RuntimeLibrary loaded(){throw new AssertionError("save import unexpectedly called");}
  static void load(RuntimeLibrary runtime,String apk,String[] splits,String nativeDir) throws RuntimeLibrary.Rejected {
@@ -187,6 +208,10 @@ STUBS = {
  static java.util.List<String> supported(android.content.Context c, String t) throws java.io.IOException, BootContract.BadGame {return java.util.List.of();}
  static String note(android.content.Context c, String t, java.util.List<String> s) {return null;}
  static void show(android.app.Activity a, String t, java.util.List<String> s, Runnable r) {throw new AssertionError("game language unexpectedly opened");} }''',
+# 游戏音量另有 GameVolumeTest / game_volume_settings_test；这里面板只读按钮上的字，点开滑条不该走到
+'org/s2arm/android/GameVolumeSettings.java': '''package org.s2arm.android; final class GameVolumeSettings {
+ static String item(android.content.Context c, String t) {return "sound";}
+ static void showLibrary(android.app.Activity a, String t, Runnable r) {throw new AssertionError("game volume unexpectedly opened");} }''',
 # #528 第 13 项：社区补丁页另有 community_patch_settings_test；这里面板读表回「包里没有」，点开 / 起局快照不该走到
 'org/s2arm/android/CommunityPatchSettings.java': '''package org.s2arm.android; final class CommunityPatchSettings {
  static String table(android.content.Context c, String t) throws java.io.IOException, BootContract.BadGame {return null;}
@@ -208,8 +233,10 @@ STUBS = {
  public class LastSessionNotice { static String text(Context context,long markedAt){throw new AssertionError("last-session notice unexpectedly called");} }''',
 'org/s2arm/android/GameResume.java': '''package org.s2arm.android; import java.io.File; import java.io.IOException; public class GameResume { static String activeTitle(File c){return null;}
  public static final String EXTRA="resume"; public static String requireSame(File f,int p,String t,File g) throws IOException,BootContract.BadGame{return t;} }''',
+# 在手机上出包（Beta）页：库页只拿它的类开页面；真类连着前台服务与 android.system，这里不编
+'org/s2arm/android/PackActivity.java': '''package org.s2arm.android; public class PackActivity {}''',
 'org/s2arm/android/GameActivity.java': '''package org.s2arm.android; import android.content.*; public class GameActivity { static final String SWITCH_EXTRA="org.s2arm.android.SWITCH_GAME", NAME_EXTRA="s2arm.game_name";
- public static int runningPid(Context c){return 0;} public static Intent launch(Context c,Intent i,String t){return i;} }''',
+ public static int runningPid(Context c){return 0;} public static Intent launch(Context c,Intent i,String t){return i.putExtra("fixture.title",t);} }''',
 'org/s2arm/android/BootSpecSource.java': '''package org.s2arm.android; import java.io.*; import android.content.Context;
  public class BootSpecSource { public static BootSpec build(Context c,File f,BootContract.Game g) throws IOException {return new BootSpec();} }''',
 # Only Android stat wiring is substituted: call the real fingerprint's host NIO
@@ -491,6 +518,90 @@ public class ReportProbe {
 }
 '''
 
+
+STUBS['org/s2arm/android/NotificationLaunchProbe.java'] = r'''package org.s2arm.android;
+
+import android.app.Activity;
+import android.os.Bundle;
+import java.nio.file.Path;
+
+public final class NotificationLaunchProbe {
+    private static final String PERMISSION = "android.permission.POST_NOTIFICATIONS";
+    private static final String TITLE = "fixture-game";
+
+    private static void check(boolean condition, String problem) {
+        if (!condition) throw new AssertionError(problem);
+    }
+
+    private static LibraryActivity open(Path root, int result, Bundle state) {
+        Activity.testRoot = root.toFile();
+        LibraryActivity activity = new LibraryActivity();
+        activity.permissionResult = result;
+        activity.onCreate(state);
+        return activity;
+    }
+
+    private static void launched(LibraryActivity activity) {
+        check(activity.started.size() == 1
+                && TITLE.equals(activity.started.get(0).getStringExtra("fixture.title")), "launch the requested game once");
+    }
+
+    public static void main(String[] args) {
+        try {
+            verify(Path.of(args[0]));
+        } catch (AssertionError failure) {
+            failure.printStackTrace();
+            System.exit(1);
+        }
+    }
+
+    private static void verify(Path root) {
+        LibraryActivity denied = open(root.resolve("denied"), -1, null);
+        check(denied.requests == 0, "opening the library must not request permission");
+        LibraryShelf.listener.play(TITLE);
+        check(denied.requests == 1 && denied.started.isEmpty()
+                && java.util.Arrays.equals(denied.requestedPermissions, new String[]{PERMISSION}),
+                "first player launch must ask for notifications before starting");
+        LibraryShelf.listener.play(TITLE);
+        check(denied.requests == 1 && denied.started.isEmpty(), "repeated taps must wait for the same permission result");
+
+        int request = denied.requestCode;
+        Bundle saved = new Bundle();
+        denied.onSaveInstanceState(saved);
+        denied.onDestroy();
+        LibraryActivity restored = open(root.resolve("denied"), -1, saved);
+        restored.onRequestPermissionsResult(request + 1, new String[]{PERMISSION}, new int[]{-1});
+        check(restored.started.isEmpty(), "unrelated permission callback must not start the game");
+        restored.onRequestPermissionsResult(request, new String[]{PERMISSION}, new int[]{-1});
+        launched(restored);
+        restored.onRequestPermissionsResult(request, new String[]{PERMISSION}, new int[]{-1});
+        launched(restored);
+        restored.onDestroy();
+
+        LibraryActivity next = open(root.resolve("denied"), -1, null);
+        LibraryShelf.listener.play(TITLE);
+        check(next.requests == 0, "denial must be remembered across library instances");
+        launched(next);
+        next.onDestroy();
+
+        LibraryActivity granted = open(root.resolve("grant"), -1, null);
+        LibraryShelf.listener.play(TITLE);
+        granted.permissionResult = 0;
+        granted.onRequestPermissionsResult(granted.requestCode, new String[]{PERMISSION}, new int[]{0});
+        check(granted.requests == 1, "first grant follows one permission request");
+        launched(granted);
+        granted.onDestroy();
+
+        LibraryActivity alreadyGranted = open(root.resolve("already-granted"), 0, null);
+        LibraryShelf.listener.play(TITLE);
+        check(alreadyGranted.requests == 0, "existing permission must not interrupt launch");
+        launched(alreadyGranted);
+        alreadyGranted.onDestroy();
+        System.out.println("PASS notification permission: ask once, grant/deny, recreation and existing grant");
+    }
+}
+'''
+
 class GameLibraryImportTest(unittest.TestCase):
     def run_contract(self, automatic_scan=False, missing_receipt=False, missing_fingerprint=False, w2=False, bypass_admission=False, preferences_not_published=False, library_as_status=False, probe=None, report_dropped=False):
         with tempfile.TemporaryDirectory(prefix='s2a-library-import-') as temporary:
@@ -564,6 +675,11 @@ class GameLibraryImportTest(unittest.TestCase):
                 ['java', '-Djava.io.tmpdir=' + str(base), '-cp', str(base / 'classes'),
                  probe or ('org.s2arm.android.W2ImportProbe' if w2 else 'org.s2arm.android.ImportProbe'), str(base / 'data')],
                 capture_output=True, text=True, timeout=20)
+
+    def test_player_launch_requests_notification_permission_once(self):
+        result = self.run_contract(probe='org.s2arm.android.NotificationLaunchProbe')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('PASS notification permission:', result.stdout)
 
     def test_import_report_reaches_the_connection(self):
         # 导入结论走回报口回给电脑（不靠 logcat）：成功 / 回执 / 原地拒绝 / relayReport 线上字节 / 对端断开都按协议

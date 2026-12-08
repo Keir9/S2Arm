@@ -129,7 +129,7 @@ def _download(name, spec, ext=".tar.gz"):
         return target.is_file() and sha256(target.read_bytes()).hexdigest() == spec["sha256"]
     if not good():
         target.unlink(missing_ok=True)
-        subprocess.run(["curl", "-fsSL", "--retry", "5", "--retry-all-errors", "-o", str(target), spec["url"]], check=True)
+        subprocess.run(["curl", "-fsSL", "--connect-timeout", "30", "--speed-limit", "1", "--speed-time", "60", "--retry", "3", "--retry-all-errors", "-o", str(target), spec["url"]], check=True)
     if not good():
         raise RuntimeError(f"{name}: sha256 does not match the pinned value")
     return target

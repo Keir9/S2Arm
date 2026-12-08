@@ -3,7 +3,9 @@
 #include "nvn_diag.h"
 #include "nvn_vk_prog_warm.h"
 #include "nvn_vk_pipe_warm.h"
+#include "nvn_vk_pipe_demand.h"   // 首遇在编（s2a_warm_progress 的 pending_first）
 #include "nvn_plat.h"
+#include "../../../graphics/nvn/gfx/nvn/nvn_warm.h"   // 宿主读的进度结构 s2a_warm_state 与速率窗口（两端同一份）
 
 #include <errno.h>
 #include <inttypes.h>
@@ -51,6 +53,7 @@ static int g_live;                // 线程还在跑（受 g_mu）
 static int g_on = -1;
 static int64_t g_t0;
 static _Atomic uint64_t g_prog_built, g_prog_failed, g_pipe_built, g_pipe_failed;
+static _Atomic uint64_t g_alias_built, g_alias_other;   // 变体尾档：发布了 / 没发布（交了编译服务或取不到，留给真实绘制首遇）
 static _Atomic int g_why = WHY_DONE;
 static _Atomic int g_retired;     // Stop 之后不再起线程
 // 停局路径的状态（语义见 nvk_warm_stop）：
@@ -64,8 +67,14 @@ static int g_thread_joinable;     // g_th 可以 join（detach 之后为 0）；
 static int g_stop_requested;      // 已发布过停局请求：落盘执行者只选一次；受 g_mu
 static int g_stop_finished;       // 已判定「静默 + 落盘完成」：重复 Stop 直接返回 0；受 g_mu
 static _Atomic unsigned g_detached;   // 预算内没退出 → detach 交还的次数（读数）
-// 上一次落盘时的记录数：只有「当前这一任落盘者」读写（同一时刻只有一任）
-static uint64_t g_last_saved_rec, g_last_saved_pipe;
+// 宿主读的进度（s2a_warm_progress，口径同 iOS nvn_mtl.m）：phase / why / total / 开始时刻由预热线程写，done 是四个累计之和，
+//   速率来自一个小环（读的一侧和预热线程都采样，g_wp_mu 下）。安卓首帧不等预热，有清单就一开始在后台（WARM_BG + WARM_WHY_CONFIG，
+//   同 iOS DM_PSO_PREPARE=0 那一支）；清单跑完 WARM_DONE；没有清单 / 开关关 / 还在载入清单时 WARM_NONE
+static _Atomic int g_wp_phase = WARM_NONE, g_wp_why = WARM_WHY_NONE;
+static _Atomic long g_wp_total;
+static _Atomic uint64_t g_wp_t0;   // 纳秒，0 = 还没开始
+static pthread_mutex_t g_wp_mu = PTHREAD_MUTEX_INITIALIZER;
+static warm_ring g_wp_ring;
 
 struct prog_retry { struct nvk_prog_rec rec; int64_t first_ms; uint8_t used; };
 struct pipe_retry { struct nvk_pipe_rec rec; int64_t first_ms; uint8_t used; };
@@ -76,6 +85,24 @@ static int64_t warm_now_ms(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static uint64_t warm_now_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+// 本局预热集里已经有结论的行数（建好 / 失败；在途重试的不算，等它有结论）
+static long warm_rows_done(void) {
+    return (long)(atomic_load(&g_prog_built) + atomic_load(&g_prog_failed) + atomic_load(&g_pipe_built) + atomic_load(&g_pipe_failed));
+}
+static double wp_sample(uint64_t now, long done) {
+    pthread_mutex_lock(&g_wp_mu);
+    warm_ring_add(&g_wp_ring, now, done);
+    double r = warm_ring_rate(&g_wp_ring, now, done, WARM_RATE_WIN_NS);
+    pthread_mutex_unlock(&g_wp_mu);
+    return r;
 }
 
 static int warm_on(void) {
@@ -154,7 +181,7 @@ static void warm_progress(const char *tag) {
                                  p->driver_ns, p->driver_p95_le_ns, p->wall_ns);
     }
     warm_log("nvk warm %s: 程序 载入 %llu / 记录 %llu / 建 %llu / 失败 %llu / 本局 draw 命中 %llu 自备 %llu（剩 %llu）；"
-             "管线 载入 %llu / 记录 %llu / 建 %llu / 失败 %llu / draw 命中 %llu / 标签命中 %llu（剩 %llu）；%lld 毫秒"
+             "管线 载入 %llu / 记录 %llu / 建 %llu / 失败 %llu / draw 命中 %llu / 标签命中 %llu（剩 %llu）；同内容组的变体程序 发布 %llu / 没发布 %llu（剩 %d）；%lld 毫秒"
              "；PSO feedback=%s（created/valid/no_feedback/app_hit/driver_ns/p95_le_ns/wall_ns）%s",
              tag,
              (unsigned long long)ps.loaded, (unsigned long long)ps.recorded, (unsigned long long)ps.built,
@@ -162,6 +189,7 @@ static void warm_progress(const char *tag) {
              (unsigned long long)ps.pending,
              (unsigned long long)qs.loaded, (unsigned long long)qs.recorded, (unsigned long long)qs.built,
              (unsigned long long)qs.failed, (unsigned long long)qs.draw_hits, (unsigned long long)qs.tag_hits, (unsigned long long)qs.pending,
+             (unsigned long long)atomic_load(&g_alias_built), (unsigned long long)atomic_load(&g_alias_other), nvk_prog_warm_alias_pending(),
              (long long)(g_t0 ? warm_now_ms() - g_t0 : 0), mode, line);
 }
 
@@ -184,25 +212,27 @@ static void warm_lane_log(const char *phase, int complete) {
 // 唯一的落盘入口：周期落盘与停局落盘都走这里、同一把锁（同一 owner 的两次 save 不交错写同一个临时文件）。
 // 线程：[预热线程] 或 [一次性 saver]，**绝不在 Stop 调用线程上**——写文件 / fsync / rename / 目录 fsync
 // 都没有截止参数，放在交互线程上就是复核里 900 毫秒的 Stop（会话 700 毫秒硬界限会因此被顶穿）。
-static void warm_persist(int force_log, const char *tag) {
+static void warm_persist(int stopping, const char *tag) {
+    int saved = 0;
     pthread_mutex_lock(&g_save_mu);
-    nvk_prog_warm_save();
-    nvk_pipe_warm_save();
+    if (stopping) {
+        nvk_prog_warm_save();
+        nvk_pipe_warm_save();
+    } else {
+        saved = nvk_prog_warm_save_periodic();
+        saved |= nvk_pipe_warm_save_periodic();
+    }
     pthread_mutex_unlock(&g_save_mu);
+    if (!stopping) warm_lane_log("periodic", 0);
+    if (!stopping && !saved) return;
     struct nvk_prog_warm_stats ps;
     struct nvk_pipe_warm_stats qs;
     memset(&ps, 0, sizeof ps);
     memset(&qs, 0, sizeof qs);
     nvk_prog_warm_stats(&ps);
     nvk_pipe_warm_stats(&qs);
-    if (!force_log) warm_lane_log("periodic", 0);
-    // 周期落盘内容没变就不打（真机上不刷屏）；停局落盘一律打一行（验收读数）。
-    if (force_log || ps.recorded != g_last_saved_rec || qs.recorded != g_last_saved_pipe) {
-        g_last_saved_rec = ps.recorded;
-        g_last_saved_pipe = qs.recorded;
-        warm_log("nvk warm %s落盘：程序记录 %llu 条、管线记录 %llu 条", tag,
-                 (unsigned long long)ps.recorded, (unsigned long long)qs.recorded);
-    }
+    warm_log("nvk warm %s落盘：程序记录 %llu 条、管线记录 %llu 条", tag,
+             (unsigned long long)ps.recorded, (unsigned long long)qs.recorded);
 }
 
 // 停局落盘：由落盘者（预热线程退出前 / 一次性 saver）调用；完成后置标志并唤醒 Stop 的等待者。
@@ -279,6 +309,7 @@ static void *warm_main(void *unused) {
         warm_thread_name("nvk-warm");
     }
     g_t0 = warm_now_ms();
+    atomic_store(&g_wp_t0, warm_now_ns());
     int loaded = warm_load();
     if (loaded == -1) {   // 载入重试期间就收到 Stop：照常落盘退出（清单落盘归本线程）
         warm_log("nvk warm：载入清单时收到 Stop，清单没载入");
@@ -298,7 +329,13 @@ static void *warm_main(void *unused) {
     // 跟它抢核（真机第二次启动：预热到 105 秒还在跑，帧率 22.6 → 18.0）。
     int prog_budget = loaded < 0 ? 0 : nvk_prog_warm_pending();
     int pipe_budget = loaded < 0 ? 0 : nvk_pipe_warm_pending();
+    int alias_budget = loaded < 0 ? 0 : nvk_prog_warm_alias_pending();   // 同内容组的变体程序（清单 rec.alias，开局冻结）：代表与管线都取完才取
     int prog_done = loaded < 0 ? 1 : 0, idle_rounds = 0, drained = 0;
+    if (loaded >= 0) {   // 进度：本局预热集（开局冻结的这批）就是宿主看到的 total
+        atomic_store(&g_wp_total, (long)prog_budget + pipe_budget);
+        atomic_store(&g_wp_why, WARM_WHY_CONFIG);
+        atomic_store(&g_wp_phase, WARM_BG);
+    }
     int64_t last_log = warm_now_ms(), next_save = g_t0 + WARM_FIRST_SAVE_MS;
     for (;;) {
         if (warm_stopping()) { warm_exit_stop(); return NULL; }
@@ -354,12 +391,21 @@ static void *warm_main(void *unused) {
                 break;
             }
         }
+        // 第五遍：同内容组的变体程序（代表与管线都已取走才做，省真实绘制首遇时的读盘 + 建程序）。不重试：没发布的留给首遇自己准备。
+        if (!did && prog_done && pipe_budget <= 0 && alias_budget > 0) {
+            if (nvk_prog_warm_take_alias(&pr)) {
+                alias_budget--;
+                atomic_fetch_add(nvk_prog_warm_build(&pr) == 0 ? &g_alias_built : &g_alias_other, 1);
+                did = 1;
+            } else alias_budget = 0;
+        }
         if (!did) {
-            int more = !prog_done || prog_budget > 0 || pipe_budget > 0;
+            int more = !prog_done || prog_budget > 0 || pipe_budget > 0 || alias_budget > 0;
             int retry_left = 0;
             for (int i = 0; i < WARM_RETRY; i++) retry_left += g_pretry[i].used + g_qretry[i].used;
             if (!more && !retry_left) { drained = 1; atomic_store(&g_why, WHY_DONE); warm_progress("清单完成"); }
             else if (!more && retry_left && ++idle_rounds > 400) { drained = 1; atomic_store(&g_why, WHY_DONE); warm_progress("清单完成（在途重试到期）"); }
+            if (drained) atomic_store(&g_wp_phase, WARM_DONE);
             if (more) idle_rounds = 0;
             if (!drained) (void)warm_sleep_or_stop(WARM_TICK_MS);
         } else {
@@ -367,9 +413,10 @@ static void *warm_main(void *unused) {
         }
         {
             int64_t now = warm_now_ms();
+            if (!drained) (void)wp_sample(warm_now_ns(), warm_rows_done());   // 没人读时速率窗口也往前走（同 iOS）
             if (!drained && now - last_log >= WARM_LOG_MS) { last_log = now; warm_progress("进度"); }
             // 定期落盘：玩家直接杀进程时没有 Stop，本局记录靠这一步落盘（文件有界，原子写；
-            // 内容没变时两个 owner 自己会跳过写盘）。
+            // 只有载荷变更才写盘，热度可等停局保存）。
             if (now >= next_save) {
                 next_save = now + WARM_SAVE_MS;
                 warm_persist(0, "定期");
@@ -505,6 +552,19 @@ int nvk_warm_active(void) {
     int a = g_live;
     pthread_mutex_unlock(&g_mu);
     return a;
+}
+
+// 宿主读的进度（graphics/nvn/gfx/nvn/nvn_warm.h 的合同，与 iOS 同名同义）：任何线程，O(1)，只读原子量和一个小环，不碰回放 / 出图线程。
+//   pending_first：首遇管线后台队列里已入队 + 正在建的条数（nvn_vk_pipe_demand.c；安卓首遇管线是排队后台建、有界等待，等不到就跳过这一笔）。
+//   首遇的程序（着色器）在提交线程上同步准备、不跳过绘制，不计入。与 phase 无关，没有清单时也照填
+int s2a_warm_progress(s2a_warm_state *o) {
+    if (!o) return 0;
+    const uint64_t now = warm_now_ns(), t0 = atomic_load(&g_wp_t0);
+    const long done = warm_rows_done();
+    *o = (s2a_warm_state){atomic_load(&g_wp_phase), atomic_load(&g_wp_why), atomic_load(&g_wp_total), done, 0,
+                          t0 && now > t0 ? (double)(now - t0) / 1e9 : 0, nvn_vk_pipe_demand_pending()};
+    if (o->phase == WARM_FRONT || o->phase == WARM_BG) o->rate = wp_sample(now, done);
+    return 1;
 }
 
 void nvk_warm_totals(struct nvk_warm_totals *out) {

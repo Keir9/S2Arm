@@ -153,6 +153,18 @@ static void t_queries(void) {
     CHECK(!memcmp(&a, &b.formatProperties, sizeof a) && a.optimalTilingFeatures, "① FormatProperties2 与 1.0 一致（optimal %#x）", a.optimalTilingFeatures);
     CHECK(gipa(instance, "vkGetPhysicalDeviceFormatProperties2KHR") == (PFN_vkVoidFunction)vkGetPhysicalDeviceFormatProperties2 && gipa(instance, "vkTrimCommandPoolKHR") == (PFN_vkVoidFunction)vkTrimCommandPool,
           "① 已宣告扩展的 KHR 名字查得到（get_physical_device_properties2、maintenance1）");
+    {   // ① 存储图像能力（D-A5CS：原先一个格式都不报 STORAGE_IMAGE，Godot 4.3 的 R8G8B8A8 渲染目标带存储用途、查不到就不建 → 整局黑屏）
+        const VkFormatFeatureFlags S = VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT, A = VK_FORMAT_FEATURE_STORAGE_IMAGE_ATOMIC_BIT;
+        struct { VkFormat f; VkFormatFeatureFlags want; } c[] = {
+            {VK_FORMAT_R8G8B8A8_UNORM, S}, {VK_FORMAT_R16G16B16A16_SFLOAT, S}, {VK_FORMAT_R32_UINT, S | A}, {VK_FORMAT_R32_SINT, S | A}, {VK_FORMAT_R32_SFLOAT, S},
+            {VK_FORMAT_R8G8B8A8_SRGB, 0}, {VK_FORMAT_R5G6B5_UNORM_PACK16, 0}, {VK_FORMAT_D32_SFLOAT, 0}, {VK_FORMAT_BC1_RGBA_UNORM_BLOCK, 0}};
+        int bad = 0; VkFormat first = VK_FORMAT_UNDEFINED; VkFormatFeatureFlags got = 0;
+        for (unsigned k = 0; k < sizeof c / sizeof *c; k++) {
+            VkFormatProperties fp; vkGetPhysicalDeviceFormatProperties(physical, c[k].f, &fp);
+            if ((fp.optimalTilingFeatures & (S | A)) != c[k].want) { if (!bad++) { first = c[k].f; got = fp.optimalTilingFeatures & (S | A); } }
+        }
+        CHECK(!bad, "① 存储图像位：9 种格式里不符 %d 种（应 0；第一个不符 VkFormat %d，报 %#x）——RGBA8 / RGBA16F / R32F 可存、R32 整数加原子、sRGB / 565 / 深度 / 压缩不报", bad, first, got);
+    }
     {   // ① ASTC 全部 14 种块大小 × UNORM / SRGB（VkFormat 157–184）：都报可采样、都能建 2D 图像（D-2R7S：10x5 原先没映射，建图像回 FORMAT_NOT_SUPPORTED）
         int nosamp = 0, nocreate = 0; VkFormat first_bad = VK_FORMAT_UNDEFINED;
         for (int f = VK_FORMAT_ASTC_4x4_UNORM_BLOCK; f <= VK_FORMAT_ASTC_12x12_SRGB_BLOCK; f++) {
@@ -829,6 +841,12 @@ static void t_audit1800(void) {
         bv.range = VK_WHOLE_SIZE; VkResult c3 = vkCreateBufferView(device, &bv, NULL, &w3);
         bv.offset = 128; bv.range = 128; VkResult c4 = vkCreateBufferView(device, &bv, NULL, &w4);
         CHECK(c1 < 0 && c2 < 0 && !w1 && !w2 && !c3 && !c4 && w3 && w4, "⑯ P1-45 缓冲视图越界 ×2 回失败码（%d %d）、交空句柄（%p %p）；整段 / 界内 ×2 成功（%d %d）", c1, c2, (void *)w1, (void *)w2, c3, c4);
+        // D-A5CS：64 字节的缓冲报内存需求 256，Godot 拿分配大小 256 当范围——界按内存需求大小算：范围 256 成功、320 仍越界
+        Buf sb = buf(64, VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT); VkMemoryRequirements mr; vkGetBufferMemoryRequirements(device, sb.b, &mr);
+        VkBufferViewCreateInfo sv = {.sType = VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO, .buffer = sb.b, .format = VK_FORMAT_R8G8B8A8_UNORM, .offset = 0, .range = 256};
+        VkBufferView x1 = VK_NULL_HANDLE, x2 = (VkBufferView)(uintptr_t)1; VkResult bv_r1 = vkCreateBufferView(device, &sv, NULL, &x1);
+        sv.range = 320; VkResult bv_r2 = vkCreateBufferView(device, &sv, NULL, &x2);
+        CHECK(mr.size == 256 && !bv_r1 && x1 && bv_r2 < 0 && !x2, "⑯ D-A5CS 64 字节缓冲（内存需求 %llu，期望 256）：范围 256 成功（%d %p）、范围 320 回失败码交空句柄（%d %p）", (unsigned long long)mr.size, bv_r1, (void *)x1, bv_r2, (void *)x2);
     }
     // P1-68 缓冲对缓冲拷贝：源 / 目标各 256 字节（内存 256）。界内 16 字节照拷；源越出、目标越出的两条不编码（目标保持 0xcd）
     {

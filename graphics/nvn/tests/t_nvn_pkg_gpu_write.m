@@ -111,7 +111,9 @@ static void run_scaled(void) {
         [enc endEncoding]; [cb commit]; [cb waitUntilCompleted]; REQUIRE(cb.status==MTLCommandBufferStatusCompleted);
         const uint8_t *p=buf.contents, *z=p+(W*SH-1)*4;
         CHECK(p[0]==0 && p[1]==255 && p[2]==0 && p[3]==255,"scaled CPU-page expected green actual=(%u,%u,%u,%u)",p[0],p[1],p[2],p[3]);
-        CHECK(z[0]==0 && z[1]==0 && z[2]==255 && z[3]==255,"scaled whole re-upload uses guest bytes expected blue actual=(%u,%u,%u,%u)",z[0],z[1],z[2],z[3]);
+        // NVN semantics (by hand): the draw wrote the whole texture red, the CPU then wrote texel (0,0) green, so the far texel is red, as in run()'s untouched page.
+        //   The whole re-upload reads guest memory, which holds the red since gpu_land draws a reduced storage back to the game's size first (D-AE6B; before that it was the blue from WriteTexels)
+        CHECK(z[0]==255 && z[1]==0 && z[2]==0 && z[3]==255,"scaled whole re-upload takes the GPU-written texels landed in guest memory expected red actual=(%u,%u,%u,%u)",z[0],z[1],z[2],z[3]);
     }
     nvn_be_sub_begin(); state_reset(); args_dirty_all(); S.prog=&graphics;
     rp_flush(); memset(&R.rt,0,sizeof R.rt); R.rt.n=1; R.rt.color[0]=t; R.has_rt=1; R.has_sc=0; g_pso_dirty=1;

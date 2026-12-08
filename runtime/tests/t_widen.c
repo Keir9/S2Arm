@@ -12,6 +12,7 @@
 //   ⑪ capsz ldp s8,s9,[x0,#0x50]（0x2d4a2408）未启用、(1280, 720) → q8 = 1280.0、q9 = 720.0；⑫ lytsz 启用但 (1000, 720) 不是 16:9 档 → 原样 1000.0；
 //   ⑬ 负偏移 ldp s0,s1,[x3,#-8]（0x2d7f0460）启用、[x3−8] = (1920, 1080) → q0 = 2346.0。旧代码门里不认种类 7 / 8：装载即 die（红）。
 #include <sys/wait.h>
+#include <math.h>
 #include <unistd.h>
 #include "../src/native.h"
 #include "../include/patch.h"
@@ -478,6 +479,11 @@ int main(void) {
               "满屏会画坏：登记的两个构建号（全长 / 前 16 位大写）应认出");
         CHECK(s2a_widen_broken_build("8ce1ac48e9fa7446ffffffffffffffff") == 0 && s2a_widen_broken_build(NULL) == 0 && s2a_widen_broken_build("") == 0,
               "满屏会画坏：差一位 / 空指针 / 空串不应认出");
+    }
+    {   // 真屏宽高比（社区补丁画幅；iOS / 安卓装载时同一换算）：宽屏按 宽 ÷ 1080、窄屏按 1920 ÷ 高。期望手算：2376x1080 → 2.2；16:9 → 16/9；Duo 内屏归一 1534x1350 → 1920/1350
+        double s2a_norm_screen_aspect(int w, int h);
+        CHECK(fabs(s2a_norm_screen_aspect(2376, 1080) - 2.2) < 1e-9 && fabs(s2a_norm_screen_aspect(1920, 1080) - 16.0 / 9) < 1e-9
+              && fabs(s2a_norm_screen_aspect(1534, 1350) - 1920.0 / 1350) < 1e-9, "真屏宽高比换算不对");
     }
     if (bad) { printf("✗ t_widen：%d 项红\n", bad); return 1; }
     printf("✓ t_widen：启用表按档位读 4 项（掌机 1564 / 主机 1280 / 只有旧合并表 1280 / 环境变量覆盖 1564）+ 值槽 8 项（asp 原值 2 / f2w 原值 1 / f2w 加宽 2 / 宽高比上限 3）+ 第三层表 3 项（一行 1 / 一行 0 / 没有表）+ 宿主门 lytsz / capsz 4 项 + 界面布局宽 2 项 + f32 代码段内外 2 项 + 补丁启用行 8 项（同构建开 / 关 / 原字不对、换构建特征定位 / 特征不对 / 没 orig、只有主机段、程序号不对）\n"); return 0;

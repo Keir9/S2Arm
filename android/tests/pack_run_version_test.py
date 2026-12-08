@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -67,6 +68,30 @@ class PackRunVersionTest(unittest.TestCase):
         else:
             self.assertEqual(props['displayVersion'], '', props)
 
+    def test_app_version_from_display_version(self):
+        """通用 App 的 versionName / versionCode（D-79BG：一直是写死的 0.1.0-dev）：期望按 X·1000000 + Y·1000 + Z 手算"""
+        self.assertEqual(package.app_version('v0.7.1'), ('0.7.1', 7001))
+        self.assertEqual(package.app_version('v0.7.1-dev+1a2b3c4'), ('0.7.1-dev+1a2b3c4', 7001))
+        self.assertEqual(package.app_version('v1.2.3'), ('1.2.3', 1002003))
+        self.assertIsNone(package.app_version(''))
+        self.assertIsNone(package.app_version('dev'))
+        codes = [package.app_version(v)[1] for v in ('v0.6.13', 'v0.7.0', 'v0.7.1', 'v0.8.0', 'v1.0.0')]
+        self.assertEqual(codes, sorted(codes)); self.assertEqual(len(set(codes)), len(codes))   # 发版越新越大
+        with self.assertRaises(ValueError):
+            package.app_version('v0.1000.0')
+
+    def test_run_version_file_carries_app_version(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+             unittest.mock.patch.object(package, 'packed_by', return_value=dict(packed_by_version='v0.7.1', packed_by_build='5bcee33ab')):
+            package.write_run_version(Path(tmp))
+            props = dict(line.split('=', 1) for line in (Path(tmp) / 'build/s2a-version.properties').read_text(encoding='ascii').splitlines())
+        self.assertEqual(props, {'displayVersion': 'v0.7.1', 'commit': '5bcee33ab', 'versionName': '0.7.1', 'versionCode': '7001'})
+        with tempfile.TemporaryDirectory() as tmp, \
+             unittest.mock.patch.object(package, 'packed_by', return_value=dict(packed_by_build='5bcee33ab')):
+            package.write_run_version(Path(tmp))
+            props = dict(line.split('=', 1) for line in (Path(tmp) / 'build/s2a-version.properties').read_text(encoding='ascii').splitlines())
+        self.assertEqual(props, {'displayVersion': '', 'commit': '5bcee33ab'})   # 没版本字：不写，Gradle 用开发机缺省
+
     def test_both_make_pack_calls_carry_packed_flags(self):
         src = (ROOT / 'pack/targets/android/package.py').read_text(encoding='utf-8')
         self.assertEqual(src.count("'make_pack.py'"), 2)
@@ -77,6 +102,9 @@ class PackRunVersionTest(unittest.TestCase):
         self.assertIn("rootProject.file('../build/s2a-version.properties')", gradle)
         self.assertIn("'S2A_DISPLAY_VERSION'", gradle)
         self.assertIn("'S2A_COMMIT'", gradle)
+        self.assertIn("runVersion.getProperty('versionName')", gradle)   # D-79BG：通用 App 的 versionName / versionCode 读同一份
+        self.assertIn("runVersion.getProperty('versionCode')", gradle)
+        self.assertNotIn("versionName gameDir ? \"${game.version} (S2Arm 0.1.0-dev)\" : '0.1.0-dev'", gradle)
 
 
 if __name__ == '__main__':

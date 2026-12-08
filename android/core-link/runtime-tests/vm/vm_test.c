@@ -73,9 +73,12 @@ static unsigned reset_before_publish_calls;
 // 计数包装用来直接断言「事务没有被启动」，而不是只看返回值。
 static int owner_window_error, backing_begin_calls;
 int __real_s2a_track_backing_begin(uint64_t,uint64_t,uint64_t);
+static int fail_unmap_protect;
 int __wrap_s2a_track_backing_begin(uint64_t addr,uint64_t size,uint64_t source) {
     backing_begin_calls++;
-    return __real_s2a_track_backing_begin(addr,size,source);
+    int e=__real_s2a_track_backing_begin(addr,size,source);
+    if (fail_unmap_protect==1) fail_unmap_protect=2;
+    return e;
 }
 // svc_mem 里它是弱引用（生产实现由图形层提供）；本夹具按用例注入返回值。
 int s2a_android_mem_owner_window(void) { return owner_window_error; }
@@ -123,7 +126,13 @@ void *__wrap_mremap(void *old,size_t oldsize,size_t newsize,int flags,...) {
     if (flags & MREMAP_FIXED) { va_list ap; va_start(ap,flags); void *dest=va_arg(ap,void *); va_end(ap); return __real_mremap(old,oldsize,newsize,flags,dest); }
     return __real_mremap(old,oldsize,newsize,flags);
 }
-int __wrap_mprotect(void *p,size_t n,int prot) { if (count_copy_maps) copy_mprotects++; return __real_mprotect(p,n,prot); }
+// 解除映射改权限失败（physical-unmap-fail / heap-unmap-fail）：两类平台解除都走 mprotect（unmap_pages_locked）。
+//   1 = 已武装，写跟踪事务 begin（它会先把保护页改回读写）返回后变 2，之后第一次对 target 的 mprotect 失败
+int __wrap_mprotect(void *p,size_t n,int prot) {
+    if (count_copy_maps) copy_mprotects++;
+    if (fail_unmap_protect==2 && p==target) { fail_unmap_protect=0; errno=ENOMEM; return -1; }
+    return __real_mprotect(p,n,prot);
+}
 int __wrap_munmap(void *p,size_t n) { if (count_copy_maps) copy_munmaps++; return __real_munmap(p,n); }
 void *__wrap_mmap(void *address,size_t size,int prot,int flags,int fd,off_t offset) {
     if (count_copy_maps) copy_maps++;
@@ -159,18 +168,23 @@ int __wrap_fallocate(int fd, int mode, off_t offset, off_t len) {
 }
 // 合成安全点不能冒充真实thread owner安装，prepared/ready必须仍拒绝。
 int s2a_android_guest_writers_ready(void) { return 0; }
-int s2a_android_guest_writers_begin(void) { assert(!in_quiesce); if (fail_quiesce) return ENOTSUP; in_quiesce=1; return 0; }
 // Synthetic writer endpoints: serial and full-stop remain distinct production contracts;
 // fixture only needs exclusive sequencing and does not claim real guest suspension.
-int s2a_android_guest_writers_begin_serial(void) { return s2a_android_guest_writers_begin(); }
-int s2a_android_guest_writers_quiesce(void) { assert(in_quiesce); return 0; }
+// 两种入口分开计数（backing-merge-unmap-serial 核 0x2D 走的是只串行还是全体停稳；quiesce = 只串行升级为全体停稳）
+static int full_begins, serial_begins, quiesces;
+static int writers_enter(void) { assert(!in_quiesce); if (fail_quiesce) return ENOTSUP; in_quiesce=1; return 0; }
+int s2a_android_guest_writers_begin(void) { full_begins++; return writers_enter(); }
+int s2a_android_guest_writers_begin_serial(void) { serial_begins++; return writers_enter(); }
+int s2a_android_guest_writers_quiesce(void) { assert(in_quiesce); quiesces++; return 0; }
 void s2a_android_guest_writers_end(void) { assert(in_quiesce); in_quiesce=0; }
 // 生产语义（thread_android.inc）：本事务是否已被停世界撤销、调用方须重新准入；本夹具没有撤销路径（撤销由 writers-gate 夹具覆盖），恒为未撤销。
 // 11-05 svc_mem.c 5187c118d 起引用它，VM 跑器漏登记（check_endpoints 点名）
 int s2a_android_guest_writers_revoked(void) { return 0; }
 unsigned s2a_android_guest_writers_epoch(void) { return (unsigned)in_quiesce; }   // 合成端点：epoch = in_quiesce
 int s2a_android_vm_writer_held(void) { return in_quiesce; }
+static uint64_t window_ref;   // 非 0：下一次 before 回调里对这页取别名引用（模拟 backing_begin_locked 放锁窗口里 NVN 引用进来）
 static void before(uint64_t addr,uint64_t size,uint64_t src) {
+    if (window_ref) { const uint64_t r=window_ref; window_ref=0; assert(s2a_mem_backing_alias_ref(r,0x1000)==1); }
     if (relaxed_callbacks) { (void)addr;(void)src; assert(in_quiesce && size); before_count++; return; }
     if (mirror_stress) { assert(in_quiesce && size && !src); return; }
     if (discard_mode) {
@@ -314,6 +328,30 @@ static int case_backing_alias_merge(void) {
     if (after>baseline+2) FAIL_CASE("2MB per-page NONE->RW: VMA=%d baseline=%d",after,baseline);
     if (arena_alias[0]!=0 || arena_alias[(2u<<20)-1]!=0) FAIL_CASE("alias merge changed zero pages");
     printf("PASS backing-alias-merge: VMA=%d baseline=%d\n",after,baseline); return 0;
+}
+// 0x2D 只串行准入（12-06，两类平台同一套）：要解除的页都没被别名引用时只取串行 epoch、不停全体（页保持读写、打洞）；
+// 有引用的走全体停稳（页改 NONE）；放锁窗口里进了引用的回滚、按全体停稳重做（页 NONE）。期望按机制手写。
+static int case_backing_merge_unmap_serial(void) {
+    arena_prepare(4u<<20,2u<<20,0);
+    uint8_t *a=arena_alias+0x3000, *b=arena_alias+0x4000, *c=arena_alias+0x5000;
+    assert(!call(0x2C,(uintptr_t)a,0x3000,0,0,0)); a[0]=0x5a; b[0]=0x6b; c[0]=0x7c;
+    full_begins=serial_begins=quiesces=0;
+    assert(!call(0x2D,(uintptr_t)b,0x1000,0,0,0));
+    if (serial_begins!=1 || full_begins!=0 || quiesces!=0) FAIL_CASE("unreferenced unmap: serial=%d full=%d quiesce=%d (want 1/0/0)",serial_begins,full_begins,quiesces);
+    if (maps_perm(b)!=3 || b[0]!=0) FAIL_CASE("unreferenced unmapped page prot=%d byte=%02x (want RW, punched)",maps_perm(b),b[0]);
+    if (s2a_mem_backing_alias_ref((uintptr_t)a,0x1000)!=1) FAIL_CASE("alias ref failed");
+    full_begins=serial_begins=quiesces=0;
+    assert(!call(0x2D,(uintptr_t)a,0x1000,0,0,0));
+    if (full_begins!=1 || serial_begins!=0) FAIL_CASE("referenced unmap: full=%d serial=%d (want 1/0)",full_begins,serial_begins);
+    if (maps_perm(a)!=0) FAIL_CASE("referenced unmapped page prot=%d (want NONE)",maps_perm(a));
+    s2a_mem_backing_alias_unref((uintptr_t)a,0x1000);
+    window_ref=(uintptr_t)c; full_begins=serial_begins=quiesces=0;
+    assert(!call(0x2D,(uintptr_t)c,0x1000,0,0,0));
+    if (window_ref) FAIL_CASE("before callback never ran");
+    if (serial_begins!=1 || full_begins!=1) FAIL_CASE("ref inside lock-drop window: serial=%d full=%d (want 1 then 1 full-stop redo)",serial_begins,full_begins);
+    if (maps_perm(c)!=0) FAIL_CASE("page referenced inside window prot=%d (want NONE)",maps_perm(c));
+    s2a_mem_backing_alias_unref((uintptr_t)c,0x1000);
+    puts("PASS backing-merge-unmap-serial: unreferenced=serial RW punched, referenced=full NONE, window ref=serial rollback + full redo NONE"); return 0;
 }
 static int case_nvn_remap_ref(void) {
     arena_prepare(2u<<20,4u<<20,1u<<20);
@@ -862,6 +900,7 @@ int main(int argc,char **argv) {
     if (!strcmp(mode,"physical-unmap-borrowed")) return case_physical_unmap_borrowed();
     if (!strcmp(mode,"backing-alias-shared")) return case_backing_alias_shared();
     if (!strcmp(mode,"backing-alias-merge")) return case_backing_alias_merge();
+    if (!strcmp(mode,"backing-merge-unmap-serial")) return case_backing_merge_unmap_serial();
     if (!strcmp(mode,"nvn-remap-ref")) return case_nvn_remap_ref();
     if (!strcmp(mode,"tmem-close-mapped")) return case_tmem_close_mapped();
     if (!strcmp(mode,"stray-alias-refill")) return case_stray_alias_refill();
@@ -1015,7 +1054,7 @@ int main(int argc,char **argv) {
             if (copy_maps || copy_mremaps || copy_mprotects || copy_munmaps) { fprintf(stderr,"FAIL physical-mirror: mapping calls mmap=%d mremap=%d mprotect=%d munmap=%d, expected 0\n",copy_maps,copy_mremaps,copy_mprotects,copy_munmaps); return 1; }
             puts("PASS physical-mirror: shared backing bytes preserved; mmap/mremap/mprotect/munmap=0"); return 0;
         }
-        if (!strcmp(mode,"physical-unmap-fail") || !strcmp(mode,"heap-unmap-fail")) fail_unmap=1;
+        if (!strcmp(mode,"physical-unmap-fail") || !strcmp(mode,"heap-unmap-fail")) fail_unmap_protect=1;
         if (heap) {
             // P2 的堆新页都是 memfd 零页：增长后写内容，缩掉再长回来必须还是零（提交前打洞 /
             // 释放后打洞都生效），不能靠旧匿名页的残留内容。
@@ -1024,7 +1063,8 @@ int main(int argc,char **argv) {
             target[7]=0x3a; target[0x1007]=0x45;
             s2a_track_reprotect((uintptr_t)target,0x1000,S2A_TRACK_NONE);
             assert(!call(0x01,0,0,0,0,0));
-            assert(maps_perm(target)==0 && !s2a_mem_mapped((uintptr_t)target,0x1000));
+            // 缩掉的页没被别名引用：两类平台都保持读写、已打洞（unmap_pages_locked），只是不再算已映射
+            assert(maps_perm(target)==3 && target[7]==0 && target[0x1007]==0 && !s2a_mem_mapped((uintptr_t)target,0x1000));
             assert(!call(0x01,0,0x200000,0,0,0));
             assert(target[7]==0 && target[0x1007]==0); // 新堆是零页，旧内容已随释放打洞。
         } else {

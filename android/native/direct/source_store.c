@@ -9,6 +9,7 @@
 
 #include "../../../runtime/src/s2a_sha256.h"
 #include "../../../graphics/nvn/gfx/nvn/nvn_key.h"   // Switch 1 着色器键的控制段口径（第 2 代置零）
+#include "../../../graphics/nvn/gfx/nvn/nvn_ctl.h"   // 控制段两种布局（NVN1 / NVN2）：长度下限、c1 常量段
 #include "source_store.h"
 
 struct entry {
@@ -17,7 +18,7 @@ struct entry {
     uint32_t array_index;
     uint32_t code_bytes, control_bytes;
     uint8_t *code, *control;
-    uint8_t *c1;             // 控制段 +0x700/+0x704 给出的真实范围（相对 code 起点）
+    uint8_t *c1;             // 控制段给出的真实范围（相对 code 起点；NVN1 +0x700/+0x704，NVN2 +0x40/+0x44）
     uint32_t c1_bytes;
     uint64_t seq;            // 条目代号（每次填槽新发）；acquire 返回它，release 只认它
     uint32_t pins;           // 跨步骤消费者持有的引用；>0 时不能淘汰/释放
@@ -219,8 +220,8 @@ static struct entry *find_key_locked(const uint8_t key[8]) {
     return best;
 }
 
-// c1 的真实范围由控制段 +0x700（起点）/ +0x704（终点）给出，偏移相对 code 起点
-// （对齐 graphics/tools/direct/dsh/Dsh.cs 的 JobFor）。不按“控制段前 0x100 字节”猜。
+// c1 的真实范围由控制段 +0x700（起点）/ +0x704（终点）给出（Switch 2 的 NVN2 控制段是 +0x40 / +0x44），偏移相对 code 起点
+// （对齐 graphics/tools/direct/dsh/Dsh.cs 的 JobFor / Nvn2Job；两种布局的读法在 nvn_ctl.h）。不按“控制段前 0x100 字节”猜。
 // 返回 -1 表示“控制段声明了合法范围但分配失败”：调用方必须拒绝这次登记，不能把缺 c1
 // 当成同一份内容（c1 是真实请求字段，c1 有无/内容不同 = 编译输入不同）。
 // 返回 0 时 *out 可为 NULL（该控制段没有合法 c1 范围，这是由控制段字节唯一决定的事实）。
@@ -228,10 +229,10 @@ static int build_c1(const uint8_t *code, uint32_t code_bytes, const uint8_t *con
                     uint32_t control_bytes, uint8_t **out, uint32_t *out_bytes) {
     *out = NULL;
     *out_bytes = 0;
-    if (control_bytes < 0x708) return 0;
+    int v2 = nvn_ctl_v2_bytes(control, control_bytes);
+    if (control_bytes < nvn_ctl_c1_need(v2)) return 0;
     uint32_t c1o = 0, c1t = 0;
-    memcpy(&c1o, control + 0x700, 4);
-    memcpy(&c1t, control + 0x704, 4);
+    nvn_ctl_c1(control, v2, &c1o, &c1t);
     uint64_t total = (uint64_t)code_bytes + control_bytes;
     if (!(c1o < c1t) || (uint64_t)c1t > total || (uint64_t)(c1t - c1o) > 0x10000u) return 0;
     uint32_t n = c1t - c1o;
@@ -249,8 +250,9 @@ static int build_c1(const uint8_t *code, uint32_t code_bytes, const uint8_t *con
 int s2a_source_keep(const uint8_t key[8], uint32_t array_index, const void *code, uint32_t code_bytes,
                     const void *control, uint32_t control_bytes) {
     if (!key || array_index >= 6) return -1;
+    int v2 = nvn_ctl_v2_bytes(control, control_bytes);   // Switch 2 的 NVN2 控制段（0xd8 / 0xe0 字节）
     int complete = code && code_bytes && code_bytes <= S2A_SOURCE_MAX_CODE &&
-                   control && control_bytes >= S2A_SOURCE_CONTROL_MIN && control_bytes <= S2A_SOURCE_CONTROL_BYTES;
+                   control && control_bytes >= nvn_ctl_min_len(v2) && control_bytes <= S2A_SOURCE_CONTROL_BYTES;
     if (!complete) return -1;   // code/control 任一缺失或长度不合法：不存半成品，调用方按缺源处理
 
     uint32_t c1_bytes = 0;
@@ -265,14 +267,16 @@ int s2a_source_keep(const uint8_t key[8], uint32_t array_index, const void *code
 
     // 完整内容摘要只在捕获时算一次（与前端 keys_hash 同一字节顺序：control‖code，同一 SHA-256；
     // 控制段按第 2 代键口径先把两段易变字段置零，nvn_key.h：只差这两段的两份是同一个编译输入）。
+    // NVN2 按它自己的键规则（nvn2.h nvn2_key：控制段前 0x48 字节、两段易变字段置零），短 key 才是这份摘要的前缀。
     uint8_t sha[32];
     {
         uint8_t kc[S2A_SOURCE_CONTROL_BYTES];
-        memcpy(kc, control, control_bytes);
-        nvn_key_ctl_zero(kc, control_bytes);
+        uint32_t kn = v2 ? (uint32_t)NVN2_KEY_CTL : control_bytes;
+        if (v2) nvn2_key_ctl(kc, control);
+        else { memcpy(kc, control, control_bytes); nvn_key_ctl_zero(kc, control_bytes); }
         s2a_sha256 c;
         s2a_sha256_init(&c);
-        s2a_sha256_update(&c, kc, control_bytes);
+        s2a_sha256_update(&c, kc, kn);
         s2a_sha256_update(&c, code, code_bytes);
         s2a_sha256_final(&c, sha);
     }
@@ -506,7 +510,8 @@ uint64_t s2a_source_epoch(void) { return atomic_load(&g_epoch); }
 uint64_t s2a_source_rejected(void) { return atomic_load(&g_rejected); }
 
 int s2a_source_hold_pending(uint64_t prog_serial, uint32_t stage, const void *control, uint32_t control_bytes) {
-    if (!control || control_bytes < S2A_SOURCE_CONTROL_MIN || control_bytes > S2A_SOURCE_CONTROL_BYTES || stage >= 6)
+    if (!control || control_bytes < nvn_ctl_min_len(nvn_ctl_v2_bytes(control, control_bytes)) ||
+        control_bytes > S2A_SOURCE_CONTROL_BYTES || stage >= 6)
         return -1;
     uint8_t *copy = (uint8_t *)malloc(control_bytes);
     if (!copy) return -1;

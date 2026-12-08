@@ -300,20 +300,26 @@ class RechainIos(unittest.TestCase):
         self.c = types.SimpleNamespace(emit=lambda *a, **k: None, private=str(t), logs=str(t), task="t")
 
     BUILT = {"version": "9.9.9", "display": "9.9.9"}   # 本版启动器（桩）：重编后记进 builtBy
+    ENGINE_ID = "xfp1 lock1 in1"   # 本引擎出库的印章三项（桩，sgrade_bf.engine_lib_id）
 
-    def run_rechain(self, chain="new", src=True, rebuilt=None, ios_miss=0, cur="9.9.9"):
+    def run_rechain(self, chain="new", src=True, rebuilt=None, ios_miss=0, cur="9.9.9", mode="now", stub_rebuild=True):
         calls = []
+        self.spawned = getattr(self, "spawned", [])
         def inputs(c, gid, work):
             return (Path(work) / "root", "game.img") if src else (None, "none")
         def build(c, gid, s, plat, work):
             calls.append(plat); return rebuilt or self.new
+        import contextlib
         with patch("host_update.engine_compat", lambda c: dict(hostAbi=1, dmshChain=chain)), \
                 patch("host_update.shader_misses", lambda c, g: dict(ios=ios_miss, mac=0)), patch("host_update.built_by", lambda c: self.BUILT), \
                 patch("core.release_version", lambda engine: cur), patch.object(self.c, "engine", None, create=True), \
                 patch.object(sgrade_bf.layout, "game_info", lambda c, g: self.info), patch.object(sgrade_bf.layout, "ios_pack", lambda c, g: self.pack), \
                 patch.object(sgrade_bf.layout, "update_info", lambda c, g, ios: self.info.update(ios=ios)), \
-                patch.object(sgrade_bf, "ios_inputs", inputs), patch.object(sgrade_bf, "rebuild", build):
-            return sgrade_bf.rechain_ios(self.c, "0100AAAA00000000"), calls
+                patch.object(sgrade_bf, "rebuild_background", lambda c, g: self.spawned.append(g) or True), \
+                patch.object(sgrade_bf, "engine_lib_id", lambda c, g: self.ENGINE_ID), \
+                patch.object(sgrade_bf, "_install_lock", lambda c, g, m: contextlib.nullcontext()), \
+                patch.object(sgrade_bf, "ios_inputs", inputs), (patch.object(sgrade_bf, "rebuild", build) if stub_rebuild else contextlib.nullcontext()):
+            return sgrade_bf.rechain_ios(self.c, "0100AAAA00000000", mode=mode), calls
 
     def reasons(self, chain, ios_miss=0, cur="9.9.9"):
         """「建议更新」判据（host_update._game_hint + shader_hint，真实现）对这份记录给出的原因"""
@@ -446,6 +452,82 @@ class RechainIos(unittest.TestCase):
         self.assertEqual((r, calls), ("updated", ["ios"]))
         self.assertEqual((self.info["ios"]["dmshChain"], self.info["ios"]["builtBy"]), ("old", self.BUILT))
 
+    def stale_miss(self):
+        """shaderMiss 的记录（链号、代数是当前的；库是 0.5.8 出的、手机现编过 3 支）：包里的库照样能开局的原因"""
+        self.info["ios"]["builtBy"] = {"version": "0.5.8", "display": "0.5.8"}
+
+    def test_push_with_loadable_lib_goes_background(self):
+        """装机重编（12-07）：推到 iPhone、原因只有包里的库照样开局的那几条（这里 shaderMiss）→ 不当场重编：起后台进程、这次照推包里的库。
+        期望手写：返回 'background'、没调重出、起了一次后台、资源包与记录原样"""
+        self.stale_miss()
+        before = (self.pack / "index.tsv").read_text(encoding="utf-8"); rec = dict(self.info["ios"])
+        r, calls = self.run_rechain(chain="old", ios_miss=3, mode="push")
+        self.assertEqual((r, calls, self.spawned), ("background", [], ["0100AAAA00000000"]))
+        self.assertEqual((self.pack / "shaders/direct/b-old/lib.idx").read_bytes(), b"OLD")
+        self.assertEqual(((self.pack / "index.tsv").read_text(encoding="utf-8"), self.info["ios"]), (before, rec))
+
+    def test_push_with_chain_change_rebuilds_now(self):
+        """反例：链号变了（shader，手机按 b-<链> 找库，旧库目录对不上）、库代数旧了（libGen）→ 推送照旧当场重编，不起后台。期望手写"""
+        for label, chain in (("shader", "new"), ("libGen", "old")):
+            with self.subTest(label):
+                self.setUp(); self.spawned = []
+                if label == "libGen":
+                    del self.info["ios"]["libGen"]
+                r, calls = self.run_rechain(chain=chain, mode="push")
+                self.assertEqual((r, calls, self.spawned), ("updated", ["ios"], []))
+
+    def reimport(self, snap):
+        """测试链每局重导原包：资源包与记录回到重编前（缓存在私有目录，不动）"""
+        shutil.rmtree(self.pack); shutil.copytree(snap / "pack", self.pack)
+        self.info["ios"] = json.loads((snap / "ios.json").read_text(encoding="utf-8"))
+
+    def test_same_engine_same_pack_uses_cache(self):
+        """装机重编（12-07）：重编结果进持久缓存。重导同一份原包、同一版引擎再推 → 'cached'，不重出，换上的库、清单、记录与第一次重编完逐字节相同；
+        换一棵引擎树、出库三项没变（builtBy 提交号不同）→ 照用缓存；出库三项变了（翻译器指纹不同）→ 缓存不认，照常重编。期望手写（第一次重编完的状态就是期望）"""
+        snap = Path(self.tmp.name) / "snap"; shutil.copytree(self.pack, snap / "pack")
+        self.stale_miss(); (snap / "ios.json").write_text(json.dumps(self.info["ios"]), encoding="utf-8")
+        self.assertEqual(self.run_rechain(chain="old", ios_miss=3), ("updated", ["ios"]))
+        first = ((self.pack / "index.tsv").read_text(encoding="utf-8"), dict(self.info["ios"]))
+        for mode in ("now", "push"):
+            with self.subTest(mode):
+                self.reimport(snap); self.spawned = []
+                self.assertEqual(self.run_rechain(chain="old", ios_miss=3, mode=mode), ("cached", []))
+                self.assertEqual(sorted(p.name for p in (self.pack / "shaders/direct").iterdir()), ["b-new", "keys.tsv"])
+                self.assertEqual((self.pack / "shaders/direct/b-new/lib.idx").read_bytes(), b"NEWLIB")
+                self.assertEqual(((self.pack / "index.tsv").read_text(encoding="utf-8"), self.info["ios"], self.spawned), (*first, []))
+        self.reimport(snap)
+        with patch.object(self, "BUILT", {"version": "9.9.9", "display": "9.9.9-dev+abc"}):
+            self.assertEqual(self.run_rechain(chain="old", ios_miss=3, mode="push"), ("cached", []), "换树、出库三项没变：照用缓存")
+        self.reimport(snap); self.new = Path(self.tmp.name) / "built2/shaders/direct"
+        (self.new / "b-new").mkdir(parents=True); (self.new / "b-new/lib.idx").write_bytes(b"NEWLIB2"); (self.new / "keys.tsv").write_text("k2\n")
+        with patch.object(self, "ENGINE_ID", "xfp2 lock1 in1"):
+            self.assertEqual(self.run_rechain(chain="old", ios_miss=3, mode="push")[0], "background", "翻译器指纹变了：缓存不认，推送转后台重编")
+            self.assertEqual(self.run_rechain(chain="old", ios_miss=3), ("updated", ["ios"]))
+        self.assertEqual((self.pack / "shaders/direct/b-new/lib.idx").read_bytes(), b"NEWLIB2")
+
+    def test_no_engine_id_rebuilds_without_cache(self):
+        """引擎出库三项算不出（engine_lib_id → None）：照常重编换上（'updated'），不写缓存。期望手写"""
+        self.stale_miss()
+        with patch.object(self, "ENGINE_ID", None):
+            self.assertEqual(self.run_rechain(chain="old", ios_miss=3), ("updated", ["ios"]))
+        self.assertEqual((self.pack / "shaders/direct/b-new/lib.idx").read_bytes(), b"NEWLIB")
+        self.assertFalse((Path(self.tmp.name) / sgrade_bf.CACHE).exists())
+
+    def test_background_rebuild_installs_unless_pack_changed(self):
+        """后台进程（mode=bg）：重编进缓存再换进资源包（'updated'）；重编期间资源包换了（重新出包：原库印章不同）→ 不换（'skip'），缓存留着。期望手写"""
+        self.stale_miss()
+        r, calls = self.run_rechain(chain="old", ios_miss=3, mode="bg")
+        self.assertEqual((r, calls), ("updated", ["ios"]))
+        self.assertEqual((self.pack / "shaders/direct/b-new/lib.idx").read_bytes(), b"NEWLIB")
+        self.setUp(); self.stale_miss()
+        def build(c, gid, s, plat, work):   # 重编期间玩家重新出包：键表变了
+            (self.pack / "shaders/direct/keys.tsv").write_text("other\n"); return self.new
+        with patch.object(sgrade_bf, "rebuild", build):
+            r = self.run_rechain(chain="old", ios_miss=3, mode="bg", stub_rebuild=False)[0]
+        self.assertEqual(r, "skip")
+        self.assertEqual((self.pack / "shaders/direct/b-old/lib.idx").read_bytes(), b"OLD")
+        self.assertEqual((Path(self.tmp.name) / sgrade_bf.CACHE / "0100AAAA00000000/direct/b-new/lib.idx").read_bytes(), b"NEWLIB")
+
     def test_shader_miss_on_current_build_skips(self):
         # 期望手写：现场翻译过、但库已是本版出的（9.9.9）→ 重编也补不上（出包流程的事），不重编
         self.info["ios"]["builtBy"] = dict(self.BUILT)
@@ -572,3 +654,35 @@ class WindowsRebuildTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class WinDirectTemp(unittest.TestCase):
+    """#2590 / D-N5HQ：Windows「更新这款」重编直连库（_rebuild_win 起的 WIN_DIRECT 脚本）编库临时文件要跟工作目录走，不落系统盘 %TEMP%。
+    真跑 WIN_DIRECT（oneclick_win.direct 换成记下当时 TMP / TEMP / TMPDIR 的桩），期望手写：三者都 = <工作目录>/tmp，且目录已建；
+    负对照（脚本里没有 work_temp 那行）：三者仍是调用方给的原值"""
+    def run_script(self, script, work, tmp0):
+        import subprocess, sys
+        repo = Path(__file__).resolve().parents[3]
+        probe = ("import os, json, sys\nfrom pathlib import Path\nfrom pack.orch import oneclick_win as ow\n"
+                 "def fake(run, root, plat, j, tid):\n"
+                 "    Path(sys.argv[2], 'env.json').write_text(json.dumps({k: os.environ.get(k) for k in ('TMP', 'TEMP', 'TMPDIR')}))\n"
+                 "    return None\n"
+                 "ow.direct = fake\n") + script
+        env = dict(os.environ, TMP=tmp0, TEMP=tmp0, TMPDIR=tmp0)
+        env.pop('S2A_KEEP_SYSTEM_TEMP', None)
+        subprocess.run([sys.executable, '-c', probe, str(work / 'root'), str(work), '0100F2C0115B6000'], cwd=repo, env=env, check=True)
+        return json.loads((work / 'env.json').read_text())
+
+    def test_work_temp_before_direct(self):
+        with tempfile.TemporaryDirectory() as t:
+            work = Path(t).resolve() / 'w'; work.mkdir(); (work / 'root').mkdir(); tmp0 = str(Path(t) / 'systemp')
+            got = self.run_script(sgrade_bf.WIN_DIRECT, work, tmp0)
+            want = str(work / 'tmp')
+            self.assertEqual(got, {'TMP': want, 'TEMP': want, 'TMPDIR': want}, '编库临时目录要在工作目录下（不落系统 Temp）')
+            self.assertTrue((work / 'tmp').is_dir())
+            print('【负对照开始】')
+            old = sgrade_bf.WIN_DIRECT.replace('ow.work_temp(work)', 'pass')   # 负对照：改前的脚本
+            self.assertNotEqual(old, sgrade_bf.WIN_DIRECT)
+            (work / 'env.json').unlink()
+            self.assertEqual(self.run_script(old, work, tmp0), {'TMP': tmp0, 'TEMP': tmp0, 'TMPDIR': tmp0}, '负对照：不设就沿用调用方的系统 Temp')
+            print('【负对照结束】')

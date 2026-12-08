@@ -12,9 +12,11 @@ launchers/macos/adapter/Sources/S2ArmAppleAdapter/Resources/Localizable.json，�
       jobs_l10n_lint.py [仓库根] --baseline 按当前缺口重写基线（补完一批翻译后用）
 """
 import ast
+import io
 import json
 import re
 import sys
+import tokenize
 from pathlib import Path
 
 HAN = re.compile(r"[一-鿿]")
@@ -51,10 +53,27 @@ def covered(text, sources, patterns):
     return parts != [text] and bool(parts) and all(covered(x, sources, patterns) for x in parts)   # 拆开有变化（含「；」开头的拼句片段）且每段都翻得了
 
 
+def marked_lines(source):
+    """真注释里带标记的行号。只认注释：标记写进字符串（含多行字符串中间）会原样进产物——
+    12-06 签名引导工程的 App.swift 第一行带着它、Xcode 编译失败，Windows 签名说明页顶上露出这几个字"""
+    return {t.start[0] for t in tokenize.generate_tokens(io.StringIO(source).readline)
+            if t.type == tokenize.COMMENT and MARK in t.string}
+
+
+def leaked(root):
+    """标记落在字符串里的行（文件名, 行号）"""
+    out = []
+    for path in sorted((root / "pack/jobs").glob("*.py")):
+        source = path.read_text(encoding="utf-8")
+        marked = marked_lines(source)
+        out += [(path.name, i) for i, line in enumerate(source.splitlines(), 1) if MARK in line and i not in marked]
+    return out
+
+
 def literals(path):
     """(行号, 原句)：f-string 的表达式段换成 {0}"""
     source = path.read_text(encoding="utf-8")
-    lines = source.splitlines()
+    marked = marked_lines(source)
     tree = ast.parse(source)
     parent = {c: n for n in ast.walk(tree) for c in ast.iter_child_nodes(n)}
     for node in ast.walk(tree):
@@ -73,8 +92,7 @@ def literals(path):
             continue   # docstring / 裸字符串
         if isinstance(up, ast.Call) and LOG.search(ast.unparse(up.func).split(".")[-1]):
             continue
-        span = lines[node.lineno - 1:(node.end_lineno or node.lineno)]
-        if any(MARK in line for line in span):
+        if marked & set(range(node.lineno, (node.end_lineno or node.lineno) + 1)):
             continue
         yield node.lineno, text
 
@@ -119,7 +137,10 @@ def main(argv):
     for f, k in wrong:
         print(f"🔴 launchers/shared/l10n/{f} 顶层有中文键、不在 text 表里（前端查不到、显示回中文）：「{k[:80]}」→ 挪进 text")
     print(f"四语翻译表：放错层 {len(wrong)} 处")
-    return 1 if new or wrong else 0
+    inside = leaked(root)
+    for f, l in inside:
+        print(f"🔴 pack/jobs/{f}:{l} 「{MARK}」写进了字符串里（会原样进产物）→ 挪到字符串结束那一行的行尾注释")
+    return 1 if new or wrong or inside else 0
 
 
 if __name__ == "__main__":

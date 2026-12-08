@@ -2,7 +2,6 @@
 #include <stdatomic.h>
 #include "../gfx/nvn/dmsh_chain.h"
 static _Atomic uint64_t g_dsh_ok, g_dsh_failed, g_dsh_skipped, g_dsh_reused, g_dsh_typed;
-static _Atomic uint64_t g_dsh_tess;   // 映射表外、设备不能现编的曲面外壳 / 域着色器支数（dm_shader_miss；11-27 起进汇总，原先悄悄丢）
 static _Atomic uint64_t g_dsh_eager_n, g_dsh_eager_ok, g_dsh_eager_hit, g_dsh_eager_waited, g_dsh_eager_cancel;   // 后台预编（dsh_eager_start）：交后台 / 编好 / 首遇复用 / 首遇时还在编等了 / 首遇时没开始改同步
 // 开发浮层「首遇现建」读（runtime/src/hud.c 经 dlsym）：成功 / 失败 / 跳过 / 复用上局 / 输出类型变体
 void s2a_dsh_stats(uint64_t out[5]) { out[0] = atomic_load(&g_dsh_ok); out[1] = atomic_load(&g_dsh_failed); out[2] = atomic_load(&g_dsh_skipped); out[3] = atomic_load(&g_dsh_reused); out[4] = atomic_load(&g_dsh_typed); }
@@ -46,7 +45,6 @@ static void dsh_summary(int normal) {
         (unsigned long long)atomic_load_explicit(&g_dsh_reused, memory_order_relaxed),
         (unsigned long long)atomic_load_explicit(&g_dsh_typed, memory_order_relaxed),
         normal ? "正常收局" : "超时收局");
-    if (atomic_load(&g_dsh_tess)) LOG("【红】直连曲面阶段：映射表外、设备不能现编的曲面外壳 / 域着色器 %llu 支（用到它们的绘制缺这一阶段）", (unsigned long long)atomic_load(&g_dsh_tess));
     if (atomic_load(&g_dsh_eager_n)) LOG("直连着色器后台预编：交后台 %llu 支、编好 %llu 支；首遇时已编好 %llu 支（其中提交线程等它编完 %llu 支）、还没开始改同步 %llu 支",
         (unsigned long long)atomic_load(&g_dsh_eager_n), (unsigned long long)atomic_load(&g_dsh_eager_ok), (unsigned long long)atomic_load(&g_dsh_eager_hit), (unsigned long long)atomic_load(&g_dsh_eager_waited), (unsigned long long)atomic_load(&g_dsh_eager_cancel));
     // #800 采样器归约变体（nvn_mtl.m se_done）：库里不带，绘制真绑了 min / max 采样器、本机不原生归约时在设备上编（本局现出或载上局现出的）
@@ -135,9 +133,12 @@ static dsh_comp_fn dsh_comp(void) {
                             if (!comp) LOG("【红】直连：没有 s2a_dsh_compile（S2A.Aot 没链进来），缺库的着色器不能现编"); });
     return comp;
 }
-static const char *const dsh_nm[6] = {"vertex", "pixel", "compute", "geometry", "task", "mesh"};   // 下标 = dsh_stage 的阶段号（4 / 5：NVN2 任务 / 网格，shader_map.tsv 第 3 列同名）
+#define DSH_NST 8
+static const char *const dsh_nm[DSH_NST] = {"vertex", "pixel", "compute", "geometry", "task", "mesh", "hull", "domain"};   // 下标 = dsh_stage 的阶段号（4 / 5：NVN2 任务 / 网格；6 / 7：Switch 1 曲面外壳 / 域），shader_map.tsv 第 3 列同名
+static const char *const dsh_js[DSH_NST] = {"vs", "ps", "cs", "gs", "ts", "ms", "hs", "ds"};   // 同一阶段号在现编 json "stage" 里的写法（S2A.Dsh Dsh.cs Stages）
 // 阶段：图形代码区以 NVN 头魔数 78563412 开头，SPH 字 0（+0x30）第 10..13 位 1 顶点 4 几何 5 像素（字 0 = 0x61 的老 GLSLC 顶点同 1），同 translator/shader_split.py；
-//   不是图形头的按计算着色器（10-24 Mac 验：动森计算着色器 99c210942ecd3f8b 代码区直接是指令、没有 79563412 头）。→ 0 vs / 1 ps / 2 cs / 3 gs（NVN2 另有 4 ts / 5 ms），-1 认不出或长度不对
+//   2 曲面外壳 3 曲面域；不是图形头的按计算着色器（10-24 Mac 验：动森计算着色器 99c210942ecd3f8b 代码区直接是指令、没有 79563412 头）。
+//   → 0 vs / 1 ps / 2 cs / 3 gs / 6 hs / 7 ds（NVN2 另有 4 ts / 5 ms），-1 认不出或长度不对
 // DM_NVN_SHDUMP=<目录>（诊断）：库里没有、要现编的着色器存 <键>.ctl / <键>.code（控制段 nctl 字节、代码区 ncode 字节），离线补进库 / 查翻译 / 拿代码区在游戏文件里反查出处。
 //   Switch 1（dm_shader_miss）与 Switch 2（dsh_nvn2_pend）都存（11-06 着色器漏读排查：原先只 Switch 2 存，Switch 1 的现编一支都没落盘）
 static void dsh_dump(const char *k, const void *control, uint32_t nctl, uint64_t code, uint32_t ncode) {
@@ -151,11 +152,9 @@ static int dsh_stage_raw(const uint8_t *cd, const uint8_t *ctl, uint32_t *ncode,
     //   控制段取自报长度（+0x30，文件里 0xd8 / 0xe0、内存里可能是 0）、不足或认不出按最短的 0xd8；现编链（S2A.Dsh Nvn2Job）认 0xc9 走 Ampere 前端
     if (nvn2_on() && nvn2_ctl(ctl)) {
         uint32_t own; memcpy(ncode, ctl + 0x44, 4); memcpy(&own, ctl + 0x30, 4); *nctl = own >= 0xd8 && own <= NVN2_CTL_COPY ? own : 0xd8;
-        int st = ctl[0x56] == 0 ? 0 : ctl[0x56] == 1 ? 1 : ctl[0x56] == 5 ? 2 : ctl[0x56] == 2 ? 3 : ctl[0x56] == 6 ? 4 : ctl[0x56] == 7 ? 5 : -1;   // 4 / 5 = S2A.Dsh 的 ts / ms（11-05 时之笛 11aa3147be208368 阶段字节 6 不能现编）
-        // 图形阶段（顶点 / 像素 / 几何）的代码一定以 SPH 起头（类型 1 / 2、阶段字段 1–5），计算着色器没有 SPH。有的游戏的计算着色器控制段阶段字节是 1：
-        //   一款 Switch 2 游戏 14 支按像素现编全报「Invalid shader stage 14」、游戏却在派发它（日志紧跟「dispatched program has no compute shader」），控制段 +0x40 / +0x44 代码长与自身代码区相符（不是复用内存）。
-        //   离线抽取的另一款 4.2 万支、诊断里 800 多份 NVN2 控制段，「没有 SPH」与阶段字节 5 逐支一致，只有这一族例外 → 代码没有 SPH 的按计算
-        if (st == 0 || st == 1 || st == 3) { uint32_t w0; memcpy(&w0, cd, 4); uint32_t ty = w0 & 0x1f, sg = (w0 >> 10) & 0xf; if ((ty != 1 && ty != 2) || sg < 1 || sg > 5) st = 2; }
+        // 阶段字节 → S2A.Dsh 的阶段号（4 / 5 = ts / ms；来由：11-05 阶段字节 6 的 11aa3147be208368 不能现编）；没有 SPH 的图形阶段按计算，规则与安卓直连共用（nvn2.h nvn2_ctl_stage）
+        static const int8_t dsh_of[8] = { 0, 1, 3, -1, -1, 2, 4, 5 };
+        int raw = nvn2_ctl_stage(ctl, cd, *ncode), st = raw < 0 ? -1 : dsh_of[raw];
         return !*ncode || *ncode >= (1u << 24) ? -1 : st;
     }
     if (nvn2_on()) {   // Switch 2 进程里控制段不是认得的 NVN2 格式（#1520：全按 Switch 1 读出「控制段 0 / 0x2fa 字节」）：头 8 字节（魔数、版本）记几行，定是不是新版 GLSLC
@@ -164,7 +163,7 @@ static int dsh_stage_raw(const uint8_t *cd, const uint8_t *ctl, uint32_t *ncode,
     }
     uint32_t w; memcpy(ncode, ctl + 0x704, 4); memcpy(nctl, ctl + 0x20, 4); memcpy(&w, cd + 0x30, 4);
     static const uint8_t gfx_magic[4] = {0x78, 0x56, 0x34, 0x12}; int t = (w >> 10) & 0xf; if (t == 0 && (w & 0x1f) == 1) t = 1;
-    int st = memcmp(cd, gfx_magic, 4) ? 2 : t == 1 ? 0 : t == 5 ? 1 : t == 4 ? 3 : -1;
+    int st = memcmp(cd, gfx_magic, 4) ? 2 : t == 1 ? 0 : t == 5 ? 1 : t == 4 ? 3 : t == 2 ? 6 : t == 3 ? 7 : -1;   // 曲面外壳 / 域 12-05 起设备现编（D-KZH5，原先认作 -1、用到的绘制缺这一阶段）
     // 代码长字段在控制段 +0x704：自报长度装不下这个字段（< 0x708）的不是 Switch 1 控制段（#fb7116：Switch 2 游戏认不出的控制段按 Switch 1 读出 0x302 字节，
     //   +0x704 读的是段外的数，登记拷下的 0x302 字节里没有它），按认不出；翻译器本身也要读到 +0x700 以后
     return !*ncode || *ncode >= (1u << 24) || *nctl < 0x708 || *nctl >= (1u << 20) ? -1 : st;
@@ -264,7 +263,7 @@ static int dsh_comp_src_locked(dsh_comp_fn comp, const char *k, int st, const vo
 static int dsh_pkg_src(const uint8_t key[8], int st, const char *k, const char *what, uint8_t **buf, uint32_t *nctl, uint32_t *ncode) {
     int r = mtl_guest_input(key, st, buf, nctl, ncode);
     if (!r) return 0;
-    static _Atomic int missing[6]; if (r > 0 && !atomic_exchange(&missing[st >= 0 && st < 6 ? st : 0], 1)) LOG("【红】直连%s：%s 本机没有翻译、包里也没有它的客体输入（旧包或不在库里），做不了（每阶段只报第一例）", what, k);
+    static _Atomic int missing[DSH_NST]; if (r > 0 && !atomic_exchange(&missing[st >= 0 && st < DSH_NST ? st : 0], 1)) LOG("【红】直连%s：%s 本机没有翻译、包里也没有它的客体输入（旧包或不在库里），做不了（每阶段只报第一例）", what, k);
     return 1;
 }
 static void dsh_eager_start(const uint8_t key[8], int st, const uint8_t *cd, uint32_t ncode, const uint8_t *ctl, uint32_t nctl, const char *out) {
@@ -305,12 +304,6 @@ void dm_shader_miss(const uint8_t key[8], uint64_t code, const void *control) {
     const uint8_t *ctl = control, *cd = (const uint8_t *)(uintptr_t)code; uint32_t ncode, nctl;
     int st = dsh_stage(cd, ctl, &ncode, &nctl);
     if (st >= 0) dsh_dump(k, ctl, nctl, code, ncode);
-    // 曲面外壳 / 域（Switch 1 SPH 类型 2 / 3）：设备首遇现编不支持（S2A.Dsh 只在出包里翻，Dsh.cs），dsh_stage_raw 认作 -1；原先只并进下面「不能现编」那一行
-    //   （整局只打一次），映射表外的曲面着色器就这样悄悄没了。每支打一行（至多 16 行），带键与阶段，影响面数得出来（11-27）
-    if (st < 0 && !nvn2_on() && dsh_bytes_ok(cd, 0x34) && !memcmp(cd, "\x78\x56\x34\x12", 4)) {
-        uint32_t w; memcpy(&w, cd + 0x30, 4); int t = (w >> 10) & 0xf;
-        if (t == 2 || t == 3) { static _Atomic unsigned n; atomic_fetch_add_explicit(&g_dsh_tess, 1, memory_order_relaxed);
-            if (atomic_fetch_add(&n, 1) < 16) LOG("【红】直连：着色器 %s 是曲面%s阶段、不在映射表，设备首遇现编不支持这一阶段：用到它的绘制没有这一阶段", k, t == 2 ? "外壳（控制）" : "域（求值）"); } }
     if (st < 0 || !comp) { if (!atomic_fetch_add(&g_dsh_bad, 1)) LOG("【红】直连：着色器 %s 不在映射表，不能现编（阶段 %d、代码 %u 字节、控制段 %u 字节）", k, st, ncode, nctl); atomic_fetch_add_explicit(&g_dsh_skipped, 1, memory_order_relaxed); return; }
     const char *out = getenv("DM_MSL_FALLBACK"); if (!out || !*out) { atomic_fetch_add_explicit(&g_dsh_skipped, 1, memory_order_relaxed); return; }
     mkdir(out, 0755);
@@ -326,12 +319,11 @@ void dm_shader_miss(const uint8_t key[8], uint64_t code, const void *control) {
 }
 // 没登记过的键（帧回放：程序从录像放回、不经 ProgramSetShaders 登记）：兜底目录里有上一局现编过、本机能复用的就按 json 的阶段加进映射，成功返回 1
 int dm_shader_reuse(const char *k16) {
-    static const char *const js[6] = {"vs", "ps", "cs", "gs", "ts", "ms"};
     const char *out = getenv("DM_MSL_FALLBACK"); char k[17], p[1200], b[8192]; snprintf(k, sizeof k, "%.16s", k16);
     if (!out || !*out || !dsh_have(out, k)) return 0;
     snprintf(p, sizeof p, "%s/%s_b.json", out, k); FILE *f = fopen(p, "r"); if (!f) return 0;
     size_t n = fread(b, 1, sizeof b - 1, f); fclose(f); b[n] = 0;
-    for (int st = 0; st < 6; st++) if (dsh_json_eq(b, "stage", js[st])) { mtl_shmap_rt_add(k, dsh_nm[st]); atomic_fetch_add_explicit(&g_dsh_reused, 1, memory_order_relaxed); return 1; }
+    for (int st = 0; st < DSH_NST; st++) if (dsh_json_eq(b, "stage", dsh_js[st])) { mtl_shmap_rt_add(k, dsh_nm[st]); atomic_fetch_add_explicit(&g_dsh_reused, 1, memory_order_relaxed); return 1; }
     return 0;
 }
 // 翻译器换了（S2Arm 更新）之后，本机现编过的键按单支重译（D-NJC8 / #2158：原先兜底 json 的翻译器指纹 xfp 一变就整批作废，预热当「别的游戏版本」全跳过，
@@ -361,14 +353,13 @@ int dm_shader_refresh(const char *k16) {
     return r;
 }
 static int dsh_refresh_locked(const char *k) {
-    static const char *const js[6] = {"vs", "ps", "cs", "gs", "ts", "ms"};
     const char *out = getenv("DM_MSL_FALLBACK"); char p[1200], jb[8192];
     if (!out || !*out || strlen(k) != 16 || !dsh_xfp()) return 0;
     if (dsh_have(out, k)) return 1;
     snprintf(p, sizeof p, "%s/%s_b.json", out, k); FILE *f = fopen(p, "r");
     if (!f) return 0;   // 本机没现编过：不是「翻译器换了」，留给首遇
     size_t jn = fread(jb, 1, sizeof jb - 1, f); fclose(f); jb[jn] = 0;
-    int st = -1; for (int i = 0; i < 6; i++) if (dsh_json_eq(jb, "stage", js[i])) { st = i; break; }
+    int st = -1; for (int i = 0; i < DSH_NST; i++) if (dsh_json_eq(jb, "stage", dsh_js[i])) { st = i; break; }
     dsh_comp_fn comp = dsh_comp(); uint8_t key[8], *buf = NULL; uint32_t nctl = 0, ncode = 0;
     for (int i = 0; i < 8; i++) { unsigned v; if (sscanf(k + 2 * i, "%2x", &v) != 1) return 0; key[i] = (uint8_t)v; }
     if (!comp || st < 0) { atomic_fetch_add(&g_dsh_rf[RF_NOSTAGE], 1); return 0; }
@@ -604,7 +595,6 @@ int dm_shader_vpad(const uint8_t key[8], uint64_t code, const void *control, uin
 // A vertex (st 0) or NVN2 mesh (st 5) shader whose guest control / code has expired can still be padded from this device's chain- and translator-matched translation,
 //   made now from the package's guest input (container kind 56, dsh_pkg_src) when it is not here yet. 0 = path is the variant, 3 = nothing to add, 1 = cannot (no guest input, no translation)
 int dm_shader_vpad_cached(const uint8_t key[8], int st, uint32_t mask, char *path, size_t n) {
-    static const char *const js[6] = {"vs", "ps", "cs", "gs", "ts", "ms"};
     if (st != 0 && st != 5) return 1;
     char k[17], base[1200]; for (int i = 0; i < 8; i++) snprintf(k + 2 * i, 3, "%02x", key[i]);
     const char *out = getenv("DM_MSL_FALLBACK");
@@ -623,7 +613,7 @@ int dm_shader_vpad_cached(const uint8_t key[8], int st, uint32_t mask, char *pat
     char meta[1200], b[8192]; snprintf(meta, sizeof meta, "%s/%s_b.json", out, k);
     FILE *f = fopen(meta, "r"); if (!f) return 1;
     size_t z = fread(b, 1, sizeof b - 1, f); fclose(f); b[z] = 0;
-    if (!dsh_json_eq(b, "stage", js[st])) return 1;
+    if (!dsh_json_eq(b, "stage", dsh_js[st])) return 1;
     snprintf(path, n, "%s/%s_vp%x.metal", out, k, mask);
     if (dsh_variant_newer(path, base)) return 0;
     int rc = st == 5 ? mesh_pad_file(base, mask, path) : fv(base, mask, path);
@@ -635,7 +625,6 @@ int dm_shader_vpad_cached(const uint8_t key[8], int st, uint32_t mask, char *pat
 // 采样器模拟变体的过期回退（nvn_mtl.m se_build，code = 0）：片元（st 1）/ 计算（st 2）着色器的控制段游戏已收回时，用本机同链源码出变体；
 //   本机没有源码就按包里的客体输入（库容器种类 56，dsh_pkg_src）现翻一份。0 = path 是变体，3 = 没有能归约的采样，1 = 做不了（包里没有输入、本机也没有源码）
 int dm_shader_se_cached(const uint8_t key[8], int st, char *path, size_t n) {
-    static const char *const js[6] = {"vs", "ps", "cs", "gs", "ts", "ms"};
     if (st != 1 && st != 2) return 1;
     char k[17], base[1200], meta[1200], b[8192]; for (int i = 0; i < 8; i++) snprintf(k + 2 * i, 3, "%02x", key[i]);
     const char *out = getenv("DM_MSL_FALLBACK"); if (!out || !*out) return 1;
@@ -653,7 +642,7 @@ int dm_shader_se_cached(const uint8_t key[8], int st, char *path, size_t n) {
     snprintf(base, sizeof base, "%s/%s_b.metal", out, k); snprintf(meta, sizeof meta, "%s/%s_b.json", out, k);
     FILE *f = fopen(meta, "r"); if (!f) return 1;
     size_t z = fread(b, 1, sizeof b - 1, f); fclose(f); b[z] = 0;
-    if (!dsh_json_eq(b, "stage", js[st])) return 1;
+    if (!dsh_json_eq(b, "stage", dsh_js[st])) return 1;
     snprintf(path, n, "%s/%s_se.metal", out, k);
     if (dsh_variant_newer(path, base)) return 0;
     int rc = fv(base, path);
@@ -665,7 +654,6 @@ int dm_shader_se_cached(const uint8_t key[8], int st, char *path, size_t n) {
 // #770 宿主自跑任务阶段（nvn_geometry.inc mtk_emu_fn）与网格/片元优化源码：在本机的基础源码 <键>_b.metal（片元 1 / 任务 4 / 网格 5），没有就按包里的客体输入现翻一份。
 //   成功 0（path = 源码），做不了 1
 int dm_shader_base_cached(const uint8_t key[8], int st, char *path, size_t n) {
-    static const char *const js[6] = {"vs", "ps", "cs", "gs", "ts", "ms"};
     if (st != 1 && st != 4 && st != 5) return 1;
     char k[17], meta[1200], b[8192]; for (int i = 0; i < 8; i++) snprintf(k + 2 * i, 3, "%02x", key[i]);
     const char *out = getenv("DM_MSL_FALLBACK"); if (!out || !*out) return 1;
@@ -682,7 +670,7 @@ int dm_shader_base_cached(const uint8_t key[8], int st, char *path, size_t n) {
     snprintf(meta, sizeof meta, "%s/%s_b.json", out, k);
     FILE *f = fopen(meta, "r"); if (!f) return 1;
     size_t z = fread(b, 1, sizeof b - 1, f); fclose(f); b[z] = 0;
-    if (!dsh_json_eq(b, "stage", js[st])) return 1;
+    if (!dsh_json_eq(b, "stage", dsh_js[st])) return 1;
     snprintf(path, n, "%s/%s_b.metal", out, k);
     return 0;
 }

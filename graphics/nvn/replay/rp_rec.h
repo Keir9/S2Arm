@@ -23,15 +23,22 @@
 
 struct sub;   // 完成后副作用表（rp_exec.c 内部类型）
 
-// 一个阶段的「绑定沿用」表项（rp_draw.c）：段号 + 程序 + 逐项落地句柄
+// 一个阶段的「绑定沿用」表项（rp_draw.c）：段号 + 程序 + 逐项落地句柄；
+//   以下四项随同步版（S2Harmony）绑定部分沿用 nvk_bind_part 加入：ub_*：常量缓冲项上次按哪段地址 / 长度、走的是不是暂存；
+//   cpu：逐项暂存片的 CPU 地址（nvk_bind_part=2 逐项比对内容用）
 struct rp_lb {
     nvn_gpu_cmd c;
-    uint64_t seg, gen, reg_gen;
+    uint64_t seg, gen, reg_gen, wmark;   // wmark：这一组落定时的写入记号（lb_gen_clean 按它逐区间判）
     const struct rp_prog *pg;
     uint32_t base_instance, n;
     int ok;
+    uint8_t ncbuf_r, cbuf_r_over;   // 这一组绑的暂存常量缓冲区间；记满 / 有存储缓冲或镜像常量缓冲时 cbuf_r_over = 1
+    struct { uint64_t addr; uint32_t len; } cbuf_r[16];
     uint16_t bof[RP_PROG_ENT_MAX];
     nvn_gpu_binding b[RP_PROG_ENT_MAX];
+    uint64_t ub_a[RP_PROG_ENT_MAX], ub_s[RP_PROG_ENT_MAX];
+    uint8_t ub_staged[RP_PROG_ENT_MAX];
+    const uint8_t *cpu[RP_PROG_ENT_MAX];
 };
 enum { RP_SBO_MAX = 48 };   // 一次绘制里最多记多少个存储缓冲的写范围
 

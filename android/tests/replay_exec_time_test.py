@@ -32,9 +32,10 @@ static unsigned count_exit_calls, count_exit_pending;
 void s2a_rp_test_count_exit(uint32_t pending) { count_exit_calls++; count_exit_pending = pending; CHECK(pending == 0); }
 // #1266 private validation prototype: missing batch symbol, same timing draw stub.
 static uint32_t batch_n, batch_calls;
+static nvn_gpu_cmd batch_cmd;
 void rp_draw_count_batch(nvn_gpu_cmd c, const p_draw *dr, const p_draw_idx *di,
                          const void *rec, uint32_t n, uint64_t stride) {
-    (void)stride; batch_n = n; batch_calls++;
+    (void)stride; batch_n = n; batch_calls++; batch_cmd = c;
     rp_draw(c, dr, di, rec);
 }
 
@@ -73,8 +74,11 @@ static void check_count1266(void) {
     batch_calls=0;exec_list(cond);CHECK(batch_calls==2);CHECK(batch_n==1);CHECK(g_rc_skip==0);
     // Direct state of production grouping helper, separate from exec_list exit observations.
     struct rp_count_group group={0};p_draw d={0};d.prim=3;d.ind=0x1000;d.mdi_cnt=0x9000;
-    count_feed(&group,&d,NULL,NULL,0);CHECK(group.n==1);
-    count_flush(&group,0);CHECK(group.n==0);
+    struct rp_rec owner={.cmd=(nvn_gpu_cmd)(void *)&group};
+    batch_calls=0;
+    count_flush(NULL,&group,0);CHECK(batch_calls==0);
+    count_feed(&owner,&group,&d,NULL,NULL,0);CHECK(group.n==1);
+    count_flush(&owner,&group,0);CHECK(group.n==0);CHECK(batch_cmd==owner.cmd);
 }
 
 

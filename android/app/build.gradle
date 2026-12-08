@@ -2,6 +2,7 @@ import org.gradle.api.DefaultTask
 import org.gradle.api.file.DirectoryProperty
 import org.gradle.api.file.RegularFileProperty
 import org.gradle.api.tasks.InputFile
+import org.gradle.api.tasks.Optional
 import org.gradle.api.tasks.OutputDirectory
 import org.gradle.api.tasks.TaskAction
 import org.gradle.process.ExecOperations
@@ -57,6 +58,29 @@ abstract class CapProbeJniLibsTask extends DefaultTask {
     }
 }
 
+// 设备端出包的 bionic 跳板（android/builder/execld/s2a_gldboot.c）：与 capprobe 助手同一路线按 lib*.so 进 jniLibs，
+// STORED+16 KB 对齐留在包内；pack/GlibcProcess 以 "/system/bin/linker64 <sourceDir>!/lib/arm64-v8a/libs2a_gldboot.so
+// <files 里的 glibc ld.so> …" 起 glibc 进程（files/ 里的文件不能 execve，只能被装载器映射）。
+abstract class GldBootJniLibsTask extends DefaultTask {
+    @Inject abstract ExecOperations getExecOps()
+    @InputFile abstract RegularFileProperty getPackageScript()
+    @InputFile abstract RegularFileProperty getBootSource()
+    @InputFile abstract RegularFileProperty getNdkToolchain()
+    @OutputDirectory abstract DirectoryProperty getOutputDirectory()
+
+    @TaskAction void generate() {
+        execOps.exec {
+            executable 'bash'
+            args packageScript.get().asFile.absolutePath
+            environment 'OUT', outputDirectory.get().asFile.absolutePath
+            workingDir packageScript.get().asFile.parentFile
+        }
+        File boot = new File(outputDirectory.get().asFile, 'arm64-v8a/libs2a_gldboot.so')
+        if (!boot.isFile() || boot.length() == 0)
+            throw new GradleException("gldboot packaging produced no libs2a_gldboot.so under ${outputDirectory.get().asFile}")
+    }
+}
+
 // 第三方许可文本只在打包时进 APK：仓库里只留 third_party 下的原件（assets/ 是资源目录，
 // 公开仓扫描不读其正文）。输出目录交给 AGP 作为 assets 生成源接线，打包与 lint 都会自动依赖它。
 abstract class ThirdPartyLicenseAssetsTask extends DefaultTask {
@@ -94,6 +118,41 @@ def thirdPartyLicenseAssets = tasks.register('thirdPartyLicenseAssets', ThirdPar
     lz4License.set(layout.file(provider { file("${rootDir}/../runtime/rewriter/LICENSES/lz4.txt") }))
     nxnativeLicense.set(layout.file(provider { file("${rootDir}/../runtime/rewriter/LICENSES/nxnative-MIT.txt") }))
     outputDirectory.set(layout.buildDirectory.dir('generated/licenses'))
+}
+
+// 设备端出包环境包的戳记：同一次发版先出 payload.pkg（android/builder/build_payload.sh），再把它的 payload-stamp
+// （整个 payload.pkg 的 sha256）与 manifest.json 打进 APK 的 assets/payload/。App 下载 payload.pkg 后、解包前按它核整文件
+// sha256（PackPayload.rebuild），不符就报真实原因、本机旧环境不动。戳记不能写进源码：payload 里带的就是本仓这一提交的源码。
+// -Ps2arm.payloadDir=<build_payload.sh 的输出目录>；不给就不带戳记（App 端读不到戳记时提示这版不能在手机上出包）。
+// 通用 App 构建入口 android/tools/engine_template.py 缺 --payload-dir 判红，只有显式 --without-payload 的内部测试包才不带。
+abstract class PayloadStampAssetsTask extends DefaultTask {
+    @Optional @InputFile abstract RegularFileProperty getStamp()
+    @Optional @InputFile abstract RegularFileProperty getManifest()
+    @OutputDirectory abstract DirectoryProperty getOutputDirectory()
+
+    @TaskAction void copy() {
+        def out = new File(outputDirectory.get().asFile, 'payload')
+        out.deleteDir()
+        if (!stamp.present) return
+        def s = stamp.get().asFile.text.trim()
+        if (!(s ==~ /[0-9a-f]{64}/)) throw new GradleException("payload-stamp 不是 64 位十六进制 sha256：${stamp.get().asFile}")
+        if (!out.mkdirs()) throw new GradleException('Cannot create payload stamp assets')
+        new File(out, 'payload-stamp').text = s + '\n'
+        new File(out, 'manifest.json').bytes = manifest.get().asFile.bytes
+    }
+}
+
+def payloadDir = project.findProperty('s2arm.payloadDir')
+def payloadStampAssets = tasks.register('payloadStampAssets', PayloadStampAssetsTask) {
+    if (payloadDir != null) {
+        def d = file(payloadDir)
+        ['payload-stamp', 'manifest.json'].each { n ->
+            if (!new File(d, n).isFile()) throw new GradleException("s2arm.payloadDir 下没有 ${n}：${d}（先跑 android/builder/build_payload.sh）")
+        }
+        stamp.set(new File(d, 'payload-stamp'))
+        manifest.set(new File(d, 'manifest.json'))
+    }
+    outputDirectory.set(layout.buildDirectory.dir('generated/payload-stamp'))
 }
 
 // Per-game APK (implementation plan §2.3 / §8.2): S2ARM_ANDROID_GAME_DIR or -Ps2arm.gameDir, the
@@ -181,8 +240,11 @@ android {
         buildConfigField 'String', 'S2A_COMMIT', '"' + (runVersion.getProperty('commit') ?: '').replaceAll('[^0-9a-f]', '') + '"'
         minSdk 34
         targetSdk 36
-        versionCode gameDir ? Integer.parseInt(game.versionCode ?: '1') : 1   // game_apk.py --version-code
-        versionName gameDir ? "${game.version} (S2Arm 0.1.0-dev)" : '0.1.0-dev'
+        // 通用 App 的版本（12-05 D-79BG）：导出源码树时 write_run_version 按界面版本字算好写进同一份 s2a-version.properties
+        //   （package.py app_version：v0.7.1 → versionName 0.7.1、versionCode 7001）；开发机直接编（没有这份）→ 1 / 0.1.0-dev
+        def appVersionName = runVersion.getProperty('versionName') ?: '0.1.0-dev'
+        versionCode gameDir ? Integer.parseInt(game.versionCode ?: '1') : Integer.parseInt(runVersion.getProperty('versionCode') ?: '1')   // game_apk.py --version-code
+        versionName gameDir ? "${game.version} (S2Arm ${appVersionName})" : appVersionName
         ndk { abiFilters 'arm64-v8a' }
         externalNativeBuild { cmake {
             arguments "-DS2A_ANDROID_NATIVE_MODE=${nativeMode}"
@@ -241,11 +303,19 @@ android {
         ndkToolchain.set(layout.file(provider { file("${rootDir}/tools/ndk_toolchain.sh") }))
         outputDirectory.set(layout.buildDirectory.dir('generated/capprobe-jnilibs'))
     }
+    def gldbootJniTask = tasks.register('gldbootJniLibs', GldBootJniLibsTask) {
+        packageScript.set(layout.file(provider { file("${rootDir}/builder/execld/package.sh") }))
+        bootSource.set(layout.file(provider { file("${rootDir}/builder/execld/s2a_gldboot.c") }))
+        ndkToolchain.set(layout.file(provider { file("${rootDir}/tools/ndk_toolchain.sh") }))
+        outputDirectory.set(layout.buildDirectory.dir('generated/gldboot-jnilibs'))
+    }
     androidComponents {
         onVariants(selector().all()) { variant ->
             variant.sources.assets.addGeneratedSourceDirectory(capprobeAssetTask) { task -> task.outputDirectory }
             variant.sources.jniLibs.addGeneratedSourceDirectory(capprobeJniTask) { task -> task.outputDirectory }
+            variant.sources.jniLibs.addGeneratedSourceDirectory(gldbootJniTask) { task -> task.outputDirectory }
             variant.sources.assets.addGeneratedSourceDirectory(thirdPartyLicenseAssets) { task -> task.outputDirectory }
+            variant.sources.assets.addGeneratedSourceDirectory(payloadStampAssets) { task -> task.outputDirectory }
         }
     }
     signingConfigs {

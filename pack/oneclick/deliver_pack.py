@@ -33,7 +33,9 @@ def link_image(src, dst):   # 标准 RomFS 镜像 romfs.std：生成后不再改
     os.makedirs(os.path.dirname(dst), exist_ok=True)
     if os.path.lexists(dst): os.remove(dst)
     try: os.link(os.path.realpath(src), dst)
-    except OSError: shutil.copy2(src, dst)
+    except OSError as e:   # 不静默：整份多占一遍盘，点名哪份、为什么（失败不许悄悄退回整拷）
+        print(f'【黄】{os.path.basename(src)} 建不了硬链接（{e.strerror or e}），整份复制一份（{os.path.getsize(src) / 1e9:.2f} GB）', file=sys.stderr, flush=True)
+        shutil.copy2(src, dst)
 
 
 def image_files(d, prefix):

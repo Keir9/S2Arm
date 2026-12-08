@@ -111,6 +111,8 @@ final class NativeBridge {
     static native int configureHighQuality(boolean on);
     /** 金手指（同 iOS 面板）：宿主创建前登记金手指宿主、设这款的金手指目录 S2A_CHEATS_DIR（绝对路径）。0 / errno；诊断包 ENOSYS。 */
     static native int configureCheats(String dir);
+    /** 游戏音量（同 iOS 局中「声音」，0–100，超范围按 0 / 100 截）：当场生效，AAudio 会话下次写环就按它乘（runtime/src/game_volume.c S2A_AudioSetVolume）。 */
+    static native void setGameVolume(int percent);
     /** 本局主程序构建号（十六进制；装载前、诊断包是空串）：金手指面板页脚与版本对照。 */
     static native String mainBuildId();
     /** 游戏宿主只提供 lease；不会启动诊断 presenter 或执行诊断自测。 */
@@ -246,6 +248,13 @@ final class NativeBridge {
     /** 直连安全网：onTrimMemory/onLowMemory 前台内存告警，记一次失败证据（未武装时空转）。 */
     static native void memoryWarning();
     static native long guestBackingBytes();
+    /**
+     * 后台着色器预热进度（native/nvn/nvn_warm.c s2a_warm_progress，与 iOS 同口径）。任意线程，O(1)。
+     * 返回 long[7]：[0] phase（0 无清单 / 1 首帧在等 / 2 后台继续 / 3 全部完成）、[1] why（转后台原因）、[2] total 清单行数、
+     * [3] done 已完成行数、[4] rate×1000（最近 2 秒每秒完成行数的千分之一，只在 phase 1/2 时有值）、[5] elapsed 毫秒、
+     * [6] pending_first 首遇在编（已排队 + 正在建的首遇管线条数）。剩余秒数 = (total − done) × 1000 / rate（rate 为 0 时不给数字）。
+     */
+    static native long[] warmProgress();
     /** #48 P8：热状态（PowerManager.THERMAL_STATUS_*，读不到 -1）与省电模式，进共用 dm_thermal_now / dm_low_power_now。 */
     static native void setPowerState(int thermalStatus, boolean powerSave);
     /** 直连安全网：宿主版本号（BuildConfig.VERSION_NAME），起局前传一次，dguard 用它区分「另一个包」。 */

@@ -99,6 +99,21 @@ class LightTest(unittest.TestCase):
         self.assertIn('随后的清理 abort', last)
         self.assertIn('目录不是空的', last)
 
+    def test_step_progress_counts_one_unit_per_stage(self):
+        # 「准备资源」一步的步序计数（--step-progress 名字,已做完,共几段；pack/jobs/overall.py ④）：接着 5/7 往下，这次跑 2 个阶段各记一段。
+        #   期望手写：开头写 5/7；第 1 段做完 6/7 在一秒内、限频不写；第 2 段做完到 7/7 必写。不给 --step-progress 不写这一行
+        class Engine:
+            def __init__(self, store):
+                pass
+            def execute(self, game, stage):
+                return dict(seconds=0, version='original', key='key', skipped=False)
+        prog = self.home / 'progress.tsv'
+        for extra in (['--step-progress', '准备资源,5,7'], []):
+            with patch.dict(os.environ, {'S2A_PROGRESS': str(prog)}), patch.object(refresh, 'Roots', return_value=self.store), patch.object(refresh, 'Stages', Engine), \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(refresh.main(['原创', '--stages', 'caps,romfsidx', *extra]), 0)
+        self.assertEqual([l.split('\t')[1:] for l in prog.read_text(encoding='utf-8').splitlines()], [['准备资源', '5', '7'], ['准备资源', '7', '7']])
+
     def test_seed_reports_file_progress(self):
         # #361：播种逐文件拷时写「播种 已拷 / 总数」（出包进度协议），不再让进度条停在解包 100% 像卡死。期望手写：源里 exefs 1 个 + romfs 3 个文件 →
         #   总数 4，最后一行已拷 = 4（每秒最多一行，末项必写）

@@ -72,6 +72,8 @@
 入	graphics/tools/direct/dsh/Py.cs	同上
 入	graphics/tools/direct/dsh/Tables.cs	同上
 入	graphics/tools/direct/dsh/Vin.cs	同上
+入	graphics/tools/direct/dsh/pull/Pull.cs	拉取式顶点输入变体 _bp 的生成（DshPull）：独立程序集，出库层 Build.cs PullBuild 从 _b.metal 现生成；主翻译器编译上引用不了它、不进翻译器指纹 Xfp，只经本阶段键失效
+入	graphics/tools/direct/dsh/pull/S2A.Dsh.Pull.csproj	同上的工程文件
 入	graphics/tools/direct/dsh/Nvn2.cs	S2A.Dsh 源码：Switch 2 控制段（同上，*.cs 全编）
 入	graphics/tools/direct/dsh/S2A.Dsh.csproj	S2A.Dsh 工程（编哪些源码、翻译器指纹 Xfp 怎么算）
 入	graphics/tools/direct/dsh/batch/Program.cs	直连出库的 C# 进程入口（11-01 起整份出库在这个进程里，direct_lib.py 经 dsh_batch.py 调）

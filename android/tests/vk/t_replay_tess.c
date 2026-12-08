@@ -11,8 +11,10 @@
 #include "rp_exec.h"
 #include "vk_die.h"
 #include "replay_pass_barrier_fixture.h"
+#include "replay_single_layer_fixture.h"
 #include "rp_state.h"
 #include "rp_res.h"
+#include "replay_view_track_fixture.h"
 #include "rp_shader.h"
 #include "nvn_unimpl.h"
 #include "nvn_dirty.h"
@@ -56,6 +58,8 @@ int nvn_plat_window_size(void *w, uint32_t *x, uint32_t *y) { (void)w; (void)x; 
 void nvn_plat_safepoint(void) {}
 int nvn_plat_flag(const char *n, int d) { (void)n; return d; }
 void nvn_plat_log(int l, const char *c, const char *s) { (void)l; fprintf(stderr, "[%s] %s\n", c ? c : "", s ? s : ""); }
+// 独立夹具没有平台抓帧目录。
+const char *nvn_plat_dir(int which) { (void)which; return NULL; }
 static void done(void *u, const nvn_gpu_done *d) { (void)u; (void)d; }
 static void retirement(void *u) { (void)u; atomic_fetch_add(&retired, 1); }
 void rp_buf_reset(void);
@@ -134,6 +138,8 @@ const prog_t *nvn_prog_snap_get(uint64_t s, uint8_t k[6][8], uint8_t *o, uint8_t
     return &g_snap_prog;
 }
 int rp_shader_resolve(const struct rp_shader_req *q, const struct rp_prog **o) { (void)q; *o = &prog; return 0; }
+// 细分用例只装载图形程序。
+int rp_shader_resolve_compute(const struct rp_prog **out) { *out = NULL; return -1; }
 int rp_depth_zero(void) { return 0; }
 int rp_origin_lower_left(void) { return 1; }
 uint64_t rp_frame(void) { return 1; }
@@ -158,6 +164,7 @@ uint64_t nvn_dirty_mapping_generation(void) { return 1; }
 int nvn_dirty_tracking_unreliable(void) { return 1; }
 const void *nvn_dirty_span(const void *a, size_t n) { (void)a; (void)n; return NULL; }
 long nvn_dirty_page_gens(const void *s, const void *a, size_t l, uint64_t *g, size_t n) { (void)s; (void)a; (void)l; (void)g; (void)n; return -1; }
+#include "replay_single_page_fixture.h"
 void nvn_dirty_protect(const void *a, size_t n) { (void)a; (void)n; }
 void rp_view_pin_begin(void) {}
 void rp_view_pin_end(void) {}
@@ -175,6 +182,7 @@ nvn_gpu_pool_table rp_pool_table(nvn_gpu_cmd c, int samp, int base, uint32_t n, 
 }
 nvn_gpu_samp rp_samp_by_id(int i) { (void)i; return NULL; }
 nvn_gpu_samp rp_samp_for_tex(int sid, int tid) { (void)tid; return rp_samp_by_id(sid); }
+nvn_gpu_samp rp_samp_or_default(int sid, int tid) { return rp_samp_for_tex(sid, tid); }   // 同 rp_samp_for_tex：替身不给默认采样器（产品 rp_res.c 没登记的号绑默认采样器）
 nvn_gpu_samp rp_samp_for_const_handle(int sid, int tid, int pb, int pn) { (void)pb; (void)pn; return rp_samp_for_tex(sid, tid); }
 nvn_gpu_samp rp_sampler_for_query(void) { return NULL; }
 uint32_t rp_fmt_caps(uint32_t f) { return nvn_gpu_format_caps(f); }

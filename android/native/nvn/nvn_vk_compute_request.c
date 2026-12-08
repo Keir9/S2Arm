@@ -4,6 +4,7 @@
 #include "nvn_vk_compute_request.h"
 #include "../../../runtime/src/s2a_sha256.h"
 #include "direct/json.h"
+#include "../../../graphics/nvn/gfx/nvn/nvn_ctl.h"   // 控制段两种布局：Switch 2 的 NVN2 控制段只有 0xd8 / 0xe0 字节
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -225,8 +226,12 @@ int nvk_compute_request_prepare(const struct s2a_record_dispatch_state *s,
     if (nvk_compute_profile_parse(c, &out->profile, why, cap)) return -1;
     if (!s2a_source_acquire(s->keys[0], &out->source) || !out->source.ref || !out->source.complete ||
         !out->source.code || !out->source.code_bytes || (out->source.code_bytes & 3u) ||
-        !out->source.control || out->source.control_bytes < 0x75cu)
+        !out->source.control ||
+        out->source.control_bytes < (nvn_ctl_v2_bytes(out->source.control, out->source.control_bytes) ? (uint32_t)NVN2_CTL_MIN : 0x75cu))
         { REJECT("missing complete pinned CS source"); }
+    // Switch 2（NVN2）程序：控制段只凭字节认（nvn_ctl.h）。代码区直接是 Ampere 指令（计算阶段没有 SPH、没有 0x12345679 头），整段交编译器，
+    //   编译器按控制段 +0x38 只取指令区（graphics/tools/direct/nvn2/Nvn2Control.cs）
+    const int cs_v2 = nvn_ctl_v2_bytes(out->source.control, out->source.control_bytes);
     if (s2a_control_parse_cs(out->source.control, out->source.control_bytes, &out->cs))
         { REJECT("invalid CS local size or shared memory"); }
     // 计算源的指令流偏移，与桌面 dsh（graphics/tools/direct/dsh/Dsh.cs:149-155）和
@@ -241,7 +246,9 @@ int nvk_compute_request_prepare(const struct s2a_record_dispatch_state *s,
     const uint8_t *cs_code = out->source.code;
     uint32_t cs_code_bytes = out->source.code_bytes;
     int cs_off = 0;
-    if (cs_code_bytes >= 4 && cs_code[0] == 0x79 && cs_code[1] == 0x56 &&
+    if (cs_v2) {
+        // 不剥前缀：NVN2 的计算代码区第一个字就是指令
+    } else if (cs_code_bytes >= 4 && cs_code[0] == 0x79 && cs_code[1] == 0x56 &&
         cs_code[2] == 0x34 && cs_code[3] == 0x12) {
         if (cs_code_bytes <= 0x100) {
             REJECT("compute code area carries the 0x12345679 header but is too short for the "
@@ -280,7 +287,9 @@ int nvk_compute_request_prepare(const struct s2a_record_dispatch_state *s,
 #endif
     // Same pinned control as the source identity. ShaderBake.ComputeStateOf documents
     // +0x758 as the raw local-memory byte count; unlike offline heuristics, no fallback.
-    out->local_memory_bytes = le32(out->source.control + 0x758);
+    // Switch 2（NVN2）控制段没有这个字段（0xd8 / 0xe0 字节）：取翻译器接口的缺省 0x1000，与苹果出库链同口径
+    //   （translator/dmsh_xlate 不实现 QueryComputeLocalMemorySize = IGpuAccessor 缺省 0x1000）
+    out->local_memory_bytes = cs_v2 ? 0x1000u : le32(out->source.control + 0x758);
     if (out->local_memory_bytes > 0x100000u ||
         (s->local_memory_seen && s->local_memory_bytes != out->local_memory_bytes))
         { REJECT("invalid or conflicting CS local-memory fact"); }

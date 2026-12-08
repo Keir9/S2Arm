@@ -32,6 +32,9 @@ layout(push_constant) uniform EasuPc {
     vec2 dstSize;   // destination rect size in pixels
     uint swapRb;    // 1 = source and destination disagree on R/B byte order
     uint encodeSrgb; // 1 = destination is a non-sRGB UNORM image; write sRGB-encoded bytes
+    vec2 uprightSize; // logical (pre-rotation) framebuffer size
+    uint transform;   // VkSurfaceTransformFlagBitsKHR (1=ID, 2=ROT90, 4=ROT180, 8=ROT270)
+    uint _pad;
 } pc;
 
 // vkCmdBlitImage decodes an sRGB source; a non-linear UNORM swapchain needs the encoded
@@ -88,7 +91,11 @@ void easuSet(inout vec2 dir, inout float len, vec2 pp, int quad,
 }
 
 void main() {
-    ivec2 ip = ivec2(floor(gl_FragCoord.xy)) - ivec2(pc.dstOrigin);
+    vec2 frag = gl_FragCoord.xy;
+    if (pc.transform == 2u) frag = vec2(frag.y, pc.uprightSize.y - frag.x);
+    else if (pc.transform == 4u) frag = pc.uprightSize - frag;
+    else if (pc.transform == 8u) frag = vec2(pc.uprightSize.x - frag.y, frag.x);
+    ivec2 ip = ivec2(floor(frag)) - ivec2(pc.dstOrigin);
     if (ip.x < 0 || ip.y < 0 || ip.x >= int(pc.dstSize.x) || ip.y >= int(pc.dstSize.y)) {
         fragColor = vec4(0.0, 0.0, 0.0, 1.0);
         return;

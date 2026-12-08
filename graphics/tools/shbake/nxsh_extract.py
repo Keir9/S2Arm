@@ -1204,6 +1204,9 @@ if __name__ == '__main__':
             cand = os.path.dirname(os.path.abspath(rd))
             if os.path.isfile(os.path.join(cand, 'main.fixups.tsv')): os.environ['DM_OODLE_MODULES'] = cand; break
     rows, stat = [], collections.Counter()
+    # 进度（12-05：Windows 首次出包，直连抽取跑满后这一路的计数要等盘点、探字典、读文件头做完才第一次出现，整单进度停住 33 秒）：
+    #   一起跑就按资源文件总数写一行 0，读端从开头就认得这一路；后面同名计数接着报（只是目录遍历，不打开文件）
+    Ticker('抽取·S2Arm', sum(len(fn) for rd in roots if romfs_list.is_dir(rd) for _, _, fn in romfs_list.walk(rd)))
     # Trinity 容器：扫任何资源目录之前先把条目列全（一次抽取里 trpfs.tsv 只截断一次，后续目录追加）
     rep = os.path.join(outdir, 'trpfs.tsv')
     rf = open(rep, 'w')

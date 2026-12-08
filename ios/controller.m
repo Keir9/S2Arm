@@ -82,6 +82,7 @@ static dispatch_queue_t g_system_haptics_queue;
 static GCController *g_haptic_device; // 只在 g_system_haptics_queue 上访问
 // 一路或两路（ios/haptic_retry.h s2a_hp_split，11-16）：手柄同时支持 LeftHandle / RightHandle 就左右各一个引擎（[0] 左、[1] 右），否则 [0] 两侧合成一路
 static int g_haptic_split = -1;      // -1 = 还没看过这只手柄，0 = 合成一路，1 = 左右两路（换手柄清掉）
+static GCHapticsLocality g_haptic_side[2];   // 分两路时左 / 右用的 locality（s2a_hp_sides）
 static CHHapticEngine *g_haptic_engine[2];
 static id<CHHapticPatternPlayer> g_haptic_player[2];   // 能建循环播放器就用循环的；建不了（见 system_play_on_queue）用普通播放器，快到事件末尾时重起
 static BOOL g_haptic_loops[2];       // 当前播放器是循环的
@@ -246,7 +247,7 @@ static void system_play_on_queue(s2a_pad_vibration pair[2]) {
     if (s2a_hp_should_try(&g_haptic_retry, clock_gettime_nsec_np(CLOCK_UPTIME_RAW)) == S2A_HP_SKIP) return;
     if (g_haptic_split < 0) {
         NSSet<GCHapticsLocality> *localities = g_haptic_device.haptics.supportedLocalities;
-        g_haptic_split = s2a_hp_split([localities containsObject:GCHapticsLocalityLeftHandle], [localities containsObject:GCHapticsLocalityRightHandle]);
+        g_haptic_split = s2a_hp_sides(localities, g_haptic_side);
         // 只打一次：下一次真机日志用这一行就能区分「引擎没建起来」「玩家关了手柄震动」「locality 不对」「分没分左右」。
         if (!g_haptic_retry.diagnosed) {
             g_haptic_retry.diagnosed = YES;
@@ -258,7 +259,7 @@ static void system_play_on_queue(s2a_pad_vibration pair[2]) {
     float amp[2] = {all, 0}, sharp[2] = {all_sharp, 0.3f}; int n = g_haptic_split > 0 ? 2 : 1;
     if (n == 2) for (int k = 0; k < 2; k++) s2a_hp_mix(1, &lo[k], &hi[k], &lz[k], &hz[k], &amp[k], &sharp[k]);
     for (int k = 0; k < n; k++) {
-        GCHapticsLocality locality = n == 1 ? GCHapticsLocalityDefault : k == 0 ? GCHapticsLocalityLeftHandle : GCHapticsLocalityRightHandle;
+        GCHapticsLocality locality = n == 1 ? GCHapticsLocalityDefault : g_haptic_side[k];
         BOOL again = NO;
         if (!system_channel_on_queue(k, locality, amp[k], sharp[k], &again)) { system_reset_on_queue(); if (again) system_play_on_queue(pair); return; }
     }
@@ -440,6 +441,15 @@ static _Atomic uint32_t g_slot_buttons[S2A_IOS_MAX_PADS];
 static _Atomic int32_t g_slot_sticks[S2A_IOS_MAX_PADS][4];
 static _Atomic int g_slot_live = 1;    // 占到的最高槽位 + 1（触屏也算一位，同 Mac 键盘）
 static _Atomic int g_slots_active;     // 前台才喂槽 1–3（后台清零，同 pad.c s2a_pad_set_active）
+// 单只一代 Joy-Con 的样式（#2244 D-75PV：iPad 上拆开的两只都被配成 Pro，游戏手柄设置要横握、样式收左 / 右单只）：
+//   g_slot_phys = 每格实体是不是单只（左 8 / 右 16，planSlots 写，服务层任意线程读）；g_slot_game = 服务层告诉的这一格现在报给游戏的样式（s2a_vpad_set_slot_style）。
+//   两者都是同一只单只时采样换回物理键位（pad_profile.h s2a_pad_single_physical），同 Mac 宿主照它那一格定原始方向 / 横握（macos/front_mac.m）
+static _Atomic int g_slot_phys[S2A_IOS_MAX_PADS], g_slot_game[S2A_IOS_MAX_PADS];
+static void slot_single_physical(int slot, uint32_t *buttons, int32_t axes[4]) {
+    if (slot < 0 || slot >= S2A_IOS_MAX_PADS) return;
+    int phys = atomic_load(&g_slot_phys[slot]);
+    if (phys && atomic_load(&g_slot_game[slot]) == phys) s2a_pad_single_physical(phys, buttons, axes);
+}
 // 分配玩家的顺序表（同 Mac front_mac.m pad_order_refresh；iOS 由游戏内「分配玩家」写 App 容器 Library/Application Support/S2Arm/pad-order.json）。
 //   只在 inputQueue 上读写（planSlots 里）。没有表 / 读不懂 = 照连接顺序（同改前）；generation 变了才清槽位重排，接上 / 断开手柄已在玩的留原位
 static s2a_pad_order g_order;
@@ -763,6 +773,9 @@ static void pad_face_sync(void) {
 - (void)publishSystem:(GCController *)pad {
     uint32_t buttons, kb_buttons; int32_t axes[4], kb_sticks[4];
     sample_pad(pad, &buttons, axes);
+    slot_single_physical(0, &buttons, axes);   // 游戏收下单只样式：换回物理键位（#2244）
+    {   // #2244 取证：玩家 1 第一次采到按键（同玩家 2–4 的那一行；D-75PV 拆开后两只都按不动，玩家 1 这一格原先没有这一行）
+        static _Atomic int said; if (buttons && !atomic_exchange(&said, 1)) LOG("系统手柄：玩家 1（%s）第一次采到按键 0x%x", pad.vendorName.UTF8String ?: "GameController", buttons); }
     kb_snapshot(&kb_buttons, kb_sticks);
     s2a_kbd_merge(&buttons, axes, kb_buttons, kb_sticks);   // 同 Mac 槽 0：第一只手柄 + 键盘
     s2a_pad_update(S2A_PAD_SYSTEM, 1, buttons, axes);
@@ -831,7 +844,7 @@ static void pad_face_sync(void) {
     if (_slotId[slot] == &g_ble_slot_tag) return;   // NS2 Pro 的槽：ble_input 直接写（#1428）
     uint32_t buttons = 0; int32_t axes[4] = {0};
     GCController *pad = pad_usable(_slotOwner[slot]) ? _slotOwner[slot] : nil;
-    if (pad && atomic_load(&g_slots_active)) { sample_pad(pad, &buttons, axes); buttons &= 0xffffu; }   // Home 扩展位只给玩家 1 开菜单用
+    if (pad && atomic_load(&g_slots_active)) { sample_pad(pad, &buttons, axes); slot_single_physical(slot, &buttons, axes); buttons &= S2A_PAD_KEYS; }   // Home 扩展位只给玩家 1 开菜单用；单只的 SL / SR 在 24–27 位（#2244）
     {   // #1224 取证：玩家 2–4 每槽第一次采到按键记一行（分槽了却按不动：看是回调没来、前台标记关着，还是服务层没读）
         static _Atomic uint32_t said; uint32_t bit = 1u << slot;
         if (buttons && !(atomic_fetch_or(&said, bit) & bit)) LOG("系统手柄：玩家 %d（%s）第一次采到按键 0x%x", slot + 1, _slotOwner[slot].vendorName.UTF8String ?: "GameController", buttons);
@@ -894,6 +907,10 @@ static void pad_face_sync(void) {
     GCController *old[S2A_IOS_MAX_PADS];
     for (int i = 0; i < S2A_IOS_MAX_PADS; i++) { old[i] = _slotOwner[i]; _slotId[i] = NULL; _slotOwner[i] = nil; }
     for (int j = 0; j < n; j++) if (slot_of[j] >= 0) { _slotId[slot_of[j]] = ids[j]; _slotOwner[slot_of[j]] = ctrls[j]; }
+    for (int i = 0; i < S2A_IOS_MAX_PADS; i++) {   // 每格实体样式（#2244）：单只左 8 / 右 16，别的 0（一对 / Pro / NS2 Pro 照服务层原来的配法，不在这里改）
+        GCController *c = _slotOwner[i]; int phys = c ? s2a_pad_single_joycon(c.productCategory, c.extendedGamepad != nil) : 0;
+        if (atomic_exchange(&g_slot_phys[i], phys) != phys && phys) LOG("系统手柄：玩家 %d 是单只 Joy-Con（%s），游戏收单只样式时报这一侧", i + 1, phys == 1 << 3 ? "左" : "右");
+    }
     // 系统玩家号（#2142）：分到槽的手柄按槽号设 playerIndex（玩家灯固定亮第 N 颗），没分到的清掉。一般 iOS 游戏都会设；有的兼容 Pro 手柄
     //   （D-FZCQ / D-4X5W 同型、盖世小鸡启明星 NS 蓝牙）没被分配玩家号就不送体感：打开传感器后只回 1 个全 0 样本，原装 Pro 不在乎（约 240 个 / 秒）
     for (GCController *c in GCController.controllers) {
@@ -917,7 +934,12 @@ static void pad_face_sync(void) {
         pad_set_handler(next, ^(GCController *pad) {
             S2AController *owner = weakSelf;
             if (!owner) return;
-            for (int k = 1; k < S2A_IOS_MAX_PADS; k++) if (owner->_slotOwner[k] == pad) { [owner publishSlot:k]; break; }
+            for (int k = 1; k < S2A_IOS_MAX_PADS; k++) if (owner->_slotOwner[k] == pad) {
+                // #2244 取证（D-75PV：玩家 2 那只两局都没有「第一次采到按键」）：回调到没到。到了却没有那一行 = 采样读成 0；没到 = 回调没来
+                static _Atomic uint32_t came; uint32_t bit = 1u << k;
+                if (!(atomic_fetch_or(&came, bit) & bit)) LOG("系统手柄：玩家 %d（%s）的回调第一次到达", k + 1, pad.vendorName.UTF8String ?: "GameController");
+                [owner publishSlot:k]; break;
+            }
         });
         LOG("系统手柄：%s 接入玩家 %d", next.vendorName.UTF8String ?: "GameController", i + 1);
     }
@@ -1277,6 +1299,14 @@ void s2a_controller_set_foreground(int foreground) {
 // 多手柄槽位（服务层 InputPump 按符号查，协议同 macos/front_mac.m）：count = 占到的最高槽位 + 1；
 //   read_pad 读槽 1–3。槽 0（玩家 1）服务层走 s2a_pad_read_ex，这里不代读——那次读会清掉 pad.c 的短按锁存，回零
 __attribute__((visibility("default"), used)) int s2a_vpad_pad_count(void) { return atomic_load(&g_slot_live); }
+// 单只 Joy-Con 样式（#2244，同 Mac 游戏窗口 macos/front_mac.m 的同名导出；服务层 InputPump 按符号查，四个都在才接）：
+//   s2a_vpad_slot_style：这一格的实体样式（单只左 8 / 右 16，别的 0）——多手柄时 SetPrimary 照它配格（SlotPick：游戏收就用）
+//   s2a_vpad_joycon_style：玩家 1 是单只时它那一侧（FollowJoyconStyle：只有一个手柄时游戏收这个样式就改成它）
+//   s2a_vpad_set_style / s2a_vpad_set_slot_style：每次改配告诉宿主每格现在报给游戏的样式，宿主据此给物理键位还是横握视角（slot_single_physical）
+__attribute__((visibility("default"), used)) int s2a_vpad_slot_style(int slot) { return slot >= 0 && slot < S2A_IOS_MAX_PADS ? atomic_load(&g_slot_phys[slot]) : 0; }
+__attribute__((visibility("default"), used)) int s2a_vpad_joycon_style(void) { return atomic_load(&g_slot_phys[0]); }
+__attribute__((visibility("default"), used)) void s2a_vpad_set_slot_style(int slot, int style) { if (slot >= 0 && slot < S2A_IOS_MAX_PADS) atomic_store(&g_slot_game[slot], style); }
+__attribute__((visibility("default"), used)) void s2a_vpad_set_style(int style) { atomic_store(&g_slot_game[0], style); }
 __attribute__((visibility("default"), used)) uint32_t s2a_vpad_read_pad(int index, int32_t *sticks) {
     if (index < 1 || index >= S2A_IOS_MAX_PADS) { for (int i = 0; i < 4; i++) sticks[i] = 0; return 0; }
     uint32_t buttons = atomic_load(&g_slot_buttons[index]);

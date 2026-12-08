@@ -9,6 +9,8 @@
 #   ⑤ 调 FPSLocker 自带帮助函数 _fpsLock() → 不收（Unsupported）
 #   ⑥ 没有 clang / 汇编器进程起不来 → 这份不收（Unsupported），不冲垮补丁出表（#1173）
 #   ⑩ 声明变量带 evaluate（#2053 旷野之息 1.9.0）：转成 evaluate_write 写到变量偏移、排在 ALL_FPS 前；没写 evaluate 的变量不出运行时条目
+#   ⑪ refresh_rate（#2580 01007EF00011E000 1.9.0）：compare + 条件 + 60 以下 → present_cap（条件地址 VARIABLE 换成 MAIN 偏移、类型取变量声明 uint8）；
+#      无条件的 refresh_rate 写、60 及以上的条件锁 → 不出运行时条目（交 S2Arm 自己的 60 帧开关）
 #   ⑦⑧ 见对应段落：_convertTickToTimeSpan() 我方实现；mov / movk 里的常量按 16 位片段
 set -u; H=$(cd "$(dirname "$0")/.." && pwd)
 python3 - "$H" <<'EOF'
@@ -129,6 +131,35 @@ ALL_FPS:
 ck('⑩ 带 evaluate 的变量出 evaluate_write（地址 = 变量偏移 0x1000）、排在 ALL_FPS 前；frame_tick 没有运行时条目', rt10['all_fps'] == [
     dict(type='evaluate_write', address=['MAIN', 0x1000], value_type='float', value='30 / FPS_TARGET'),
     dict(type='write', address=['MAIN', 0x500], value_type='uint8', value=1)] and w10 == {0x1000: struct.pack('<f', 1.0)})
+w11, rt11 = F.convert(miniyaml.load('''DECLARATIONS:
+  -
+    type: variable
+    name: cutscene_state
+    value_type: uint8
+    default_value: 0
+ALL_FPS:
+  -
+    type: compare
+    compare_address: [VARIABLE, cutscene_state]
+    compare_type: "=="
+    compare_value: 0
+    value_type: refresh_rate
+    value: 30
+  -
+    type: write
+    address: [MAIN, 0x600]
+    value_type: refresh_rate
+    value: 60
+  -
+    type: compare
+    compare_address: [MAIN, 0x700]
+    compare_type: "!="
+    compare_value: 1
+    value_type: refresh_rate
+    value: 60
+'''), (0, 0), (0x1000, 0x2000))
+ck('⑪ 条件锁 30 出 present_cap（cutscene_state 排在变量区 0x1000、uint8）；无条件写与锁 60 的不出', rt11['all_fps'] == [
+    dict(type='present_cap', compare_address=['MAIN', 0x1000], compare_type='==', compare_value=0, compare_value_type='uint8', fps=30)])
 try:
     F.convert(dict(MASTER_WRITE=[dict(type='asm_a64', main_offset=0x100, instructions=[['bl', '_fpsLock()']])]), (0, 0), (0x1000, 0x2000)); ok = False
 except F.Unsupported as e:

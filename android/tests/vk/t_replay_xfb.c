@@ -7,8 +7,10 @@
 //   段 4：End → DrawTransformFeedback（计数地址 = 控制缓冲槽 0，步长 16）：画 96 / 16 = 6 个点（xfb_points.vert：第 i 个点落在第 i 列）
 #include "rp_exec.h"
 #include "replay_pass_barrier_fixture.h"
+#include "replay_single_layer_fixture.h"
 #include "rp_state.h"
 #include "rp_res.h"
+#include "replay_view_track_fixture.h"
 #include "rp_shader.h"
 #include "nvn_unimpl.h"
 #include "nvn_dirty.h"
@@ -32,6 +34,8 @@ int nvn_plat_window_size(void *w,uint32_t *x,uint32_t *y){(void)w;(void)x;(void)
 void nvn_plat_safepoint(void){}
 int nvn_plat_flag(const char *n,int d){(void)n;return d;}
 void nvn_plat_log(int l,const char *c,const char *s){(void)l;fprintf(stderr,"[%s] %s\n",c?c:"",s?s:"");}
+// 独立夹具没有平台抓帧目录。
+const char *nvn_plat_dir(int which) { (void)which; return NULL; }
 static void done(void *u,const nvn_gpu_done *d){(void)u;(void)d;}
 static void retirement(void *u){(void)u;atomic_fetch_add(&retired,1);}
 void rp_buf_reset(void);
@@ -78,6 +82,8 @@ uint64_t nvn_ga2ca(uint64_t a){return a;}
 int nvn_dpool_base(const void *p,int t){(void)p;(void)t;return 0;}
 const prog_t *nvn_prog_snap_get(uint64_t s,uint8_t k[6][8],uint8_t *o,uint8_t t[6]){(void)s;(void)k;(void)o;(void)t;return NULL;}
 int rp_shader_resolve(const struct rp_shader_req *q,const struct rp_prog **o){(void)q;*o=cur;return 0;}
+// 变换反馈用例只装载图形程序。
+int rp_shader_resolve_compute(const struct rp_prog **out) { *out = NULL; return -1; }
 int rp_depth_zero(void){return 0;}int rp_origin_lower_left(void){return 1;}
 uint64_t rp_frame(void){return 1;}   // 固定帧号，与其他独立回放夹具一致
 void rp_perf_add(int i,uint64_t n){(void)i;(void)n;}uint64_t rp_seg_serial(void){return serial;}
@@ -95,6 +101,7 @@ size_t nvn_dirty_page_size(void){return 4096;}uint64_t nvn_dirty_now(void){retur
 uint64_t nvn_dirty_mapping_generation(void){return 1;}int nvn_dirty_tracking_unreliable(void){return 1;}
 const void *nvn_dirty_span(const void *a,size_t n){(void)a;(void)n;return NULL;}
 long nvn_dirty_page_gens(const void *s,const void *a,size_t l,uint64_t *g,size_t n){(void)s;(void)a;(void)l;(void)g;(void)n;return -1;}
+#include "replay_single_page_fixture.h"
 // 本夹具不模拟真实块代号，按未知回退逐页路径。
 int nvn_dirty_log_open(const void *s, uint64_t *i, uint64_t *c) { (void)s; (void)i; (void)c; return 0; }   // 本夹具没有脏页追加日志：回放核心走原路径
 int nvn_dirty_log_read(const void *s, uint64_t i, uint64_t *c, void (*f)(void *, uintptr_t, uintptr_t), void *u) { (void)s; (void)i; (void)c; (void)f; (void)u; return 0; }
@@ -110,6 +117,7 @@ void rp_decl_probe_begin(void){} int rp_decl_probe_end(void){return 0;}
 nvn_gpu_pool_table rp_pool_table(nvn_gpu_cmd c,int samp,int base,uint32_t n,uint8_t dtt,uint8_t dcls,const char **why){(void)c;(void)samp;(void)base;(void)n;(void)dtt;(void)dcls;if(why)*why="pool_table_unresolved";return NULL;}   // 本夹具不出整池数组
 nvn_gpu_samp rp_samp_by_id(int i){(void)i;return NULL;}
 nvn_gpu_samp rp_samp_for_tex(int sid,int tid){(void)tid;return rp_samp_by_id(sid);}
+nvn_gpu_samp rp_samp_or_default(int sid, int tid) { return rp_samp_for_tex(sid, tid); }   // 同 rp_samp_for_tex：替身不给默认采样器（产品 rp_res.c 没登记的号绑默认采样器）
 nvn_gpu_samp rp_samp_for_const_handle(int sid,int tid,int pb,int pn){(void)pb;(void)pn;return rp_samp_for_tex(sid,tid);}   // 同 rp_samp_for_tex：替身不给默认采样器
 // 夹具不提供查询采样器；请求该能力时返回不可用。
 nvn_gpu_samp rp_sampler_for_query(void) { return NULL; }

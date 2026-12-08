@@ -23,6 +23,9 @@ final class Gen1HIDWatcher {
     private var colorWait: [String: Int] = [:]      // 还在等颜色应答的设备 id → 已发几次
     private var onColors: (([String: ControllerTint]) -> Void)?
     private var packet: UInt8 = 0
+    // #2697：报 Pro 产品号 0x2009 的分体手柄半只——设备信息（子命令 0x02）认机身：设备 id → 0 左只 / 1 右只 / 2 Pro（真 Pro 不在一代里）
+    private var body: [String: Int] = [:]
+    private var infoWait: [String: Int] = [:]       // 还在等设备信息应答的设备 id → 已发几次
 
     /// 解析一笔报告的手势（纯函数，单测）：2 = SL + SR 同按、3 = 肩键（左只 L / 右只 R）、0 = 没有
     static func gesture(pid: Int, report: [UInt8]) -> Int {
@@ -103,9 +106,22 @@ final class Gen1HIDWatcher {
         let location = (IOHIDDeviceGetProperty(device, kIOHIDLocationIDKey as CFString) as? NSNumber)?.uint32Value
         return deviceID(serial: serial, location: location)
     }
-    private static func side(_ device: IOHIDDevice) -> Int {
-        let pid = (IOHIDDeviceGetProperty(device, kIOHIDProductIDKey as CFString) as? NSNumber)?.intValue ?? 0
-        return pid == 0x2006 ? 0 : pid == 0x2007 ? 1 : -1
+    private static func productID(_ device: IOHIDDevice) -> Int {
+        (IOHIDDeviceGetProperty(device, kIOHIDProductIDKey as CFString) as? NSNumber)?.intValue ?? 0
+    }
+    /// 0 左只、1 右只、-1 不算一代 Joy-Con：报 0x2009 的按设备信息认出的机身算（同宿主 joycon_imu.m s2a_hidg_devinfo_pid）
+    private func side(_ device: IOHIDDevice) -> Int {
+        let pid = Self.productID(device)
+        if pid == 0x2006 { return 0 }
+        if pid == 0x2007 { return 1 }
+        if pid == 0x2009, let id = Self.deviceID(device), let b = body[id], b < 2 { return b }
+        return -1
+    }
+    /// 子命令应答 0x21 里的设备信息（纯函数，单测；同宿主 hid_generic.h s2a_hidg_devinfo_side）：第 13 字节应答最高位 1、第 14 字节 = 0x02 →
+    ///   第 17 字节机身类型 1 左 / 2 右 / 3 Pro → 0 / 1 / 2；不是这条应答回 nil
+    static func bodySide(report: [UInt8]) -> Int? {
+        guard report.count >= 18, report[0] == 0x21, report[13] & 0x80 != 0, report[14] == 0x02 else { return nil }
+        return report[17] == 1 ? 0 : report[17] == 2 ? 1 : 2
     }
 
     /// 一直看哪几只连着（启动器开着就开）；连上 / 断开就报一次现在的全部
@@ -151,6 +167,18 @@ final class Gen1HIDWatcher {
         sentLights[id] = mask
         subcommand(device, 0x30, [UInt8(mask & 0x0f)])
     }
+    private func askInfo(_ device: IOHIDDevice) {
+        guard let id = Self.deviceID(device), body[id] == nil else { return }
+        let tries = infoWait[id, default: 0]
+        guard tries < 3 else { infoWait[id] = nil; updateReading(); return }   // 三次都没应答：照 Pro，不算一代
+        infoWait[id] = tries + 1
+        updateReading()
+        subcommand(device, 0x02, [])
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+            guard let self, self.infoWait[id] != nil, self.present.contains(where: { $0 === device }) else { return }
+            self.askInfo(device)
+        }
+    }
     private func askColor(_ device: IOHIDDevice) {
         guard let id = Self.deviceID(device), colors[id] == nil else { return }
         let tries = colorWait[id, default: 0]
@@ -176,7 +204,7 @@ final class Gen1HIDWatcher {
     /// 手势或按键有人要看、或还在等颜色应答，就读输入报告；都不要就停
     private func updateReading() {
         ensureManager()
-        let wanted = onGesture != nil || onPress != nil || !colorWait.isEmpty
+        let wanted = onGesture != nil || onPress != nil || !colorWait.isEmpty || !infoWait.isEmpty
         guard let m = manager, wanted != reading else { return }
         reading = wanted
         if reading {
@@ -194,7 +222,7 @@ final class Gen1HIDWatcher {
     private func ensureManager() {
         guard manager == nil else { return }
         let m = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))
-        let match = [0x2006, 0x2007].map { [kIOHIDVendorIDKey: 0x057e, kIOHIDProductIDKey: $0] as [String: Any] }
+        let match = [0x2006, 0x2007, 0x2009].map { [kIOHIDVendorIDKey: 0x057e, kIOHIDProductIDKey: $0] as [String: Any] }
         IOHIDManagerSetDeviceMatchingMultiple(m, match as CFArray)
         let me = Unmanaged.passUnretained(self).toOpaque()
         IOHIDManagerRegisterDeviceMatchingCallback(m, { context, _, _, device in
@@ -205,6 +233,7 @@ final class Gen1HIDWatcher {
                 // 刚连上：稍等系统那边接好再写玩家灯、读颜色（连上那一刻连写容易丢）
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak watcher] in
                     guard let watcher, watcher.present.contains(where: { $0 === device }) else { return }
+                    if Gen1HIDWatcher.productID(device) == 0x2009 { watcher.askInfo(device); return }   // 先认机身，认出是半只再点灯、读颜色
                     watcher.writeLights(device); watcher.askColor(device)
                 }
             }
@@ -213,7 +242,7 @@ final class Gen1HIDWatcher {
             guard let context else { return }
             let watcher = Unmanaged<Gen1HIDWatcher>.fromOpaque(context).takeUnretainedValue()
             watcher.present.removeAll { $0 === device }
-            if let id = Gen1HIDWatcher.deviceID(device) { watcher.sentLights[id] = nil; watcher.colorWait[id] = nil }   // 再连上时重写灯；颜色留着
+            if let id = Gen1HIDWatcher.deviceID(device) { watcher.sentLights[id] = nil; watcher.colorWait[id] = nil; watcher.infoWait[id] = nil }   // 再连上时重写灯；颜色留着
             watcher.publish(); watcher.updateReading()
         }, me)
         IOHIDManagerScheduleWithRunLoop(m, CFRunLoopGetMain(), CFRunLoopMode.defaultMode.rawValue)
@@ -222,13 +251,18 @@ final class Gen1HIDWatcher {
     }
     private func publish() {
         onDevices?(present.compactMap { d in
-            let side = Self.side(d)
+            let side = self.side(d)
             guard side >= 0, let id = Self.deviceID(d) else { return nil }
             return PlayerAssignment.Gen1Device(id: id, side: side)
         })
     }
     private func handle(device: IOHIDDevice, report: [UInt8]) {
-        let side = Self.side(device)
+        if report.first == 0x21, let id = Self.deviceID(device), infoWait[id] != nil, let b = Self.bodySide(report: report) {
+            body[id] = b; infoWait[id] = nil; updateReading()
+            if b < 2 { NSLog("[手柄] %@ 报 Pro 产品号 0x2009，设备信息说是 Joy-Con (%@)：按一代 Joy-Con 认（#2697）", id, b == 0 ? "L" : "R"); publish(); writeLights(device); askColor(device) }
+            return
+        }
+        let side = self.side(device)
         guard side >= 0, let id = Self.deviceID(device) else { return }
         if colorWait[id] != nil, report.first == 0x21 {
             if let tint = Self.color(report: report) { colors[id] = tint; onColors?(colors) }

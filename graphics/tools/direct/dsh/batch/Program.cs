@@ -22,7 +22,16 @@ static class DshBatch
         {
             try { Console.Error.WriteLine($"[RED] dsh_batch 未捕获异常（进程将结束）：{(e.ExceptionObject as Exception)?.GetType().FullName}：{(e.ExceptionObject as Exception)?.Message}"); Console.Error.Flush(); } catch { }
         };
-        int rc = MainCore(argv);
+        int rc;
+        // 主线程上抛出的异常在这里接住、自己打一行原因再退 1：交给 .NET 缺省处理会由运行时按系统代码页（中文 Windows 是 GBK）打「Unhandled exception…」，
+        //   调用方按 UTF-8 读成乱码（#2660：玩家只看到一串乱码，原文是「磁盘空间不足」）。并行里的异常包在 AggregateException 里，取第一个内层的消息
+        try { rc = MainCore(argv); }
+        catch (Exception ex)
+        {
+            var inner = ex is AggregateException ag ? ag.Flatten().InnerExceptions.FirstOrDefault() ?? ex : ex;
+            try { Console.Error.WriteLine($"[RED] dsh_batch 出错退出：{inner.GetType().FullName}：{inner.Message}"); Console.Error.Flush(); } catch { }
+            rc = 1;
+        }
         if (rc != 0 && argv.Length >= 1 && argv[0] == "build") { try { Console.Error.WriteLine($"[dsh_batch] 程序自己返回退出码 {rc}"); Console.Error.Flush(); } catch { } }
         return rc;
     }
@@ -78,7 +87,7 @@ sealed unsafe class InprocSpvCross : ISpvCross
     public string Msl(byte[] spv, out string err) => Run(spv, true, out err);
     public string Glsl450(byte[] spv, out string err) => Run(spv, false, out err);
     // 单测入口（tests/spvc_deep_stack_test.sh）：在线程池线程上翻一支，同出库 Translate 的 Parallel.ForEach；翻成功返回 0。
-    //   嵌套深的着色器不栈溢出靠的是 dsh_batch.csproj 的 System.Threading.DefaultStackSize = 64 MB（#57），它对线程池线程同样生效
+    //   嵌套深的着色器不栈溢出靠的是 dsh_batch.csproj 的 System.Threading.DefaultStackSize = 64 MB（#57，对线程池线程同样生效；Windows NativeAOT 发版件另靠同文件的 IlcDefaultStackSize）
     public static int FileCli(string lib, string spvPath)
     {
         var xc = new InprocSpvCross(lib); var spv = File.ReadAllBytes(spvPath);

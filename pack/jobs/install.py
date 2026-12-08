@@ -28,7 +28,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from core import Failure, atomic, contained, read, make_dirs
+from core import Failure, atomic, contained, read, make_dirs, replace_retrying
 from errors import device_of, on_device, recovery
 import devcert
 import layout
@@ -192,12 +192,12 @@ A10000000000000000000014 = {isa = XCBuildConfiguration; buildSettings = {IPHONEO
 A10000000000000000000015 = {isa = XCBuildConfiguration; buildSettings = {CODE_SIGN_STYLE = Automatic; GENERATE_INFOPLIST_FILE = YES; INFOPLIST_KEY_UILaunchScreen_Generation = YES; PRODUCT_BUNDLE_IDENTIFIER = "@BUNDLE@"; PRODUCT_NAME = "$(TARGET_NAME)"; TARGETED_DEVICE_FAMILY = "1,2"; }; name = Debug; };
 }; rootObject = A10000000000000000000011; }
 """
-SIGNING_APP = """import SwiftUI  # 非玩家句
+SIGNING_APP = """import SwiftUI
 
 @main struct S2ArmSigningApp: App {
     var body: some Scene { WindowGroup { Text("S2Arm 签名已就绪，可以回到电脑继续") } }
 }
-"""
+"""  # 非玩家句（标记写在字符串外：写进去会原样进 App.swift，Xcode 编译失败）
 
 
 def signing_project(c):
@@ -878,6 +878,14 @@ def app_running(c, ident, bid):
     #   （11-16 真机实测：App 已退出，只剩小组件进程）。按主程序全路径比，以后再加扩展（Live Activity 等）也不会算进来
     main = main_executable(c)
     return any(e == u + main for e in exe for u in urls)
+
+
+def bring_front(c, ident, bid):
+    """把手机上这个包名的 App 调到前台（devicectl 起已在跑的 App = 激活，不杀进程）→ True 调起了 / False 调不起（锁屏、断连等）。
+    推完程序包后用（await_import）：App 退到后台几秒就被系统挂起，盯导入文件夹的回调不跑，原先「进程在」就按开着等满上限（实机 24 次推送 8 次白等 300 秒）"""
+    from diag import devicectl
+    rc, _, _ = devicectl(c, "device", "process", "launch", "--device", ident, bid, timeout=60)
+    return rc == 0
 
 
 def main_executable(c):
@@ -1653,7 +1661,9 @@ def _write_shell_ipa(c, before_write=None):
         tmp = folder / f".S2Arm.ipa.{os.getpid()}.partial"
         if not (c.r.get("widget") is False and ipa_strip_widget(ipa, tmp)):
             shutil.move(str(ipa), str(tmp))   # 临时目录和文件夹都在游戏库所在盘上：通常是改名
-        os.replace(tmp, out)
+        # 换掉上一份 S2Arm.ipa（#2648）：os.replace 在 Windows 上是不带 POSIX 语义的 MoveFileEx，旧 S2Arm.ipa 只要有程序开着（资源管理器预览、
+        #   杀软、索引、自签工具，哪怕带共享删除）就报 WinError 5、次次都败。走 core.replace_retrying：POSIX 语义替换 + 有界退避，仍不行照抛原错
+        replace_retrying(tmp, out)
         (folder / SHELL_IPA_MARK).write_text(str(sid) + "\n", encoding="utf-8")
     finally:
         shutil.rmtree(work, ignore_errors=True)
@@ -2182,6 +2192,9 @@ class MacPhone:
 
     def app_running(self):
         return app_running(self.c, self.dev["id"], self.bid) if self.bid else None
+
+    def bring_front(self):
+        return bool(self.bid) and bring_front(self.c, self.dev["id"], self.bid)
 
     def pull_kept(self, games):
         """这几款在手机上留下的 NRO 都收回游戏库（pull_kept_nros，#8be819）→ 新收的个数；收不到不挡装机"""
@@ -3085,9 +3098,13 @@ def program_imported(cl, gid, inbox, want, work):
 
 def await_import(c, ph, gid, want):
     """推完程序包后照实报（11-19 维护者定）：App 开着就等它用导入那条代码解开、清单换上再报完成；App 没开、查不清又没等到、等到上限还没换上
-    → PROGRAM_SENT（作业结果 unpackPending，两端完成页显示这句、不说「已推到 iPhone」）。→ None（已装好）/ 那句话"""
+    → PROGRAM_SENT（作业结果 unpackPending，两端完成页显示这句、不说「已推到 iPhone」）。→ None（已装好）/ 那句话。
+    进程在不等于在前台：退到后台的 App 被系统挂起、不导入。等之前先把它调到前台（玩家刚在电脑上点了推送）；调不起（锁屏等）照实报 PROGRAM_SENT，不白等上限"""
     running = ph.app_running()
     if running is False:
+        return PROGRAM_SENT
+    front = getattr(ph, "bring_front", None)
+    if running and front and not front():
         return PROGRAM_SENT
     with tempfile.TemporaryDirectory(dir=c.private) as w:
         try:
@@ -3115,6 +3132,12 @@ UPDATE_NEEDS_SOURCE = "这款的着色器库这次没能重编：游戏库里重
 UPDATE_MAC_BUSY = "这款在这台 Mac 上正在运行，Mac 版的着色器库这次没更新：退出游戏后再点一次「更新这款」。"
 UPDATE_NEEDS_REPACK = "这款要整款重新出包才能更新完（运行环境的约定变了，只换着色器库不够）：原件还在，点「重新出包」可以从原件重新出整个包（时间较长）。"
 UPDATE_NEEDS_REPACK_NO_SOURCE = "这款要整款重新出包才能更新完（运行环境的约定变了，只换着色器库不够），但这款的原件不在了。点「重新添加原件…」选这款的原件，找回后再点「重新出包」从原件重新出整个包。"
+# 同四句的导出 / 推送版（refresh_local 不在游戏页时）：那里没有「重新出包」「重新添加原件…」按钮，不叫玩家点它们，指去游戏页点「更新这款」
+#   （游戏页按作业结果给建议句 + 按钮；只缺原料的款要先在游戏页更新一次才出「重新出包」，所以统一指「更新这款」）
+UPDATE_NEEDS_REPACK_SOURCE_ELSEWHERE = "这款的着色器库这次没能重编：游戏库里重编要用的游戏文件不在了。原件还在，到游戏页点「更新这款」，按那里的提示从原件重新出整个包（时间较长）。"
+UPDATE_NEEDS_SOURCE_ELSEWHERE = "这款的着色器库这次没能重编：游戏库里重编要用的游戏文件和这款的原件都不在了。到游戏页点「更新这款」，按那里的提示先找回这款的原件，再从原件重新出整个包。"
+UPDATE_NEEDS_REPACK_ELSEWHERE = "这款要整款重新出包才能更新完（运行环境的约定变了，只换着色器库不够）：原件还在，到游戏页点「更新这款」，按那里的提示从原件重新出整个包（时间较长）。"
+UPDATE_NEEDS_REPACK_NO_SOURCE_ELSEWHERE = "这款要整款重新出包才能更新完（运行环境的约定变了，只换着色器库不够），但这款的原件不在了。到游戏页点「更新这款」，按那里的提示先找回这款的原件，再从原件重新出整个包。"
 SHELL_INSTALL_FIRST = "手机上还没装 S2Arm：先点「安装 S2Arm」，装好后再把这款推到 iPhone。"
 SHELL_UPDATE_FIRST = "手机上的 S2Arm 不是这一版：先点「更新 S2Arm」，再把这款推到 iPhone。"
 
@@ -3511,6 +3534,23 @@ def s2arm_owner(c, udid, rec):
     return ("launcher" if own and bid.lower() == own else "external"), bid
 
 
+def login_team(c):
+    """这台电脑装 S2Arm 用的 Apple ID 团队号（Windows：Impactor 账号存档；Mac：随包 plumesign 的账号存档，同 mac_plume）。用证书签名 / 没登录 / 读不出 → None"""
+    if devcert.active(c):
+        return None
+    if os.name != "nt":
+        plume_home(c)
+    return win_install_mod(c).impactor.selected_team()
+
+
+def same_account_app(c, bid):
+    """别的工具装的这份 S2Arm 其实是同一个 Apple ID 用启动器装的（另一台电脑上，#2461，12-07 维护者「放开」）：包名正好是这台电脑现在会装的那个
+    （container_bundle_id(登录团队)，大小写也一样）。是 → 在这台电脑上「更新 S2Arm」是同包名原地覆盖（install_shell 先备份存档、keep_installed_team 接着用这个团队），
+    存档不丢。AltStore / SideStore 接的是大写团队号、换了 Apple ID 是别的团队，都不算"""
+    team = login_team(c) if bid else None
+    return bool(team) and bid == container_bundle_id(team, c)
+
+
 def s2arm_candidates(c, udid, rec):
     """总控台让玩家选的候选（s2arm_owner 判 choose 时列）：手机上装着的每个 S2Arm → [{bundleId, team, byThisLauncher, identityTeam}]，按包名排序；
     byThisLauncher = 这台电脑的启动器装的（设备记录的壳号与包名），identityTeam = 这个 S2Arm 导入的签名证书的团队（没导入为 None）。列不出 → []"""
@@ -3579,7 +3619,7 @@ def forget_gone_shell(c, key, rec, apps):
         return rec
     new = {k: v for k, v in rec.items() if k != "shellId"}
     if len(apps) == 1:
-        new.update(externalBundleId=apps[0]["bundleId"], externalAt=time.time())
+        new.update(externalBundleId=apps[0]["bundleId"], externalAt=time.time(), externalAppVersion=apps[0].get("version"))
     layout.save_device(c, key, new)
     trace(c, f"设备记录：这台电脑装的 S2Arm（{own}）已不在手机上，去掉壳号 {rec.get('shellId')}；手机上的 S2Arm：{[a['bundleId'] for a in apps]}")  # 非玩家句
     return new
@@ -3708,20 +3748,26 @@ def sources_present(c, gid):
     return False
 
 
-def refresh_local(c, gid):
+def refresh_local(c, gid, game_page=False, push=False):
     """把这款在电脑上的 iPhone 程序与着色器库补到本版（「更新这款」updateGame 与推到设备前共用，调用方拿着这款的程序锁）：
     着色器链变了只重编这款的着色器库（游戏库里的 game.img / 借 Mac 版），不重出整款；按本版改写器重核程序。
-    做不齐照实给黄字 update_incomplete（11-21：原先静默跳过，「建议更新」点了还在）：没原料重编不了 / 宿主约定号变了要整款重出"""
+    做不齐照实给黄字 update_incomplete（11-21：原先静默跳过，「建议更新」点了还在）：没原料重编不了 / 宿主约定号变了要整款重出。
+    game_page = 从游戏页「更新这款」来（那里有「重新出包」「重新添加原件…」按钮）；导出 / 推送没有这两颗按钮，黄字改指去游戏页。
+    push = 推到 iPhone（push_game）：包里的库照样能开局时不等重编，后台重编完再推（sgrade_bf.rechain_ios mode=push）"""
     import host_update, sgrade_bf
     from rewrite_refresh import refresh_ios
+    repack_line, repack_no_source, shader_repack, shader_no_source = (
+        (UPDATE_NEEDS_REPACK, UPDATE_NEEDS_REPACK_NO_SOURCE, UPDATE_NEEDS_REPACK_SOURCE, UPDATE_NEEDS_SOURCE) if game_page else
+        (UPDATE_NEEDS_REPACK_ELSEWHERE, UPDATE_NEEDS_REPACK_NO_SOURCE_ELSEWHERE, UPDATE_NEEDS_REPACK_SOURCE_ELSEWHERE, UPDATE_NEEDS_SOURCE_ELSEWHERE))
     # 要整款重出时：原件在 → facts.action = repack（前端接着从原件整款重出）；原件不在 → relinkSource（先找回原件，找回后前端同样接着重出）。
+    #   facts.why 说为什么要重出：hostAbi = 运行环境的约定变了；shaderSource = 着色器库要重编、游戏库里的原料不在（前端按它出那一句建议）。
     #   一次作业只给一条要重出的黄字（约定号变了与着色器链没原料同时出现时，重出一次两样都解决）
     repack = (layout.program_info(c, gid) or {}).get("hostAbi", 1) != host_update.HOST_ABI
     if repack:   # 约定号变了：换库 / 刷程序消不掉这条原因
         have = sources_present(c, gid)
-        c.diagnostic(UPDATE_NEEDS_REPACK if have else UPDATE_NEEDS_REPACK_NO_SOURCE, code="update_incomplete", severity="warning",
-                     facts={"action": "repack" if have else "relinkSource"})
-    rechain = sgrade_bf.rechain_ios(c, gid)
+        c.diagnostic(repack_line if have else repack_no_source, code="update_incomplete", severity="warning",
+                     facts={"action": "repack" if have else "relinkSource", "why": "hostAbi"})
+    rechain = sgrade_bf.rechain_ios(c, gid, mode="push" if push else "now")
     if rechain in ("no_source", "no_tools"):
         trace(c, f"{gid} 着色器链更新了，这次没重编着色器库（原因见上一行；「建议更新」照旧提示）")  # 非玩家句
         if rechain == "no_tools":
@@ -3729,9 +3775,9 @@ def refresh_local(c, gid):
         elif repack:
             pass   # 上面已给要整款重出的那条：重出会连着色器库一起出新的
         elif sources_present(c, gid):
-            c.diagnostic(UPDATE_NEEDS_REPACK_SOURCE, code="update_incomplete", severity="warning", facts={"action": "repack"})
+            c.diagnostic(shader_repack, code="update_incomplete", severity="warning", facts={"action": "repack", "why": "shaderSource"})
         else:
-            c.diagnostic(UPDATE_NEEDS_SOURCE, code="update_incomplete", severity="warning", facts={"action": "relinkSource"})
+            c.diagnostic(shader_no_source, code="update_incomplete", severity="warning", facts={"action": "relinkSource", "why": "shaderSource"})
     refresh_ios(c, [gid])
 
 
@@ -3744,7 +3790,7 @@ def update_game(c):
     ios_pack(c, gid)
     c.begin("更新这款的 iPhone 程序与着色器库", 1, 2)
     with packer.program_locks(c, [gid]):
-        refresh_local(c, gid)
+        refresh_local(c, gid, game_page=True)
     c.begin("更新这款的 Mac 着色器库", 2, 2)
     update_mac_lib(c, gid)
     return dict(gameId=gid, reasons=host_update.game_reasons(c, gid))
@@ -3782,7 +3828,7 @@ def push_game(c, gid, ph, steps=True):
     from rewrite_refresh import refresh_ios
     ph.pull_kept([gid])   # 机上留下的 NRO 先收回（#8be819），refresh_ios 补进程序件
     with packer.program_locks(c, [gid]):
-        refresh_local(c, gid)
+        refresh_local(c, gid, push=True)
         with tempfile.TemporaryDirectory(dir=c.private) as w:
             progs = push_programs(c, ph.client(w), [gid], rec, team, bid, signer)
     old = rec.get("games", {}).get(gid) or {}
@@ -3811,13 +3857,16 @@ def push_game(c, gid, ph, steps=True):
                                            at=time.time()))
     pull_shader_counts(c, ph, [gid])
     if progs[gid] != old.get("program") and not ph.pending:   # 这次推了程序包（没推的原样带回）：App 导入换上了才算装好
-        if steps: c.begin(on_device(PROGRAM_WAIT, device_of(c)), 3, 3)
-        ph.pending = await_import(c, ph, gid, progs[gid]["dir"])
+        if os.environ.get("S2A_TEST_CHAIN") == "1":   # 内部真机测试链（12-07，测试链部署脚本设）：紧接着就冷起 App，App 启动扫导入文件夹先导再起游戏；起局时核用的是不是 programDir、不是就报导入原因，不在这里空等上限
+            ph.pending = PROGRAM_SENT
+        else:
+            if steps: c.begin(on_device(PROGRAM_WAIT, device_of(c)), 3, 3)
+            ph.pending = await_import(c, ph, gid, progs[gid]["dir"])
     gap = external_identity_gap(c, ph) if ext else None   # 导入不签名、起局才签：没身份就别报「装好了」
     if gap:
         ph.pending = gap[1]
     extra = dict(unpackPending=ph.pending) if ph.pending else {}
-    return dict(bundleId=ph.bid, games=[gid], packFiles=files, packBytes=size, **ph.info, **extra, openToFinish=True,
+    return dict(bundleId=ph.bid, games=[gid], packFiles=files, packBytes=size, **ph.info, **extra, openToFinish=True, programDir=progs[gid].get("dir"),
                 **({"installedBy": "external"} if ext else {}), **({"phoneIdentity": gap[0]} if gap else {}))
 
 
@@ -3855,12 +3904,46 @@ def app_phone(ph, bid, standalone=True):
     return ap
 
 
-def app_bundle(c, ph, gid):
-    """这款独立 App 的包名 → (包名, 团队号, fixed)。开发者证书：按描述文件（devcert.bundle_id(profile, gid)），显式描述文件只有那一个包名（fixed 真）；
+def keep_app_bundle(c, ph, gid, many):
+    """#2714 显式描述文件的独立 App 要不要保留原包名（io.s2arm.games.app.<程序号小写>，devcert.bundle_id keep）：同一次推多款（push_selected）时保留——
+    共用描述文件那一个包名只会让后一款顶掉前一款，本来就一定坏；只出一款维持现状。这款上次已按原包名装在这台手机上（设备记录 apps[号].bundleId）
+    也保留：续签、补 NRO、单款再推都对同一个 App，不换回描述文件的包名把它顶成另一个 App"""
+    if many:
+        return True
+    import ipa as packer
+    rec = layout.load_device(c, ph.key) if ph is not None and getattr(ph, "key", None) else {}
+    v = (rec.get("apps") or {}).get(gid.upper()) or {}
+    return isinstance(v, dict) and str(v.get("bundleId") or "").lower() == packer.standalone_bundle(gid)
+
+
+KEPT_BUNDLE_CHECKS = (   # 保留原包名装机被拒时，系统是哪一项校验拒的（devicectl / 设备服务原文）→ 报给玩家的校验名
+    (r"MismatchedApplicationIdentifierEntitlement", "MismatchedApplicationIdentifierEntitlement"),
+    (r"application-identifier entitlement string[^\n]{0,240}does not match", "MismatchedApplicationIdentifierEntitlement"),
+    (r"0xe8008015|valid provisioning profile for this executable was not found", "0xe8008015（A valid provisioning profile for this executable was not found）"),
+)
+APP_KEPT_BUNDLE_REJECTED = ("iPhone 的系统安装服务拒绝了「{0}」，校验项：{1}。你的描述文件是显式 App ID，一次出多款时启动器给每款保留了原包名（{2}）好让它们同时装，"
+                            "签名里的 App ID 因此和描述文件写的对不上，这台设备按规则验签、不认这种签法。")
+
+
+def kept_bundle_rejected(e, name, bid):
+    """保留原包名的独立 App 装机失败：原文认得出是哪项校验拒的 → app_kept_bundle_rejected（点名校验项、劝改用通配描述文件）；认不出 → None（原样报）"""
+    text = f"{e}\n{getattr(e, 'internal', '')}"
+    check = next((label for pat, label in KEPT_BUNDLE_CHECKS if re.search(pat, text, re.I)), None)
+    if check is None:
+        return None
+    return Failure(APP_KEPT_BUNDLE_REJECTED.format(name, check, bid), code="app_kept_bundle_rejected", internal=str(e))
+
+
+def app_bundle(c, ph, gid, many=False):
+    """这款独立 App 的包名 → (包名, 团队号, fixed)。开发者证书：按描述文件（devcert.bundle_id(profile, gid)），显式描述文件只有那一个包名（fixed 真）——
+    同一次推多款或这款已按原包名装着时保留原包名（keep_app_bundle，#2714），fixed 假；
     Apple ID（plumesign：Windows、Mac 通用壳 Apple ID）：io.s2arm.games.<团队号小写>.<程序号小写>（app_bundle_id），plumesign 签名时自己注册 App ID"""
     if devcert.active(c):
         _, prof, _ = devcert.stored(c)
-        bid, own = devcert.bundle_id(devcert.parse_profile(prof), gid)
+        prof = devcert.parse_profile(prof)
+        bid, own = devcert.bundle_id(prof, gid)
+        if not own and keep_app_bundle(c, ph, gid, many):
+            bid, own = devcert.bundle_id(prof, gid, keep=True)
         return bid, devcert.team(c)["id"], not own
     W = getattr(ph, "W", None)
     team = W.impactor.selected_team() if W is not None and hasattr(W.impactor, "selected_team") else (getattr(ph, "team", None) or {}).get("id")
@@ -3962,7 +4045,7 @@ def export_app(c, gid):
                 else dict(mode="none", name="", team=None))
 
 
-def put_app(c, gid, ph, steps=True):
+def put_app(c, gid, ph, steps=True, many=False):
     """「推到 iPhone」按独立 App 出（chosen_layout = standalone）：refresh_ios → 组这一款的容器（ipa.assemble）→ 去小组件 → 按独立包名签名装机 → 推资源包。
     ph = 这台手机（phone_for：要签名，不走别的工具装的 S2Arm）。设备记录 apps[游戏号] = {bundleId, shellId, team, signer, signed, pack, mods, at}；
     通用壳的 bundleId / shellId / games 不碰——显式描述文件只有一个包名、独立 App 顶掉了通用壳时例外：壳号与各款记录清掉（手机上已经不是它了）"""
@@ -3970,7 +4053,8 @@ def put_app(c, gid, ph, steps=True):
     gid = gid.upper()
     pack = ios_pack(c, gid)
     seed_fill(c, gid, pack)   # 推送 / 导出前补这一款的管线预热表（只写这一张表，出错照推）
-    bid, team, fixed = app_bundle(c, ph, gid)
+    bid, team, fixed = app_bundle(c, ph, gid, many)   # many：同一次推多款（push_selected），显式描述文件按款保留原包名
+    kept = devcert.active(c) and bid == packer.standalone_bundle(gid)   # 证书签、包名是组装时的原包名 = 显式描述文件保留原包名（通配 / 前缀通配拼不出这个形状）
     if fixed:
         bundle_replace_check(c, ph, gid, bid)
     ap = app_phone(ph, bid)
@@ -3986,7 +4070,13 @@ def put_app(c, gid, ph, steps=True):
         if ipa_strip_widget(ipa, plain):
             ipa = plain
         if steps: c.begin("签名并装到 iPhone", 3, 4)
-        got = ap.install(ipa, [], steps=False, bid=bid) or bid
+        try:
+            got = ap.install(ipa, [], steps=False, bid=bid) or bid
+        except Failure as e:   # 保留原包名被系统验签拒：照实报是哪项校验拒的，不预检、不拦截（#2714）
+            why = kept_bundle_rejected(e, app_meta(c, gid)[1], bid) if kept else None
+            if why is None:
+                raise
+            raise why from e
         # 装上的这份留进这款的游戏文件夹（app_folder.py）：证书签的用签好的那份，Apple ID 的留未签名容器（AltStore / SideStore 可直接用）
         signed_ipa = devcert.signed_app_ipa(c, got)
         try:
@@ -4126,7 +4216,7 @@ def push_selected(c):
                 ensure_ios_pack(c, g)
                 if chosen_layout(c, g) == "standalone":   # 这款选的是独立 App（0.6.3 起）：重组重签它自己的 App，不推进通用壳
                     signer = signer or phone_for(c)
-                    put_app(c, g, signer, steps=False)
+                    put_app(c, g, signer, steps=False, many=len(games) > 1)
                 else:
                     push_game(c, g, ph, steps=False)
                 state["done"].append(g); state["failed"].pop(g, None)
@@ -4205,7 +4295,10 @@ def install_shell(c, ph, steps=True):
                               **({"expires": ph.info["expires"]} if ph.info.get("expires") else {}))) if "free" in ph.info else {}
     # 换了签名方式后第一次装（Mac 从 Xcode 钥匙串换到 plumesign、证书 ↔ Apple ID）：结果带 signerSwitched，完成页写「这一次要重新装一下」，只这一次
     now = signer_kind(c, ph)
-    layout.save_device(c, ph.key, dict(rec, shellId=sid, bundleId=ph.bid or rec.get("bundleId", ""), at=time.time(), signer=now, **signed))
+    import cheats
+    # appVersion：这次装上的 S2Arm 版本（= 本启动器发版号，同 cheats.app_version）：诊断包按它写手机端 App 版本（library.phone_apps，12-05 D-TK48 定不了因缺的就是它）
+    layout.save_device(c, ph.key, dict(rec, shellId=sid, bundleId=ph.bid or rec.get("bundleId", ""), at=time.time(), signer=now,
+                                       appVersion=cheats.app_version(c) or None, **signed))
     packer.commit_phone_ipa(c, ipa, sid)
     deliver_identity(c, ph)   # 证书签名用户：装 App 时同时把证书交给 App，以后手机上自己签游戏（交过了跳过、交不出不挡）
     return dict(updated=True, outputPath=str(layout.phone_ipa(c)), bundleId=ph.bid, games=[], toShell=sid,

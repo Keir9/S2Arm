@@ -1,6 +1,6 @@
 """社区补丁与金手指查库（pack/jobs/patches.py，11-13 起读我们下载站的统一包）：按程序号 / 主程序构建号要包、核包与条目 sha256、
 生成 pack/cpatch.py 认的 INDEX.tsv，金手指交 cheats。不联网：下载站换成本地目录（S2A_PATCH_BASE）。期望按规则手写"""
-import base64, gzip, hashlib, json, os, shutil, sys, tempfile, unittest
+import base64, contextlib, gzip, hashlib, io, json, os, shutil, sys, tempfile, unittest
 from unittest.mock import patch
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -14,6 +14,7 @@ SDK = "A226048605D3597F90CB1067D141CD36647B90CD"
 class Ctx:
     def __init__(self, root):   # 游戏库：玩家导入的 mod 在 <库>/<款>/mods（fetch 带上 mod 代码补丁）
         self.private = root / "priv"; self.library = root / "lib"; self.work_root = root / "work"
+        self.tool_root = lambda gid=None: self.work_root   # 这款所在库的工具缓存（core.Context.tool_root）
         self.library.mkdir(parents=True, exist_ok=True)   # 库根要在（core.make_dirs 不替作业把不在的库根建出来）
 
 
@@ -75,6 +76,23 @@ class PatchesTests(unittest.TestCase):
         self.assertIn(hashlib.sha256(self.fps).hexdigest(), (fps / "INDEX.tsv").read_text(encoding="utf-8"))
         self.assertTrue(str(fps).startswith(str(self.t / "lane")))
 
+    def test_quality_table_leaves_out_rejected_patch(self):
+        # 期望手写（12-05 维护者：真机画面不对的补丁在质量表 pack/patch_quality.tsv 标「不纳入」，出包整份不进索引，各平台一起生效）：
+        #   不放表时 Mac / 安卓都收 widescreen；表里按内容 sha256 前 16 位标了这份宽屏补丁后，两边都不再有 widescreen 目录，fps 照收；
+        #   结论不是「不纳入」的行不剔
+        self.assertIn("widescreen", [Path(d).name for d in patches.fetch(self.c, dict(id=GID), str(self.exefs))])
+        table = self.t / "quality.tsv"
+        sha16 = hashlib.sha256(self.ws).hexdigest()[:16]
+        table.write_text("# 注释\nsha16\ttitle_id\tverdict\treason\n" + f"{sha16}\t{GID}\t不纳入\t真机画面不全\n", encoding="utf-8")
+        with patch.object(patches, "QUALITY", table):
+            for target in ("mac", "android"):
+                names = [Path(d).name for d in patches.fetch(self.c, dict(id=GID), str(self.exefs), target)]
+                self.assertNotIn("widescreen", names, target)
+                self.assertIn("fps", names, target)
+        table.write_text(f"sha16\ttitle_id\tverdict\treason\n{sha16}\t{GID}\t待查\t-\n", encoding="utf-8")
+        with patch.object(patches, "QUALITY", table):
+            self.assertIn("widescreen", [Path(d).name for d in patches.fetch(self.c, dict(id=GID), str(self.exefs), "android")])
+
     def test_ios_package_leaves_out_graphics_patches(self):
         # 期望手写：同一份统一包，Mac 收 fps / widescreen / gfx 三类，iPhone（target="ios"）不收没写方向的 gfx（11-13「画面补丁 iOS 不进包」，旧包条目都没有 dir）
         self.bundles[f"g/{GID}"].append(it(b"lod", "pchtxt", "gfx", "lod.pchtxt", [GID], []))
@@ -96,6 +114,21 @@ class PatchesTests(unittest.TestCase):
             return sorted((r.split("\t")[2].split("/")[-1], r.split("\t")[col]) for r in rows[1:])
         self.assertEqual(gfx_rows("mac"), [("4k.pchtxt", "quality"), ("lod.pchtxt", ""), ("nodof.pchtxt", "load")])
         self.assertEqual(gfx_rows("ios"), [("nodof.pchtxt", "load")])
+        self.assertEqual(gfx_rows("android"), [("nodof.pchtxt", "load")])   # 安卓包同 iPhone 口径（手机包同一过滤）
+
+    def test_maintainer_lane_filters_android_like_ios(self):
+        # 期望手写：维护方出包机道（pack/orch/community_env.py --patches）给安卓包取补丁也按手机口径——没写方向的 gfx 不收，同 iPhone；Mac 道照收
+        self.bundles[f"g/{GID}"].append(it(b"lod", "pchtxt", "gfx", "lod.pchtxt", [GID], []))
+        self.publish()
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "orch"))
+        import community_env
+        ex = self.exefs.parent
+        def kinds(target):
+            out, _ = community_env.fetch(str(ex), GID, target, str(self.t / ("lane-" + target)), env={})
+            return sorted(Path(d).name for d in out.get("S2A_CPATCH_DIRS", "").split(os.pathsep) if d)
+        self.assertEqual(kinds("android"), ["fps", "widescreen"])
+        self.assertEqual(kinds("ios"), ["fps", "widescreen"])
+        self.assertEqual(kinds("mac"), ["fps", "gfx", "widescreen"])
 
     def test_fetch_by_gid_and_main_build_and_index(self):
         dirs = patches.fetch(self.c, dict(id=GID), str(self.exefs))
@@ -242,6 +275,185 @@ class PatchesTests(unittest.TestCase):
             self.assertEqual(Path(dict(zip(ws[0].split("\t"), ws[1].split("\t")))["path"]).name, "old.pchtxt")
         finally:
             patches._get = real
+
+    def test_cloud_manifest_fetched_once_per_job(self):
+        # 12-05 Windows 出包机：一次出包的 prepare 里云端清单取了 4 次（金手指、统一包、补丁记号 _has_fpsl、version_key），每次 4–10 秒。
+        #   期望手写：同一下载站，sources 两次 + version_key 一次 → index.json 只取 1 次；换一个下载站地址另取 1 次
+        real, calls = patches._get, []
+        patches._get = lambda url: (calls.append(url), real(url))[1]
+        try:
+            patches.sources(self.c); patches.sources(self.c); patches.version_key(self.c, GID, MAIN)
+            self.assertEqual([Path(u).name for u in calls], ["index.json"])
+            other = self.t / "site2"; shutil.copytree(self.base, other)
+            with patch.dict(os.environ, {"S2A_PATCH_BASE": str(other)}):
+                patches.sources(self.c)
+            self.assertEqual([Path(u).name for u in calls], ["index.json", "index.json"])
+        finally:
+            patches._get = real
+
+    def test_get_asks_for_gzip_and_unpacks_it(self):
+        # 清单 824 KB 原样传 5.7 秒、压缩传 2.2 秒（12-05 Windows 出包机所在网络）：请求带 Accept-Encoding: gzip，回的是压缩的就解开。期望手写
+        body = json.dumps(dict(schema=2, bundles={})).encode()
+        class Resp:
+            def __init__(self, data, enc): self.data, self.headers = data, {"Content-Encoding": enc} if enc else {}
+            def read(self, n): return self.data[:n]
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+        seen = []
+        for data, enc in ((gzip.compress(body), "gzip"), (body, None)):
+            with patch.object(patches.urllib.request, "urlopen", lambda req, timeout: (seen.append(req.get_header("Accept-encoding")), Resp(data, enc))[1]):
+                self.assertEqual(patches._get("https://example.invalid/index.json"), body)
+        self.assertEqual(seen, ["gzip", "gzip"])
+
+    # ---- 解包同时提前下载（patches.Prefetch，12-05：Windows 出包机约 150 KB/s，解包读满后下载要停 15 秒）。期望按下载站上的文件手算 ----
+    def prefetch_ctx(self, private, cancelled=False):
+        import cheats
+        real = cheats.main_build; cheats.main_build = lambda c, g: "FF1D1C05670DB602"; self.addCleanup(setattr, cheats, "main_build", real)
+        c = Ctx(self.t / private); c.library = self.t / "lib"; c.engine = Path(__file__).resolve().parents[3]; c.r = {}; c.cancelled = cancelled
+        return c
+
+    def counting(self):
+        real, calls = patches._get, []
+        def get(url, tick=None):
+            calls.append(Path(url).name)
+            return real(url) if tick is None else real(url, tick)
+        patches._get = get; self.addCleanup(setattr, patches, "_get", real)
+        return calls
+
+    def test_prefetch_then_prepare_downloads_nothing_more_and_same_result(self):
+        # 期望手写：提前下载取清单 1 次、下 g/<程序号>、管线种子、b/<主程序构建号> 各 1 次；之后 prepare 一次网也不连，
+        #   交改写阶段的环境与各类 INDEX.tsv 与不提前下载时逐字相同（只差私有目录前缀）
+        self.pso = b"R\t" + b"00" * 432 + b"\n"; self.publish()
+        plain = self.prefetch_ctx("plain"); env_plain = {}
+        patches.prepare(plain, dict(id=GID), self.t, env_plain)
+        calls = self.counting()
+        c = self.prefetch_ctx("pre"); prog = self.t / "progress.tsv"
+        pre = patches.start_prefetch(c, dict(id=GID), self.t, {"S2A_PROGRESS": str(prog)})
+        pre.thread.join(10)
+        self.assertEqual((calls[0], sorted(calls[1:])), ("index.json", sorted([f"{GID}.json.gz", f"{GID}.pso.tsv.gz", "FF1D1C05670DB602.json.gz"])))
+        calls.clear(); env = {}
+        patches.prepare(c, dict(id=GID), self.t, env)
+        self.assertEqual(calls, [], "提前下载过：prepare 不再连网")
+        norm = lambda e, root: {k: v.replace(str(root), "<P>") for k, v in e.items()}
+        self.assertEqual(norm(env, self.t / "pre"), norm(env_plain, self.t / "plain"))
+        for cat in ("fps", "widescreen"):
+            rel = Path("priv/community-cache/games") / GID / cat / "INDEX.tsv"
+            self.assertEqual((self.t / "pre" / rel).read_text(), (self.t / "plain" / rel).read_text())
+        self.assertIsNone(getattr(c, "patch_prefetch", None))
+
+    def test_prefetch_downloads_bundles_at_the_same_time(self):
+        # 三个包同时下（下载站单条连接限速，串行 13.6–16.6 秒、同时 5.1–5.5 秒）：假下载要等三个都开始了才放行（串行时第一个等 5 秒超时、没取到）
+        import threading
+        self.pso = b"R\t" + b"00" * 432 + b"\n"; self.publish()
+        real, gate = patches._get, threading.Barrier(3, timeout=5)
+        def get(url, tick=None):
+            if not url.endswith("index.json"):
+                gate.wait()
+            return real(url) if tick is None else real(url, tick)
+        patches._get = get; self.addCleanup(setattr, patches, "_get", real)
+        c = self.prefetch_ctx("pre")
+        patches.start_prefetch(c, dict(id=GID), self.t, {}).thread.join(20)
+        got = sorted(p.name for p in (self.t / "pre/priv/community-cache/v2").rglob("*.gz"))
+        self.assertEqual(got, sorted([f"{GID}.json.gz", f"{GID}.pso.tsv.gz", "FF1D1C05670DB602.json.gz"]))
+
+    def prefetch_rows(self, private, get=None):
+        """跑一次提前下载 → 进度文件里「下载社区补丁（字节）」各行 [已收, 总数]（整数）"""
+        if get:
+            real = patches._get; patches._get = get; self.addCleanup(setattr, patches, "_get", real)
+        c = self.prefetch_ctx(private); prog = self.t / (private + ".tsv"); prog.unlink(missing_ok=True)
+        patches.start_prefetch(c, dict(id=GID), self.t, {"S2A_PROGRESS": str(prog)}).thread.join(10)
+        lines = [l.split("\t") for l in prog.read_text(encoding="utf-8").splitlines()]
+        self.assertTrue(all(l[1] == "下载社区补丁（字节）" for l in lines))
+        return [[int(l[2]), int(l[3])] for l in lines], c
+
+    def test_prefetch_reports_bytes(self):
+        # 进度协议「下载社区补丁（字节） 已收 / 总数」。期望按下载站上的文件手算：清单 index.json m 字节、要下的三个包 n 字节。
+        #   ① 起跑就报 0/估值（第一次出包没有记录 → 兜底常量 317624）；② 有 Content-Length（这里本地文件即全长）→ 换成 0/m（替换、不累加）；
+        #   ③ 清单收完 → m/(m+n)；④ 收满 (m+n)/(m+n)。实收 m 写回私有缓存，第二次出包起跑就报 0/m
+        self.pso = b"R\t" + b"00" * 432 + b"\n"; self.publish()
+        m = (self.base / "index.json").stat().st_size
+        n = sum((self.base / f).stat().st_size for f in (f"g/{GID}.json.gz", f"g/{GID}.pso.tsv.gz", "b/FF1D1C05670DB602.json.gz"))
+        rows, c = self.prefetch_rows("pre")
+        self.assertEqual(rows, [[0, 317624], [0, m], [m, m + n], [m + n, m + n]])
+        self.assertEqual((Path(c.private) / "community-cache" / "manifest-bytes.txt").read_text().strip(), str(m))
+        shutil.rmtree(Path(c.private) / "community-cache" / "v2")   # 包要重下，清单估值留着
+        rows2, _ = self.prefetch_rows("pre")
+        self.assertEqual(rows2[0], [0, m], "第二次出包：起跑按上一次实收报")
+
+    def test_prefetch_bytes_without_content_length(self):
+        # 清单按压缩传、没有总长度（Content-Length）：估值不换，收完按实收抬。期望手写：估值比实收大 → 0/317624 起、清单收完 m/(m+n)；
+        #   估值比实收小（缓存记的 100 < m）→ 0/100 起，收的过程中不报满也不倒退（不出现 已收 ≥ 总数 的中间行），收完 m/(m+n)；已收全程只增不减
+        self.pso = b"R\t" + b"00" * 432 + b"\n"; self.publish()
+        m = (self.base / "index.json").stat().st_size
+        n = sum((self.base / f).stat().st_size for f in (f"g/{GID}.json.gz", f"g/{GID}.pso.tsv.gz", "b/FF1D1C05670DB602.json.gz"))
+        real = patches._get
+        def no_length(url, tick=None):
+            data = real(url)
+            if tick:
+                tick(len(data))   # 只报收到的字节，不报总长度
+            return data
+        for private, guess, first in (("big", None, 317624), ("small", 100, 100)):
+            if guess:
+                p = self.t / private / "priv" / "community-cache" / "manifest-bytes.txt"; p.parent.mkdir(parents=True); p.write_text(f"{guess}\n")
+            rows, _ = self.prefetch_rows(private, no_length)
+            self.assertEqual((rows[0], rows[-1]), ([0, first], [m + n, m + n]), private)
+            self.assertIn([m, m + n], rows, private)
+            self.assertEqual([d for d, _ in rows], sorted(d for d, _ in rows), private + "：已收只增不减")
+            self.assertFalse(any(d >= t for d, t in rows[:-1]), private + "：最后一行之前不报满")
+            self.assertTrue({t for _, t in rows} <= {first, m + n}, private + "：总数只在收完清单时变一次")
+
+    def test_prefetch_bytes_finish_when_nothing_downloaded(self):
+        # 下载站不通：清单取不到、也没包要下 → 起跑报的 0/317624 收尾时按这个总数报满（计数不悬在 0，整体进度不被它拖住）；估值缓存不写
+        shutil.rmtree(self.base)
+        rows, c = self.prefetch_rows("off")
+        self.assertEqual(rows, [[0, 317624], [317624, 317624]])
+        self.assertFalse((Path(c.private) / "community-cache" / "manifest-bytes.txt").exists())
+
+    def test_prefetch_waits_for_main_build_then_stops_on_request(self):
+        # exefs/main 还没解出来：先取清单，等 main 出现（读出构建号）再一起下三个包；叫停后一个包都不下
+        import time
+        self.pso = b"R\t" + b"00" * 432 + b"\n"; self.publish()
+        x = self.t / "fresh"; calls = self.counting()
+        pre = patches.start_prefetch(self.prefetch_ctx("pre"), dict(id=GID), x, {})
+        time.sleep(0.6)
+        self.assertEqual(calls, ["index.json"])
+        nso(x / "exefs" / "main", MAIN); pre.thread.join(10)
+        self.assertEqual((calls[0], sorted(calls[1:])), ("index.json", sorted([f"{GID}.json.gz", f"{GID}.pso.tsv.gz", "FF1D1C05670DB602.json.gz"])))
+        calls.clear(); y = self.t / "never"
+        pre = patches.start_prefetch(self.prefetch_ctx("pre2"), dict(id=GID), y, {})
+        time.sleep(0.6); pre.stop(); pre.thread.join(5)
+        self.assertFalse(pre.thread.is_alive()); self.assertEqual(calls, ["index.json"])
+
+    def test_prepare_waits_reads_progress_and_cancel_stops_background(self):
+        # prepare 开头等提前下载：等的时候接着读进度文件（作业层据此发整体进度）；作业取消 → c.check 抛出，后台随即停下，prepare 不往下走
+        c = self.prefetch_ctx("pre"); prog = self.t / "progress.tsv"; prog.write_text("")
+        seen, checks = [], []
+        class Stop(Exception): pass
+        def check():
+            checks.append(1)
+            if len(checks) >= 3: raise Stop()
+        c.check = check; c.stage_progress = lambda path, pos, final=False: (seen.append(str(path)), pos)[1]
+        patches.start_prefetch(c, dict(id=GID), self.t / "never", {"S2A_PROGRESS": str(prog)})   # exefs/main 永远不来：后台一直等
+        pre = c.patch_prefetch
+        with self.assertRaises(Stop):
+            patches.prepare(c, dict(id=GID), self.t / "never", {"S2A_PROGRESS": str(prog)})
+        pre.thread.join(5)
+        self.assertFalse(pre.thread.is_alive(), "取消后后台停了")
+        self.assertEqual((len(checks), seen), (3, [str(prog)] * 2), "等了两轮、每轮读一次进度文件，第三轮查到取消")
+
+    def test_prefetch_respects_sgrade_off_and_keeps_failure_lines(self):
+        # 出包页取消 S 级优化：不起提前下载。下载站不通：提前下载 + prepare 打的字与不提前下载时同一组（不吞黄字），结果同样不挡出包
+        c = self.prefetch_ctx("off"); c.r = {"sgrade": False}
+        self.assertIsNone(patches.start_prefetch(c, dict(id=GID), self.t, {}))
+        shutil.rmtree(self.base)
+        def lines(prefetch, private):
+            c = self.prefetch_ctx(private); err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                if prefetch:
+                    patches.start_prefetch(c, dict(id=GID), self.t, {})
+                patches.prepare(c, dict(id=GID), self.t, {})
+            return sorted(err.getvalue().replace(str(self.t / private), "<P>").splitlines())
+        self.assertEqual(lines(True, "pre"), lines(False, "plain"))
 
     def test_cloud_update_not_downloaded_falls_back_to_snapshot(self):
         # 内置补丁库优先（11-14 维护者）：云端清单说这款的包更新了、但这个包没下下来（下载站只剩清单）→ 用随启动器装的快照里那份，不是一条都不打

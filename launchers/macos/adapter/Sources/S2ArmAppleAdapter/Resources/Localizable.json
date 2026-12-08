@@ -11418,5 +11418,101 @@
  {
   "source": "这个 S2Arm 安装包里缺读取工具 nx_unpack：重新下载并完整解压 S2Arm 后再试。",
   "en": "This S2Arm package is missing the reader nx_unpack: download and fully extract S2Arm again, then retry."
+ },
+ {
+  "source": "直连库·采样模拟变体改写 {0}",
+  "en": "Direct library · rewriting sampler emulation variants {0}"
+ },
+ {
+  "source": "直连库·顶点补齐变体改写 {0}",
+  "en": "Direct library · rewriting padded vertex variants {0}"
+ },
+ {
+  "source": "直连库·编批库准备·摘要 {0}",
+  "en": "Direct library · preparing batch libraries · digests {0}"
+ },
+ {
+  "source": "直连库·编批库准备·查缓存 {0}",
+  "en": "Direct library · preparing batch libraries · checking cache {0}"
+ },
+ {
+  "source": "iPhone 的系统安装服务拒绝了「{0}」，校验项：{1}。你的描述文件是显式 App ID，一次出多款时启动器给每款保留了原包名（{2}）好让它们同时装，签名里的 App ID 因此和描述文件写的对不上，这台设备按规则验签、不认这种签法。",
+  "en": "The iPhone's install service rejected “{0}”. Check that failed: {1}. Your profile uses an explicit App ID; when several games are pushed together, S2Arm keeps each app's own bundle ID ({2}) so they can be installed side by side. The App ID in the signature then differs from the one in the profile, and this device enforces that check, so it won't accept this kind of signing."
+ },
+ {
+  "source": "请让证书发放人给通配（*）的描述文件（App ID 形如「团队号.*」），在出包页重新导入后再推：每款独立 App 各起包名，可以同时装。也可以一次只推一款：只用描述文件那一个包名，装一个会顶掉另一个。",
+  "en": "Ask whoever issued the certificate for a wildcard (*) profile (an App ID like “TEAMID.*”), import it again on the export page, then push: every Standalone App gets its own bundle ID and they can be installed side by side. Or push one game at a time: it uses the profile's single bundle ID, and installing one replaces the other."
+ },
+ {
+  "source": "这款的着色器库这次没能重编：游戏库里重编要用的游戏文件不在了。原件还在，到游戏页点「更新这款」，按那里的提示从原件重新出整个包（时间较长）。",
+  "en": "This game's shader library couldn't be rebuilt this time: the game files needed to rebuild it are no longer in the library. The original is still there: go to this game's page in the library, click \"Update this game\", and follow the prompt there to rebuild the whole package from it (takes a while)."
+ },
+ {
+  "source": "这款的着色器库这次没能重编：游戏库里重编要用的游戏文件和这款的原件都不在了。到游戏页点「更新这款」，按那里的提示先找回这款的原件，再从原件重新出整个包。",
+  "en": "This game's shader library couldn't be rebuilt this time: neither the game files needed to rebuild it nor this game's original file are available. Go to this game's page in the library, click \"Update this game\", and follow the prompt there to find this game's original first, then rebuild the whole package from it."
+ },
+ {
+  "source": "这款要整款重新出包才能更新完（运行环境的约定变了，只换着色器库不够）：原件还在，到游戏页点「更新这款」，按那里的提示从原件重新出整个包（时间较长）。",
+  "en": "This game needs a full rebuild to finish updating (the runtime contract changed; replacing the shader library is not enough): the original is still there; go to this game's page in the library, click \"Update this game\", and follow the prompt there to rebuild the whole package from it (takes a while)."
+ },
+ {
+  "source": "这款要整款重新出包才能更新完（运行环境的约定变了，只换着色器库不够），但这款的原件不在了。到游戏页点「更新这款」，按那里的提示先找回这款的原件，再从原件重新出整个包。",
+  "en": "This game needs a full rebuild to finish updating (the runtime contract changed; replacing the shader library is not enough), but its original file is no longer available. Go to this game's page in the library, click \"Update this game\", and follow the prompt there to find this game's original first, then rebuild the whole package from it."
+ },
+ {
+  "source": "计划中",
+  "en": "Planned"
+ },
+ {
+  "source": "Metal 编译器（出 iPhone / iPad 包用）",
+  "en": "Metal compiler (for iPhone / iPad builds)"
+ },
+ {
+  "source": "已出好的安卓包",
+  "en": "Finished Android build"
+ },
+ {
+  "source": "游戏库 Android 文件夹里这款的两个文件：手机上已导入的不受影响；要再装到手机时重新出安卓包",
+  "en": "This game's two files in the library's Android folder: what's already imported on the phone isn't affected; build for Android again to install on a phone later"
+ },
+ {
+  "source": "打安卓包",
+  "en": "Build Android package"
+ },
+ {
+  "source": "把改写好的游戏程序和资源打成两个文件（.s2arm 和 .img），手机上的 S2Arm 导入就能玩。",
+  "en": "Packs the converted game program and resources into two files (.s2arm and .img) that S2Arm on your phone can import and play."
+ },
+ {
+  "source": "整理 DLC 和宽屏界面布局，同时在后台把游戏代码改写成安卓手机能直接运行的形式。",
+  "en": "Sorts out DLC and the widescreen UI layout, while converting the game code in the background so it runs directly on Android phones."
+ },
+ {
+  "source": "把着色器预先编成安卓手机显卡能用的格式，进游戏时不用现编，减少卡顿。",
+  "en": "Precompiles the shaders into a format Android phone GPUs can use, so the game doesn't compile them while you play and stutters less."
+ },
+ {
+  "source": "推到手机",
+  "en": "Send to phone"
+ },
+ {
+  "source": "把这两个文件传进连着的安卓手机，并打开 S2Arm 导入。",
+  "en": "Copies the two files to the connected Android phone and opens S2Arm to import them."
+ },
+ {
+  "source": "只收到 {0} / {1} 字节，连接就断了",
+  "en": "Got only {0} of {1} bytes before the connection dropped"
+ },
+ {
+  "source": "{0} 下了 {1} 次都没下全（每次最多 {2} 秒没有数据就放弃）：{3}: {4}",
+  "en": "Couldn't fully download {0} after {1} tries (each try gives up after {2} seconds without data): {3}: {4}"
+ },
+ {
+  "source": "把这款的程序备份搬到 {0} 后核对不一致（{0}），没有搬（原位置的还在）。",
+  "en": "Moving this game’s program backup to {0} failed the check ({0}), so it wasn’t moved (the copy in the original location is still there)."
+ },
+ {
+  "source": "{0} / {1}（随包预编的工具只有 x86_64 Linux 版）",
+  "en": "{0} / {1} (the bundled prebuilt tools are x86_64 Linux only)"
  }
 ]

@@ -20,6 +20,13 @@ import java.nio.file.StandardOpenOption;
  * reclaimed in the background, which is not abnormal. Pure Java so the host tests run it.
  */
 final class LastSession {
+    // BOOT_COUNT observations are independent of the exit reason of a particular game.
+    static String bootRelation(int previous, int current) {
+        if (current < 0 || (previous >= 0 && current < previous)) return "unknown";
+        if (previous < 0) return "first";
+        return current == previous ? "same" : "advanced";
+    }
+
     static final String FILE = "s2a_session.mark";
     /** ENDING ("end\n") is only ever written; read() reports it as FOREGROUND. The native side deletes exactly these bytes. */
     static final int NONE = 0, FOREGROUND = 1, BACKGROUND = 2, ENDING = 3;

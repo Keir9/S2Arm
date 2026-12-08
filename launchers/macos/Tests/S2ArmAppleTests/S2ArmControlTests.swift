@@ -139,6 +139,39 @@ import AppKit
         XCTAssertEqual(((t?["diagnostics"] as? [[String: Any]])?.first)?["code"] as? String, "signing_failed")
     }
 
+    // 12-05：/state 的 session 带整单进度 overall（0–1，作业事件里最新的 overall；没有为 null），测试 / 验收读它，同 Windows ControlState
+    func testStateSessionCarriesOverall() {
+        var session = JobSession(kind: .export, gameID: "g", name: "G")
+        model.session = session
+        XCTAssertTrue((control.state()["session"] as? [String: Any])?["overall"] is NSNull, "还没有 overall 的事件：null")
+        session.progress.ingest(EngineEvent(ev: "progress", t: 1, code: nil, severity: .info, fields: ["type": "progress", "overall": 0.3125, "done": 5, "total": 20]))
+        model.session = session
+        XCTAssertEqual((control.state()["session"] as? [String: Any])?["overall"] as? Double, 0.3125)
+    }
+
+    /// 成功收尾：成功结果事件到时作业已标成结束、不再收事件，整单要靠 finish 记满，/state 读到 1（原先停在最后一条进度事件的 0.99）；失败停在原处
+    func testStateSessionOverallFullOnSuccess() {
+        for (state, want) in [(JobOutcome.State.completed, 1.0), (.failed, 0.99)] {
+            var session = JobSession(kind: .export, gameID: "g", name: "G")
+            session.progress.ingest(EngineEvent(ev: "progress", t: 1, code: nil, severity: .info, fields: ["type": "progress", "overall": 0.99, "done": 20, "total": 20]))
+            model.session = session
+            model.finish(state, message: "")
+            XCTAssertEqual((control.state()["session"] as? [String: Any])?["overall"] as? Double, want, "\(state)")
+        }
+    }
+
+    /// 出包作业每个平台出完走 endPlatform（不经 finish）：这个平台成功了整单同样记满，没成停在原处
+    func testStateSessionOverallFullWhenPlatformSucceeds() {
+        for (state, want) in [(JobOutcome.State.completed, 1.0), (.failed, 0.99)] {
+            var session = JobSession(kind: .export, gameID: "g", name: "G")
+            session.export = ExportRun(platforms: [.android])
+            session.progress.ingest(EngineEvent(ev: "progress", t: 1, code: nil, severity: .info, fields: ["type": "progress", "overall": 0.99, "done": 20, "total": 20]))
+            model.session = session
+            model.endPlatform(.android, ExportRun.Outcome(state: state))
+            XCTAssertEqual((control.state()["session"] as? [String: Any])?["overall"] as? Double, want, "\(state)")
+        }
+    }
+
     // #2333：共享 App 模式下出 iPhone 包的任务不记 ipaPath，s2armctl next / device 只能靠每款的 iphoneReady 认「已出好」；缺这个字段时一律误报「还没出 iPhone 版」
     func testGameStateCarriesIphoneReady() {
         XCTAssertEqual(S2ArmControl.gameJSON(GameSummary(id: "g", name: "G", iphoneReady: true))["iphoneReady"] as? Bool, true)

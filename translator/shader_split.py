@@ -1659,6 +1659,8 @@ def main():
                 continue
             keys[key] = v; per_src[group(v[0])] += 1
     remaining = collections.Counter(os.path.realpath(p) for p in main_v)
+    # Progress: write a 0 line under this stage's name at start, totalled by resource file count, so the reader sees this extractor from the start (S2Arm extraction runs beside it); the counter below continues it
+    Ticker('直连库·直连抽取', sum(len(fs) for r in romfs_v for _, _, fs in romfs_list.walk(r)))
     for i, (romfs, mainnso) in enumerate(zip(romfs_v, main_v)):
         tag = os.path.basename(os.path.dirname(os.path.abspath(romfs))) if i else ''
         files += sorted((os.path.join(dp, f), (tag + '/' if tag else '') + os.path.relpath(os.path.join(dp, f), romfs).replace(os.sep, '/')) for dp, _, fs in romfs_list.walk(romfs) for f in fs)

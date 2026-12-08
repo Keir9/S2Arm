@@ -103,6 +103,21 @@ int main(void) {
         expect("窄屏：已释放的渲染目标排进待生效释放", (uint32_t)queued, 1);
         expect("窄屏：登记后表里多一项", (uint32_t)(nt1 - nt0), 1);
         expect("窄屏：释放生效后登记数回到登记前", (uint32_t)(nt2 - nt0), 0);
+        // 池持有的渲染目标（D-G632：每帧重新初始化、各登记进新的贴图池 ID 的临时目标）：Finalize 时贴图池登记还引用它、按池持有留着，满屏登记却照常释放，
+        //   释放生效后表里没有它、登记数回到登记前（旧实现随池持有一直留着：表随池的 ID 数涨，满了新目标不再加高）
+        {
+            NVNtexture ph; make_rt(&ph, NVN_FORMAT_RGBA8, NVN_TEXTURE_FLAGS_COMPRESSIBLE, 4 << 20, U_W, U_H);
+            uint64_t pser = ((const tex_t *)&ph)->serial; nvn_be_reg_tex(9000, (const tex_t *)&ph, NULL);   // 登记进贴图池 ID 9000
+            pthread_mutex_lock(&g_wd_mu); int pn0 = g_wd_nt; wd_tex((const tex_t *)&ph, U_W, U_H); int pn1 = g_wd_nt; pthread_mutex_unlock(&g_wd_mu);
+            API(nvnTextureFinalize)(&ph);
+            pthread_mutex_lock(&g_smu); int pheld = nvn_hm_get(&g_pool_held, &pser) != NULL; pthread_mutex_unlock(&g_smu);
+            REQUIRE(pheld);   // 前提：池登记还引用它，按池持有留着
+            pthread_mutex_lock(&g_wd_mu); wd_pr_apply(g_wd_npr); int pseen = wd_rt_seen(pser), pn2 = g_wd_nt; pthread_mutex_unlock(&g_wd_mu);
+            expect("池持有：登记给满屏时表里多一项", (uint32_t)(pn1 - pn0), 1);
+            expect("池持有：Finalize 后释放生效，表里还有它", (uint32_t)pseen, 0);
+            expect("池持有：登记数回到登记前", (uint32_t)(pn2 - pn0), 0);
+            nvn_be_reg_tex(9000, NULL, NULL);
+        }
         printf("%s t_nvn_wdusage：放不宽的存储不按放宽 / 加高登记给宽屏核心、稀疏池渲染目标能换存储（%u 条检查，%u 条不符）\n", fails ? "✗" : "✓", checks, fails);
         return fails != 0;
     }

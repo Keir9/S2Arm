@@ -102,6 +102,18 @@ GLB(glBufferSubData, void, GLenum target, GLintptr off, GLsizeiptr size, const v
         b->idx16 = nil; b->fan32_cache = nil;   // 原地写和换存储都生成新内容，整表失效；已编码绘制仍持有旧副本。
     }
 }}
+// GL 4.5 直接状态访问（DSA，§6.1 / §8.1 / §9.2）：Create* 建出来就是对象（不用先绑定），按名字改对象的入口不动当前绑定。
+//   实现：临时把名字放进对应绑定槽、调同名的非 DSA 实现、放回。绑定槽里只是名字，绘制时才解析，临时换不触发任何副作用。
+//   D-3G2E / D-KZ5B（Yoku's Island Express，桌面 GL 4.5）：这一族全部交空实现回 0，纹理 / 帧缓冲一个没建，有声黑屏
+GL(glCreateBuffers, void, GLsizei n, GLuint *out) {
+    CTX(); if (n < 0) { gl_set_error(GL_INVALID_VALUE); return; }
+    for (GLsizei i = 0; i < n; i++) { struct gl_buffer *b = calloc(1, sizeof *b); if (!b) { gl_set_error(GL_OUT_OF_MEMORY); return; } b->used = 1; out[i] = gl_name_new(&gl_buffers, b); }
+}
+GLB(glNamedBufferData, void, GLuint name, GLsizeiptr size, const void *data, GLenum usage) { @autoreleasepool {
+    CTX(); struct gl_buffer *b = gl_name_get(&gl_buffers, name); if (!b || !b->used) { gl_set_error(GL_INVALID_OPERATION); return; }   // 不是缓冲对象（规范）
+    int k = buf_slot(GL_ARRAY_BUFFER); GLuint keep = gl_cur->buf_bound[k];
+    gl_cur->buf_bound[k] = name; gl_glBufferData(GL_ARRAY_BUFFER, size, data, usage); gl_cur->buf_bound[k] = keep;
+}}
 GL(glGenVertexArrays, void, GLsizei n, GLuint *out) { CTX(); for (GLsizei i = 0; i < n; i++) out[i] = gl_name_new(&gl_vaos, calloc(1, sizeof(struct gl_vao))); }
 GL(glDeleteVertexArrays, void, GLsizei n, const GLuint *names) { CTX(); for (GLsizei i = 0; i < n; i++) if (names[i]) free(gl_name_del(&gl_vaos, names[i])); }
 GL(glBindVertexArray, void, GLuint name) {

@@ -4,6 +4,7 @@
 // 2) xs_stubs / xs_entry：交给客体的宿主函数一律经切栈桩（xstack.c）。
 // 3) sw_thread_enter：客体线程起点。4) sw_call_on_stack：主线程在客体栈上跑 SDK 初始化。
 #include "../../platform/plat_asm.h"
+#include "xs_frame.h"
 
     .text
 // 切栈（xstack.c）：宿主代码不跑在客体栈上。本线程槽 {cur, top, bottom} 在 TSD 基址 + g_xs_off；没有槽 = 不切。
@@ -76,11 +77,11 @@ PLAT_ASM_SYM(xs_entry):
     cmp x17, x15
     b.hi 1f                              // bottom < sp ≤ top ⇒ 已在宿主栈：直接跳
 2:  ldr x13, [x12]                       // cur
-    sub x13, x13, #400                   // 新帧：256 字节栈参数副本 + 保存区 + 钩子保存区（[0,256) 参数副本 / [256,272) 客体sp+旧cur / [272,288) fp,lr / [288,296) 槽 / [304,368) q0..q3 / [368,400) 备用）
+    sub x13, x13, #XS_FRAME_SIZE                   // 新帧：256 字节栈参数副本 + 保存区 + 钩子保存区（[0,256) 参数副本 / [256,272) 客体sp+旧cur / [272,288) fp,lr / [288,296) 槽 / [304,368) q0..q3 / [368,400) 备用）
     and x13, x13, #~15
     mov x9, x17                          // 拷客体 sp 起 256 字节（AAPCS64 每个栈参数 8 字节；H.264 编码初始化有 13 格），不越过客体栈顶（槽 +24，0 = 不限）
     mov x14, x13
-    add x15, x17, #256
+    add x15, x17, #XS_FRAME_ARGS
     ldr x10, [x12, #24]
     cbz x10, 3f
     cmp x15, x10
@@ -99,12 +100,12 @@ PLAT_ASM_SYM(xs_argcopy_ld):
     .globl PLAT_ASM_SYM(xs_argcopy_done)
 PLAT_ASM_SYM(xs_argcopy_done):
 8:  ldr x10, [x12]
-    stp x17, x10, [x13, #256]            // 客体 sp、旧 cur
-    stp x29, x30, [x13, #272]            // 帧记录：fp 链接回客体帧（回溯能穿过去）
-    str x12, [x13, #288]                 // 槽
+    stp x17, x10, [x13, #XS_FRAME_GSP]            // 客体 sp、旧 cur
+    stp x29, x30, [x13, #XS_FRAME_FP]            // 帧记录：fp 链接回客体帧（回溯能穿过去）
+    str x12, [x13, #XS_FRAME_SLOT]                 // 槽
     str x13, [x12]                       // cur = 新帧
     mov sp, x13
-    add x29, sp, #272
+    add x29, sp, #XS_FRAME_FP
     blr x16
     // 惰性取核钩子（10-30）：只有这条路径回客体代码（下面 ret 之后就是客体代码）；1: br x16 的尾跳不回，故不挂。
     //   x13 是 caller-saved、被 blr 打掉了，这里一律用 sp 寻址。
@@ -117,19 +118,19 @@ PLAT_ASM_SYM(xs_argcopy_done):
     stp x2, x3, [sp, #16]
     stp x4, x5, [sp, #32]
     stp x6, x7, [sp, #48]
-    stp q0, q1, [sp, #304]               // 整数返回 x0/x1、HFA 最多 q0..q3；x8 / x9..x18 出口无用，标志位 blr 已经打掉
-    stp q2, q3, [sp, #336]
+    stp q0, q1, [sp, #XS_FRAME_RETQ]               // 整数返回 x0/x1、HFA 最多 q0..q3；x8 / x9..x18 出口无用，标志位 blr 已经打掉
+    stp q2, q3, [sp, #XS_FRAME_RETQ + 32]
     bl PLAT_ASM_SYM(s2a_guest_return)    // 宿主栈帧里调：不碰客体栈（entry.S:78 真机 svc 不碰用户栈）
-    ldp q2, q3, [sp, #336]
-    ldp q0, q1, [sp, #304]
+    ldp q2, q3, [sp, #XS_FRAME_RETQ + 32]
+    ldp q0, q1, [sp, #XS_FRAME_RETQ]
     ldp x6, x7, [sp, #48]
     ldp x4, x5, [sp, #32]
     ldp x2, x3, [sp, #16]
     ldp x0, x1, [sp, #0]
-9:  ldr x12, [sp, #288]
-    ldp x17, x10, [sp, #256]
+9:  ldr x12, [sp, #XS_FRAME_SLOT]
+    ldp x17, x10, [sp, #XS_FRAME_GSP]
     str x10, [x12]                       // 还原 cur
-    ldp x29, x30, [sp, #272]
+    ldp x29, x30, [sp, #XS_FRAME_FP]
     mov sp, x17
     ret
 1:  br x16

@@ -9,8 +9,12 @@
 #include "rp_state.h"
 #include "rp_res.h"
 #include "rp_exec.h"
+#define REPLAY_FIXTURE_OWN_PASS_END   // 本夹具自带 rp_pass_end（下面，按 pass_open 收通道）
+#include "replay_draw_only_fixture.h"   // 回放核心按 S2Harmony 同步后的内部依赖（缓冲 / 视图沿用 / 线程计数）：照 t_replay_libpack_c0.c
 #include "replay_pass_barrier_fixture.h"
+#include "replay_single_layer_fixture.h"
 #include "nvn_unimpl.h"
+#include "nvn_plat.h"
 
 enum { WIDTH = 8, HEIGHT = 4 };
 static p_set_rt target;
@@ -73,6 +77,7 @@ nvn_gpu_pool_table rp_pool_table(nvn_gpu_cmd c,int samp,int base,uint32_t n,uint
 nvn_gpu_samp rp_sampler_for_query(void) { return NULL; }
 nvn_gpu_samp rp_samp_by_id(int id) { (void)id; return NULL; }
 nvn_gpu_samp rp_samp_for_tex(int sid, int tid) { (void)tid; return rp_samp_by_id(sid); }   // #1072：替身不判过滤能力
+nvn_gpu_samp rp_samp_or_default(int sid, int tid) { return rp_samp_for_tex(sid, tid); }   // 同 rp_samp_for_tex：替身不给默认采样器（产品 rp_res.c 没登记的号绑默认采样器）
 nvn_gpu_samp rp_samp_for_const_handle(int sid, int tid, int pb, int pn) { (void)pb; (void)pn; return rp_samp_for_tex(sid, tid); }   // 同 rp_samp_for_tex：替身不给默认采样器
 uint32_t rp_fmt_caps(uint32_t f) { return nvn_gpu_format_caps(f); }
 int rp_tex_snap_by_id(int id, tex_t *t, view_t *v, int *h) { (void)id; (void)t; (void)v; (void)h; return 0; }
@@ -108,6 +113,8 @@ void rp_pass_end(nvn_gpu_cmd c) {
 }
 void rp_pass_flush(nvn_gpu_cmd c) { rp_pass_end(c); }
 
+const char *nvn_plat_dir(int which) { (void)which; return NULL; }
+int rp_shader_resolve_compute(const struct rp_prog **out) { *out = NULL; return -1; }   // 本夹具不走计算回退
 int rp_shader_resolve(const struct rp_shader_req *q, const struct rp_prog **out) {
     (void)q;
     *out = &program;

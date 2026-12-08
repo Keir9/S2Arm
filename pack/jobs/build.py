@@ -863,9 +863,10 @@ def npdm_isa(c, npdm, log, env):
     return said[-1].strip() if said else ""
 
 
-def ensure_extract(c, game, packages, env, logs, valid=None):
+def ensure_extract(c, game, packages, env, logs, valid=None, prefetch=False):
     """共用解包目录：校验快照对得上就复用（打复用行），否则按所选包重解、核程序位数与 DLC、写快照。→ 解包目录。
-    valid：调用方刚判过的 extract_valid（Mac 打包发计划前判，免得算两遍）"""
+    valid：调用方刚判过的 extract_valid（Mac 打包发计划前判，免得算两遍）；
+    prefetch：接着要调 patches.prepare 的出包作业传 True——解包一开始就在后台取补丁清单、下这款的补丁包（patches.start_prefetch），prepare 开头等它"""
     base = shared_dir(c, game)
     make_dirs(base)
     extraction = base / "extract"
@@ -874,10 +875,13 @@ def ensure_extract(c, game, packages, env, logs, valid=None):
         valid = extract_valid(c, game)
     ms.reuse(c, "unpack", valid)   # 打 iPhone 包在这一步开始后才判：当场改标、重发计划
     ms.enter(c, "unpack")
+    if not valid and extraction.exists():
+        from library import _rmtree
+        _rmtree(extraction)   # 走统一删除：只读 / Windows 封存 / 删的同时有程序往里写系统文件（#369 外置盘 Errno 66）都在这一处处理
+    if prefetch:   # 旧解包删掉之后才起：后台要从新解出的 exefs/main 读主程序构建号，不能读到上一次的
+        import patches
+        patches.start_prefetch(c, game, extraction, env)
     if not valid:
-        if extraction.exists():
-            from library import _rmtree
-            _rmtree(extraction)   # 走统一删除：只读 / Windows 封存 / 删的同时有程序往里写系统文件（#369 外置盘 Errno 66）都在这一处处理
         paths = list(dict.fromkeys(source_path(c, p) for p in packages))
         if any(p.get("format") == "nup" for p in packages):
             extract_nup(c, game, packages, extraction, env, logs)
@@ -1105,7 +1109,7 @@ def prepare(c):
         make_dirs(logs)
         env.update(S2A_ROOTS=str(root / "roots"), S2A_ROOTS_SHARED=str(root / "never-shared"),
                    S2A_ROOTS_PRIV=str(root / "roots-private"), S2A_FONTS=str(fonts))
-        extraction = ensure_extract(c, game, packages, env, logs, valid=unpack_ok)
+        extraction = ensure_extract(c, game, packages, env, logs, valid=unpack_ok, prefetch=True)
         import patches   # 金手指 / 社区补丁（11-12）：解包后按真构建号查库，交改写阶段（S2A_CHEATS_DIRS / S2A_CPATCH_DIRS）
         patches.prepare(c, game, extraction, env)
         env["S2A_NRO_KEPT_DIR"] = str(layout.nro_kept(c, game["id"]))   # 运行时留下的 NRO（#8be819），没有 = 改写阶段当无

@@ -852,6 +852,13 @@ class Stages:
                                deps.env.get('S2A_CAPS_REPO') or REPO, output, '--both', '--target', target,
                                log=output / 'caps.log')
         Stages._light_log(output / 'caps.log')
+        for filename, content in Stages.caps_tables(lines, target):
+            text(output / filename, content)
+
+    @staticmethod
+    def caps_tables(lines, target):
+        """tools/caps_policy.py decide --both 的两行 → [(s2a_caps.tsv, 内容), (s2a_caps.all.tsv, 内容)]。能力阶段与安卓出包后重判
+        （android/tools/make_pack.py：改写出了社区补丁表再按同一张表判）共用这一份格式"""
         rows = [line.split('\t') for line in lines.splitlines()]
         if len(rows) != 2 or any(len(row) != 5 or row[0] not in ('0', '1')
                                  or row[2] not in ('0', '1') or row[4] not in ('0', '1') for row in rows):
@@ -859,6 +866,7 @@ class Stages:
         dual, direct = '1', '直连可用'   # 只有直连（11-07 拆通用模式）
         heads = ('发布包：60 帧默认开、强信号才关；满屏默认关、真机验过或有补丁才开（tools/caps_policy.py）',
                  '--all-caps 出包：有来源即开、不看强信号')
+        out = []
         for filename, head, row in zip(('s2a_caps.tsv', 's2a_caps.all.tsv'), heads, rows):
             fps, fps_reason, widen, widen_reason, display = row
             content = (f'plat\t{target}\n'   # F7 #1574：清单首行标平台，安卓打包只收 plat android 头
@@ -868,7 +876,8 @@ class Stages:
                        f'direct\t{dual}\t# {direct}\ngyro\t1\t# 宿主通用能力\nhaptics\t1\t# 宿主通用能力\n')
             if display == '1':
                 content += 'fps60_display\t1\t# 引擎通用：放开出图间隔（全引擎，同局 A/B 判红才关）\n'
-            text(output / filename, content)
+            out.append((filename, content))
+        return out
 
     def _light_current(self, game):
         current = self.roots.cur(game)
@@ -1267,6 +1276,7 @@ class Stages:
         inputs = [p for p in [*sorted(source.glob('*.cs')), *sorted(source.glob('*.csproj'))] if not p.name.startswith('._')]
         if not inputs:
             raise StageError('缺nx_unpack源码')
+        inputs.append(REPO / 'Directory.Build.props')   # 仓根共用编译属性（同 oneclick_win.nx_unpack_id：身份规则两处一致，预编件 .src_digest 才对得上）
         identity = hashlib.sha256(b''.join(p.read_bytes() for p in inputs)).hexdigest()[:12]
         dest = self._run_root() / 's2arm/bin' / ('nx_unpack_' + identity)
         name = 'nx_unpack.exe' if os.name == 'nt' else 'nx_unpack'

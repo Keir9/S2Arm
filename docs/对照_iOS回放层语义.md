@@ -89,6 +89,7 @@
 | 8.3 | 条件渲染开着时，时间戳类报告的计数值写 0 | 同 | 无 |
 | 8.4 | 计算派发：取计算程序 → 落地待折清除 → 绑定阶段 5（驱动段 c0 带派发维度 0x200、常量缓冲指针表 0x210、存储缓冲表）→ 派发；另有内置计算核、首次调用写、图像写、间接派发、共享内存溢出 | 没接（记未接） | 待搬。3D 那款真机取证：只有一种派发，1x1x1 组，读常量缓冲 0（520 字节）、读写存储缓冲 0（6144 字节），没有图像与贴图。先搬这一种要用到的：计算程序来源、存储缓冲绑定、GPU 写过的缓冲范围不被 CPU 侧镜像盖掉 |
 | 8.5 | 计算存储缓冲的两个非 NVN 槽来源：map 2 = 别名「用户 UBO 槽的本体」为存储缓冲（旧层 `NVK_STORAGE_UBO_PTR`）；map 3 = UBO 内 8 字节 guest 裸指针（旧层 `NVK_STORAGE_UBO_ADDRESS`，读指针后按池余量取长度、封顶 1 MiB） | 两种都只记未接（`compute_binding_kind_1_slot_-1_map_2`），这 5 支计算程序编不出，派发整笔跳过 | 已补（11-12）：布局项加 `src_off` 正式字段，`build_compute` 出 `NVN_RB_UBOP` / `NVN_RB_UBOA`；核心按 UBO 槽绑同一份内存（map 2），或从池镜像读指针再按池余量绑（map 3，长度夹到 `maxStorageBufferRange`）。还差：长度未知的可写 map 3 绑定准确拒绝（回写会扩到相邻分配）；旧层 1 MiB 截断未采用（见坑记录） |
+| 8.6 | 图形阶段存储缓冲的同类两个来源（`BindStorageBuffer` 的地址来自用户 UBO 槽内 `uboOffset` 的 8 字节 guest 裸指针，或 `uboPtr` 所指 UBO 槽本体） | 两种都只记未接（`binding_kind_1_slot_-1`），整支图形程序建不出、绘制整笔跳过（真机 0100F2C0115B6000 / Adreno 840 首屏即出现） | 已补（12-05）：`layout_ent` 与计算阶段同一映射出 `NVN_RB_UBOA` / `NVN_RB_UBOP`；回放 `bind_stage_at` 本来就按阶段解析这两条来源。可写的 UBOA 由 `uboa_snapshot` 具名拒绝（`compute_storage_indirect_writable_unknown`），不会写到相邻分配 |
 
 ## 9. 带 Khronos 校验层在手机上跑进场景那一局报出来的（11-11）
 

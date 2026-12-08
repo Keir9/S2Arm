@@ -187,6 +187,147 @@ import TestPixels
         XCTAssertTrue(model.repackNoteNeeded(g), "刚找回原件：同样写")
     }
 
+    /// 真流程跑一次「更新这款」：等作业收尾、再等收尾后那次 updateHints 重读落地（不手动清 updateHints）
+    private func runUpdate(_ g: GameSummary) async {
+        let before = runner.requests.filter { $0["operation"] as? String == "updateHints" }.count
+        model.updateGame(g)
+        for _ in 0..<300 where model.gameUpdate(g)?.running != false { try? await Task.sleep(for: .milliseconds(10)) }
+        _ = await waitRequests("updateHints", count: before + 1)
+        try? await Task.sleep(for: .milliseconds(100))
+    }
+
+    // 作业层原句（pack/jobs/install.py UPDATE_NEEDS_REPACK / UPDATE_NEEDS_REPACK_SOURCE / UPDATE_NEEDS_SOURCE，照抄）与诊断形状（c.diagnostic → summary + facts）
+    static let repackHostAbiLine = "这款要整款重新出包才能更新完（运行环境的约定变了，只换着色器库不够）：原件还在，点「重新出包」可以从原件重新出整个包（时间较长）。"
+    static let repackShaderLine = "这款的着色器库这次没能重编：游戏库里重编要用的游戏文件不在了。原件还在，点「重新出包」可以从原件重新出整个包（时间较长）。"
+    static let relinkShaderLine = "这款的着色器库这次没能重编：游戏库里重编要用的游戏文件和这款的原件都不在了。点「重新添加原件…」选这款的原件，找回后再点「重新出包」从原件重新出整个包。"
+    private func diag(_ summary: String, _ action: String, why: String?) -> [[String: Any]] {
+        var facts: [String: Any] = ["action": action]; if let why { facts["why"] = why }
+        return [["severity": "warning", "code": "update_incomplete", "summary": summary, "facts": facts]]
+    }
+
+    // 要整款重新出包时按钮态以「需要重新出包」为准：不许出现灰色「无需更新」+ 下方说要整款重新出包并存；按三态设计归「有事要做」= 主色「更新这款」。
+    //   真流程夹具（不先清 updateHints）：C 原因带 hostAbi 还没点过更新；A 作业回 repack、真作业 reasons 留着 hostAbi；B 作业回 repack、reasons 空
+    func testRepackNeverShowsUpToDate() async throws {
+        let g = try game("0100A")
+        // C：还没点过更新
+        runner.hints = ["0100A": ["hostAbi"]]
+        model.updateHints = ["0100A": ["hostAbi"]]
+        XCTAssertTrue(model.repackNoteNeeded(g))
+        XCTAssertEqual(model.updateButton(g), .update(["hostAbi"]), "C 原因带 hostAbi、没点过更新：主色「更新这款」")
+        // A：reasons 非空（hostAbi 换库消不掉，真作业里留着）
+        runner.updateDiagnostics = diag(Self.repackHostAbiLine, "repack", why: "hostAbi"); runner.updateLeft = ["hostAbi"]
+        await runUpdate(g)
+        XCTAssertEqual(model.gameUpdate(g)?.repack, true)
+        XCTAssertTrue(model.repackNoteNeeded(g), "A 作业回 repack：下方写要整款重新出包")
+        XCTAssertEqual(model.updateButton(g), .update(["hostAbi"]), "A reasons 非空 + repack：主色「更新这款」")
+        // B：reasons 空（夹具 / 读不到约定号时作业层不报 hostAbi）
+        runner.hints = [:]; runner.updateLeft = []
+        await runUpdate(g)
+        XCTAssertTrue(model.repackNoteNeeded(g), "B 作业回 repack：下方写要整款重新出包")
+        XCTAssertNotEqual(model.updateButton(g), .upToDate, "B reasons 空 + repack：按钮不许是灰色「无需更新」")
+        XCTAssertEqual(model.updateButton(g), .update([]), "B reasons 空 + repack：按「需要重新出包」算有事要做，主色「更新这款」")
+    }
+
+    // 建议句按真实原因出（期望手写：作业 facts.why → 共享文案键），不再一律说「提速」；六种语言都有、三句互不相同
+    func testRepackNoteFollowsRealReason() async throws {
+        let g = try game("0100A")
+        // 还没点过更新、原因带 hostAbi：运行环境约定那句
+        runner.hints = ["0100A": ["hostAbi"]]; model.updateHints = ["0100A": ["hostAbi"]]
+        XCTAssertEqual(model.repackNoteKey(g), "update.repackNote.hostAbi", "原因带 hostAbi：说运行环境的约定变了")
+        // 作业回 repack、why = hostAbi
+        runner.updateDiagnostics = diag(Self.repackHostAbiLine, "repack", why: "hostAbi"); runner.updateLeft = ["hostAbi"]
+        await runUpdate(g)
+        XCTAssertEqual(model.gameUpdate(g)?.why, "hostAbi")
+        XCTAssertEqual(model.repackNoteKey(g), "update.repackNote.hostAbi", "作业说 why = hostAbi：说运行环境的约定变了")
+        // 作业回 repack、why = shaderSource（重编着色器库的原料不在、原件在）
+        runner.hints = ["0100A": ["shader"]]; runner.updateLeft = ["shader"]
+        runner.updateDiagnostics = diag(Self.repackShaderLine, "repack", why: "shaderSource")
+        await runUpdate(g)
+        XCTAssertEqual(model.repackNoteKey(g), "update.repackNote.shaderSource", "作业说 why = shaderSource：说重编要用的游戏文件不在")
+        // 原料、原件都不在 → 找回原件后：沿用那次的 why
+        runner.updateDiagnostics = diag(Self.relinkShaderLine, "relinkSource", why: "shaderSource")
+        await runUpdate(g)
+        XCTAssertFalse(model.repackNoteNeeded(g), "原件还没找回：不给建议句（下一步是先找回原件）")
+        model.relinkSource(g, source: FileManager.default.temporaryDirectory.appendingPathComponent("甲.nsp"))
+        for _ in 0..<300 where model.gameUpdate(g)?.relinked != true { try? await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(model.repackNoteNeeded(g))
+        XCTAssertEqual(model.repackNoteKey(g), "update.repackNote.shaderSource", "找回原件后：照那次的原因说")
+        // 作业没给 why、原因里也没 hostAbi：通用句，不编原因
+        runner.hints = [:]; runner.updateLeft = []
+        runner.updateDiagnostics = diag("要整款重新出包", "repack", why: nil)
+        await runUpdate(g)
+        XCTAssertEqual(model.repackNoteKey(g), "update.repackNote", "不知道原因：通用句")
+        var seen: [String: Set<String>] = [:]
+        for key in ["update.repackNote", "update.repackNote.hostAbi", "update.repackNote.shaderSource"] {
+            for lang in ["zh-Hans", "zh-Hant", "en", "ja", "es", "fr"] {
+                let text = BackendText.launcherText(key, language: lang)
+                XCTAssertFalse(text.hasPrefix("["), "\(key) 缺 \(lang)")
+                if lang != "en" { XCTAssertNotEqual(text, BackendText.launcherText(key, language: "en"), "\(key) 缺 \(lang)（落回英文）") }
+                seen[lang, default: []].insert(text)
+            }
+        }
+        for (lang, texts) in seen { XCTAssertEqual(texts.count, 3, "\(lang)：三种原因三句不同") }
+        XCTAssertFalse(BackendText.launcherText("update.repackNote", language: "zh-Hans").contains("提速"), "通用句不编「提速」")
+    }
+
+    // 黄字和建议不重复：画了按原因的建议句，作业层那条带 action 的黄字不再列；按钮下文字里叫玩家点「重新出包」的只剩一处
+    func testRepackSaidOnce() async throws {
+        let g = try game("0100A")
+        func shown() -> [String] {
+            model.updateIncompleteLines(g) + (model.repackNoteNeeded(g) ? [BackendText.launcherText(model.repackNoteKey(g), language: "zh-Hans")] : [])
+        }
+        func calls(_ lines: [String]) -> Int { lines.map { $0.components(separatedBy: "「重新出包」").count - 1 }.reduce(0, +) }
+        runner.hints = ["0100A": ["hostAbi"]]; model.updateHints = ["0100A": ["hostAbi"]]
+        runner.updateDiagnostics = diag(Self.repackHostAbiLine, "repack", why: "hostAbi") + [["severity": "warning", "code": "update_incomplete", "summary": "没装工具"]]
+        runner.updateLeft = ["hostAbi"]
+        await runUpdate(g)
+        XCTAssertEqual(model.updateIncompleteLines(g), ["没装工具"], "要重出那条黄字由建议句代替，别的黄字照列")
+        XCTAssertEqual(calls(shown()), 0, "文字里不再叫点「重新出包」：只剩建议句下的那颗按钮")
+        // 原件不在：黄字带「重新添加原件…」那条照列（下一步是找回原件），建议句不出；找回后那条黄字收起、换建议句
+        runner.updateDiagnostics = diag(Self.relinkShaderLine, "relinkSource", why: "shaderSource"); runner.updateLeft = ["shader"]; runner.hints = ["0100A": ["shader"]]
+        await runUpdate(g)
+        XCTAssertEqual(model.updateIncompleteLines(g), [Self.relinkShaderLine])
+        XCTAssertEqual(calls(shown()), 1, "原件没找回：只有黄字那一处提到「重新出包」（找回后再点）")
+        model.updateHints = ["0100A": ["hostAbi"]]
+        XCTAssertFalse(model.repackNoteNeeded(g), "原因带 hostAbi 但原件还没找回：不给建议句 + 按钮（下一步是先找回原件）")
+        XCTAssertEqual(calls(shown()), 1, "原因带 hostAbi、原件没找回：仍只有黄字那一处")
+        model.updateHints = ["0100A": ["shader"]]
+        model.relinkSource(g, source: FileManager.default.temporaryDirectory.appendingPathComponent("甲.nsp"))
+        for _ in 0..<300 where model.gameUpdate(g)?.relinked != true { try? await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(model.updateIncompleteLines(g), [], "找回原件后：「原件不在」那条黄字收起")
+        XCTAssertEqual(calls(shown()), 0, "找回原件后：只剩建议句 + 按钮")
+    }
+
+    // 导出 / 推送（作业层 refresh_local 不在游戏页）的黄字原句（pack/jobs/install.py *_ELSEWHERE，照抄）：导出页没有「重新出包」「重新添加原件…」按钮，
+    //   六种语言的显示都不许叫玩家点这两颗按钮，改指去游戏页点「更新这款」；各语言都有自己的译文（不落回英文 / 简中原句）
+    static let exportLines = [
+        "这款的着色器库这次没能重编：游戏库里重编要用的游戏文件不在了。原件还在，到游戏页点「更新这款」，按那里的提示从原件重新出整个包（时间较长）。",
+        "这款的着色器库这次没能重编：游戏库里重编要用的游戏文件和这款的原件都不在了。到游戏页点「更新这款」，按那里的提示先找回这款的原件，再从原件重新出整个包。",
+        "这款要整款重新出包才能更新完（运行环境的约定变了，只换着色器库不够）：原件还在，到游戏页点「更新这款」，按那里的提示从原件重新出整个包（时间较长）。",
+        "这款要整款重新出包才能更新完（运行环境的约定变了，只换着色器库不够），但这款的原件不在了。到游戏页点「更新这款」，按那里的提示先找回这款的原件，再从原件重新出整个包。"]
+
+    func testExportLinesNeverPointAtMissingButtons() {
+        func quoted(_ label: String, _ lang: String) -> String {
+            switch lang {
+            case "en": return "\"" + label + "\""
+            case "es": return "«" + label + "»"
+            case "fr": return "« " + label + " »"
+            default: return "「" + label + "」"
+            }
+        }
+        for line in Self.exportLines {
+            for lang in ["zh-Hans", "zh-Hant", "en", "ja", "es", "fr"] {
+                let shown = BackendText.translate(line, language: lang)
+                if lang != "zh-Hans" { XCTAssertNotEqual(shown, line, "\(lang) 缺译文：\(line)") }
+                if !["zh-Hans", "zh-Hant", "en"].contains(lang) { XCTAssertNotEqual(shown, BackendText.translate(line, language: "en"), "\(lang) 缺译文（落回英文）") }
+                for key in ["update.repackButton", "update.relink"] {
+                    XCTAssertFalse(shown.contains(quoted(BackendText.launcherText(key, language: lang), lang)), "\(lang)：导出页没有「\(key)」按钮，不许叫玩家点它：\(shown)")
+                }
+                XCTAssertTrue(shown.contains(quoted(BackendText.launcherText("update.hint.button", language: lang), lang)), "\(lang)：指去游戏页点「更新这款」：\(shown)")
+            }
+        }
+    }
+
     // ---- 导出确认页：设备行 ----
 
     private func phone(_ device: String, installed: Bool = true, by: PhoneOverview.InstalledBy? = nil, shellCurrent: Bool = true, online: String? = "usb",
@@ -466,6 +607,18 @@ import TestPixels
         try shot(detail(try game("0100A")), "1e_详情区_更新完成带黄字", width: 720, height: 260)
         model.gameUpdates["0100A"] = GameUpdateRun(running: false, incomplete: ["这款要整款重新出包才能更新完"], repack: true)
         try shot(detail(try game("0100A")), "1f_详情区_建议重新出包_带按钮", width: 720, height: 320)
+        // 建议重新出包按真实原因各一句（作业层原句照抄，黄字那条由建议句代替、不重复）：运行环境约定变了 / 重编原料不在 / 原因不明
+        model.updateHints = ["0100A": ["hostAbi"]]
+        model.gameUpdates["0100A"] = GameUpdateRun(running: false, incomplete: [UpdateExportTests.repackHostAbiLine], repack: true,
+                                                   why: "hostAbi", actionLine: UpdateExportTests.repackHostAbiLine)
+        try shot(detail(try game("0100A")), "1g_建议重新出包_运行环境约定变了", width: 720, height: 320)
+        model.updateHints = ["0100A": ["shader"]]
+        model.gameUpdates["0100A"] = GameUpdateRun(running: false, incomplete: [UpdateExportTests.repackShaderLine], repack: true,
+                                                   why: "shaderSource", actionLine: UpdateExportTests.repackShaderLine)
+        try shot(detail(try game("0100A")), "1h_建议重新出包_重编原料不在", width: 720, height: 320)
+        model.updateHints = [:]
+        model.gameUpdates["0100A"] = GameUpdateRun(running: false, incomplete: ["要整款重新出包"], repack: true, actionLine: "要整款重新出包")
+        try shot(detail(try game("0100A")), "1i_建议重新出包_原因不明_通用句", width: 720, height: 320)
     }
 
     private func phone(_ device: String, name: String, kind: String?, by: PhoneOverview.InstalledBy?, installed: Bool = true, cert: Bool? = nil,
@@ -538,6 +691,8 @@ private final class RecordingRunner: JobProcessRunner {
     var failDevice: String?
     var choiceDevice: String?          // install 推到这台时回「装着不止一个 S2Arm、还没选」（直到 phoneChooseApp 选过）
     var updateDiagnostics: [[String: Any]] = []
+    var updateLeft: [String] = []                 // updateGame 结果里还剩的原因（作业层 host_update.game_reasons；hostAbi 换库消不掉，真作业里会留着）
+    var hints: [String: [String]] = [:]           // updateHints 回的逐款原因（真作业每次现判）
     var requests: [[String: Any]] { lock.lock(); defer { lock.unlock() }; return seen }
     func start(executable: URL, arguments: [String], environment: [String: String],
                onLine: @escaping (Data) -> Void, onStderr: @escaping (Data) -> Void,
@@ -561,8 +716,10 @@ private final class RecordingRunner: JobProcessRunner {
                                          ["id": "0100B", "name": "乙", "ready": true, "missing": [], "display": "1.0.0"],
                                          ["id": "0100C", "name": "丙", "ready": true, "missing": [], "display": "1.0.0", "iphoneReady": true, "iphoneExportable": false]], "keys": [:]]
         case "updateGame":
-            event["result"] = ["gameId": request["gameId"] ?? "", "reasons": [String]()]
+            event["result"] = ["gameId": request["gameId"] ?? "", "reasons": updateLeft]
             event["diagnostics"] = updateDiagnostics
+        case "updateHints":
+            event["result"] = ["games": hints.map { ["gameId": $0.key, "reasons": $0.value] }]
         case "batch.create":
             event["result"] = ["batch": ["items": [Any](), "summary": [String: Any]()], "summary": [String: Any]()]
         case "phoneChooseApp":

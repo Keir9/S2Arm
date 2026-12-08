@@ -16,7 +16,7 @@
 #   7 份字体     pack/fonts/make_open_fonts.py 在 Ubuntu 现生成（纯 Python，ci.yml 已在托管机跑过；
 #                来源钉版 + sha256，下载缓存可复用）。若以后生成器改成 Mac 独占，把仓库变量
 #                S2A_FONTS_URL 指向 Release 资产即可，本 workflow 会优先用它；两者都取不到时
-#                「开源替代共享字体」步会报红（bundle_linux.py 自己不核 7 份，不能指望它兜底）。
+#                「开源替代共享字体」步会报红（bundle_ios.py 自己不核 7 份，不能指望它兜底）。
 #   Darling      launchers/linux/build_darling_standalone.sh 在 almalinux:9 容器里从源码编，安装前缀按
 #                脚本哈希 + epoch 缓存。也可把预编前缀打成 tar.zst 放 Release，用仓库变量
 #                S2A_DARLING_URL 覆盖（同样含 bin/darling-run + libexec/darling）；否则第一次要跑完整 ninja。
@@ -100,9 +100,9 @@ jobs:
           for f in \
             launchers/linux/build_portable.sh \
             launchers/linux/build_darling_standalone.sh \
-            launchers/linux/bundle_prepare_linux.py \
-            launchers/linux/bundle_runtime_linux.py \
-            launchers/linux/bundle_linux.py \
+            launchers/linux/bundle_prepare_ios.py \
+            launchers/linux/bundle_runtime_ios.py \
+            launchers/linux/bundle_ios.py \
             pack/fonts/make_open_fonts.py \
             services/systemdata/make_tzdata.sh; do
             [ -f "$f" ] || { echo "::error::缺少 $f（build_portable.sh 要先合入）"; exit 1; }
@@ -199,7 +199,7 @@ jobs:
 
       - name: 开源替代共享字体（7 份 .bfttf；或从 S2A_FONTS_URL 取资产）
         # 字体不是 Mac 独占：make_open_fonts.py 只用 fontTools + skia-pathops，ci.yml 一直这么生成。
-        # 没有字体时 bundle_linux.py 只会在复制阶段收下空目录，最后游戏内缺字形；Windows 的 bundle_win.py 才会硬拦 7 份，
+        # 没有字体时 bundle_ios.py 只会在复制阶段收下空目录，最后游戏内缺字形；Windows 的 bundle_win.py 才会硬拦 7 份，
         # 所以这里自己核数量，别等到出包后才发现。
         env:
           S2A_OPENFONTS_CACHE: ${{ runner.temp }}/openfonts-cache
@@ -249,7 +249,7 @@ jobs:
           fi
           "$PY/bin/python3" --version
           # capstone/lz4/numpy/Pillow/zstandard 全部只用 manylinux wheel；装完整个根目录交给
-          # bundle_runtime_linux.py 原样复制。--no-cache-dir 避免把 pip 缓存写进随包运行时。
+          # bundle_runtime_ios.py 原样复制。--no-cache-dir 避免把 pip 缓存写进随包运行时。
           "$PY/bin/python3" -m pip install --disable-pip-version-check --no-cache-dir \
             --only-binary=:all: -r launchers/macos/requirements-runtime.txt
           "$PY/bin/python3" - <<'PY'
@@ -299,7 +299,7 @@ jobs:
 
       - name: 预编 C 改写器的钉版源码（build_portable 的 rsync 会保留它）
         # rewriter 依赖不自动下载：build_portable.sh 把仓库同步到 $OUT/src 时 --exclude build，
-        # 所以先在 $OUT/src/build/rewriter-deps 放好，容器里的 bundle_prepare_linux.py 就能按
+        # 所以先在 $OUT/src/build/rewriter-deps 放好，容器里的 bundle_prepare_ios.py 就能按
         # pack/rewriter.py dependency_dir() 找到。不要改 build_portable.sh。
         run: |
           set -euxo pipefail
@@ -424,13 +424,13 @@ jobs:
         run: |
           set -euxo pipefail
           rm -rf build/linux/runtime
-          python3 launchers/linux/bundle_runtime_linux.py build/linux/runtime \
+          python3 launchers/linux/bundle_runtime_ios.py build/linux/runtime \
             --python build/linux/python \
             --zstd "$OUT/zstd"
           cat build/linux/runtime/Runtime/versions.json
 
       - name: 组装 AppDir 并打 AppImage
-        # bundle_linux.py 还会核 ThirdParty/Impactor/plumesign 的 SHA-256（pack/jobs/impactor.py BUNDLED_LINUX）；
+        # bundle_ios.py 还会核 ThirdParty/Impactor/plumesign 的 SHA-256（pack/jobs/impactor.py BUNDLED_LINUX）；
         # build_portable 现编的 plumesign 哈希不符时是工具链/钉版变了，要更新 pin，不要绕过检查。
         # --tools 带的是 ipsw / 7z（解开 Apple Metal Toolchain 用）；Apple 工具链本身仍由玩家同意许可后现下。
         run: |
@@ -446,7 +446,7 @@ jobs:
           else
             echo "::warning::没有 Tzdata/output，本次不传 --tzdata：AppImage 可用但出包阶段会报缺时区数据"
           fi
-          python3 launchers/linux/bundle_linux.py build/linux/S2ArmAppDir \
+          python3 launchers/linux/bundle_ios.py build/linux/S2ArmAppDir \
             --launcher "$OUT/launcher" \
             --runtime build/linux/runtime/Runtime \
             --shell build/linux/Shell \

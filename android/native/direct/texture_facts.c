@@ -57,12 +57,36 @@ static const struct { uint32_t target; const char *name; int layers_kind; } g_ta
     { NVN_TEXTURE_TARGET_BUFFER, "buffer", LAYERS_ONE },
 };
 
+// 表内名字的多项式散列（基数 89）在下面的槽中互不冲突。槽存规范下标 + 1，
+// 0 表示空槽。RECTANGLE 与 2D 同名，只登记首次出现的下标。命中后仍逐字核实，
+// 未知名字即使碰到占用的槽也不会得到身份。宿主测试枚举正向表核对全部槽位。
+static unsigned name_hash(const char *name, size_t limit) {
+    unsigned h = 0;
+    for (size_t i = 0; i < limit && name[i]; i++) h = h * 89u + (unsigned char)name[i];
+    return h;
+}
+static const uint8_t target_by_hash[64] = {
+    [45] = 1, [6] = 2, [31] = 3, [9] = 4, [50] = 5, [43] = 6,
+    [39] = 7, [23] = 8, [19] = 9, [18] = 11,
+};
+static const uint8_t format_by_hash[256] = {
+    [11] = 1, [73] = 2, [194] = 3, [48] = 4, [39] = 5, [202] = 6,
+    [8] = 7, [153] = 8, [7] = 9, [229] = 10, [135] = 11, [245] = 12,
+    [218] = 13, [24] = 14, [41] = 15, [151] = 16, [21] = 17, [184] = 18,
+    [246] = 19, [55] = 20, [165] = 21, [1] = 22, [3] = 23, [113] = 24,
+    [253] = 25, [59] = 26, [4] = 27, [114] = 28, [214] = 29, [121] = 30,
+    [183] = 31, [224] = 32, [78] = 33, [110] = 34, [56] = 35, [166] = 36,
+    [10] = 37, [217] = 38, [222] = 39, [152] = 40,
+};
+
 // 身份编码用：名字 → 稳定小整数。未知名字返回 -1（编码方必须明确失败，不截断、不猜）。
 int s2a_nvn_texture_target_index(const char *name, uint8_t *out) {
     if (!name || !out) return -1;
-    for (size_t i = 0; i < sizeof g_targets / sizeof g_targets[0]; i++)
-        if (!strcmp(g_targets[i].name, name)) { *out = (uint8_t)i; return 0; }
-    return -1;
+    unsigned slot = name_hash(name, S2A_TEX_SAMPLER_MAX) % sizeof target_by_hash;
+    unsigned entry = target_by_hash[slot];
+    if (!entry || strcmp(g_targets[entry - 1].name, name)) return -1;
+    *out = (uint8_t)(entry - 1);
+    return 0;
 }
 
 int s2a_nvn_texture_target_at(uint8_t index, const char **name) {
@@ -73,9 +97,11 @@ int s2a_nvn_texture_target_at(uint8_t index, const char **name) {
 
 int s2a_nvn_texture_format_index(const char *name, uint16_t *out) {
     if (!name || !out) return -1;
-    for (size_t i = 0; i < sizeof g_formats / sizeof g_formats[0]; i++)
-        if (!strcmp(g_formats[i].name, name)) { *out = (uint16_t)i; return 0; }
-    return -1;
+    unsigned slot = name_hash(name, S2A_TEX_FORMAT_MAX) % sizeof format_by_hash;
+    unsigned entry = format_by_hash[slot];
+    if (!entry || strcmp(g_formats[entry - 1].name, name)) return -1;
+    *out = (uint16_t)(entry - 1);
+    return 0;
 }
 
 static const char *format_name(uint32_t f) {
@@ -182,8 +208,8 @@ int s2a_nvn_default_texture_fact(int64_t id, int32_t pool_base, uint32_t pool_n,
     const int in_pool = pool_base >= 0 && id >= pool_base && (uint64_t)(id - pool_base) < pool_n;
     if (!out) return in_pool;
     memset(out, 0, sizeof *out);
-    snprintf(out->format, sizeof out->format, "Unknown");
-    snprintf(out->sampler_type, sizeof out->sampler_type, "%s", in_pool ? "1d" : "2d");
+    memcpy(out->format, "Unknown", sizeof "Unknown");
+    memcpy(out->sampler_type, in_pool ? "1d" : "2d", sizeof "2d");
     out->is_buffer = 0;
     out->normalized = in_pool ? 0 : 1;
     out->array_length = 1;

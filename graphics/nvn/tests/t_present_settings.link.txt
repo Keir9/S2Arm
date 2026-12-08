@@ -1,6 +1,6 @@
 # 上屏设置矩阵的链接清单：由 graphics/nvn/tests/t_present_settings_closure.py 按链接器实算生成，不要手改（改了也会被构建核对拦住）。
 # 构建（t_present_settings.sh）只编、只链 src 行；门禁按本清单的路径算 present_settings_test / present_settings_env_test 的输入。
-# 候选 108 个源文件，闭包 98 个。
+# 候选 109 个源文件，闭包 98 个。
 src graphics/track/glue.c
 src graphics/track/track.c
 src ios/cheats_parse.m
@@ -113,6 +113,7 @@ hdr ios/pad_order_file.h
 hdr ios/s2a_l10n.h
 hdr macos/cheat_panel.h
 hdr macos/controller_view.h
+hdr macos/dock_icon.h
 hdr macos/hid_generic.h
 hdr macos/hid_pad.h
 hdr macos/hid_pro_parse.h
@@ -172,6 +173,7 @@ hdr runtime/src/as_type.h
 hdr runtime/src/det_mring.h
 hdr runtime/src/dev_facilities.h
 hdr runtime/src/far_slow.h
+hdr runtime/src/fatal_pipe_ring.inc
 hdr runtime/src/guest_main.h
 hdr runtime/src/imgpack.h
 hdr runtime/src/loader.h
@@ -180,10 +182,12 @@ hdr runtime/src/reloc_class.h
 hdr runtime/src/ro_find.h
 hdr runtime/src/selfsign_certs.inc
 hdr runtime/src/snap_memfile.h
+hdr runtime/src/snapalias.h
 hdr runtime/src/snapfile.h
 hdr runtime/src/snapfmt.h
 hdr runtime/src/span_seed.inc
 hdr runtime/src/thread_wait_diag.inc
+hdr runtime/src/xs_frame.h
 lib graphics/dsx/gal_colorround.c
 lib graphics/dsx/gal_colorround.h
 lib graphics/dsx/gal_spill.c
@@ -242,6 +246,7 @@ lib graphics/nvn/gfx/nvn/nvn2.c
 lib graphics/nvn/gfx/nvn/nvn2.h
 lib graphics/nvn/gfx/nvn/nvn2_cmd.h
 lib graphics/nvn/gfx/nvn/nvn2_codec.c
+lib graphics/nvn/gfx/nvn/nvn2_vi.c
 lib graphics/nvn/gfx/nvn/nvn_advblend.inc
 lib graphics/nvn/gfx/nvn/nvn_advblend_gen.inc
 lib graphics/nvn/gfx/nvn/nvn_backend.h
@@ -268,6 +273,7 @@ lib graphics/nvn/gfx/nvn/nvn_geometry.inc
 lib graphics/nvn/gfx/nvn/nvn_gpu_busy.h
 lib graphics/nvn/gfx/nvn/nvn_hdr_policy.h
 lib graphics/nvn/gfx/nvn/nvn_hmap.h
+lib graphics/nvn/gfx/nvn/nvn_host_wait_lock.h
 lib graphics/nvn/gfx/nvn/nvn_hybrid.inc
 lib graphics/nvn/gfx/nvn/nvn_key.h
 lib graphics/nvn/gfx/nvn/nvn_link_backoff.h
@@ -312,6 +318,7 @@ lib graphics/nvn/gfx/nvn/nvn_warm.h
 lib graphics/nvn/gfx/nvn/nvn_xqueue.inc
 lib graphics/nvn/gfx/nvn/pso_archive.h
 lib graphics/nvn/gfx/nvn/rt_demote.h
+lib graphics/nvn/gfx/nvn/s2a_warm.h
 lib graphics/nvn/gfx/nvn/shader_overlay.h
 lib graphics/nvn/gfx/nvn/tensor_widen.h
 lib graphics/nvn/gfx/nvn/vp_prog_pick.h

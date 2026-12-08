@@ -211,10 +211,26 @@ def remap_env(environ, long_root, short_root):
     return changed
 
 
+# 工作区内部最深的相对路径按这个留（12-05 Windows 实机一款中型游戏整单实测：作业目录下最深 159 字符，
+#   …\Android\<程序号>\roots\t<程序号>@dp-<16>\direct-profile\…\shader_map.tsv.conflicts.tsv；另留 41 余量给更深的 romfs 路径）。
+DEPTH = 200
+MAX_PATH = 260
+
+
+def needed(paths):
+    """要不要短入口：任一工作区的绝对路径加上内部最深的相对路径会到 MAX_PATH 才要。
+    够短就不建——联接让每次路径操作慢约 8 倍（Windows 实机实测 isdir / isfile 5 → 39 微秒），10 路并行抽取时
+    整段 18.6 → 64–100 秒（Windows 出包慢根因，12-04）；玩家游戏库多半在浅目录，原先一律走联接白白慢一倍多"""
+    return any(len(ntpath.abspath(str(p))) + DEPTH >= MAX_PATH for p in paths if p)
+
+
 def enter(*paths):
-    """给这些工作区建短入口；→ {原路径: 短路径}，建不了 → None（已打印原因）。设 S2A_SHORT_ROOTS，进程退出时拆"""
-    import _winapi
+    """给这些工作区建短入口；→ {原路径: 短路径}，不需要（路径够短，见 needed）或建不了 → None（已打印原因）。设 S2A_SHORT_ROOTS，进程退出时拆"""
     full = [ntpath.abspath(str(p)) for p in paths if p]
+    if not needed(full):
+        print(f"工作区路径够短（最长 {max(map(len, full), default=0)} 字符），直接用原路径、不建短入口", file=sys.stderr)
+        return None
+    import _winapi
     root = entry_dir()
     if not root:
         print("【黄】没有 LOCALAPPDATA，建不了短路径入口，仍用长路径", file=sys.stderr)

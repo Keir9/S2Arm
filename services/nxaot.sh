@@ -28,15 +28,13 @@ O=$B/$RID-$K
 #   命中不拿锁（成品目录 mv 原子到位，看见就是完整的）；没命中才拿本键的锁，拿到后再看一次（别人刚编完就直接用）。持锁进程死了接管
 hit() { [ -s "$O/libs2a_cs.a" ] && [ -s "$O/ldflags.txt" ] && [ -d "$O/rt" ]; }   # 缺 rt/ = 11-25 前的旧式条目（链接参数写死编译者 HOME 下 NuGet 包的绝对路径），按没命中重编
 if ! hit; then
-  until mkdir "$B/.lock-$RID-$K" 2>/dev/null; do p=$(cat "$B/.lock-$RID-$K/pid" 2>/dev/null || true); [ -n "$p" ] && ! kill -0 "$p" 2>/dev/null && rm -rf "$B/.lock-$RID-$K"; sleep 0.5; done
-  echo $$ > "$B/.lock-$RID-$K/pid"; trap 'rm -rf "$B/.lock-$RID-$K"' EXIT
+  source "$ROOT/tools/plock.sh"; plock_take "$B/.lock-$RID-$K.flock" - || { say "🔴 nxaot：取不到编译锁"; exit 1; }   # 内核文件锁（tools/plock.sh）：持锁者退出（含 kill -9）内核即放锁；原 mkdir 锁在「建了锁目录、还没写 pid」时被杀会让后来者永远干等
 fi
 if ! hit; then
     # 同时在编的不超过 S2A_NXAOT_BUILDS（缺省 2）份：ilc 一份吃满多核，各线树键各不相同时一起编会把整机压到负载 100+（10-21 01:0x 实测 110 / 18 核，门禁各步撞墙钟超时）
+    #   构建槽也是内核文件锁（tools/plock.sh）：槽 i = $B/.build-<i>.flock，持有者退出（含 kill -9）即放，进程结束自动归还
     nb=${S2A_NXAOT_BUILDS:-2}; slot=; until [ -n "$slot" ]; do for i in $(seq 1 "$nb"); do
-      if mkdir "$B/.build-$i" 2>/dev/null; then echo $$ > "$B/.build-$i/pid"; slot=$B/.build-$i; break; fi
-      p=$(cat "$B/.build-$i/pid" 2>/dev/null || true); [ -n "$p" ] && ! kill -0 "$p" 2>/dev/null && rm -rf "$B/.build-$i"; done; [ -n "$slot" ] || sleep 1; done
-    trap 'rm -rf "$B/.lock-$RID-$K" "$slot"' EXIT
+      r=0; plock_take "$B/.build-$i.flock" 0 || r=$?; [ $r = 0 ] && { slot=$i; break; }; [ $r = 2 ] && { say "🔴 nxaot：构建槽锁打不开（$B/.build-$i.flock）"; exit 1; }; done; [ -n "$slot" ] || sleep 1; done
     say "nxaot：编 $RID NativeAOT 静态库（键 ${K}）→ ${O}"; t0=$(date +%s)
     rm -rf "$O.tmp"; mkdir -p "$O.tmp"
     timeout 1200 "$DN" publish "$ROOT/services/aot/S2A.Aot.csproj" -c Release -r "$RID" -nodeReuse:false -p:UseSharedCompilation=false \

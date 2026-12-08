@@ -48,6 +48,15 @@ public sealed partial class EnvironmentWindow
         try
         {
             if (!File.Exists(PendingInstall)) return;
+            // 安装程序还在装（12-06 D-ZMSG：开始复制文件 4 秒后旧版又被拉起，读 installer.log 被占就判「没装上」，玩家再点更新又起第二个安装程序；
+            //   这时本进程还占着安装目录，会让安装真失败）：标记留着、直接让位退出，装完脚本会拉起新版、由新版判装没装上。
+            //   只认刚点过更新的标记（UpdateClient.InstallerYieldWindow 内），过了这段就照常判，免得别的程序占着日志让启动器永远打不开
+            if (UpdateClient.InstallerStillRunning(File.GetLastWriteTimeUtc(PendingInstall), DateTime.UtcNow, InstallerLog))
+            {
+                UpdateLog.Write(Path.Combine(privateRoot, "logs", "update.log"), "安装程序还在装（installer.log 正被写）：本次启动让位退出，装完会拉起新版");
+                ExitForInstaller();
+                return;
+            }
             using var doc = JsonDocument.Parse(File.ReadAllText(PendingInstall));
             target = doc.RootElement.TryGetProperty("version", out var v) ? v.GetString() ?? "" : "";
             File.Delete(PendingInstall);
@@ -335,6 +344,11 @@ public sealed partial class EnvironmentWindow
 
     private async Task DownloadUpdateAsync()
     {
+        if (!OperatingSystem.IsWindows())
+        {
+            Fail("update_failed", "Linux 版还不能在应用里自动更新：请到发布页下载新版。");   // 应用内更新只接了 Windows 的安装包（NetSparkle）
+            return;
+        }
         if (updateProgress.Length > 0) return;
         updateFailure = ""; updateFailureMessage = ""; updateProgress = T("update.downloading").Replace("{0}", "0"); Render();
         SaveUpdateNotes();

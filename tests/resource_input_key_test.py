@@ -117,5 +117,34 @@ class ChangedWhileHashing(unittest.TestCase):
         self.assertIn('【黄】', err); self.assertIn('romfs/a', err)
 
 
+class SharedAocLink(unittest.TestCase):
+    """⑧ 一键出包 --consume（rik.SHARED）：产物根 aoc/ 里是指向解包那一份的绝对软链（clonedir --link）→ 按目标普通文件算，键与同字节真文件的根相同；
+    负对照：不带开关时软链照旧拒绝（ValueError）。期望手写"""
+    def setUp(self):
+        self.t = tempfile.TemporaryDirectory(prefix='rik-aoc-'); b = Path(self.t.name)
+        self.real, self.link = b / 't0100aaaa@real', b / 't0100aaaa@link'
+        for r in (self.real, self.link):
+            (r / 'exefs').mkdir(parents=True); (r / 'exefs/main').write_bytes(b'MAIN' * 100)
+            (r / 'romfs').mkdir(); (r / 'romfs/a').write_bytes(b'a' * 1000)
+            (r / 'aoc/1').mkdir(parents=True)
+        data = os.urandom(200 * 1024)
+        (self.real / 'aoc/1/data').write_bytes(data)
+        (b / 'extract/aoc/1').mkdir(parents=True); (b / 'extract/aoc/1/data').write_bytes(data)
+        os.symlink(b / 'extract/aoc/1/data', self.link / 'aoc/1/data')
+        self.saved = rik.SHARED
+
+    def tearDown(self):
+        rik.SHARED = self.saved; self.t.cleanup()
+
+    def test_link_counts_as_target(self):
+        rik.SHARED = True
+        self.assertEqual(rik.resource_key(self.link), rik.resource_key(self.real), '⑧ 软链按目标普通文件算：键与同字节真文件根相同')
+
+    def test_link_rejected_without_consume(self):
+        rik.SHARED = False
+        with self.assertRaises(ValueError):
+            rik.resource_key(self.link)
+
+
 if __name__ == '__main__':
     unittest.main()

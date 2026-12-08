@@ -731,6 +731,61 @@ class LibraryTest(unittest.TestCase):
             direct_library.describe_pack(str(pack), str(self.base / 'bad.json'), str(self.identity))
         self.assertFalse((self.base / 'bad.json').exists())
 
+    def test_describe_without_byte_check(self):
+        """一遍出包（12-05）：刚由同一单 make_pack 出好的包，describe --no-byte-check 不再整读重算摘要，
+        结果与全量核对相同；文件缺、长度不符照样拒；同长度改内容不查（调用方担保，见 describe_pack 说明）"""
+        self.build()
+        pack = self.write_direct_pack(self.base / 'pack')
+        full, quick = self.base / 'full.json', self.base / 'quick.json'
+        direct_library.describe_pack(str(pack), str(full), str(self.identity))
+        direct_library.describe_pack(str(pack), str(quick), str(self.identity), byte_check=False)
+        self.assertEqual(quick.read_bytes(), full.read_bytes())
+        cli = self.base / 'quick-cli.json'
+        command = subprocess.run([sys.executable, str(TOOLS / 'direct_library.py'), 'describe', '--no-byte-check',
+                                  '--pack', str(pack), '--identity', str(self.identity), '--descriptor', str(cli)],
+                                 capture_output=True, text=True)
+        self.assertEqual(command.returncode, 0, command.stderr)
+        self.assertEqual(cli.read_bytes(), full.read_bytes())
+        game = pack / 'romfs/game.txt' if (pack / 'romfs/game.txt').exists() else next(
+            p for p in pack.rglob('*') if p.is_file() and p.suffix not in ('.json', '.tsv'))
+        original = game.read_bytes()
+        game.write_bytes(original + b'!')
+        with self.assertRaises(direct_library.LibraryError):
+            direct_library.describe_pack(str(pack), str(self.base / 'size.json'), str(self.identity), byte_check=False)
+        game.write_bytes(bytes([original[0] ^ 1]) + original[1:])
+        direct_library.describe_pack(str(pack), str(self.base / 'same-size.json'), str(self.identity), byte_check=False)
+        with self.assertRaises(direct_library.LibraryError):
+            direct_library.describe_pack(str(pack), str(self.base / 'same-size-full.json'), str(self.identity))
+        game.unlink()
+        with self.assertRaises(direct_library.LibraryError):
+            direct_library.describe_pack(str(pack), str(self.base / 'gone.json'), str(self.identity), byte_check=False)
+
+    def test_describe_consume_allows_only_shared_raw_links(self):
+        """一键出包 --consume：make_pack 把原始 RomFS / 追加内容软链进包（同一作业刚写，--no-byte-check）。期望手写：
+        开 S2A_CONSUME 时 romfs/ 下一个文件换成指向包外同字节文件的软链照样通过；不开开关、或做全量核对都拒；
+        直连库里的文件换成软链，开了开关也拒（防包外的库顶替）"""
+        self.build()
+        pack = self.write_direct_pack(self.base / 'pack')
+        rows = [line.split('\t')[0] for line in (pack / 'index.tsv').read_text().splitlines() if line]
+        raw = next(r for r in rows if r.startswith('romfs/'))
+        lib = next(r for r in rows if r.startswith(direct_library.DIRECT_PREFIX))
+        def relink(rel):
+            path = pack / rel; outside = self.base / ('outside-' + rel.replace('/', '_'))
+            outside.write_bytes(path.read_bytes()); path.unlink(); os.symlink(outside, path)
+            return path, outside
+        raw_path, raw_out = relink(raw)
+        with patch.dict(os.environ, {'S2A_CONSUME': '1'}):
+            direct_library.describe_pack(str(pack), str(self.base / 'shared.json'), str(self.identity), byte_check=False)
+            with self.assertRaises(direct_library.LibraryError):
+                direct_library.describe_pack(str(pack), str(self.base / 'shared-full.json'), str(self.identity))
+        with patch.dict(os.environ, {'S2A_CONSUME': ''}):
+            with self.assertRaises(direct_library.LibraryError):
+                direct_library.describe_pack(str(pack), str(self.base / 'no-consume.json'), str(self.identity), byte_check=False)
+        relink(lib)
+        with patch.dict(os.environ, {'S2A_CONSUME': '1'}):
+            with self.assertRaises(direct_library.LibraryError):
+                direct_library.describe_pack(str(pack), str(self.base / 'lib-link.json'), str(self.identity), byte_check=False)
+
     def test_build_writes_the_contract_layout_and_verifies(self):
         result = self.build()
         self.assertEqual(result['entries'], 1)

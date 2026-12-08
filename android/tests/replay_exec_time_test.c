@@ -55,7 +55,6 @@ int nvn_plat_flag(const char *name, int dflt) {
     return dflt;
 }
 void nvn_plat_safepoint(void) {}
-void rp_ub_fill_fence(uint64_t addr, uint64_t len) { (void)addr; (void)len; }   // 停驻前收尾（replay_quiesce）：本单测不跑异步常量缓冲填充
 static const char *g_unimpl_name;
 uint64_t nvn_unimpl(const char *cls, const char *name, const void *site) { (void)cls; (void)site; g_unimpl_name = name; return 1; }
 
@@ -108,7 +107,7 @@ int rp_op_update_ub_gpu(nvn_gpu_cmd c, const void *a, const void *rec) { (void)c
 int rp_op_copy_b2b_gpu(nvn_gpu_cmd c, const void *a, const void *rec) { (void)c; (void)a; (void)rec; return 0; }
 int rp_op_clear_buf_gpu(nvn_gpu_cmd c, const p_clear_buf *cb, const void *rec) { (void)c; (void)cb; (void)rec; return 0; }
 void rp_draw_stats(uint64_t *draws, uint64_t *skips) { if (draws) *draws = 0; if (skips) *skips = 0; }
-void rp_dispatch(nvn_gpu_cmd c, const p_dispatch *dp, const void *rec) { (void)c; (void)dp; (void)rec; }
+void rp_dispatch(nvn_gpu_cmd c, const p_dispatch *dp, const void *rec) { (void)c; (void)dp; (void)rec; g_vt += 2 * MS; rp_perf_add(RP_PERF_DISP_TOT_NS, 2 * MS); }   // 派发替身：2 毫秒，同生产记整段
 // OP_MULTI_DRAW（main 新增的整段间接计数多绘）在 rp_draw.c：本测试不测它，给个空实现闭合链接。
 void rp_multi_draw(nvn_gpu_cmd c, const p_multi_draw *m, const void *rec) { (void)c; (void)m; (void)rec; }
 void rp_debug_dump_poll(uint64_t *fence) { (void)fence; }
@@ -129,6 +128,17 @@ void rp_buf_gpu_write_land_from(uint64_t pool_key, uint64_t id, int ok, const ui
 void rp_buf_frame_flip(void) {}
 void rp_buf_hold_begin(void) {}   // 本测试只测计时：回放窗口（池销毁的镜像缓冲延后放）在 t_nvn_replay / 隔离夹具里测
 void rp_buf_hold_end(void) {}
+// 回放核心与 S2Harmony 合成一份后 rp_exec.c 多引用的外部件（本测试只测计时，全给空实现）
+void rp_tex_hold_begin(void) {}
+void rp_tex_hold_end(void) {}
+void rp_pass_flags_refresh(void) {}
+void rp_buf_gpu_write_land_ex2(uint64_t pool_key, uint64_t id, int ok, const uint8_t *staged, int late) { (void)pool_key; (void)id; (void)ok; (void)staged; (void)late; }
+uint64_t s2a_guest_tick_hz(void) { return 19200000; }
+int s2a_hle_cmdshadow_quar_frames;
+void nvn_gpu_barrier_note(nvn_gpu_cmd c, uint32_t bits) { (void)c; (void)bits; }
+int nvn_gpu_cmd_pass_cut_ok(nvn_gpu_cmd c) { (void)c; return 0; }
+static int g_fill_full; static uint64_t g_fill_vt;   // 整个地址空间的收回：次数、最近一次的虚拟钟（停驻前 replay_quiesce 与提交返回前各会调）
+void rp_ub_fill_fence(uint64_t addr, uint64_t len) { if (!addr && len == UINT64_MAX) { g_fill_full++; g_fill_vt = g_vt; } }
 
 // 「干活」的三条命令：每执行一条推进虚拟钟 1 毫秒。推进只发生在替身里：
 //   回放实现无论嵌套几层都不许让时间自己走，所以「时间过了多少」就是「干了几件活」。
@@ -147,8 +157,11 @@ void rp_draw(nvn_gpu_cmd c, const p_draw *dr, const p_draw_idx *di, const void *
     if (!g_draw_plan) { g_vt += MS; return; }
     int first = g_draw_n++ == 0;
     g_vt += MS / 2; rp_perf_add(RP_PERF_D_PROG, MS / 2);                                            // 取程序
+    g_vt += MS / 4; rp_perf_add(RP_PERF_D_PREP, MS / 4);                                            // 顶点流与索引
+    g_vt += MS / 2; rp_perf_add(RP_PERF_D_TEX, MS / 2);                                             // 取贴图视图
     if (first) { g_vt += MS; rp_perf_add(RP_PERF_D_PASS, MS); }                                     // 开通道
     if (first) { g_vt += MS; rp_perf_add(RP_PERF_D_PIPE, MS); rp_perf_add(RP_PERF_D_PGET, MS / 2); } // 取管线（其中后端取与设是子项，不另走钟）
+    g_vt += MS / 4; rp_perf_add(RP_PERF_D_DYN, MS / 4);                                             // 动态状态
     g_vt += MS; rp_perf_add(RP_PERF_D_BIND, MS);                                                    // 绑定
     g_vt += MS; rp_perf_add(RP_PERF_D_DRAW, MS);                                                    // 后端绘制
     g_vt += MS / 2; rp_perf_add(RP_PERF_D_TAIL, MS / 2);                                            // 收尾
@@ -159,6 +172,7 @@ void rp_draw(nvn_gpu_cmd c, const p_draw *dr, const p_draw_idx *di, const void *
 static void put_hdr(uint8_t *b, uint32_t op, uint32_t size) { op_hdr h = {op, size}; memcpy(b, &h, sizeof h); }
 static void put_work(uint8_t *b, uint32_t op) { put_hdr(b, op, 8); }   // 不带载荷的「干活」记录：OP_UPDATE_UB / OP_DRAW / OP_SET_RT
 static void put_call(uint8_t *b, const uint8_t *target) { put_hdr(b, OP_CALL, 16); uint64_t t = (uint64_t)(uintptr_t)target; memcpy(b + 8, &t, 8); }
+static void put_disp(uint8_t *b) { _Static_assert(sizeof(p_dispatch) % 8 == 0, "记录 8 字节对齐"); put_hdr(b, OP_DISPATCH, (uint32_t)(8 + sizeof(p_dispatch))); memset(b + 8, 0, sizeof(p_dispatch)); }
 static void put_end(uint8_t *b) { put_hdr(b, OP_END, 8); }
 
 // 回放一次命令列表，取走本帧的帧级账（与 rp_present 取账同一个入口），返回回放耗时（纳秒）。
@@ -172,15 +186,16 @@ static uint64_t run_frame(const uint8_t *list, uint64_t *draws, uint64_t *subs) 
 }
 
 // ---------- 长帧归因的手算期望（纳秒）----------
-// 3 笔绘制：每笔都是「取程序 0.5 → 绑定 1 → 后端绘制 1 → 收尾 0.5」；
+// 3 笔绘制：每笔都是「取程序 0.5 → 顶点流 0.25 → 取贴图 0.5 → 动态状态 0.25 → 绑定 1 → 后端绘制 1 → 收尾 0.5」= 4；
 // 第 1 笔另有「开通道 1」「取管线 1（其中后端取与设 0.5，嵌套在里面，只细分不进合计）」。
-// 整帧另有 2 毫秒没归因的活（两条 OP_UPDATE_UB）→ 帧回放 = 11 + 2 = 13 毫秒。
+// 另有 1 次派发 2 毫秒：分项和 = 3 × 4 + 开通道 1 + 取管线 1 + 派发 2 = 16 毫秒。
+// 整帧另有 2 毫秒没归因的活（两条 OP_UPDATE_UB）→ 帧回放 = 16 + 2 = 18 毫秒。
 static const uint64_t k_attr[RP_FR_N] = {
-    [RP_FR_PROG] = 1500000, [RP_FR_PASS] = 1000000, [RP_FR_PIPE] = 1000000, [RP_FR_PGET] = 500000,
+    [RP_FR_PROG] = 1500000, [RP_FR_PREP] = 750000, [RP_FR_TEX] = 1500000, [RP_FR_DYN] = 750000, [RP_FR_DISP] = 2000000, [RP_FR_PASS] = 1000000, [RP_FR_PIPE] = 1000000, [RP_FR_PGET] = 500000,
     [RP_FR_BIND] = 3000000, [RP_FR_DRAW] = 3000000, [RP_FR_TAIL] = 1500000, [RP_FR_PLC] = 0,
 };
 static const char *const k_attr_name[RP_FR_N] = {
-    "取程序", "开通道", "取管线", "后端取设", "绑定", "后端绘制", "收尾", "管线缓存写盘",
+    "取程序", "顶点流", "取贴图", "开通道", "取管线", "后端取设", "动态状态", "绑定", "后端绘制", "收尾", "派发", "管线缓存写盘",
 };
 // 逐项核对（一项一条检查；红时打出期望 → 实测，负对照就红在这几条上）。
 static void check_attr(const char *tag, const uint64_t fr[RP_FR_N]) {
@@ -255,21 +270,21 @@ int main(int argc, char **argv) {
     // ⑥ 长帧归因（平铺）：3 笔绘制 + 第 1 笔里的 1 次开通道 / 1 次取管线 + 2 条没归因的活。
     //    分项各按手算值只记一次；分项和 11 毫秒 ≤ 帧回放 13 毫秒（2 毫秒是还没归因的活）。
     g_draw_plan = 1;
-    uint8_t attr[48];
+    uint8_t attr[48 + 8 + sizeof(p_dispatch)];
     put_work(attr, OP_DRAW); put_work(attr + 8, OP_DRAW); put_work(attr + 16, OP_DRAW);
-    put_work(attr + 24, OP_UPDATE_UB); put_work(attr + 32, OP_UPDATE_UB); put_end(attr + 40);
+    put_work(attr + 24, OP_UPDATE_UB); put_work(attr + 32, OP_UPDATE_UB); put_disp(attr + 40); put_end(attr + 48 + sizeof(p_dispatch));
     uint64_t fr[RP_FR_N];
     rp_fr_perf_take(fr);   // 归因用例开始前先清一次（起点的账不属于这一帧；正常实现本来就是 0）
     g_draw_n = 0;
     uint64_t aex = run_frame(attr, &draws, &subs);
     rp_fr_perf_take(fr);   // 帧边界取一次（与 rp_present 同一个取法）
     {
-        uint64_t sum = fr[RP_FR_PROG] + fr[RP_FR_PASS] + fr[RP_FR_PIPE] + fr[RP_FR_BIND] + fr[RP_FR_DRAW] + fr[RP_FR_TAIL];
-        printf("[6] 长帧归因（平铺 3 笔 + 开通道 / 取管线各 1 次）：期望 分项和 11.000 ≤ 回放 13.000 毫秒 → 实测 分项和 %.3f ≤ 回放 %.3f 毫秒（绘制 %llu 笔）\n",
+        uint64_t sum = fr[RP_FR_PROG] + fr[RP_FR_PREP] + fr[RP_FR_TEX] + fr[RP_FR_PASS] + fr[RP_FR_PIPE] + fr[RP_FR_DYN] + fr[RP_FR_BIND] + fr[RP_FR_DRAW] + fr[RP_FR_TAIL] + fr[RP_FR_DISP];
+        printf("[6] 长帧归因（平铺 3 笔 + 开通道 / 取管线各 1 次）：期望 分项和 16.000 ≤ 回放 18.000 毫秒 → 实测 分项和 %.3f ≤ 回放 %.3f 毫秒（绘制 %llu 笔）\n",
                (double)sum / 1e6, (double)aex / 1e6, (unsigned long long)draws);
-        CHECK(aex == 13 * MS);   // 11 毫秒归因 + 2 毫秒没归因的活
+        CHECK(aex == 18 * MS);   // 16 毫秒归因 + 2 毫秒没归因的活
         CHECK(draws == 3);
-        CHECK(sum == 11 * MS);
+        CHECK(sum == 16 * MS);
         CHECK(sum <= aex);
     }
     check_attr("[6] 平铺", fr);
@@ -281,27 +296,27 @@ int main(int argc, char **argv) {
         frp[RP_FR_PLC] = 4 * MS;
         char line[512];
         int need = rp_hitch_line(line, sizeof line, 227500000ull, aex, draws, 2, frp);
-        const char *want = "长帧 227.5 毫秒（上一帧：回放 13.0 毫秒、绘制 3 笔、提交 2 次）；本帧 取程序 1.50、开通道 1.00、取管线 1.00（后端取设 0.50、管线缓存写盘 4.00）、绑定 3.00、后端绘制 3.00、收尾 1.50 毫秒；合计 11.00 毫秒（回放里其余 2.00 毫秒）";
+        const char *want = "长帧 227.5 毫秒（上一帧：回放 18.0 毫秒、绘制 3 笔、提交 2 次）；本帧 取程序 1.50、顶点流 0.75、取贴图 1.50、开通道 1.00、取管线 1.00（后端取设 0.50、管线缓存写盘 4.00）、动态状态 0.75、绑定 3.00、后端绘制 3.00、收尾 1.50、派发 2.00 毫秒；合计 16.00 毫秒（回放里其余 2.00 毫秒）";
         printf("[7] 长帧行：%s\n", line);
         CHECK(need > 0 && (size_t)need < sizeof line);
         CHECK(!strcmp(line, want));
     }
 
-    // ⑧ 同样 3 笔摊进三层 OP_CALL：分项必须与平铺完全相同（嵌套不重复计），帧回放仍 13 毫秒。
-    uint8_t d2[16], d1[40], d0[40];
-    put_work(d2, OP_DRAW); put_end(d2 + 8);
+    // ⑧ 同样 3 笔摊进三层 OP_CALL：分项必须与平铺完全相同（嵌套不重复计），帧回放仍 18 毫秒。
+    uint8_t d2[16 + 8 + sizeof(p_dispatch)], d1[40], d0[40];
+    put_work(d2, OP_DRAW); put_disp(d2 + 8); put_end(d2 + 16 + sizeof(p_dispatch));
     put_work(d1, OP_DRAW); put_call(d1 + 8, d2); put_work(d1 + 24, OP_UPDATE_UB); put_end(d1 + 32);
     put_work(d0, OP_DRAW); put_call(d0 + 8, d1); put_work(d0 + 24, OP_UPDATE_UB); put_end(d0 + 32);
     g_draw_n = 0;
     aex = run_frame(d0, &draws, &subs);
     rp_fr_perf_take(fr);
     {
-        uint64_t sum = fr[RP_FR_PROG] + fr[RP_FR_PASS] + fr[RP_FR_PIPE] + fr[RP_FR_BIND] + fr[RP_FR_DRAW] + fr[RP_FR_TAIL];
-        printf("[8] 同上 3 笔摊到三层 OP_CALL：期望 分项和 11.000（与平铺一致）、回放 13.000 毫秒 → 实测 分项和 %.3f、回放 %.3f 毫秒（绘制 %llu 笔）\n",
+        uint64_t sum = fr[RP_FR_PROG] + fr[RP_FR_PREP] + fr[RP_FR_TEX] + fr[RP_FR_PASS] + fr[RP_FR_PIPE] + fr[RP_FR_DYN] + fr[RP_FR_BIND] + fr[RP_FR_DRAW] + fr[RP_FR_TAIL] + fr[RP_FR_DISP];
+        printf("[8] 同上 3 笔摊到三层 OP_CALL：期望 分项和 16.000（与平铺一致）、回放 18.000 毫秒 → 实测 分项和 %.3f、回放 %.3f 毫秒（绘制 %llu 笔）\n",
                (double)sum / 1e6, (double)aex / 1e6, (unsigned long long)draws);
-        CHECK(aex == 13 * MS);
+        CHECK(aex == 18 * MS);
         CHECK(draws == 3);
-        CHECK(sum == 11 * MS);
+        CHECK(sum == 16 * MS);
     }
     check_attr("[8] 三层嵌套", fr);
 
@@ -319,6 +334,19 @@ int main(int argc, char **argv) {
 
     CHECK(g_red == 0);   // 这些路径不该报红行
     if (g_red) printf("      最近一条红行：%s\n", g_last_red);
+
+    // ⑩ 提交返回前收回交给录制线程的常量缓冲拷贝（段提交异步时 commit 不再清空队列，游戏一返回就可改这些内存）。
+    //   （替身的 nvn_gpu_cmd_begin 给不出命令，开段会报红，所以排在红行检查之后。）
+    //   列表里 2 条命令各干 1 毫秒；收回必须在它们都回放完之后（虚拟钟 = 起点 + 2 毫秒），而且恰好一次。
+    {
+        uint8_t l[24]; put_work(l, OP_UPDATE_UB); put_work(l + 8, OP_UPDATE_UB); put_end(l + 16);
+        uint64_t h = (uint64_t)(uintptr_t)l, v0 = g_vt;
+        g_fill_full = 0; g_fill_vt = 0;
+        nvn_be_submit(NULL, &h, 1);
+        printf("[10] 提交返回前收回常量缓冲拷贝：期望 1 次、在 2 毫秒处 → 实测 %d 次、%.3f 毫秒\n", g_fill_full, (double)(g_fill_vt - v0) / 1e6);
+        CHECK(g_fill_full == 1);
+        CHECK(g_fill_vt == v0 + 2 * MS);
+    }
 
     printf("%s：%d 项检查，%d 红\n", g_tm ? "replay_exec_time(tm)" : "replay_exec_time", g_checks, g_fail);
     return g_fail ? 1 : 0;

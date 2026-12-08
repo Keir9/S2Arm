@@ -888,6 +888,55 @@ int main(int argc, char **argv) {
       printf("  原尺寸存储%s、视图缓存里从旧存储做的视图 %d 个（期望：%s）\n", wold ? "还活着" : "已释放", held, on ? "已释放、0 个" : "还活着（没换存储）、0 个");
       REQUIRE(held == 0); REQUIRE(on ? wold == nil : wold != nil); }
     done();
+
+    // 36. 缩放过的渲染目标被 CPU 写了存储、转成随包贴图（D-W6RA：1.5 倍下 800x450 的目标存储 1200x675，转随包时旧存储「形状不同」，GPU 写的内容不带过去 → 花屏）。
+    //     做法：C 整张清绿（GPU 写，on 时存储是 SW x SH）；CPU 往存储开头写 16 字节 = 纹素 (0..3, 0) 的蓝，nvnMemoryPoolFlushMappedRange 发布（游戏 flush 路径：
+    //     nvn_be_tex_cpu_written）；再提交一次把 C 整张 CopyTextureToBuffer（随包贴图在这次解析：tex_mtl_ 转随包 + carry_gpu）。
+    //     期望（按 NVN 语义手算：存储就是那块内存）：纹素 (0..3, 0) 蓝，其余全绿。已知边界（不判，同 t_nvn_promote_keep）：CPU 写过的那个 GOB
+    //     （块线性的第一个 GOB = 512 字节 = 纹素 (0..15, 0..7)）按客体内存整块重传，块里 CPU 没写的 124 个纹素是客体内存里的 0——四种模式（含不缩放的 off）一样。
+    //     off 模式存储同尺寸（对照：修前修后都绿）。
+    //     反证：carry_gpu 里不先缩回游戏尺寸（carry_rescaled 返回 nil）且落回不收内部分辨率存储（37 组的反证），on 模式除 CPU 写的那页外读回的是客体内存里的 0
+    phase = "36 缩放过的目标被 CPU 写存储、转随包：GPU 写的内容按游戏尺寸带过去";
+    { NVNtexture C; make_tex(&C, NVN_FORMAT_RGBA8, NVN_TEXTURE_FLAGS_COMPRESSIBLE);
+      const tex_t *tc = (const tex_t *)&C; uint64_t sc0 = g_carry_scaled, ls0 = g_land_scaled;
+      begin(); clear_rt(&C, NULL, 0, GREEN); submit(); storage_is(&C, SCALED_ST, SW, SH);
+      dm_guest_write_prepare(tc->mem, 16);   // 写跟踪把存储设了只读（同 t_nvn_promote_keep：CPU 写前先放开）
+      for (int i = 0; i < 4; i++) memcpy((uint8_t *)tc->mem + 4 * i, BLUE, 4);
+      API(nvnMemoryPoolFlushMappedRange)(&pool, (ptrdiff_t)((uint8_t *)tc->mem - (uint8_t *)storage), 16);
+      memset((uint8_t *)storage + BUF_OFFSET, 0xA5, W * H * 4);
+      NVNcopyRegion all = {0, 0, 0, W, H, 1};
+      begin(); API(nvnCommandBufferCopyTextureToBuffer)(&commands, &C, NULL, &all, pa + BUF_OFFSET, 0); submit();
+      paint(want, W, H, GREEN, NULL, 0, 1, 1); for (int i = 0; i < 4; i++) memcpy(want + 4 * i, BLUE, 4);
+      int bad = 0, bx0 = W, by0 = H, bx1 = -1, by1 = -1, s0 = -1;
+      for (int i = 0; i < W * H; i++) if ((i % W >= 16 || i / W >= 8 || i < 4) && memcmp((uint8_t *)storage + BUF_OFFSET + 4 * i, want + 4 * i, 4)) { bad++; int x = i % W, y = i / W; if (s0 < 0) s0 = i;
+          bx0 = MIN(bx0, x); by0 = MIN(by0, y); bx1 = MAX(bx1, x); by1 = MAX(by1, y); }
+      if (bad) { const uint8_t *q = (uint8_t *)storage + BUF_OFFSET + 4 * s0; printf("  不同的纹素外接框 (%d,%d)–(%d,%d)，第一个 (%d,%d) = %02x%02x%02x%02x\n", bx0, by0, bx1, by1, s0 % W, s0 / W, q[0], q[1], q[2], q[3]); }
+      // 缩回游戏尺寸走哪条路（37 组起）：转随包前的上传先落回（gpu_land 从内部分辨率存储缩回、写进客体内存的过期 GOB），carry_gpu 那时已没有过期字节可带；
+      //   两条路合计一次（on）/ 零次（off）
+      printf("  读回 %dx%d（除第一个 GOB 里 CPU 没写的 124 个）与期望不同的纹素 %d 个（期望 0）；缩回游戏尺寸：落回 %llu 次 + 转随包带过去 %llu 次（期望合计 on 1 / off 0）\n", W, H, bad,
+             (unsigned long long)(g_land_scaled - ls0), (unsigned long long)(g_carry_scaled - sc0), on);
+      REQUIRE(bad == 0); REQUIRE((g_carry_scaled - sc0) + (g_land_scaled - ls0) == (uint64_t)on); }
+    done();
+
+    // 37. 缩放过的渲染目标被 GPU 画过，要从这块内存上传的东西（别的贴图首传 / 随包重传）先把 GPU 写的落回客体内存（gpu_land）。
+    //     D-AE6B / #2560（1.5 倍下开机提示页起就是彩条）：落回原先把内部分辨率的存储排除在外（alias_wb_eligible），窗口一直是渲染前的旧字节，
+    //     同局 1 倍时同尺寸目标都落得回（「landed」），1.5 倍时都是「no GPU texture known over them」。
+    //     做法：D 清绿、左上 (16,8) 32x16 清红（GPU 写，on 时存储是 SW x SH）；客体内存此时仍是建贴图时的 0；直接调 gpu_land(D)，再把 D 的客体内存按块线性解开。
+    //     期望（按 NVN 语义手算：存储就是那块内存，GPU 画完客体内存里就是画的内容）：绿底红块；缩放模式下红块边一圈 1 个纹素按线性缩回可能是混色（边缘带不判，同 1–7 组）。
+    //     off 模式存储同尺寸（对照：修前修后都过）。反证：alias_wb_eligible 仍排除内部分辨率存储（scaled_ok 不起作用），on 模式解出来全是 0
+    phase = "37 缩放过的目标被 GPU 画过、从这块内存上传前：GPU 写的内容按游戏尺寸落回客体内存";
+    { NVNtexture D; make_tex(&D, NVN_FORMAT_RGBA8, NVN_TEXTURE_FLAGS_COMPRESSIBLE);
+      const tex_t *td = (const tex_t *)&D; uint64_t ls0 = g_land_scaled, lb0 = g_land_scaled_bad;
+      rect r37[] = {{16, 8, 32, 16, {0}}}; memcpy(r37[0].c, RED, 4);
+      begin(); clear_rt(&D, r37, 1, GREEN); submit(); storage_is(&D, SCALED_ST, SW, SH);
+      gpu_land(td);
+      static uint8_t got37[W * H * 4]; memset(got37, 0xA5, sizeof got37);
+      REQUIRE(nvn_deswizzle(&td->d, 0, 0, td->mem, got37, W * 4) == 0);
+      paint(want, W, H, GREEN, r37, 1, 1, 1);
+      compare(got37, want, W, H, r37, 1, on ? 1 : 0, "落回客体内存后按块线性解开");
+      printf("  从内部分辨率存储缩回再落 %llu 次、缩回失败 %llu 次（期望 on 1 / off 0、0）\n", (unsigned long long)(g_land_scaled - ls0), (unsigned long long)(g_land_scaled_bad - lb0));
+      REQUIRE(g_land_scaled - ls0 == (uint64_t)on); REQUIRE(g_land_scaled_bad == lb0); }
+    done();
     unlink(map); unlink(user);
     if (fails) { printf("t_nvn_rscale %s：%u 组、%u 项里 %u 项不通\n", argv[1], cases, checks, fails); return 1; }
 

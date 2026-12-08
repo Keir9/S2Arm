@@ -39,6 +39,7 @@ int s2a_shell_game_needs_host_update(const char *game_id);
 //   0 可玩 / 1 要手机签、手机上没有签名证书 / 2 手机上只有别的团队（Apple ID）的证书 / 3 装 App 用的证书已换或吊销 / 4 电脑签的签名本机不认、手机上没证书重签 /
 //   5 手机上有能用的证书、重签了仍被拒（只能电脑上对这款重装，库卡片「需要在电脑上更新」）/
 //   6 判不了 App 团队（App 包里没有描述文件）、用导入的证书重签了仍被拒：这张证书不是装 App 用的那张。1–4、6 库卡片「需要签名证书」、主按钮 s2a_shell_cert_get。
+//   7 同 5、且本 App 包名和描述文件的 App ID 对不上（显式描述文件保留原包名）：库卡片照实写这个原因与电脑上的办法（只展开说明）。
 //   实现在宿主 ios/app.m（点开被拒的记下；证书导入后清掉、库重判）；弱缺省 0
 int s2a_shell_game_sign_state(const char *game_id);
 int s2a_shell_install_game(const char *game_id);

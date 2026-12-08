@@ -26,6 +26,8 @@
 #   ⑪ dsh_batch.py build 直接调用也过准入：账本出现 dsh/<键> 的 use 行、核数 = -j，且只有这一行（不重复记账）
 #   ㉓ 按此刻可用内存放（S2A_MEM_AVAIL_MB）：本单 + 账内各单还没用到的预留 > 可用 → 排队；负控给大可用直接放行
 #   ㉔ 账锁被别的作业占着、一轮等不到（S2A_MEM_LOCK_S）→ 接着排，锁放了就放行，不报 125（#2241）
+#   ㉕ 作业树上锁（12-07）：在一棵分离头工作树里调 mem_admit，命令跑的时候该树有 git worktree lock（理由「tree_lock pid <mem_admit 的 pid>：mem_admit 类别/键」），
+#     跑完锁没了；该树本来就被别人锁着 → 不重锁、跑完也不替人解
 #   ④ 负控：S2A_MEM_ADMIT=0（去掉准入）同样三个申请，第 3 个不排队直接起 → 用例 ① 的「第 3 个被挡」在此红，证明用例 ① 测的是准入本身
 set -u; unset J S2A_CPU_BAKE S2A_MEM_KEY; H=$(cd "$(dirname "$0")/.." && pwd); T=$(mktemp -d); trap 'kill $(jobs -p) 2> /dev/null; rm -rf "$T"' EXIT; bad=0
 ck() { if eval "$2"; then echo "通 $1"; else echo "不通 $1"; bad=1; fi; }
@@ -260,4 +262,14 @@ sleep 30 & kp=$!; kh=$(python3 "$H/tools/flock_hold.py" "$K/mem.flock" "$kp" tak
 S2A_MEM_LOCK_S=1 bash "$H/tools/mem_admit.sh" dsh d -- touch "$K/ran" > /dev/null 2> "$K/err"; krc=$?; kdt=$((SECONDS - t0)); kill $kp 2> /dev/null
 ck "㉔ 账锁被占 3 秒（每次只等 1 秒）：接着排、锁放后放行（退出 ${krc}、等了 ${kdt} 秒、命令$([ -e "$K/ran" ] && echo 跑过 || echo 没跑)）" '[ $krc = 0 ] && [ -e "$K/ran" ] && [ $kdt -ge 2 ]'
 ck "㉔ 轮不到账锁时排队行写明原因（账锁轮不到），不报红" 'grep -q "【排队】mem_admit dsh/d：账锁" "$K/mem/admit.log" && ! grep -q "【红】" "$K/err"'
+# ㉕ 作业树上锁：命令跑时读一次锁文件，跑完再看
+G=$T/treelock; mkdir -p "$G"; export S2A_MEM_DIR=$G/mem S2A_MEM_LOCK=$G/mem.flock
+git -c init.defaultBranch=main init -q "$G/main" && git -C "$G/main" -c user.name=t -c user.email=t@t commit -q --allow-empty -m a && git -C "$G/main" worktree add -q --detach "$G/wt" 2> /dev/null
+GL=$(git -C "$G/wt" rev-parse --absolute-git-dir)/locked
+( cd "$G/wt" && bash "$H/tools/mem_admit.sh" dsh d -- bash -c "cat '$GL' > '$G/seen' 2> /dev/null; echo \$PPID > '$G/ppid'" > /dev/null 2>&1 ); grc=$?
+ck "㉕ 命令跑时所在工作树已锁、理由带 mem_admit 的 pid 与类别/键（退出 ${grc}）" '[ $grc = 0 ] && grep -qx "tree_lock pid $(cat "$G/ppid" 2> /dev/null)：mem_admit dsh/d" "$G/seen"'
+ck "㉕ 跑完自动解锁" '[ ! -e "$GL" ]'
+git -C "$G/main" worktree lock --reason "别人手锁" "$G/wt"
+( cd "$G/wt" && bash "$H/tools/mem_admit.sh" dsh d -- true > /dev/null 2>&1 )
+ck "㉕ 别人已锁的树：不重锁、跑完不替人解" 'grep -qx "别人手锁" "$GL"'
 [ $bad = 0 ] && echo "✓ mem_admit_test：全部通过" || { echo "✗ mem_admit_test：有不通"; exit 1; }

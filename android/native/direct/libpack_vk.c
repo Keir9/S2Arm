@@ -41,7 +41,16 @@ static void s2a_lp_red(const char *fmt, ...) {
 #include "../../../graphics/nvn/lib_pack_core.inc"
 #include "../../../graphics/nvn/gfx/nvn/dmsh_chain.h"
 
-struct s2a_libpack { lp_pack p; _Atomic int caps_said, ilk_said; };   // ilk_said：本局已打过「丢掉互锁临界区」那一行红   // caps_said：本局（这次 open）已打过「删 64 位能力声明」那一行
+struct lp_shard_mapping {
+    const uint8_t *addr;
+    int fd;   // retained with the map so size checks refer to the same inode after rename
+};
+
+struct s2a_libpack {
+    lp_pack p;
+    struct lp_shard_mapping *shards;  // 在发布句柄前映射；多线程取段只读，close 时归还
+    _Atomic int caps_said, ilk_said;
+};   // ilk_said：本局已打过「丢掉互锁临界区」那一行红   // caps_said：本局（这次 open）已打过「删 64 位能力声明」那一行
 
 static _Atomic uint64_t g_hits, g_misses, g_rejects, g_caps_stripped, g_interlock_dropped;
 uint64_t s2a_libpack_hits(void) { return atomic_load(&g_hits); }
@@ -50,18 +59,62 @@ uint64_t s2a_libpack_interlock_dropped(void) { return atomic_load(&g_interlock_d
 uint64_t s2a_libpack_misses(void) { return atomic_load(&g_misses); }
 uint64_t s2a_libpack_rejects(void) { return atomic_load(&g_rejects); }
 
+static void *lp_map_shard(const lp_pack *p, uint32_t shard, uint64_t at, size_t length,
+                          int *keep_fd, char *why, size_t why_size) {
+    char path[1100];
+    snprintf(path, sizeof path, "%s/lib.%03u.pak", p->dir, shard);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    struct stat st;
+    if (fd < 0 || fstat(fd, &st) || (uint64_t)st.st_size != p->ssize[2 * shard]) {
+        if (why && why_size) snprintf(why, why_size, "shard %s is %s (index says %llu bytes)", path,
+                                      fd < 0 ? "missing" : "the wrong size", (unsigned long long)p->ssize[2 * shard]);
+        if (fd >= 0) close(fd);
+        return MAP_FAILED;
+    }
+    void *m = mmap(NULL, length, PROT_READ, MAP_PRIVATE, fd, (off_t)at);
+    if (m == MAP_FAILED && why && why_size)
+        snprintf(why, why_size, "cannot map %zu bytes at %#llx from %s (errno %d)", length, (unsigned long long)at, path, errno);
+    if (m != MAP_FAILED && keep_fd) *keep_fd = fd;
+    else close(fd);
+    return m;
+}
+
 int s2a_libpack_open(struct s2a_libpack **out, const char *dir) {
     if (!out || !dir || !*dir) return -1;
     struct s2a_libpack *lp = calloc(1, sizeof *lp);
     if (!lp) return -1;
     int rc = lp_open(&lp->p, dir, DMSH_CHAIN);
-    if (rc == 1) { *out = lp; return 1; }
-    free(lp);
-    return rc;   // 0 none / -1 broken（lp_open 已报红）
+    if (rc != 1) { free(lp); return rc; }
+    if (lp->p.nshard) {
+        lp->shards = calloc(lp->p.nshard, sizeof *lp->shards);
+        if (!lp->shards) {
+            LP_RED("direct library container: out of memory for %u shard mappings", lp->p.nshard);
+            s2a_libpack_close(lp);
+            return -1;
+        }
+        for (uint32_t i = 0; i < lp->p.nshard; i++) {
+            uint64_t size = lp->p.ssize[2 * i];
+            // 各分片独立。缺片、空片或不能整片映射时，取该片的记录仍按原段读法核对。
+            struct lp_shard_mapping *shard = &lp->shards[i];
+            shard->fd = -1;
+            shard->addr = size && size <= SIZE_MAX ? lp_map_shard(&lp->p, i, 0, (size_t)size, &shard->fd, NULL, 0) : MAP_FAILED;
+        }
+    }
+    *out = lp;
+    return 1;
 }
 
 void s2a_libpack_close(struct s2a_libpack *lp) {
     if (!lp) return;
+    if (lp->shards) {
+        for (uint32_t i = 0; i < lp->p.nshard; i++) {
+            if (lp->shards[i].addr != MAP_FAILED) {
+                munmap((void *)lp->shards[i].addr, (size_t)lp->p.ssize[2 * i]);
+                close(lp->shards[i].fd);
+            }
+        }
+        free(lp->shards);
+    }
     if (lp->p.idx) munmap((void *)lp->p.idx, lp->p.idx_len);
     free(lp);
 }
@@ -78,32 +131,44 @@ int s2a_libpack_get(const struct s2a_libpack *lp, const uint8_t key[8], unsigned
     *bytes = NULL; *len = 0;
     const lp_rec *r = lp_find(&lp->p, lp_key8(key), kind);
     if (!r) return S2A_LIBPACK_MISS;
-    if (lp_shard(r) >= lp->p.nshard || r->off + r->len > lp->p.ssize[2 * lp_shard(r)]) {
+    uint32_t shard = lp_shard(r);
+    if (shard >= lp->p.nshard || r->off > lp->p.ssize[2 * shard] || r->len > lp->p.ssize[2 * shard] - r->off) {
         if (why && why_size) snprintf(why, why_size, "record points outside shard table (%u/%u off=%llu len=%u)",
                                       lp_shard(r), lp->p.nshard, (unsigned long long)r->off, r->len);
         return S2A_LIBPACK_REJECT;
     }
-    char path[1100]; snprintf(path, sizeof path, "%s/lib.%03u.pak", lp->p.dir, lp_shard(r));
-    int fd = open(path, O_RDONLY); struct stat st;
-    if (fd < 0 || fstat(fd, &st) || (uint64_t)st.st_size != lp->p.ssize[2 * lp_shard(r)]) {
-        if (why && why_size) snprintf(why, why_size, "shard %s is %s (index says %llu bytes)", path,
-                                      fd < 0 ? "missing" : "the wrong size", (unsigned long long)lp->p.ssize[2 * lp_shard(r)]);
-        if (fd >= 0) close(fd);
-        return S2A_LIBPACK_REJECT;
-    }
-    const long ps = sysconf(_SC_PAGESIZE);   // getpagesize 已于 POSIX.1-2008 撤稿，宿主严标编译环境不给声明
-    const uint64_t pg = (uint64_t)(ps > 0 ? ps : 4096), at = r->off & ~(pg - 1), delta = r->off - at;
-    void *m = mmap(NULL, (size_t)(delta + (r->len ? r->len : 1)), PROT_READ, MAP_PRIVATE, fd, (off_t)at);
-    int e = errno;
-    close(fd);
-    if (m == MAP_FAILED) {
-        if (why && why_size) snprintf(why, why_size, "cannot map %u bytes at %#llx from %s (errno %d)",
-                                      r->len, (unsigned long long)r->off, path, e);
-        return S2A_LIBPACK_REJECT;
+    const struct lp_shard_mapping *mapping = &lp->shards[shard];
+    const uint8_t *src = mapping->addr;
+    void *temporary = MAP_FAILED;
+    size_t mapped = 0;
+    if (src == MAP_FAILED) {
+        // 只读已发布容器（LibPack.cs 以 rename 发布）。保留旧的按段读取能力：
+        // 若打开时缺片而后补齐，或地址空间只够映射一段，其余已成功常驻的片不受牵连。
+        const long ps = sysconf(_SC_PAGESIZE);
+        const uint64_t pg = (uint64_t)(ps > 0 ? ps : 4096), at = r->off & ~(pg - 1), delta = r->off - at;
+        const uint64_t need = delta + (r->len ? r->len : 1);
+        if (need > SIZE_MAX) {
+            if (why && why_size) snprintf(why, why_size, "record exceeds the host mapping size");
+            return S2A_LIBPACK_REJECT;
+        }
+        mapped = (size_t)need;
+        temporary = lp_map_shard(&lp->p, shard, at, mapped, NULL, why, why_size);
+        if (temporary == MAP_FAILED) return S2A_LIBPACK_REJECT;
+        src = (const uint8_t *)temporary + delta;
+    } else {
+        // Producers publish immutable files by rename. Catch in-place truncation
+        // that has already happened, including a short record on a still-mapped page.
+        struct stat st;
+        if (fstat(mapping->fd, &st) || st.st_size < 0 || r->off > (uint64_t)st.st_size ||
+            r->len > (uint64_t)st.st_size - r->off) {
+            if (why && why_size) snprintf(why, why_size, "record outside current size of open shard %u", shard);
+            return S2A_LIBPACK_REJECT;
+        }
+        src += r->off;
     }
     uint8_t *out = malloc(r->len ? r->len : 1);
-    if (out) memcpy(out, (const uint8_t *)m + delta, r->len);
-    munmap(m, (size_t)(delta + (r->len ? r->len : 1)));
+    if (out && r->len) memcpy(out, src, r->len);
+    if (temporary != MAP_FAILED) munmap(temporary, mapped);
     if (!out) {
         if (why && why_size) snprintf(why, why_size, "out of memory for %u bytes", r->len);
         return S2A_LIBPACK_REJECT;
@@ -311,8 +376,10 @@ static const uint32_t *lp_spv_decl(const uint32_t *w, size_t nw, unsigned opcode
     return NULL;
 }
 
-static int lp_spv_single_combined(const uint8_t *spv, size_t n, uint32_t binding) {
+int s2a_libpack_single_combined(const uint8_t *spv, size_t n, uint32_t set, uint32_t binding) {
+    if (!spv || n < 20 || n % 4) return 0;
     const uint32_t *w = (const uint32_t *)spv;
+    if (w[0] != SpvMagicNumber) return 0;
     size_t nw = n / 4;
     uint32_t id = 0;
     for (size_t i = 5; i < nw; ) {
@@ -333,7 +400,7 @@ static int lp_spv_single_combined(const uint8_t *spv, size_t n, uint32_t binding
         if (op == 54) break;
         if (op == 71 && wc >= 3 && w[i + 1] == id) {
             if (w[i + 2] == 34) {   // DescriptorSet
-                if (wc != 4 || w[i + 3] != 0 || ++sets != 1) return 0;
+                if (wc != 4 || w[i + 3] != set || ++sets != 1) return 0;
             } else if (w[i + 2] == 33 && (wc != 4 || ++bindings != 1)) return 0;
         }
         i += wc;
@@ -428,7 +495,7 @@ static int lp_emit_bindings(struct jw *j, struct s2a_jv top, const char *lib_sta
                 if (half > 0) return lp_fail(why, why_size, "%s %s: duplicate sampler half", lib_stage, msl);
                 if (!half && !jf_str(sb, "kind", sk, sizeof sk) && !strcmp(sk, "samp") &&
                     !jf_u32(sb, "reg", &sampler_slot) && lp_separate_c2(msl, handle, slot, sampler_slot)) {
-                    if (arg_id > (UINT32_MAX - (uint32_t)stage_no) / 6 || !lp_spv_single_combined(spv, spv_size, binding))
+                    if (arg_id > (UINT32_MAX - (uint32_t)stage_no) / 6 || !s2a_libpack_single_combined(spv, spv_size, 0, binding))
                         return lp_fail_reflect(why, why_size, "%s %s: expected a single combined image sampler at set 0 binding %u", lib_stage, msl, binding);
                     emitted->uses_v2 = has_sampler_slot = 1;
                 } else if (handle >> 28 || (!half && strcmp(sk, "samp_tex"))) has_slot = 0;
@@ -983,8 +1050,9 @@ static int lp_stage_emit(struct s2a_libpack *lp, const uint8_t key[8], unsigned 
     // 几何段：每种输入图元一份（DshVk.CompileGeometry），_vg<t>.json 种类 112+t / _vg<t>.spv 种类 120+t
     const unsigned kjson = gs ? LP_K_VGJSON + (unsigned)gs_topology : LP_K_BJSON, kspv = gs ? LP_K_VGSPV + (unsigned)gs_topology : LP_K_BSPV;
     const char *jname = contract->json_name, *sname = contract->spv_name;
-    snprintf(contract->json_name, sizeof contract->json_name, gs ? "_vg%d.json" : "_b.json", gs_topology);
-    snprintf(contract->spv_name, sizeof contract->spv_name, gs ? "_vg%d.spv" : "_b.spv", gs_topology);
+    const char topo = (char)('0' + (gs ? gs_topology : 0));   // 几何段上面已核 0..4：按一个字符写，名字长度编译期就定（GCC -Wformat-truncation 认 %d 可到 10 位）
+    snprintf(contract->json_name, sizeof contract->json_name, gs ? "_vg%c.json" : "_b.json", topo);
+    snprintf(contract->spv_name, sizeof contract->spv_name, gs ? "_vg%c.spv" : "_b.spv", topo);
     uint8_t *jb = NULL, *spv = NULL; size_t jn = 0, sn = 0;
     char gw[192] = "";
     int rc = s2a_libpack_get(lp, key, kjson, &jb, &jn, gw, sizeof gw);

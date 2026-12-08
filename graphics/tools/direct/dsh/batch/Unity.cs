@@ -203,8 +203,10 @@ static class Unity
     }
 
     // ================= unity_src =================
-    // 全局行：头文件 / pragma / using，以及函数常量声明（同编号各键只能声明一次）：S2A_AT 那一行（FsAlphaMs / FsFout）、可编程混合开关 s2a_pb<n>_c 那一行（gal_colorround.c，#674）
-    static readonly Regex UG = PyRe(@"^\s*(#\s*include\s*<[^>]+>|#\s*pragma\s+(?:METAL|clang)\b.*|using\s+namespace\s+metal\s*;|constant int S2A_AT \[\[function_constant\(100\)\]\];.*|constant bool s2a_pb\d_c \[\[function_constant\(11\d\)\]\];.*)\s*$", RegexOptions.Multiline);
+    // 全局行：头文件 / pragma / using，以及函数常量声明（同编号各键只能声明一次）：S2A_AT 那一行（FsAlphaMs / FsFout）、可编程混合开关 s2a_pb<n>_c 那一行（gal_colorround.c，#674），
+    //   以及可编程混合的混合状态 s2a_pbr<n>_c / s2a_pba<n>_c 那两行（编号 40..55，#1369）。S2A_ND 那一行（编号 104，片元写深度 / 模板时 FsFout 加，12-05）。#2253：漏了这两行，它们留在各键命名空间里——同批两键同编号编不过、退回逐键单批，
+    //   单键批里常量名成了 n<键>::s2a_pbr<n>_c，宿主按名字找不到、不特化，片元按方程 0 / 系数 0 混合，0.7.0 出的包凡走可编程混合的绘制都画成全零（黑块）
+    static readonly Regex UG = PyRe(@"^\s*(#\s*include\s*<[^>]+>|#\s*pragma\s+(?:METAL|clang)\b.*|using\s+namespace\s+metal\s*;|constant int S2A_AT \[\[function_constant\(100\)\]\];.*|constant uint S2A_ND \[\[function_constant\(104\)\]\];.*|constant bool s2a_pb\d_c \[\[function_constant\(11\d\)\]\];.*|constant uint s2a_pb[ra]\d_c \[\[function_constant\((?:4\d|5[0-5])\)\]\];.*)\s*$", RegexOptions.Multiline);
     // 入口：fragment / vertex / kernel，以及任务 / 网格着色器的 [[object]] void / [[mesh]] void（MeshStage.cs 出的形式；11-05 时之笛第十二版批量合编不认，抛 no entry point）
     static readonly Regex UE = PyRe(@"^((?:\[\[[^\]]*\]\]\s*)*(?:fragment|vertex|kernel|\[\[(?:object|mesh)\]\])\s+.*?\b)(main0\w*)(\s*\()", RegexOptions.Multiline);
     static readonly Regex Define = PyRe(@"^\s*#\s*define\s+(\w+)", RegexOptions.Multiline);
@@ -361,7 +363,7 @@ static class Unity
                     if (blk[i] != null) Store.Put(IdxKey(kind, t, ident(t), members[i].Id), new() { ["b"] = B(name), ["m"] = B(mk), ["n"] = B(members.Count.ToString(CultureInfo.InvariantCulture)), ["x"] = B(blk[i]), ["s"] = B(size) });
         }
         /// <summary>→ 批名 → 拿来的一批（Keys = 现在归它的代表键，按 reps 的次序）。kind u：批名即库名，同名只留键多的一组；kind v：库按键各放一份，名字只作分组</summary>
-        public static Dictionary<string, Hit> Pick(IReadOnlyList<string> reps, List<string> targets, Func<string, string> ident, Func<string, string> id, Func<string, string> text, string kind, Func<string, string> ns = null)
+        public static Dictionary<string, Hit> Pick(IReadOnlyList<string> reps, List<string> targets, Func<string, string> ident, Func<string, string> id, Func<string, string> text, string kind, Func<string, string> ns = null, Action tick = null)
         {
             ns ??= id;
             var res = new Dictionary<string, Hit>(StringComparer.Ordinal);
@@ -369,6 +371,7 @@ static class Unity
             var got = new (string G, string Name, Dictionary<string, string> M, int N, long Sz)?[reps.Count];
             System.Threading.Tasks.Parallel.For(0, reps.Count, i =>
             {
+              try {
                 var k = reps[i]; string name = null, blk = null; int n = 0; long sz = -1; var ms = new Dictionary<string, string>(StringComparer.Ordinal);
                 foreach (var t in targets)
                 {
@@ -380,6 +383,7 @@ static class Unity
                 }
                 if (Blk(ns(k), text(k)) != blk) return;
                 got[i] = (name + "\0" + string.Join("\0", targets.Select(t => ms[t])), name, ms, n, sz);
+              } finally { tick?.Invoke(); }   // 每个代表键查完计一格（编批库准备·查缓存）
             });
             var groups = new Dictionary<string, Hit>(StringComparer.Ordinal);
             for (int i = 0; i < reps.Count; i++)

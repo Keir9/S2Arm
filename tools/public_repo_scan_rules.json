@@ -189,9 +189,12 @@
         "launchers/macos/Branding/AppIcon-iOS.png",
         "launchers/macos/Branding/wordmark-transparent.png",
         "launchers/macos/Branding/s-gold.png",
-        "shell/Sources/ShellUI/Resources/s-gold.png"
+        "shell/Sources/ShellUI/Resources/s-gold.png",
+        "android/app/src/main/res/mipmap-*/ic_s2arm_background.png",
+        "android/app/src/main/res/mipmap-*/ic_s2arm_foreground.png",
+        "android/app/src/main/res/drawable-*/ic_stat_s2arm.png"
       ],
-      "reason": "自家 S2Arm 应用图标（同目录 AppIcon.svg 为源稿）、透明底字标，和由应用图标生成的金色 S（毛玻璃双色：香槟金 + 玫瑰金，make_s_gold.py）。"
+      "reason": "自家 S2Arm 应用图标（同目录 AppIcon.svg 为源稿）、透明底字标，和由应用图标生成的金色 S（毛玻璃双色：香槟金 + 玫瑰金，make_s_gold.py）；安卓自适应图标两层由同一张 AppIcon-1024.png 缩放 / 取边缘色生成；通知栏小图标是同一张图里 S 的轮廓（白色 + 透明度）。"
     },
     {
       "id": "own_v060_posters",
@@ -638,6 +641,7 @@
       "compat/tree/src/Ryujinx.HLE/HOS/Applets/SoftwareKeyboard/Resources/*.svg",
       "launchers/macos/adapter/Sources/S2ArmAppleAdapter/Resources/*.json",
       "android/tests/devprofiles/*.policy.golden",
+      "android/app/src/main/assets/touch-layouts/*.json",
       "ohos/app/AppScope/resources/base/element/*.json",
       "ohos/app/AppScope/resources/base/media/*.svg",
       "ohos/app/entry/src/main/resources/base/element/*.json",

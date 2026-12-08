@@ -8,8 +8,9 @@
 enum { PULL_SLOT = 16 };   // = Pull.cs SLOT：顶点缓冲槽 VB_SLOT(0)，没有顶点描述的管线不用它
 _Static_assert(PULL_SLOT == VB_SLOT(0), "Pull.cs SLOT is the first vertex buffer slot (pull_refl_ok)");
 typedef struct { uint64_t base; uint32_t stride, divisor; } pull_stream;
-typedef struct { pull_stream s[16]; uint32_t attr[32]; } pull_layout;   // = Pull.cs dm_vlayout（流基址 / 步长 / 实例除数；属性字 = va_st 位段：格式 8、偏移 19、流 5）
-_Static_assert(sizeof(pull_layout) == 384, "Pull.cs dm_vlayout");
+typedef struct { pull_stream s[16]; uint32_t attr[32]; uint32_t depth_zero; } pull_layout;   // = Pull.cs dm_vlayout（流基址 / 步长 / 实例除数；属性字 = va_st 位段：格式 8、偏移 19、流 5；
+//   depth_zero：深度位，main0_d 按它选 z 原样（近平面 0）或 GL 变换；旧包的 main0 / main0_z 不读它）。尾部 4 字节是按 8 字节对齐的填充，Metal 侧 sizeof 同（tests/t_vs_pull_run.m 在 GPU 上核）
+_Static_assert(sizeof(pull_layout) == 392 && offsetof(pull_layout, depth_zero) == 384, "Pull.cs dm_vlayout");
 _Static_assert(sizeof(va_st) == 4, "pull_layout attr word");
 
 static int hybrid_on(void) {
@@ -21,14 +22,16 @@ static int hybrid_on(void) {
 }
 static os_unfair_lock g_pull_lock = OS_UNFAIR_LOCK_INIT;
 static _Atomic uint64_t g_pull_loaded, g_pull_failed;
-static id<MTLFunction> pull_fn(NvShader *vs) {   // 拉取入口（与 vs->ventry 同名：main0 / main0_z），第一次要时载入；不可用是定局（这对的首遇照旧等）
+// 拉取入口名：反射 pull 带 depth runtime（新包）→ main0_d（深度模式由布局块的深度位定，与 vs->ventry 无关）；旧包 → 与 vs->ventry 同名（main0 / main0_z）
+static NSString *pull_entry(NvShader *vs) { return vs->pull_rt ? @"main0_d" : vs->ventry; }
+static id<MTLFunction> pull_fn(NvShader *vs) {   // 拉取入口（pull_entry），第一次要时载入；不可用是定局（这对的首遇照旧等）
     if (!vs || !vs->has_pull || vs->layer_out) return nil;
     os_unfair_lock_lock(&g_pull_lock);
     if (!vs->pfn_state) {
         vs->pfn_state = 2;
         size_t kl = strlen(vs->key); NSString *path = [NSString stringWithFormat:@"%.*s_bp", (int)(kl > 2 ? kl - 2 : kl), vs->key];
-        // _bp 逐键编（Build.cs PullBuild），不进合批库：入口就叫 main0 / main0_z，不带 _b 合批的 fn_prefix（fnn）
-        NSError *e = nil; id<MTLLibrary> lib = lib_from_pack(path.UTF8String, &e); id<MTLFunction> f = lib_entry(lib, vs->ventry);
+        // _bp 逐键编（Build.cs PullBuild），不进合批库：入口就叫 main0_d（旧包 main0 / main0_z），不带 _b 合批的 fn_prefix（fnn）
+        NSError *e = nil; id<MTLLibrary> lib = lib_from_pack(path.UTF8String, &e); id<MTLFunction> f = lib_entry(lib, pull_entry(vs));
         const char *why = !lib ? "no library" : !f ? "no entry point" : NULL;
         if (f && vs->rf.nb && argcheck_on() && [f newArgumentEncoderWithBufferIndex:vs->rf.abi].encodedLength != vs->arg_len) { why = "its argument buffer differs from the base library's"; f = nil; }
         if (f) { vs->pfn = f; vs->pull_lib = lib; vs->pfn_state = 1; g_pull_loaded++; }
@@ -39,15 +42,17 @@ static id<MTLFunction> pull_fn(NvShader *vs) {   // 拉取入口（与 vs->ventr
     return f;
 }
 
-// 本笔的布局块：流基址按 4 字节对齐、低位并进属性偏移（dm_fetch 在元素对齐时按整字读）；没落在任何池里的流，它的属性读 0（同零缓冲）。只填本笔顶点着色器读的流
+// 本笔的布局块：流基址按 4 字节对齐、低位并进属性偏移（dm_fetch 在元素对齐时按整字读）；没落在任何池里的流，它的属性读 0（同零缓冲）。只填本笔顶点着色器读的流。
+//   深度位取这支顶点着色器载入时的深度模式（vs->load_depth_zero：它的精确管线用的 main0 / main0_z 就按它选，拉取管线与之同约定；游戏改深度模式后程序在下一次取用时
+//   按新模式重载（prog_get_ptr / prog_depth_stale），新 vs 带新值）。每笔现填现绑（pull_bind），不缓存，拉取管线不因深度模式重建
 static void pull_layout_fill(pull_layout *L, NvShader *vs) {
     memset(L, 0, sizeof *L); uint32_t lo[16] = {0};
+    L->depth_zero = vs && vs->load_depth_zero ? 1u : 0u;
     for (int st = 0; st < 16; st++) {
         uint64_t addr = S.vbuf[st].address, gpu, pav; void *mb; uint64_t mo;
         if (!addr || !gpu_addr_want(addr, 1, S.vbuf[st].size, &mb, &mo, &gpu, &pav)) continue;
         L->s[st].base = gpu & ~3ull; lo[st] = (uint32_t)(gpu & 3); L->s[st].stride = S.stream[st].stride; L->s[st].divisor = S.stream[st].divisor;
     }
-    (void)vs;
     for (int a = 0; a < 16 && a < S.nattr; a++) {
         va_st v = S.attr[a];
         if (!v.fmt || v.stream >= 16 || !L->s[v.stream].base) continue;
@@ -72,15 +77,16 @@ static id g_hy_comp;   // Metal 4 编译器（m4_compiler）
 static int g_pso_pull;   // pso_get_ 这次返回的是拉取管线（绘制改绑布局块，不做 CPU 顶点转换）
 static _Atomic uint64_t g_hy_draws, g_hy_made, g_hy_none, g_hy_kicked, g_hy_bases, g_hy_base_fail, g_hy_spec_ns;
 // 随包拉取基础管线（出包时 graphics/tools/direct/base_pipelines.py 按同一描述离线编，<库映射表同级>/pipelines/p<键>.mtl4archive，一对一个 Metal 4 归档）：
-//   键 = sha256("<顶点键>\t<片元键>\t<顶点入口>") 前 20 字节十六进制（顶点 / 片元键带 _b，与出包 bkey 同一串）。归档只查不编（MTL4Archive 的建管线就是按描述查，
-//   查不中返回 nil，同 FailOnBinaryArchiveMiss），查不中（别的 GPU / 系统大版本、多重采样 / alpha-to-coverage 这类离线不出的描述、近平面 0 模式的 main0_z）照旧后台建。
+//   键 = sha256("<顶点键>\t<片元键>\t<拉取入口>") 前 20 字节十六进制（顶点 / 片元键带 _b，与出包 bkey 同一串；拉取入口 = pull_entry：新包 main0_d，两种深度模式同一份；
+//   旧包按 vs->ventry，旧启动器只出了 main0，近平面 0 模式的 main0_z 查不中）。归档只查不编（MTL4Archive 的建管线就是按描述查，
+//   查不中返回 nil，同 FailOnBinaryArchiveMiss），查不中（别的 GPU / 系统大版本、多重采样 / alpha-to-coverage 这类离线不出的描述）照旧后台建。
 //   打开的归档留着（Metal 映射整份文件；一对只开一次，本局真用到的对才开）。DM_PSO_ARCHIVE=0 连随包的一起关（pso_archive.h par_open_dir）
 //   iPhone 包逐对 lzfse 压成 <名>.mtl4archive.lzfse（Mac 包原样）：首遇时在后台队列解这一份（hybrid_pkg_open）。开局后台先查中一次随包的预热对（hybrid_pkg_warm）
 //   查随包归档在后台队列（hybrid_q，同现建）：这一对的第一次首遇照旧跳过 / 等精确管线，之后的首遇用上拉取管线
 static _Atomic uint64_t g_hy_pkg_hit, g_hy_pkg_nofile, g_hy_pkg_miss, g_hy_pkg_unz, g_hy_pkg_unz_ns, g_hy_pkg_warm_ns, g_hy_pkg_warm;   // g_hy_pkg_warm：0 没做、1 查中、2 没查中
 static NSMutableArray *g_hy_pkg_open;   // g_pbase_lock
 static NSString *hybrid_pkg_name(NvShader *vs, NvShader *fs) {
-    NSData *b = [[NSString stringWithFormat:@"%s\t%s\t%@", vs->key, fs->key, vs->ventry] dataUsingEncoding:NSUTF8StringEncoding];
+    NSData *b = [[NSString stringWithFormat:@"%s\t%s\t%@", vs->key, fs->key, pull_entry(vs)] dataUsingEncoding:NSUTF8StringEncoding];
     uint8_t h[CC_SHA256_DIGEST_LENGTH]; CC_SHA256(b.bytes, (CC_LONG)b.length, h);
     NSMutableString *n = [NSMutableString stringWithString:@"p"]; for (int i = 0; i < 20; i++) [n appendFormat:@"%02x", h[i]];
     return [n stringByAppendingString:@".mtl4archive"];

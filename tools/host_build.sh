@@ -11,6 +11,23 @@ set -u
 T=$(cd "$(dirname "$0")/.." && pwd); [ "${1:-}" = --tree ] && { T=${2:?--tree 要给目录}; shift 2; }
 mkdir -p "$T/build" || exit 1
 CS=${S2A_CS-1}; grep -q 'S2A_CS=1 ' "$T/build/.host_cfg" 2> /dev/null && CS=1
+# 设备端出包环境的预编宿主：Binaries/Prepare/host/s2arm-host（载荷组装期已核 ELF 与依赖）。
+#   S2A_CS=0 的款（纯 Oodle）直接就位跳过 make——guest rootfs 没有编译器，原先 make 在这里必炸
+#   （make: command not found，任何设备同炸）；S2A_CS=1 的款（LZ5 / GLSLC，宿主要 C# 服务层）
+#   guest 编不出也起不了，退 3 给抽取段按直连缺口降级（运行时现编兜底）。桌面树没有这个预编件，
+#   下面原样走 make。
+PB="$T/Binaries/Prepare/host/s2arm-host"
+if [ -x "$PB" ]; then
+  if [ "$CS" != 0 ]; then echo "【黄】host_build：这款的宿主要 C# 服务层（S2A_CS=1，LZ5 / GLSLC 款），guest 载荷没有编译器与 C# 服务层，编不出——直连抽取按缺口降级，运行时现编兜底" >&2; exit 3; fi
+  . "$(dirname "$0")/plock.sh" || exit 1
+  plock_take "$T/build/.make_host.lock" "${S2A_HOST_LOCK_S:-600}"; rc=$?
+  [ $rc = 0 ] || { echo "【红】host_build：等编宿主锁 ${S2A_HOST_LOCK_S:-600} 秒没拿到（$T/build/.make_host.lock，持锁者 $(plock_holder "$T/build/.make_host.lock")）" >&2; [ $rc = 1 ] && exit 75; exit 1; }
+  lk=$PLOCK_PID
+  cp -f "$PB" "$T/build/.s2arm-host.tmp.$$" && mv -f "$T/build/.s2arm-host.tmp.$$" "$T/build/s2arm-host" && chmod 755 "$T/build/s2arm-host" || { plock_release "$lk"; echo "【红】host_build：预编宿主就位失败（${PB}）" >&2; exit 1; }
+  plock_release "$lk"
+  echo "[s2a] 宿主用预编件（guest 无编译器）：Binaries/Prepare/host/s2arm-host"
+  exit 0
+fi
 # 锁用仓库统一的 tools/plock.sh（内核 flock，macOS / Linux 都有）：原先 lockf 是 BSD 命令，Linux 主机上没有，宿主还没开编就失败
 . "$(dirname "$0")/plock.sh" || exit 1
 plock_take "$T/build/.make_host.lock" "${S2A_HOST_LOCK_S:-600}"; rc=$?

@@ -2,15 +2,18 @@
 // Copyright 2026 S2Arm contributors
 #define _XOPEN_SOURCE 700
 #define _DARWIN_C_SOURCE
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#include "../src/xs_frame.h"
 
 void *sw_xstack_wrap(const char *name, void *fn);
 void sw_xstack_thread_init(uint64_t top, uint64_t gtop);
 void sw_xstack_thread_fini(void);
+uint64_t sw_xstack_pause_key(void);
 int g_lazy_core;
 void gate_dispatch(void) {}
 void s2a_guest_return(void) {}
@@ -46,6 +49,16 @@ __attribute__((naked, used)) void guest_invoke(void *fn, const uint64_t *regs, c
         "ret\n");
 }
 
+// 帧布局：切栈后槽的 cur 指向本帧，帧里 XS_FRAME_GSP 是进桩时的客体 sp、XS_FRAME_SLOT 是槽（安卓反向调用 direct_callback.c 按这两格找外层帧）
+static uint64_t g_frame_gsp, g_frame_slot, g_frame_want_slot;
+__attribute__((noinline)) static uint64_t frame_probe(void) {
+    const uint64_t *slot = pthread_getspecific((pthread_key_t)sw_xstack_pause_key());
+    const uint64_t *frame = (const uint64_t *)(uintptr_t)slot[0];
+    g_frame_want_slot = (uint64_t)(uintptr_t)slot;
+    g_frame_gsp = frame[XS_FRAME_GSP / 8]; g_frame_slot = frame[XS_FRAME_SLOT / 8];
+    return 0;
+}
+
 static uint64_t call_on_guest(void *fn, const uint64_t *regs, const uint64_t *stack, uint64_t guest_sp, int *sp_ok) {
     uint64_t host_sp = 0, after = 0, result = 0;
     __asm__ volatile("mov %[h], sp" : [h] "=r"(host_sp));
@@ -58,7 +71,7 @@ static uint64_t call_on_guest(void *fn, const uint64_t *regs, const uint64_t *st
         "mov %[result], x0\n"
         : [after] "=&r"(after), [result] "=&r"(result)
         : [fn] "r"(fn), [regs] "r"(regs), [stack] "r"(stack), [guest] "r"(guest_sp), [host] "r"(host_sp)
-        : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "x19", "memory", "cc");
+        : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "x19", "x30", "memory", "cc");   // bl 改 x30：不声明时编译器会把宿主 sp 放进 x30
     *sp_ok = host_sp == after; return result;
 }
 
@@ -76,5 +89,11 @@ int main(void) {
     int sp_ok = 0; uint64_t got = call_on_guest(stub, regs, stack, guest_sp, &sp_ok);
     int bad = got != 210 || !sp_ok;
     printf("%s t_xstack_args：20 个 AAPCS64 参数合计 210 → %llu，sp 恢复=%s\n", bad ? "✗" : "✓", (unsigned long long)got, sp_ok ? "是" : "否");
+    call_on_guest(sw_xstack_wrap("frame_probe", (void *)frame_probe), regs, stack, guest_sp, &sp_ok);
+    uint64_t want_gsp = guest_sp - 16;   // guest_invoke 先 sub sp, sp, #16 再调桩
+    int fbad = !sp_ok || g_frame_gsp != want_gsp || !g_frame_want_slot || g_frame_slot != g_frame_want_slot;
+    printf("%s t_xstack_args：xs_frame.h 帧布局 客体sp %#llx → %#llx，槽 %#llx → %#llx\n", fbad ? "✗" : "✓",
+           (unsigned long long)want_gsp, (unsigned long long)g_frame_gsp, (unsigned long long)g_frame_want_slot, (unsigned long long)g_frame_slot);
+    bad |= fbad;
     sw_xstack_thread_fini(); munmap(guest, (size_t)page * 16); return bad;
 }

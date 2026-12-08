@@ -183,12 +183,27 @@ static class T {
         } finally { Directory.Delete(Root, true); }
         return failures == 0 ? 0 : 1;
     }
+    // 源文件句柄（Hfs0.cs SourceSlice）：Windows 上以重叠 I/O 打开（同步句柄的读被系统按句柄串行，并行解包退成一路）；16 路并发按偏移读，每段字节都对。期望手写
+    static void SourceSliceChecks() {
+        // 不放进 Root：句柄按进程缓存、不关，Windows 上删不掉打开着的文件，Root 收尾整目录删会失败；这份 1 MB 临时文件删不掉就留在系统临时目录
+        string p = Path.Combine(Path.GetTempPath(), "s2a-slice-" + Guid.NewGuid().ToString("N") + ".bin"); var data = new byte[1 << 20];
+        for (int i = 0; i < data.Length; i++) data[i] = (byte)(i * 31 + (i >> 8));
+        File.WriteAllBytes(p, data);
+        Check(SourceSlice.Open(p).IsAsync == OperatingSystem.IsWindows(), "源文件句柄：Windows 上是重叠 I/O（并发读不串行），别的系统照旧");
+        IStorage s = SourceSlice.Of(p, 4096, data.Length - 4096); int bad = 0;
+        System.Threading.Tasks.Parallel.For(0, 16, k => { var buf = new byte[60000]; long off = k * 61000L;
+            s.Read(off, buf).ThrowIfFailure();
+            if (!buf.AsSpan().SequenceEqual(data.AsSpan((int)(4096 + off), buf.Length))) Interlocked.Increment(ref bad); });
+        Check(bad == 0, "源文件切片：16 路并发按偏移读，每段字节与原文件对应位置相同");
+        try { File.Delete(p); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+    }
     static int Main(string[] args) {
         if (args.Contains("--comparison")) return Comparison();
         Directory.CreateDirectory(Root);
         try {
             ExefsNegative();
             ImageChecks();
+            SourceSliceChecks();
             var normal = new Fixture(); var nr = Extract(normal, "normal");
             string normalManifest = Path.Combine(Root, "normal", "unpack.tsv");
             P.WriteResourceManifest(normalManifest, "title_id\tfixture\n", nr);

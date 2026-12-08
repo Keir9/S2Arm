@@ -238,7 +238,18 @@ def convert(doc, code_room, var_room):
     for e in doc.get('ALL_FPS') or []:
         e = dict(e); t = e.get('type')
         if t in ('write', 'evaluate_write', 'compare', 'evaluate_compare'):
-            if e.get('value_type') == 'refresh_rate': continue   # 刷新率锁交给 S2Arm 自己的 60 帧开关
+            if e.get('value_type') == 'refresh_rate':
+                # 刷新率锁本身交给 S2Arm 自己的 60 帧开关；但带条件、锁到 60 以下的（#2580 01007EF00011E000 1.9.0：cutscene_state == 0 时锁 30，30 帧预录影片才按原速放）
+                #   是补丁作者要的「过场退回低帧率」：转成 present_cap，运行时条件成立时交帧按这个帧率封（runtime/src/cpatch.c s2a_cpatch_itv_cond）。
+                #   原先整条丢掉，60 帧下 30 帧影片两倍速、配乐对白原速
+                fps = e.get('value')
+                if t == 'compare' and 'compare_address' in e and isinstance(fps, (int, float)) and not isinstance(fps, bool) and 0 < fps < 60:
+                    ca = e['compare_address']; cvt = e.get('compare_value_type')
+                    if not cvt and isinstance(ca, list) and ca and ca[0] == 'VARIABLE':
+                        cvt = var_init.get(str(ca[1]).lstrip('$'), (0, 'uint32', 0))[1]
+                    rt.append(dict(type='present_cap', compare_address=addr(ca), compare_type=e.get('compare_type', '=='),
+                                   compare_value=e.get('compare_value', 0), compare_value_type=cvt or 'uint32', fps=fps))
+                continue
             e['address'] = addr(e['address'])
             if 'compare_address' in e: e['compare_address'] = addr(e['compare_address'])
         elif t == 'block':

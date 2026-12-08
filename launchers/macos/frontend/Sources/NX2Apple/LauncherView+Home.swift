@@ -101,7 +101,8 @@ extension LauncherView {
             }
             HStack(spacing: 14) {
                 Button { homePrimary(game) } label: { Label(homePrimaryTitle(game), systemImage: homePrimarySymbol(game)) }
-                    .controllerButtonStyle(ConsolePlayButtonStyle()).disabled(model.cloudSyncing || model.sgradeUpgrading(game.id))
+                    .controllerButtonStyle(ConsolePlayButtonStyle()).layoutPriority(2)   // 0.7.3：窄窗先保主按钮整句，「更新这款」（1）其次，放不下的收成图标
+                    .disabled(model.cloudSyncing || model.sgradeUpgrading(game.id))
                     .overlay(alignment: .bottom) { if model.sgradeUpgrading(game.id) { SGradeUpgradeBar(progress: model.sgradeProgress(game.id)).padding(.horizontal, 14).padding(.bottom, 5) } }
                     .keyboardShortcut(.return, modifiers: [])
                     .launcherTooltip(homePrimaryTitle(game), placement: .above).accessibilityLabel(homePrimaryTitle(game))
@@ -136,6 +137,9 @@ extension LauncherView {
             }.padding(.top, compact ? 4 : 10)
             deviceSigningStatus(game)
             HeroUpdateLines(model: model, game: game)
+            // 安卓那一格（0.7.3）：「出安卓包」/ 安卓「更新这款」/「无需更新」同一个位置，单独一行、不和 iPhone 那排挤（法语两颗「更新这款」并排会叠在一起）+ 原因
+            HeroAndroidButton(model: model, game: game)
+            HeroAndroidUpdateLines(model: model, game: game)
         }
         .frame(maxWidth: min(920, size.width * 0.78), alignment: .leading)
         .accessibilityElement(children: .contain).accessibilityIdentifier("home.preview")
@@ -294,6 +298,15 @@ extension LauncherView {
                         }.padding(8)
                     }
                     .overlay { if model.sgradeUpgrading(game.id) { SGradeUpgradeRing(progress: model.sgradeProgress(game.id), side: artworkSide, queuedText: model.sgradeQueued(game.id) ? txt("sgrade.upgrade.queued") : nil) } }
+                    .overlay(alignment: .bottomLeading) {   // 0.7.2：出过安卓两件套的款（catalog androidReady）左下角「安卓（Beta）」，同「建议更新」胶囊、用「可装到 iPhone」那种就绪绿
+                        if game.androidReady {
+                            Text(BackendText.launcherText("batch.android", language: loc.lang.sharedCode))
+                                .font(.manrope(10.5, .bold)).foregroundStyle(LauncherPalette.ready).lineLimit(1).fixedSize()
+                                .padding(.horizontal, 7).padding(.vertical, 4)
+                                .background(.black.opacity(0.68), in: Capsule()).overlay(Capsule().strokeBorder(LauncherPalette.ready.opacity(0.6)))
+                                .padding(8).accessibilityIdentifier("card.android." + game.id)
+                        }
+                    }
                     .overlay(alignment: .bottomTrailing) {   // 导入时数据校验不过、照常导入的款（11-17）：黄色提示角标，悬停 / 读屏说明见卡片 help
                         if game.integritySkipped {
                             Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 11, weight: .semibold)).foregroundStyle(.yellow)

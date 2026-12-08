@@ -1917,7 +1917,7 @@ def plan(root, default_on, index_dirs):
         for r, line in mine:
             if not any(x.startswith(r + '\t') for x in rows): rows.append(line)
     on = set(x for x in default_on.split(',') if x)
-    with open(os.path.join(root, 'cpatch_rows.tsv'), 'w') as f: f.write('\n'.join(rows) + ('\n' if rows else ''))
+    with open(os.path.join(root, 'cpatch_rows.tsv'), 'w', newline='\n') as f: f.write('\n'.join(rows) + ('\n' if rows else ''))
     # FPSLocker 收下的单元：定期写入表交运行时（services/S2A.Services/FpsLocker.cs，随包表 fpslocker.json）；没有就删掉旧表
     fl = [dict(id=uid, all_fps=u['meta']['fpsl']['all_fps']) for uid, mod, bit, u, dw in table if u['meta'].get('fpsl')]
     fp_json = os.path.join(root, 'fpslocker.json')
@@ -1929,7 +1929,7 @@ def plan(root, default_on, index_dirs):
     for n, raw in ship:
         with open(os.path.join(root, CHEAT_SHIP + n), 'wb') as f: f.write(raw)
     if ship: log.append(f'金手指原文随包\t-\t-\t' + '、'.join(n for n, _ in ship))
-    with open(os.path.join(root, 'cpatch.tsv'), 'w') as f:
+    with open(os.path.join(root, 'cpatch.tsv'), 'w', newline='\n') as f:   # 随包表：LF（Windows 文本模式写 CRLF，同款两平台出包字节不同）
         # 目标帧率（第 10 列，11-13 维护者「补丁优先：有 120 帧补丁就盖过我们的 60 帧」）：帧率类写补丁目标（索引 target_fps / 名字里的「<数> fps」），
         #   宿主按它定出图上限（runtime/src/cpatch.c：> 60 开 120 Hz 出图）；别的类与认不出的写空
         # 画幅（第 11 列）：宽屏类写补丁画幅（宽 ÷ 高，aspect_of），宿主在开着的几份里按当前屏幕比例只开最近的一份、上屏按它铺满（runtime/src/cpatch.c）；认不出的写空（照旧单独开关）

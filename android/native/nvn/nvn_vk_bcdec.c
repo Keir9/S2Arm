@@ -53,6 +53,7 @@ struct nvn_vk_bcdec {
     VkPipelineLayout pl;
     VkShaderModule mod[4];
     VkPipeline pipe[N_VARIANTS];
+    nvn_vk_bc_suballoc_fn sub_alloc; nvn_vk_bc_subfree_fn sub_free;   // 段内解码输入块图的显存子分配（后端设；空 = 每张图独占一次分配）
     // 提交未证明完成的保留资源（与 texcache 账本同级：等 fence 后再放）。
     struct retained { VkFence fence; VkCommandBuffer cmd; VkBuffer buf; VkDeviceMemory mem;
                       VkImage img; VkDeviceMemory img_mem; VkImageView view, out_view; VkDescriptorSet ds;
@@ -343,13 +344,27 @@ cleanup:
     return 0;
 }
 
+void nvn_vk_bcdec_set_suballoc(struct nvn_vk_bcdec *bc, nvn_vk_bc_suballoc_fn alloc, nvn_vk_bc_subfree_fn release) {
+    if (bc) { bc->sub_alloc = alloc && release ? alloc : NULL; bc->sub_free = alloc && release ? release : NULL; }
+}
+// 输入块图配显存并绑定：先试子分配，切不出来再独占一次分配。
+static VkResult bc_in_bind(struct nvn_vk_bcdec *bc, struct s2a_vk_device *d, const VkMemoryRequirements *mr, uint32_t type, struct nvn_vk_bcdec_rec *rec) {
+    if (bc->sub_alloc && bc->sub_alloc(type, mr, &rec->in_mem, &rec->in_off, &rec->in_blk) == 0) { rec->in_len = mr->size; rec->in_free = bc->sub_free; }
+    else {
+        VkMemoryAllocateInfo ai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO }; ai.allocationSize = mr->size; ai.memoryTypeIndex = type;
+        VkResult r = vkAllocateMemory(d->device, &ai, NULL, &rec->in_mem);
+        if (r != VK_SUCCESS) { rec->in_mem = VK_NULL_HANDLE; return r; }
+        rec->in_off = 0; rec->in_len = mr->size; rec->in_blk = NULL; rec->in_free = NULL;
+    }
+    return vkBindImageMemory(d->device, rec->in, rec->in_mem, rec->in_off);
+}
 void nvn_vk_bcdec_rec_free(struct s2a_vk_device *d, struct nvn_vk_bcdec_rec *rec) {
     if (!rec) return;
     if (rec->pool) vkDestroyDescriptorPool(d->device, rec->pool, NULL);   // 连带释放其中的描述符集
     if (rec->out_view) vkDestroyImageView(d->device, rec->out_view, NULL);
     if (rec->in_view) vkDestroyImageView(d->device, rec->in_view, NULL);
     if (rec->in) vkDestroyImage(d->device, rec->in, NULL);
-    if (rec->in_mem) vkFreeMemory(d->device, rec->in_mem, NULL);
+    if (rec->in_mem) { if (rec->in_free) rec->in_free(rec->in_mem, rec->in_off, rec->in_len, rec->in_blk); else vkFreeMemory(d->device, rec->in_mem, NULL); }
     memset(rec, 0, sizeof *rec);
 }
 
@@ -372,11 +387,8 @@ int nvn_vk_bcdec_prepare(struct nvn_vk_bcdec *bc, struct s2a_vk_device *d, VkIma
     ici.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
     if (vkCreateImage(d->device, &ici, NULL, &rec->in) != VK_SUCCESS) goto fail;
     VkMemoryRequirements imr; vkGetImageMemoryRequirements(d->device, rec->in, &imr);
-    VkMemoryAllocateInfo imai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
-    imai.allocationSize = imr.size;
-    imai.memoryTypeIndex = s2a_vk_memory_type(d, imr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, NULL);
-    if (imai.memoryTypeIndex == UINT32_MAX || vkAllocateMemory(d->device, &imai, NULL, &rec->in_mem) != VK_SUCCESS ||
-        vkBindImageMemory(d->device, rec->in, rec->in_mem, 0) != VK_SUCCESS) goto fail;
+    const uint32_t itype = s2a_vk_memory_type(d, imr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, NULL);
+    if (itype == UINT32_MAX || bc_in_bind(bc, d, &imr, itype, rec) != VK_SUCCESS) goto fail;
     VkImageViewCreateInfo vci = { .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
     vci.image = rec->in; vci.viewType = VK_IMAGE_VIEW_TYPE_2D; vci.format = in_fmt;
     vci.subresourceRange = (VkImageSubresourceRange){VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};

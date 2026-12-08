@@ -2,7 +2,7 @@
 """cs/static_cache.py：静态模式 C# 产物缓存的键与存取。期望按规则手写，不跑 dotnet：
   键 ① 同内容换目录不变（门禁每次拷到新临时目录）；② 改闭包里的 C#（compat/tree 下）变；③ 改编译期读的 C 头（dmsh_chain.h）变；
      ④ 改闭包外的 C（runtime/src）不变；⑤ 额外参数（SDK 版本）不同则变；⑥ 闭包里出现认不出的 $(…) 算不出（退 3，冷编）。
-  存取 ⑦ link.txt 里本次输出目录换占位、放回时换成新目录；codec 三行不存；⑧ 没存过 → restore 退 4。"""
+  存取 ⑦ link.txt 里本次输出目录换占位、放回时换成新目录；codec 四行不存；⑧ 没存过 → restore 退 4。"""
 import os, pathlib, shutil, subprocess, sys, tempfile, unittest
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -76,7 +76,7 @@ class StoreTests(unittest.TestCase):
         out1, out2, cache = tmp / "s1/build/android-cs", tmp / "s2/build/android-cs", tmp / "cache"
         (out1 / "static").mkdir(parents=True); (out1 / "jniLibs/arm64-v8a").mkdir(parents=True); (out1 / "assets/licenses").mkdir(parents=True)
         (out1 / "static/libs2a_cs.a").write_bytes(b"AR")
-        (out1 / "static/link.txt").write_text(f"{out1}/static/libs2a_cs.a\n-lm\n/nuget/libRuntime.a\n/cache/codecs/x/libs2a_opus.a\n", encoding="utf-8")
+        (out1 / "static/link.txt").write_text(f"{out1}/static/libs2a_cs.a\n-lm\n/nuget/libRuntime.a\n/cache/codecs/x/libs2a_opus.a\n/cache/codecs/y/s2a-z/libs2a_dav1d.a\n", encoding="utf-8")
         (out1 / "assets/licenses/dotnet-runtime-LICENSE.TXT").write_text("L", encoding="utf-8")
         (out1 / "assets/licenses/opus-COPYING").write_text("O", encoding="utf-8")
         r = lambda *a: subprocess.run([sys.executable, str(SCRIPT), *a], capture_output=True, text=True).returncode

@@ -313,6 +313,29 @@ int main(int argc, char **argv) {
         free(uj);
     }
 
+    // 曲面模式没有来源（NVN2 控制段没有 +0x744）：没有 tcs / tes 的程序照写固定值（tessCw=false、Triangles、EqualSpacing），不记缺口；
+    //   带曲面阶段的程序没有来源时仍记缺口、不猜（三项编译器必填，DirectProgram.cs）
+    {
+        struct s2a_compile_request_input u = in;
+        u.gfx.has_tess_mode = 0;
+        u.gfx.tess_mode = 0x100 | 2 | 0x10;   // 没有来源时这个值不许被读：读了就会写出 true / Quads / FractionalEventSpacing
+        char *tj = NULL; size_t tl = 0; char tg[2048] = {0};
+        CHECK(s2a_compile_request_build(&u, &tj, &tl, tg, sizeof tg) == 0 && tj, "no-tess build succeeds without tess mode");
+        CHECK(tj && contains(tj, "\"tessCw\":false,\"tessPatchType\":\"Triangles\",\"tessSpacing\":\"EqualSpacing\""),
+              "no-tess program writes the fixed tess triple");
+        CHECK(!contains(tg, "tessCw"), "no-tess program reports no tess gap");
+        free(tj); tj = NULL; memset(tg, 0, sizeof tg);
+        // 阶段按请求的槽序给：vs fs tcs tes（compile_request.c 按 vs fs gs tcs tes 顺序扫描）
+        u.stages[2] = u.stages[0]; u.stages[2].stage = "tcs";
+        u.stages[3] = u.stages[0]; u.stages[3].stage = "tes";
+        u.stage_count = 4; u.requires_linked_varying_interface = 0;
+        int trc = s2a_compile_request_build(&u, &tj, &tl, tg, sizeof tg);
+        CHECK(trc == 0 && tj, "tess program builds without tess mode");
+        CHECK(tj && !contains(tj, "\"tessCw\""), "tess program without a source omits tessCw");
+        CHECK(contains(tg, "graphicsState.tessCw/tessPatchType/tessSpacing"), "tess program without a source is a gap");
+        free(tj);
+    }
+
     // 池容量未知：字段必须整项省略，不能留下 ",," 之类的非法 JSON。
     {
         struct s2a_compile_request_input unknown = in;

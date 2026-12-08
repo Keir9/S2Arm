@@ -11,6 +11,9 @@ namespace S2Arm.Launcher;
 // 选文件的对话框改成直接给路径。Windows 只出 iPhone / iPad 包，Mac 专属命令（prepare、launch、选机型）明确回 409。
 public sealed partial class EnvironmentWindow
 {
+    private static string HostName => OperatingSystem.IsWindows() ? "Windows" : "Linux";
+    private static string HostPlatform => OperatingSystem.IsWindows() ? "windows" : "linux";
+
     private ControlPort? control;
     private DispatcherTimer? controlTimer;
     private bool aiControl;
@@ -106,7 +109,7 @@ public sealed partial class EnvironmentWindow
 
     private bool ControlBusy => AnyJob;
     private static ControlReply Busy() => ControlReply.Bad("有作业在跑：等它结束或 cancel 再来", 409);
-    private static ControlReply MacOnly(string what) => ControlReply.Bad($"Windows 版没有{what}：Windows 只出 iPhone / iPad 包", 409);
+    private static ControlReply MacOnly(string what) => ControlReply.Bad(OperatingSystem.IsLinux() ? $"Linux 版没有{what}：Linux 只出安卓包" : $"Windows 版没有{what}：Windows 只出 iPhone / iPad 包", 409);
     private LibraryGame? ControlGame(ControlRequest r) =>
         r.Text("gameId") is { } id ? catalog?.Games.FirstOrDefault(g => !g.Hidden && g.Id.Equals(id, StringComparison.OrdinalIgnoreCase)) : null;
     private static readonly ControlReply NoGame = ControlReply.Bad("没有这个 gameId");
@@ -153,7 +156,7 @@ public sealed partial class EnvironmentWindow
             case ("GET", "/help"):
                 return ControlReply.Json(new Dictionary<string, object?>
                 {
-                    ["version"] = AppVersion, ["frontend"] = "S2Arm Windows",
+                    ["version"] = AppVersion, ["frontend"] = "S2Arm " + HostName,
                     ["endpoints"] = Endpoints.Select(e => new Dictionary<string, string> { ["call"] = e.Call, ["what"] = e.What }).ToList()
                 });
             case ("GET", "/targets"): case ("POST", "/target"):
@@ -187,6 +190,17 @@ public sealed partial class EnvironmentWindow
             }
             case ("POST", "/ipa"):
                 return ControlGame(r) is { } ipaGame ? ControlExport(ipaGame, r.Flag("spaceOverride")) : NoGame;
+            case ("POST", "/android-update"):   // 同详情区安卓「更新这款」按钮（0.7.2，同 Mac 控制口）：同一个 StartAndroidExport，按钮不出 / 置灰时同样不做
+            {
+                if (ControlGame(r) is not { } androidGame) return NoGame;
+                var androidState = ExportChoice.AndroidUpdateState(androidEnabled, androidGame.AndroidReady, androidGame.AndroidUpdate);
+                if (androidState != ExportChoice.Update.Suggested)
+                    return ControlReply.Bad(androidState == ExportChoice.Update.UpToDate ? "这款的安卓包无需更新" : "这款没出过安卓包（或安卓出包关着）", 409);
+                if (PhoneBlockedFor(androidGame) || BusyFor(androidGame) || androidGame.LocationState is "missing" or "offline" || SGradeUpgrading(androidGame) || androidUpdating.Contains(androidGame.Id))
+                    return ControlReply.Bad("这款有作业在跑、存放位置没连上或在做 S 级优化升级：等它好了再来", 409);
+                var pushedTo = await ExportAndroidAsync(androidGame);   // 同按钮：现读手机列表后定推不推
+                return ControlReply.Json(new Dictionary<string, object?> { ["ok"] = true, ["serial"] = pushedTo ?? "" });
+            }
             case ("POST", "/selfsign"):   // 同游戏库「导出自签包」（同 Mac 控制口）
                 if (ControlBusy) return Busy();
                 if (ControlGame(r) is not { } selfSignGame) return NoGame;
@@ -216,6 +230,7 @@ public sealed partial class EnvironmentWindow
             case ("POST", "/build"):
                 switch (r.Text("target") ?? "ios")
                 {
+                    case "ios" or "iphone" or "ipad" when OperatingSystem.IsLinux(): return MacOnly("iPhone / iPad 出包");
                     case "ios" or "iphone" or "ipad": return ControlGame(r) is { } buildGame ? ControlExport(buildGame, r.Flag("spaceOverride")) : NoGame;
                     case "mac" or "macos": return MacOnly("Mac 版导出");
                     case "android":   // 开关缺省开；只有作业层 androidDevices 明说关（S2A_ANDROID_EXPORT=0）才 409，探测失败不算关：serial = 出好装到哪台（s2armctl build <gid> android --serial）
@@ -229,7 +244,7 @@ public sealed partial class EnvironmentWindow
                 }
             case ("POST", "/prepare"): return MacOnly("Mac 编译");
             case ("POST", "/launch"): return MacOnly("在电脑上启动游戏");
-            case ("POST", "/fonts"): return ControlReply.Bad("Windows 版用应用自带的开源字体，不能换", 409);
+            case ("POST", "/fonts"): return ControlReply.Bad($"{HostName} 版用应用自带的开源字体，不能换", 409);
             case ("POST", "/customize"):
             {
                 if (ControlBusy) return Busy();
@@ -269,7 +284,7 @@ public sealed partial class EnvironmentWindow
             }
             case ("POST", "/diagnostics"):
             {
-                if (r.Text("action") == "pull") return ControlReply.Bad("Windows 版不能拉回 iPhone 诊断：装机日志用 s2armctl logs 读", 409);
+                if (r.Text("action") == "pull") return ControlReply.Bad($"{HostName} 版不能拉回 iPhone 诊断：装机日志用 s2armctl logs 读", 409);
                 if (r.Text("action") != "export" || r.Text("path") is not { Length: > 0 } output) return ControlReply.Bad("action 要 export，并带 path");
                 if (ControlBusy) return Busy();
                 if (!await ControlConnected()) return ControlReply.Bad(LibraryNotReady(), 409);
@@ -368,7 +383,7 @@ public sealed partial class EnvironmentWindow
             case ("POST", "/select"):
                 if (r.Text("gameId") is { } selection) selectedGame = selection;
                 return ControlReply.Ok();
-            case ("POST", "/onboarding"): return ControlReply.Ok("Windows 版没有引导页，已忽略");
+            case ("POST", "/onboarding"): return ControlReply.Ok($"{HostName} 版没有引导页，已忽略");
             case ("POST", "/environment"):
                 if (!busy) _ = CheckAsync();
                 return ControlReply.Ok();
@@ -409,6 +424,7 @@ public sealed partial class EnvironmentWindow
         ("POST /keys {path}", "导入 prod.keys"),
         ("POST /games {paths:[…]}", "放入游戏（NSP / XCI 文件、游戏文件夹或解包好的游戏文件夹）"),
         ("POST /build {gameId, target, spaceOverride?, serial?}", "出包：spaceOverride = true 同界面「仍然继续」；target = ios（iPhone / iPad，缺省）；android 在开关后（缺省开，S2A_ANDROID_EXPORT=0 关、关着回 409），serial = 出好装到那台手机；harmony 回 409「即将上线」"),
+        ("POST /android-update {gameId}", "同详情区安卓「更新这款」：重出这款的安卓包，连着唯一一台安卓手机就接着推；没出过 / 无需更新 / 这款在忙回 409"),
         ("POST /customize {gameId, name?, coverPath?}", "改游戏显示名 / 封面（JPG、PNG）；不传的不动，传空字符串恢复默认；下次装到 iPhone 时带上"),
         ("POST /ipa {gameId, spaceOverride?}", "打 iPhone 包（出 IPA + 资源包）；spaceOverride = true 同界面「仍然继续」"),
         ("POST /batch {games:[{gameId, platforms:[mac|iphone]}], location?}", "批量出包：一批几款、每款出哪些平台（Windows 只出 iPhone，要了 Mac 记失败「这台电脑出不了这个平台的包」），location = 一批共用的存放位置；一款接一款地出，失败不挡后面、磁盘满暂停；进度看 GET /state 的 batch（summary / items）"),
@@ -432,7 +448,7 @@ public sealed partial class EnvironmentWindow
     {
         ["running"] = batchRunning,
         ["summary"] = new Dictionary<string, object?> { ["total"] = s.Summary.Total, ["completed"] = s.Summary.Completed, ["failed"] = s.Summary.Failed,
-            ["cancelled"] = s.Summary.Cancelled, ["pending"] = s.Summary.Pending, ["done"] = s.Summary.Done },
+            ["cancelled"] = s.Summary.Cancelled, ["pending"] = s.Summary.Pending, ["done"] = s.Summary.Done, ["unsent"] = s.Summary.Unsent },
         ["next"] = s.Next is { } n ? new Dictionary<string, object?> { ["gameId"] = n.GameId, ["platform"] = n.Platform } : null,
         ["items"] = s.Items.Select(i => new Dictionary<string, object?>
         {
@@ -449,16 +465,18 @@ public sealed partial class EnvironmentWindow
         var games = (catalog?.Games ?? []).Where(g => !g.Hidden).Select(g => new Dictionary<string, object?>
         {
             ["id"] = g.Id, ["name"] = g.Name, ["customName"] = g.CustomName, ["customCover"] = g.CustomCover, ["display"] = g.Version, ["compatibility"] = "", ["ready"] = g.IphoneReady, ["iphoneReady"] = g.IphoneReady,
+            ["androidReady"] = g.AndroidReady, ["androidUpdate"] = g.AndroidUpdate ?? [],   // 0.7.2：同详情区安卓角标 / 「更新这款」读的 catalog 字段
             ["needsPreparation"] = false, ["needsKeys"] = g.NeedsKeys, ["buildable"] = g.Missing.Count == 0, ["missing"] = g.Missing,
             ["baseBytes"] = (g.Packages ?? []).Where(p => p.Type == "base").Sum(g.OwnBytes), ["bytes"] = g.TotalBytes
         }).ToList();
+        // overall：整单进度 0–1（作业层事件里最新的 overall，pack/jobs/overall.py；没有为 null），同 Mac state() 的 session，给测试 / 验收读。导入页不记作业事件的 overall，为 null
         object? session = null;
-        if (packRunning) session = new Dictionary<string, object?> { ["kind"] = "ipa", ["gameId"] = packGame?.Id, ["name"] = packGame?.Name, ["phase"] = "running" };
+        if (packRunning) session = new Dictionary<string, object?> { ["kind"] = "ipa", ["gameId"] = packGame?.Id, ["name"] = packGame?.Name, ["phase"] = "running", ["overall"] = packTrack.Overall };
         else if (phoneUpdating) session = new Dictionary<string, object?> { ["kind"] = "installUpdate", ["gameId"] = null, ["name"] = "正在更新 iPhone 上的 S2Arm", ["phase"] = "running",
-            ["done"] = updateDone, ["total"] = updateTotal };
-        else if (importBusy) session = new Dictionary<string, object?> { ["kind"] = "import", ["gameId"] = null, ["name"] = importJobName, ["phase"] = "running" };
+            ["done"] = updateDone, ["total"] = updateTotal, ["overall"] = updateTrack.Overall };
+        else if (importBusy) session = new Dictionary<string, object?> { ["kind"] = "import", ["gameId"] = null, ["name"] = importJobName, ["phase"] = "running", ["overall"] = null };
         else if (installBusy) session = new Dictionary<string, object?> { ["kind"] = "install", ["gameId"] = installGameId, ["name"] = installGameName, ["phase"] = "running",   // 装的那款，不是当前选中的（#308）
-            ["done"] = installDone, ["total"] = installTotal, ["unit"] = installUnit };
+            ["done"] = installDone, ["total"] = installTotal, ["unit"] = installUnit, ["overall"] = installTrack.Overall };
         object? install = null;
         if (readiness is { } ready && readinessFor is { } readyFor)
             install = new Dictionary<string, object?>
@@ -470,7 +488,7 @@ public sealed partial class EnvironmentWindow
             };
         return new()
         {
-            ["frontend"] = "S2Arm Windows", ["platform"] = "windows",
+            ["frontend"] = "S2Arm " + HostName, ["platform"] = HostPlatform,
             ["selection"] = page, ["selectedGame"] = selectedGame, ["showOnboarding"] = false, ["onboardingStep"] = 0,
             ["keyStatus"] = keysReady == true ? "已导入" : keysReady == false ? "没有密钥" : "还没读到", ["hasImportedKeys"] = keysReady == true,
             ["waitingForAccess"] = null, ["environmentReady"] = report?.Ready == true, ["runtimeReady"] = report?.Ready == true,

@@ -1,12 +1,20 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
     <!-- 手机当掌机的震动（#528 第 10 项，PhoneFeedback.java）：普通权限，安装即授予 -->
     <uses-permission android:name="android.permission.VIBRATE" />
+    <!-- 在手机上出包（Beta，PackService）：出包十几到几十分钟，前台服务（dataSync 类）+ 部分唤醒锁让它在后台跑完；都是普通权限，安装即授予 -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
     <!-- 原地使用游戏文件（游戏库「原地使用游戏文件夹…」、deploy_game.py 的原地模式）：直接读共享存储上的资源目录，
          不再拷一份进私有目录。要「所有文件访问」（安卓 11+，minSdk 34 恒走这条）。 -->
     <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" tools:ignore="ScopedStorage" />
@@ -41,7 +49,7 @@
             </intent-filter>
         </activity>
         <activity android:name=".LibraryActivity" android:exported="true" android:launchMode="singleTop"
-            android:screenOrientation="sensorLandscape" tools:ignore="DiscouragedApi">
+            android:screenOrientation="sensorLandscape" android:enableOnBackInvokedCallback="true" tools:ignore="DiscouragedApi">
             <!-- 两件套导入（TwoFileImport）：「用 S2Arm 打开」.s2arm。文件管理器多给 application/octet-stream 或不给类型，
                  扩展名只在 file / content 路径里认得到（pathPattern 每段各写一条，.s2arm 前有几个点都匹配） -->
             <intent-filter>
@@ -65,13 +73,23 @@
         </activity>
         <activity android:name=".MainActivity" android:exported="true" android:launchMode="singleTop"
             android:screenOrientation="${screenOrientation}" tools:ignore="DiscouragedApi"
-            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|density|uiMode">
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|density|uiMode" android:enableOnBackInvokedCallback="true">
         </activity>
+        <service android:name=".GameSessionService" android:process=":game" android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Keep the active local game session running when switching apps until the game exits." />
+        </service>
         <activity android:name=".GameActivity" android:exported="false" android:process=":game"
+            android:preferMinimalPostProcessing="true"
             android:launchMode="singleTask" android:taskAffinity="${applicationId}.game"
             android:excludeFromRecents="true" android:screenOrientation="sensorLandscape"
             tools:ignore="DiscouragedApi"
-            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|density|uiMode" />
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|density|uiMode" android:enableOnBackInvokedCallback="true" />
+        <!-- 在手机上出包（Beta）：页面 + 前台服务（OnDevicePack 的流程，guest 经 GlibcProcess 跑 oneclick.sh / two_piece.py） -->
+        <activity android:name=".PackActivity" android:exported="false" android:launchMode="singleTop"
+            android:screenOrientation="sensorLandscape" tools:ignore="DiscouragedApi" />
+        <service android:name=".PackService" android:exported="false" android:foregroundServiceType="dataSync" />
         <!-- #528 item 15: the diagnostic bundle reaches the chosen app only through the share intent's one-off grant -->
         <provider android:name=".DiagnosticShareProvider" android:authorities="${applicationId}.diag"
             android:exported="false" android:grantUriPermissions="true" />

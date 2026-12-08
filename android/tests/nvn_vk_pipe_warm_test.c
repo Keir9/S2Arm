@@ -613,6 +613,81 @@ static int mode_save(void) {
     return g_fail;
 }
 
+static int mode_periodic(void) {
+    char dir[] = "/tmp/s2a-pw-periodic-XXXXXX";
+    if (!mkdtemp(dir) || setenv("S2A_PW_DIR", dir, 1)) return 2;
+    setenv("S2A_PW_MAX", "3", 1);
+    uint8_t id[32];
+    ident_fill(id, 0x55);
+    prog_setup(0x55);
+    nvn_gpu_pipe_desc d[3];
+    for (int i = 0; i < 3; i++) {
+        base_desc(&d[i]);
+        d[i].prim = 1 + (uint32_t)i;
+        for (int k = 0; k <= i * 2; k++) nvk_pipe_warm_note(&d[i], id);   // uses = 1 / 3 / 5
+    }
+    char path[600], tmp[608];
+    if (file_path(path, sizeof path)) return 2;
+    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    CHECK(mkdir(tmp, 0700) == 0, "obstruct temporary recipe path");
+    CHECK(nvk_pipe_warm_save_periodic() == 0, "failed periodic pipe save reports no publish");
+    struct nvk_pipe_warm_stats st;
+    nvk_pipe_warm_stats(&st);
+    CHECK(st.save_fail == 1 && !st.save_ok && !st.saved_bytes && !st.saved_entries,
+          "failed write must not publish bytes or entries");
+    CHECK(rmdir(tmp) == 0, "release temporary recipe path");
+    CHECK(nvk_pipe_warm_save_periodic() == 1, "periodic pipe payload retries after failure");
+    CHECK(nvk_pipe_warm_save_periodic() == 0, "successful periodic pipe save clears dirty flags");
+#ifdef NVK_TEST_DIR_FSYNC
+    CHECK(directory_sync_errors == 1, "directory sync failure must not retry an already published recipe");
+#endif
+    FILE *f = fopen(path, "rb");
+    if (!f) { CHECK(0, "save must create the manifest file"); return g_fail; }
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fclose(f);
+    nvk_pipe_warm_stats(&st);
+    CHECK(st.save_fail == 1 && st.save_ok == 1 && st.saved_entries == 3 && st.saved_bytes == (uint64_t)sz,
+          "published retry counts after rename, matching actual file");
+    CHECK(sz == 32 + 3 * (32 + NVK_PW_DESC_BYTES + 4), "file size %ld for 3 entries", sz);
+
+    nvn_gpu_pipe pipe = (nvn_gpu_pipe)(uintptr_t)0x9001;
+    for (unsigned i = 0; i < 5; i++)
+        CHECK(nvk_pipe_warm_note_prog(&d[0], &g_prog, pipe), "pipe heat note %u", i);   // uses 1 → 6
+    CHECK(nvk_pipe_warm_save_periodic() == 0, "periodic pipe save skips heat");
+    nvk_pipe_warm_stats(&st);
+    CHECK(st.tag_hits == 4 && st.save_ok == 1, "tag hits did not publish a new pipe manifest");
+    CHECK(mkdir(tmp, 0700) == 0, "obstruct heat-only pipe save");
+    nvk_pipe_warm_save();
+    CHECK(rmdir(tmp) == 0, "release heat-only pipe save");
+    CHECK(nvk_pipe_warm_save_periodic() == 0, "failed pipe heat save does not invent payload dirty");
+    nvk_pipe_warm_stats(&st);
+    CHECK(st.save_fail == 2 && st.save_ok == 1, "heat failure only retries at full save");
+    nvk_pipe_warm_save();
+    CHECK(nvk_pipe_warm_load() == 3, "full pipe save persists heat");
+    struct nvk_pipe_rec got, expected;
+    nvk_pipe_warm_rec_of(&d[0], id, &expected);
+    CHECK(nvk_pipe_warm_take(&got) && !memcmp(got.desc, expected.desc, sizeof got.desc) && got.uses == 6,
+          "full pipe save persists the new heat order and use count");
+
+    d[0].prim = 4;   // 清单已满，一条新配方挤掉上轮最冷一条
+    nvk_pipe_warm_note(&d[0], id);
+    CHECK(nvk_pipe_warm_save_periodic() == 1, "periodic pipe save persists full-table replacement");
+    nvk_pipe_warm_rec_of(&d[0], id, &expected);
+    const size_t entry = 32 + NVK_PW_DESC_BYTES + 4;
+    uint8_t manifest[32 + 3 * (32 + NVK_PW_DESC_BYTES + 4)];
+    f = fopen(path, "rb");
+    int found = 0;
+    if (f && fread(manifest, 1, sizeof manifest, f) == sizeof manifest && fgetc(f) == EOF)
+        for (size_t i = 0; i < 3; i++)
+            found |= !memcmp(manifest + 32 + i * entry + 32, expected.desc, sizeof expected.desc);
+    CHECK(found, "periodic pipe manifest contains the replacement within the capacity");
+    if (f) fclose(f);
+    unlink(path);
+    rmdir(dir);
+    return g_fail;
+}
+
 static int mode_load(void) {
     int n = nvk_pipe_warm_load();
     struct nvk_pipe_warm_stats st;
@@ -1444,7 +1519,7 @@ static int mode_aging_epoch(void) {
     return g_fail;
 }
 
-static const char *k_modes[] = {"compute", "compute_off", "compute_first", "compute_keep", "fields", "dedup", "collide", "cap", "defcap", "hardcap", "frozen", "lease", "save", "load", "save_race",
+static const char *k_modes[] = {"compute", "compute_off", "compute_first", "compute_keep", "fields", "dedup", "collide", "cap", "defcap", "hardcap", "frozen", "lease", "save", "load", "periodic", "save_race",
                                 "tag_reload", "tag_prog", "tag_twin",
                                 "aging_thrash", "aging_touch", "aging_epoch",
                                 "diag_thrash", "diag_vary", "diag_calm", "diag_evict", "diag_clear", "diag_mt"};
@@ -1517,7 +1592,8 @@ int main(int argc, char **argv) {
                           !strcmp(m, "diag_calm") ? mode_diag_calm : !strcmp(m, "diag_evict") ? mode_diag_evict :
                           !strcmp(m, "diag_clear") ? mode_diag_clear : !strcmp(m, "diag_mt") ? mode_diag_mt :
                           !strcmp(m, "diag_save") ? mode_diag_save :
-                          !strcmp(m, "save") ? mode_save : !strcmp(m, "load") ? mode_load : NULL;
+                          !strcmp(m, "save") ? mode_save : !strcmp(m, "load") ? mode_load :
+                          !strcmp(m, "periodic") ? mode_periodic : NULL;
         if (!fn) { fprintf(stderr, "unknown mode %s\n", m); return 2; }
         return fn() ? 1 : 0;
     }

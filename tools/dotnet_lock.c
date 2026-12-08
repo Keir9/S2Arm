@@ -35,7 +35,9 @@ static const char *find_real(const char *self, char *out) {
     return NULL; }
 
 static volatile pid_t g_child;
+static volatile sig_atomic_t g_alarm;
 static void forward(int sig) { if (g_child > 0) kill(g_child, sig); }
+static void on_alarm(int sig) { (void)sig; g_alarm++; }
 
 int main(int argc, char **argv) {
     const char *real = getenv("S2A_DOTNET_REAL"), *lk = getenv("S2A_DOTNET_LOCK");
@@ -80,15 +82,27 @@ int main(int argc, char **argv) {
         }
     }
     argv[0] = (char *)real;
-    if (locked) {
+    // 编译时限（12-05 维护者：等锁的时间不计入测试超时）：S2A_DOTNET_TIMEOUT_S=<秒> 从拿到锁、起真 dotnet 那一刻起算，
+    //   到点 TERM、再 5 秒 KILL，退出码 124（同 timeout(1)）。事故：npdm_isa_test 写「timeout 500 dotnet build」，门禁机满载时等本树 C# 锁 250 秒，
+    //   剩 250 秒没编完被杀，报「不通 编译」——红的是排队，不是编译。调用方原先套在外面的 timeout 改成这个变量；只编译类子命令生效，不传给子进程
+    const char *ts = getenv("S2A_DOTNET_TIMEOUT_S"); long tmo = build && ts ? atol(ts) : 0; unsetenv("S2A_DOTNET_TIMEOUT_S");
+    if (locked || tmo > 0) {
         pid_t pid = fork();
         if (pid == 0) { execv(real, argv); fprintf(stderr, "dotnet_lock：起不来 %s（%s）\n", real, strerror(errno)); _exit(127); }
         if (pid > 0) {
             g_child = pid;
             struct sigaction sa; memset(&sa, 0, sizeof sa); sa.sa_handler = forward;
             sigaction(SIGTERM, &sa, NULL); sigaction(SIGINT, &sa, NULL); sigaction(SIGHUP, &sa, NULL);
-            int st = 0;
-            while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+            if (tmo > 0) { struct sigaction al; memset(&al, 0, sizeof al); al.sa_handler = on_alarm; sigaction(SIGALRM, &al, NULL); alarm((unsigned)tmo); }
+            int st = 0, killed = 0;
+            while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {
+                if (g_alarm && killed < (int)g_alarm) {   // 第 1 次到点 TERM，5 秒后还没退 KILL
+                    killed = (int)g_alarm;
+                    if (killed == 1) { fprintf(stderr, "dotnet_lock：编译超过 %ld 秒（拿到锁后起算），停掉\n", tmo); kill(pid, SIGTERM); alarm(5); }
+                    else kill(pid, SIGKILL);
+                }
+            }
+            if (killed) return 124;
             if (WIFEXITED(st)) return WEXITSTATUS(st);
             if (WIFSIGNALED(st)) { signal(WTERMSIG(st), SIG_DFL); raise(WTERMSIG(st)); return 128 + WTERMSIG(st); }
             return 1;

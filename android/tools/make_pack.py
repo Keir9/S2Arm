@@ -31,6 +31,10 @@ from game_resource_rows import GameResourceRows   # noqa: E402
 import direct_library   # noqa: E402  F5.2：图形描述的文件清单与离线库校验只有这一份实现
 sys.path.insert(0, os.path.join(REPO, 'tools'))
 from module_order import load_order   # noqa: E402  Horizon 装载序（main → subsdk0..N → sdk）：排序规则只有这一份
+from progress import Ticker   # noqa: E402  出包进度协议（S2A_PROGRESS）的写端
+
+COPY_STAGE = '打包游戏资源'   # 拷资源 + 算摘要的字节计数；package.py 开头按同名先报 0（整单进度按本步各计数平均，后出现的计数要先占位）
+REWRITE_STAGE = '改写游戏程序（字节）'   # 改写各模块的字节计数（（字节）结尾 = 界面按字节显示）；package.py 开头同样先报 0
 MODULES = ['main', 'sdk'] + [f'subsdk{i}' for i in range(10)]
 REWRITE_ABI = 'android-sp-safe-v1'   # nothing stashed below sp (fixups "# REWRITE_ABI"); BootContract requires it
 RUNTIME_VERSION = '0.1.0'
@@ -68,6 +72,10 @@ def rewrite_command():
         sys.exit('【红】Android 改写器：' + str(error))
 
 
+# --consume 下软链进资源包的原始游戏输入（GB 级、image_pack 写进 game.img 后即删）；其余一律实拷
+RAW_LINK = ('romfs.std', 'romfs/', 'aoc/')
+
+
 def validate_module(directory, name, diagnostics=False):
     """Reject incomplete/wrong-platform output before replacing any old package."""
     required = ['patched.bin', 'fixups.tsv', 'gates.tsv']
@@ -85,8 +93,8 @@ def validate_module(directory, name, diagnostics=False):
         bias = int(h.get('LOAD_BIAS', '0'), 16)
     except ValueError:
         sys.exit(f'【红】module {name}: invalid LOAD_BIAS')
-    if bias:
-        sys.exit(f'【红】module {name}: Android does not support nonzero LOAD_BIAS')
+    if bias % 0x1000 or bias >= 0x4000:   # 数据与代码段末页共页时的装载偏置（同苹果，android/native/module.c 认）：4 KB 整数倍、小于一页
+        sys.exit(f'【红】module {name}: invalid LOAD_BIAS {bias:#x}')
     build = h.get('BUILD_ID', '').lower()
     if build and not re.fullmatch(r'[0-9a-f]{32}|[0-9a-f]{40}', build):
         sys.exit(f'【红】module {name}: invalid BUILD_ID')
@@ -142,9 +150,10 @@ def android_widen_enabled(exefs):
 
 def community_patches(exefs):
     """本款的社区补丁（#48 D2）：(索引目录, 缺省开的编号) 或 None（不打）。打不打、缺省开哪些与苹果改写阶段同一份判断
-    （pack/orch/stages.py community_selection：S2A_COMMUNITY_PATCHES=1 才打，10-30 维护者：玩家包缺省不带上游补丁字节）"""
-    if os.environ.get('S2A_COMMUNITY_PATCHES', '0') != '1':
-        return None   # 玩家包：不读索引、不看 exefs 身份，与原先逐字节相同
+    （pack/orch/stages.py community_selection：有索引目录（出包作业 patches.prepare 按 S 级优化勾选给 S2A_CPATCH_DIRS）且 S2A_CPATCH 不是 none 就打；
+    11-12 维护者：查到的全部进包，10-30 的 S2A_COMMUNITY_PATCHES=1 门槛作废，苹果早已撤，安卓同口径）"""
+    if not os.environ.get('S2A_CPATCH_DIRS') or os.environ.get('S2A_CPATCH') == 'none':
+        return None   # 没有补丁索引 / 出包页取消了 S 级优化：不读 exefs 身份，与原先逐字节相同
     try:
         raw = (Path(exefs) / 'main').read_bytes()[:0x60]
         npdm = (Path(exefs) / 'main.npdm').read_bytes()
@@ -159,6 +168,24 @@ def community_patches(exefs):
     except (OSError, ValueError, struct.error) as error:
         sys.exit('【红】社区补丁选择读不出：' + str(error))
     return ([str(d) for d in dirs], selection) if on else None
+
+
+class RewriteBytes:
+    """改写进度（出包进度协议）：每改完一个模块按它的字节数报。总数 = 模块字节 × 轮数，轮数先按「1 轮 + 有社区补丁再 1 轮」估；
+    社区补丁剔了重来多出的轮把总数加一轮（已完成只增不减），改写结束报满（社区补丁 plan 没出行、少跑一轮时同样报满）"""
+    def __init__(self, exefs, rounds):
+        self.per = sum(os.path.getsize(os.path.join(exefs, m)) for m in MODULES if os.path.isfile(os.path.join(exefs, m)))
+        self.rounds, self.calls = rounds, 0
+        self.tk = Ticker(REWRITE_STAGE, self.per * rounds, every=0)   # 每改完一个模块都写一行：一轮只有几个模块，限频会把它们并进同一秒
+
+    def round(self):
+        self.calls += 1
+        if self.calls > self.rounds:
+            self.rounds = self.calls
+            self.tk = Ticker(REWRITE_STAGE, self.per * self.rounds, every=0, done=self.tk.done)
+
+    def finish(self):
+        self.tk.step(self.tk.total - self.tk.done)
 
 
 def rewrite(exefs, staging):
@@ -186,6 +213,7 @@ def rewrite(exefs, staging):
                S2A_SDK_ADDR_CUT=os.environ.get('S2A_SDK_ADDR_CUT', '1'))
     command = rewrite_command()
     community = community_patches(exefs)
+    progress = RewriteBytes(exefs, 2 if community else 1)
     # widen=0 不扫描也不传点表；启用时临时点表保活到所有模块改写完成。
     with tempfile.TemporaryDirectory(prefix='s2a-widen-sites-') as tmp:
         sites = None
@@ -212,7 +240,11 @@ def rewrite(exefs, staging):
         work = os.path.join(tmp, 'cpatch') if community else None
         if work:
             os.makedirs(work)
-            os.symlink(os.path.abspath(exefs), os.path.join(work, 'exefs'))
+            if os.name == 'nt':   # Windows 普通用户建符号链接要特权（WinError 1314）；目录联接不要，cpatch 只读这份 exefs（同 pack/orch/oneclick_win.py junction）
+                import _winapi
+                _winapi.CreateJunction(os.path.abspath(exefs), os.path.join(work, 'exefs'))
+            else:
+                os.symlink(os.path.abspath(exefs), os.path.join(work, 'exefs'))
             if fps_table.is_file():
                 shutil.copy2(fps_table, os.path.join(work, 'fps.tsv'))
             if sites:
@@ -232,6 +264,7 @@ def rewrite(exefs, staging):
             剔不掉的再由 rewrite_community 降级。返回 (改写了的模块, 有缺口的模块)"""
             run_env = dict(env, S2A_CPATCH_TSV=rows) if rows else env
             done, gapped = [], []
+            progress.round()
             gaps.clear()
             for m in MODULES:
                 src = os.path.join(exefs, m)
@@ -264,6 +297,7 @@ def rewrite(exefs, staging):
                         shutil.copy2(path, os.path.join(work, f'{m}.{diag}'))
                     if os.path.lexists(path):
                         os.remove(path)
+                progress.tk.step(os.path.getsize(src))
             return done, gapped
 
         done, _ = rewrite_all()
@@ -277,6 +311,7 @@ def rewrite(exefs, staging):
         if line:
             print(line)
         rewrite_nros(os.path.join(os.path.dirname(os.path.abspath(exefs)), 'romfs'), os.path.join(staging, NRO_DIR), command, env, tmp)
+        progress.finish()
     shutil.copy2(os.path.join(exefs, 'main.npdm'), os.path.join(staging, 'main.npdm'))
     return table
 
@@ -425,6 +460,35 @@ def rewrite_community(work, community, rewrite_all, out_dir, degrade):
     return out
 
 
+def recaps(root, table, out_dir):
+    """苹果改写阶段把社区补丁表写进产物根、能力阶段（pack/orch/stages.py _caps → tools/caps_policy.py decide）随后按它判 widen / fps60；
+    安卓的表由上面的改写（rewrite_community）出、不在产物根，刷新时的能力阶段看不到补丁（满屏原因写成「没有社区满屏补丁」、帧率补丁的 A/B 结论用不上）。
+    这里用同一个判定、同一份格式（--cpatch 交进包的那张表）重出安卓清单，写 <out_dir>/s2a_caps.tsv 代替产物根那份进包，返回它的路径。
+    满屏的值决定了上面扫不扫宽屏点：重判后不许变（按社区补丁只会改原因、不改值），变了报红不出包"""
+    if REPO not in sys.path:
+        sys.path.insert(0, REPO)
+    from pack.orch import stages
+    r = subprocess.run([sys.executable, os.path.join(REPO, 'tools/caps_policy.py'), 'decide', os.environ.get('S2A_CAPS_REPO') or REPO, root,
+                        '--both', '--target', 'android', '--cpatch', table], capture_output=True, text=True)
+    if r.returncode:
+        sys.exit('【红】安卓能力清单按社区补丁表重判失败：' + (r.stderr.strip() or r.stdout.strip())[-500:])
+    try:
+        content = dict(stages.Stages.caps_tables(r.stdout, 'android'))['s2a_caps.tsv']
+    except stages.StageError as error:
+        sys.exit('【红】安卓能力清单按社区补丁表重判的结果不认：' + str(error))
+    def widen(text):
+        return next((line.split('\t')[1] for line in text.splitlines() if line.startswith('widen\t')), None)
+    with open(os.path.join(root, 's2a_caps.tsv'), encoding='utf-8', errors='replace') as f:
+        before = widen(f.read())
+    if widen(content) != before:
+        sys.exit(f'【红】能力清单按社区补丁表重判后满屏值 {before} → {widen(content)}：宽屏点已按旧值改写，不出包')
+    out = os.path.join(out_dir, 's2a_caps.tsv')
+    with open(out, 'w', encoding='utf-8', newline='\n') as f:   # 进包：Windows 上也写 LF，同 caps_policy 出的那份
+        f.write(content)
+    print('能力清单：按进包的社区补丁表重判 ' + ' / '.join(l for l in content.splitlines() if l.startswith(('widen\t', 'fps60\t'))))
+    return out
+
+
 def stage_address_requirements(root, staging):
     """The shared v2 collector on the root's own main: static recognition only, no tables, no host logs."""
     root = Path(root)
@@ -540,7 +604,10 @@ def entries_from_root(root, staging, sysdata=None, direct_vulkan=False, game_ent
         else:
             out += [(f'shaders/{n}', os.path.join(shaders, n)) for n in sorted(os.listdir(shaders)) if n != 'work']
     # 社区补丁装载器表（#48 D2）：本次按安卓改写器出的那份已写进 staging（随下面的 modules/ 进包）；产物根里苹果改写阶段留下的 cpatch.tsv 不进安卓包
-    rewrite(os.path.join(root, 'exefs'), staging)
+    table = rewrite(os.path.join(root, 'exefs'), staging)
+    if table:   # 能力清单要按进包的社区补丁表判（同苹果：改写阶段先出 cpatch.tsv、能力阶段后判）；安卓的表这里才出，出完重判一次
+        caps = recaps(root, table, os.path.dirname(staging))
+        out = [(name, caps if name == 's2a_caps.tsv' else src) for name, src in out]
     # Reuse the Apple NRO export survey, not replacement SDK implementations.
     nro_table = os.path.join(os.path.dirname(staging), 'nro_exports.tsv')
     result = subprocess.run([sys.executable, os.path.join(REPO, 'tools/nro_exports.py'),
@@ -707,17 +774,22 @@ def write_pack(out, entries, force=False, graphics=None, static_cache=None, pack
         else:
             os.remove(out)
     os.makedirs(out)
-    lines = []
     rows = []
     total = 0
-    for rel, src in files:
+    # 字节计数：拷贝和算摘要各计一遍（拷贝拷完报一次；算摘要按 4 MB 一块报：4 GB 的 RomFS 镜像算摘要要几秒）；缓存命中的不算摘要、不计
+    cached = [layer is not None and layer.tracked(rel, src) and layer.hit for rel, src in files]
+    tk = Ticker(COPY_STAGE, sum(os.path.getsize(src) * (1 if hit else 2) for (_, src), hit in zip(files, cached)))
+    for (rel, src), hit in zip(files, cached):
         dst = os.path.join(out, rel)
         # copy_file gives a private copy (APFS/FICLONE where available). On a hit
         # hash provenance is the unchanged, previously verified source identity.
-        copy_file(src, dst)
+        # link：out 刚整个新建、源是已提交的产物根 / 本次暂存，两边此后都不原地改写——--consume 下软链过去，不再把原始资源整份多拷一遍（filecopy）；
+        #   只链要写进 game.img、写完即腾的大块原始输入（RAW_LINK）；派生件照拷：modules/ 要整个挪成 program/（split_program 只认真文件），
+        #   shaders/ 直连库由 direct_library.py 逐个核「必须是普通文件」（防软链指到包外的库、哈希照样对得上）
+        copy_file(src, dst, progress=tk.step, link=rel.startswith(RAW_LINK))
         size = os.path.getsize(dst)
         tracked = layer is not None and layer.tracked(rel, src)
-        if tracked and layer.hit:
+        if hit:
             expected_size, digest = layer.rows[rel]
             if size != expected_size:
                 raise ValueError('游戏资源复制后长度与缓存不符')
@@ -726,20 +798,28 @@ def write_pack(out, entries, force=False, graphics=None, static_cache=None, pack
             with open(dst, 'rb') as a:
                 for chunk in iter(lambda: a.read(1 << 22), b''):
                     h.update(chunk)
+                    tk.step(len(chunk))
             digest = h.hexdigest()
             if tracked:
                 layer.rows[rel] = [size, digest]
         total += size
-        lines.append(f'{rel}\t{size}\t{digest}\n')
         rows.append((rel, size, digest))
     if layer is not None:
         layer.finish()
         print(f'游戏资源索引缓存：{"命中" if layer.hit else "已封存"} {len(layer.rows)} 行')
-    index = ''.join(lines)
+    _seal(out, rows, graphics, packed)
+    return len(files), total
+
+
+def _seal(out, rows, graphics=None, packed=None):
+    """index.tsv → game-build-artifact.json →（直连描述符核对）→ manifest.json（最后写：有它 = 完整包）。
+    write_pack 与 attach_graphics 共用这一份收尾。"""
+    index = ''.join(f'{rel}\t{size}\t{digest}\n' for rel, size, digest in rows)
+    total = sum(size for _, size, _ in rows)
     with open(os.path.join(out, 'index.tsv'), 'w', newline='\n') as f:
         f.write(index)
     index_sha = hashlib.sha256(index.encode()).hexdigest()
-    write_artifact(out, index_sha, len(files), total, graphics, packed)
+    write_artifact(out, index_sha, len(rows), total, graphics, packed)
     if graphics is not None:
         # 描述里列出的每个文件都必须真的进了 index 且字节/摘要相符，也不能有未列出的文件：
         # 之前 files[] 只验“是数组”，于是手写描述可以和包内容完全脱节。
@@ -748,9 +828,42 @@ def write_pack(out, entries, force=False, graphics=None, static_cache=None, pack
         except direct_library.LibraryError as error:
             sys.exit(str(error))
     with open(os.path.join(out, 'manifest.json.tmp'), 'w') as f:   # last: a manifest means a complete pack
-        json.dump({'version': 2, 'files': len(files), 'total': total, 'index_sha256': index_sha}, f, indent=1)
+        json.dump({'version': 2, 'files': len(rows), 'total': total, 'index_sha256': index_sha}, f, indent=1)
     os.replace(os.path.join(out, 'manifest.json.tmp'), os.path.join(out, 'manifest.json'))
-    return len(files), total
+
+
+def attach_graphics(out, descriptor_path, packed=None):
+    """一遍出包（12-05）：把直连描述符挂到刚出好的包上，不再为它整包重出一遍。
+    描述符在 shaders/ 下，不进 gameContentRoot（direct_library.index_content_root 去掉 shaders/ 与 modules/ 行），
+    所以先出包、再从这份包算描述符、再挂上，与「带 --direct-graphics 再出一遍」逐字节相同：
+    描述符那一行本来就排在 index 末尾（entries 最后追加），其余行、模块、派生件都不动。
+    原先两遍 make_pack 把改写跑两遍、4 GB 原始资源拷两遍、算两遍摘要。"""
+    graphics = load_graphics(descriptor_path)
+    manifest_path = os.path.join(out, 'manifest.json')
+    try:
+        with open(manifest_path, encoding='utf-8') as f:
+            manifest = json.load(f)
+        with open(os.path.join(out, 'index.tsv'), 'rb') as f:
+            raw = f.read()
+    except (OSError, ValueError) as error:
+        sys.exit(f'【红】挂直连描述符：{out} 不是完整的包（{error}）')
+    if manifest.get('version') != 2 or hashlib.sha256(raw).hexdigest() != manifest.get('index_sha256'):
+        sys.exit(f'【红】挂直连描述符：{out} 的 index.tsv 与 manifest.json 对不上')
+    rows = []
+    for line in raw.decode('utf-8').splitlines():
+        rel, size, digest = line.split('\t')
+        rows.append((rel, int(size), digest))
+    if any(rel == GRAPHICS_MANIFEST for rel, _, _ in rows):
+        sys.exit(f'【红】挂直连描述符：{out} 已经带 {GRAPHICS_MANIFEST}')
+    os.remove(manifest_path)   # 先撤「完整」标记：中途失败的包不会被当成完整包
+    dst = os.path.join(out, GRAPHICS_MANIFEST)
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    copy_file(descriptor_path, dst)
+    with open(dst, 'rb') as f:
+        data = f.read()
+    rows.append((GRAPHICS_MANIFEST, len(data), hashlib.sha256(data).hexdigest()))
+    _seal(out, rows, graphics, packed)
+    return len(rows), sum(size for _, size, _ in rows)
 
 
 def fixups_header(path):
@@ -856,6 +969,8 @@ def main():
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument('--root')
     source.add_argument('--synthetic', action='store_true')
+    source.add_argument('--attach-graphics', metavar='DESCRIPTOR',
+                        help='挂直连描述符到 out 这份刚出好的包（一遍出包：先出包、再从它算描述符、再挂上；见 attach_graphics）')
     parser.add_argument('--sysdata', help='unsupported here; pass player system data to refresh')
     parser.add_argument('--game-resource-cache', type=Path, help='memo of verified static game index rows')
     parser.add_argument('--game-resource-root', type=Path,
@@ -868,6 +983,13 @@ def main():
     parser.add_argument('--packed-by-version', default='', help='出包版本：启动器界面版本字（pack/jobs/core.display_version）')
     parser.add_argument('--packed-by-build', default='', help='出包版本：引擎提交号前 9 位（pack/jobs/core.engine_commit）')
     args = parser.parse_args()
+    if args.attach_graphics:
+        if args.direct_graphics or args.direct_vulkan or args.game_resource_cache or args.force:
+            parser.error('--attach-graphics only takes the pack and the packed-by stamp')
+        n, total = attach_graphics(os.path.abspath(args.out), args.attach_graphics,
+                                   packed=dict(packed_by_version=args.packed_by_version, packed_by_build=args.packed_by_build))
+        print(f'{n} files, {total} bytes: {os.path.abspath(args.out)}（已挂直连描述符）')
+        return
     if args.sysdata:
         parser.error('--sysdata must be supplied to refresh; make_pack reads the prepared product root')
     if args.game_resource_root and (args.synthetic or not args.game_resource_cache):

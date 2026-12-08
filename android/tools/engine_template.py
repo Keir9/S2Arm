@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """构建通用 S2Arm 安卓 App（每个引擎提交编一次，在构建机 / 发版时跑；玩家电脑不跑）。
 
-  engine_template.py --out <引擎目录>
+  engine_template.py --out <引擎目录> --payload-dir <build_payload.sh 的输出目录>
+  engine_template.py --out <引擎目录> --without-payload      # 只给内部一次性测试包
 
 从已提交源码导出构建树，同一后端（macOS 宿主原生 / Linux docker）、nativeMode=game 正式构建，不带任何游戏
 （不给游戏目录：包名 org.s2arm.android，没有 assets/game），核游戏运行时链接报告、verify-apk.py、优化参数。
@@ -12,6 +13,10 @@ Gradle 正式构建用的是构建机本地钥，这里按条目重写一遍 ZIP
   universal-unsigned.apk  通用 App（未签名），发版签成 S2Arm-android.apk
   identity.json           App 里直连编译器的构建身份（同一次构建的 --direct-identity）；随启动器发（<引擎>/Binaries/Android/engine/），
                           出包时直连描述符绑它（pack/targets/android/package.py）
+--payload-dir：手机出包环境包的戳记与清单（payload-stamp、manifest.json）打进 APK 的 assets/payload/（app/build.gradle 的
+  -Ps2arm.payloadDir，App 解包前按它核环境包）。必给：对外发的 APK 不带它，玩家点「在手机上出包」只会失败，所以缺了判红、不出 APK。
+  只有内部一次性测试包（不对外发）显式给 --without-payload 才不带，构建时打黄提醒。环境包里的 identity.json 要与本 APK
+  同一份直连身份：先出身份（android/host/build.sh --direct-identity），再出环境包，最后带 --payload-dir 构建本 APK。
 """
 import argparse
 import json
@@ -58,7 +63,7 @@ def check_universal(apk):
         raise ValueError('通用 App 还带着 APK 签名块')
 
 
-def build(out):
+def build(out, payload_dir=None):
     out = Path(out).resolve()
     if out.exists():
         raise ValueError(f'{out} 已存在；换一个目录')
@@ -71,7 +76,8 @@ def build(out):
         subprocess.run(['bash', str(builder), '--direct-identity'], env=env, check=True)
         subprocess.run(['bash', str(builder)], env=env, check=True)
         start_ns = time.time_ns()
-        subprocess.run(['bash', str(builder), '-Ps2arm.nativeMode=game', ':app:clean',
+        payload = ['-Ps2arm.payloadDir=' + str(Path(payload_dir).resolve())] if payload_dir else []
+        subprocess.run(['bash', str(builder), '-Ps2arm.nativeMode=game', *payload, ':app:clean',
                         ':app:assembleRelease', ':app:lintRelease'], env=env, check=True)
         built = src / pkg.apk_output('release')
         pkg.verify_game_provider(src, start_ns, built, containerized=backend == 'docker')
@@ -91,9 +97,18 @@ def build(out):
 def main():
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument('--out', required=True)
+    g = p.add_mutually_exclusive_group()
+    g.add_argument('--payload-dir', help='build_payload.sh 的输出目录（payload-stamp + manifest.json）；对外发的 APK 必给')
+    g.add_argument('--without-payload', action='store_true', help='内部一次性测试包：不带手机出包环境（这样的 APK 不得对外发）')
     a = p.parse_args()
+    if not a.payload_dir and not a.without_payload:
+        print('【红】没给 --payload-dir：对外发的 APK 必须带手机出包环境（先跑 android/builder/build_payload.sh）；'
+              '内部一次性测试包才显式给 --without-payload', file=sys.stderr)
+        return 2
+    if a.without_payload:
+        print('【黄】--without-payload：这个 APK 不带手机出包环境，只能内部测试用，不得对外发', file=sys.stderr)
     try:
-        doc = build(a.out)
+        doc = build(a.out, a.payload_dir)
     except subprocess.CalledProcessError as error:
         print(f'【红】通用 App 构建步骤失败，退出码 {error.returncode}', file=sys.stderr)
         return 1

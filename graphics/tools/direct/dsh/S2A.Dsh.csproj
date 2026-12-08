@@ -38,6 +38,8 @@
     <!-- 求值期的 @(Compile) 只有上面静态登记的源码（SDK 在目标里生成的 obj 下 AssemblyInfo 等不在内，免得指纹随配置 / RID 变） -->
     <!-- DshVk.cs 除外：安卓 Vulkan 导出（XGS / _b.spv）独立一支，Metal 出库路径不引用它（tests/dshvk_fp_exclude_test.sh 断言），改它不该让各款 Metal 冷翻译；
          安卓离线包身份走 ShaderPackManifest 的程序集 MVID，不靠本指纹。哪天 Metal 路径调用它，删掉这个 Exclude（断言会先红） -->
+    <!-- 拉取式顶点输入变体 _bp（DshPull）不在本程序集：它在 pull/S2A.Dsh.Pull.csproj（引用本程序集、本程序集引用不了它），出库层 Build.cs PullBuild 拿翻译产物 _b.metal 现生成；
+         本程序集编译上调不到它，它的源码也就不在 @(Compile)、不进 Xfp（12-06：原先同在本程序集、进 Xfp，改一次拉取版一款全部着色器重译 19612 支、558 秒） -->
     <DshXfpInput Include="@(Compile)" Exclude="DshVk.cs" />
     <!-- 直连出库进程里影响翻译产物的那段（包记录切片、交给 DshCompiler 的参数与开关、配对顶点读片元 MSL 的来源）：dsh_batch 编它、本工程不编，只进指纹。
          Build.cs 等其余 batch 源码是编排，不进（改它们只让直连阶段热重跑）。这份 DshXfpInput 是翻译器指纹输入的唯一来源：dmsh_chain.py xlate_fp 用

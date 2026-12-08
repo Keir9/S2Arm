@@ -9,6 +9,7 @@
 #include "nvn_tex.h"
 #include <sys/mman.h>
 #include "rp_res.h"
+#include "replay_pre_cmd_fixture.h"
 #include "rp_state.h"
 
 enum { BASE = 8, SLOTS = 65, PIXELS = 7 };

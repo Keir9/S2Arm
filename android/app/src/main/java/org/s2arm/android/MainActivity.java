@@ -58,6 +58,8 @@ public class MainActivity extends Activity
     private FrameRateOverlay frameRate;
     private TextView games;
     private boolean gameMode;
+    // Accessed only on the Activity main thread. A recreated Activity shares the process observation.
+    private static boolean observedBootCount;
     private GameSession gameSession;
     private PhoneFeedback phoneFeedback;   // game mode: phone six-axis + rumble (#528 item 10)
     private PadFeedback padFeedback;       // game mode: the physical controller's own rumble + six-axis (#528 item 10)
@@ -153,6 +155,7 @@ public class MainActivity extends Activity
                 finish();
                 return;
             }
+            observeBootForStageWatchdog();
             String titleId = getIntent().getStringExtra(GameActivity.TITLE_EXTRA);
             if (titleId == null || !titleId.matches("[0-9A-F]{16}")) {
                 TextView failure = new TextView(this); failure.setTextColor(0xFFFF5252);
@@ -282,7 +285,7 @@ public class MainActivity extends Activity
                     android.view.Gravity.TOP | android.view.Gravity.START));
             }
             touchLayouts = new TouchLayoutStore(new File(getFilesDir(), "touch-layouts"),
-                gameMode ? getIntent().getStringExtra(GameActivity.TITLE_EXTRA) : null);
+                gameMode ? getIntent().getStringExtra(GameActivity.TITLE_EXTRA) : null, getAssets()::open);
             loadTouchLayout();
             frameRate = new FrameRateOverlay(this);
             root.addView(frameRate, fpsLayout);
@@ -439,6 +442,8 @@ public class MainActivity extends Activity
                 // 游戏库给这款选的游戏语言（库页起局时放进 intent）：选了才设 S2A_SYSTEM_LANGUAGE、记下语言标签，一个进程只设一次。
                 // 这一局的 BootSpec 由 onResume 里游戏库的 scanImports 起头去建（GameLibrary 里 applyTo 换标签），在这之后
                 GameLanguageSettings.apply(getIntent());
+                // 这款的游戏音量（同 iOS 按款 0–100）：不是 100 才设 S2A_AUDIO_VOLUME（共用 runtime/src/game_volume.c），一个进程只设一次
+                GameVolumeSettings.apply(this, getIntent());
                 // 金手指（同 iOS 面板，四指菜单进入）：起宿主前登记金手指宿主、设这款的金手指目录；服务层 Cheats.cs 的线程只在登记过的宿主上起
                 cheatsDir = CheatsPanel.configure(getFilesDir(), getIntent().getStringExtra(GameActivity.TITLE_EXTRA));
             }
@@ -600,6 +605,24 @@ public class MainActivity extends Activity
             Math.round(metrics.xdpi), Math.round(metrics.ydpi), spec.consoleMode.nativeValue);
     }
 
+    private void observeBootForStageWatchdog() {
+        if (observedBootCount || !BuildConfig.DEBUG || !DebugGate.open() ||
+                debugSystemInt("debug.s2a.nvk_stage_watchdog") == 0) return;
+        observedBootCount = true;
+        try {
+            int current = android.provider.Settings.Global.getInt(getContentResolver(),
+                android.provider.Settings.Global.BOOT_COUNT, -1);
+            android.content.SharedPreferences prefs = getSharedPreferences("stage_watchdog", MODE_PRIVATE);
+            int previous = prefs.getInt("boot_count", -1);
+            Log.i("S2Arm", "stage-watchdog boot=" + LastSession.bootRelation(previous, current) +
+                " previous_observed=" + previous + " current=" + current);
+            if (current >= 0 && previous != current && !prefs.edit().putInt("boot_count", current).commit())
+                Log.w("S2Arm", "stage-watchdog could not persist boot count");
+        } catch (RuntimeException unavailable) {
+            Log.w("S2Arm", "stage-watchdog boot=unknown", unavailable);
+        }
+    }
+
     private static int debugSystemInt(String key) {
         try {
             Class<?> properties = Class.forName("android.os.SystemProperties");
@@ -669,6 +692,7 @@ public class MainActivity extends Activity
             if (gameSession.bootTiming != null && gameSession.bootTiming.readyNanos != 0)
                 Log.d("S2ArmBootTiming", "phase=ready_to_accepted ns="
                     + (System.nanoTime() - gameSession.bootTiming.readyNanos));
+            GameSessionService.begin(this);
             gameLifecycle("started");
             saveAtomicProbe.postDelayed(saveAtomicSample, 1000);   // 存档原子提交判定（共用 direct_prompt.c）
             panel.setVisibility(android.view.View.GONE);
@@ -731,6 +755,7 @@ public class MainActivity extends Activity
     private void stopGame(String why, boolean normal, boolean cleanEnd) {
         if (!gameMode || gameStopping) return;
         gameStopping = true;
+        GameSessionService.end();
         if (cleanEnd && host != 0) sessionMark(LastSession.ENDING);
         if (frameRate != null) frameRate.setResumed(false);
         saveAtomicProbe.removeCallbacks(saveAtomicSample);
@@ -1270,7 +1295,12 @@ public class MainActivity extends Activity
         if (current == this) current = null;
         super.onDestroy();
     }
-    private void onGameBack() { stopGame("back requested", true); }
+    // 返回先关最上层（12-05）：正在编辑触屏按键位置时按返回 = 取消编辑（同编辑栏「取消」），不结束游戏；
+    //   对话框（金手指、触屏菜单、报修）有自己的窗口，返回先落在对话框上，不会到这里
+    private void onGameBack() {
+        if (touchPad != null && touchPad.editing()) { endTouchEdit(); loadTouchLayout(); return; }
+        stopGame("back requested", true);
+    }
 
     @Override public void onWindowFocusChanged(boolean focused) {
         super.onWindowFocusChanged(focused);
@@ -1322,7 +1352,8 @@ public class MainActivity extends Activity
         try {
             TouchLayout saved = touchLayouts.load();
             touchPad.setLayout(saved);
-            if (saved != null) Log.i("S2Arm", "Touch layout: " + touchLayouts.file().getName());
+            if (saved != null) Log.i("S2Arm", "Touch layout: " + (touchLayouts.file().isFile()
+                ? touchLayouts.file().getName() : "preset " + saved.identifier));
         } catch (java.io.IOException | IllegalArgumentException error) {
             // A damaged file must not take the pad away: built-in layout, and say so once.
             Log.e("S2Arm", "Touch layout ignored (" + touchLayouts.file().getName() + "): " + error.getMessage());
@@ -1369,11 +1400,22 @@ public class MainActivity extends Activity
 
     private void toast(String text) { android.widget.Toast.makeText(this, text, android.widget.Toast.LENGTH_LONG).show(); }
 
+    /** 后台预热行（#502，同 iOS 齿轮菜单 vpad.warm）：清单没编完或首遇还在编才有，否则 null；没起游戏 / 取不到进度也是 null。 */
+    private String warmLine() {
+        if (!gameMode || host == 0) return null;
+        long[] p;
+        try { p = NativeBridge.warmProgress(); } catch (UnsatisfiedLinkError e) { return null; }
+        return WarmLine.line(p, getString(R.string.warm_progress), getString(R.string.warm_title),
+            getString(R.string.warm_eta_seconds), getString(R.string.warm_eta_minutes), getString(R.string.warm_first));
+    }
+
     /** Four-finger hold, controller + held 1.5 s, or the gear: the in-game touch menu (iOS: same). No adb needed for any of it. */
     private void showTouchMenu() {
         if (touchPad == null || touchPad.editing() || isFinishing()) return;
         java.util.List<String> labels = new java.util.ArrayList<>();
-        java.util.List<Runnable> actions = new java.util.ArrayList<>();
+        java.util.List<Runnable> actions = new java.util.ArrayList<>();   // null = 只显示、不可点（预热行）
+        String warm = warmLine();   // 第一行、置灰；菜单开着时每秒刷新，编完且首遇为 0 就删掉这一行（见下面 tick）
+        if (warm != null) { labels.add(warm); actions.add(null); }
         labels.add(getString(R.string.touch_menu_edit_positions)); actions.add(this::beginTouchEdit);
         labels.add(getString(R.string.touch_appearance_opacity)); actions.add(this::showTouchOpacity);
         // 接了手柄时虚拟手柄自动收起；玩家随时能叫回来或收起（不替玩家决定，本局有效）
@@ -1402,6 +1444,13 @@ public class MainActivity extends Activity
         if (gameMode && cheatsDir != null) {   // 金手指（同 iOS 齿轮菜单「金手指」）：开着游戏逐条开关，约 1 秒生效
             labels.add(getString(R.string.cheats_title)); actions.add(this::showCheats);
         }
+        if (gameMode) {   // 游戏音量（同 iOS 齿轮菜单「声音」）：一行五档，按款存、当场生效
+            String titleId = getIntent() != null ? getIntent().getStringExtra(GameActivity.TITLE_EXTRA) : null;
+            if (GameVolume.file(getFilesDir(), titleId) != null) {
+                labels.add(GameVolumeSettings.item(this, titleId));
+                actions.add(() -> GameVolumeSettings.showInGame(this, titleId));
+            }
+        }
         if (phoneFeedback != null) {   // 手机当掌机的六轴 / 震动（同 iOS 设置里的「手机陀螺仪」「手机震动」，缺省开，存下来下次照用）
             PhoneFeedback feedback = phoneFeedback;
             boolean gyro = feedback.gyro(), rumble = feedback.rumble();
@@ -1423,11 +1472,28 @@ public class MainActivity extends Activity
             labels.add(getString(R.string.pad_face_item, getString(faceNames[gamepad.face()])));
             actions.add(this::showPadFace);
         }
-        new android.app.AlertDialog.Builder(this)
+        android.widget.ArrayAdapter<String> adapter = new android.widget.ArrayAdapter<String>(this, android.R.layout.select_dialog_item, labels) {
+            @Override public boolean areAllItemsEnabled() { return false; }
+            @Override public boolean isEnabled(int i) { return actions.get(i) != null; }
+            @Override public android.view.View getView(int i, android.view.View convert, android.view.ViewGroup parent) {
+                android.view.View v = super.getView(i, convert, parent); v.setEnabled(isEnabled(i)); return v;
+            }
+        };
+        android.app.AlertDialog menu = new android.app.AlertDialog.Builder(this)
             .setTitle(R.string.touch_menu_title)
-            .setItems(labels.toArray(new String[0]), (dialog, which) -> actions.get(which).run())
+            .setAdapter(adapter, (dialog, which) -> { Runnable a = actions.get(which); if (a != null) a.run(); })
             .setNegativeButton(android.R.string.cancel, null)
             .show();
+        if (warm == null) return;
+        android.os.Handler tick = new android.os.Handler(android.os.Looper.getMainLooper());
+        tick.postDelayed(new Runnable() {   // 只换预热那一行；菜单收起即停（下次打开再起）
+            @Override public void run() {
+                if (!menu.isShowing()) return;
+                String now = warmLine();
+                if (now == null) { labels.remove(0); actions.remove(0); adapter.notifyDataSetChanged(); return; }
+                labels.set(0, now); adapter.notifyDataSetChanged(); tick.postDelayed(this, 1000);
+            }
+        }, 1000);
     }
 
     // 四键布局（同 Mac 四键布局选单）：这一组手柄的「自动」、另一种常见布局（其余手柄 Switch 布局；任天堂手柄 Xbox 布局）、自定义…
@@ -1662,7 +1728,7 @@ public class MainActivity extends Activity
         } catch (java.io.IOException error) {
             Log.e("S2Arm", "Touch layout reset failed: " + error.getMessage());
         }
-        touchPad.setLayout(null);
+        loadTouchLayout();   // the game's preset if it has one, else the built-in layout
     }
 
     private void updateTouchPad() {

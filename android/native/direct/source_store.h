@@ -32,7 +32,7 @@ extern "C" {
 #endif
 #define S2A_SOURCE_MAX_CODE (256u * 1024u)
 #define S2A_SOURCE_CONTROL_BYTES 0x880u
-#define S2A_SOURCE_CONTROL_MIN 0x760u    // 控制段 +0x20 自描述长度（短 control）的最小合法值
+#define S2A_SOURCE_CONTROL_MIN 0x760u    // Switch 1 控制段 +0x20 自描述长度（短 control）的最小合法值；Switch 2 的 NVN2 控制段下限 0xd8（nvn_ctl.h nvn_ctl_min_len）
 // SetShaders 自持的控制段按 (程序序号, 阶段) 存到程序 Finalize（s2a_source_drop_pending）。原先是 256 格的环、满了静默挤掉最旧的：
 //   一款游戏进标题 3D 时一次注册几百个程序，先注册、代码区还没映射（键要到 Bind 才补算）的那些被挤掉，Bind 时拿不到控制段，
 //   源快照永远存不进去，每笔绘制都报 source_snapshot_missing（#1622：一局 13.5 万次，占 program_unresolved 的 64.6%）。
@@ -58,7 +58,7 @@ struct s2a_source_entry_view {
     uint64_t ref;
 };
 
-// 保存一次 SetShaders 的一个阶段。control_bytes 允许控制段自描述的短长度（0x760..0x880）。
+// 保存一次 SetShaders 的一个阶段。control_bytes 允许控制段自描述的短长度（0x760..0x880）；Switch 2 的 NVN2 控制段 0xd8..0xe0（短 key 按 nvn2_key 规则核）。
 // 超出数量/字节预算时按最旧优先淘汰未 pinned 的条目；可淘汰的没有了（全部 pinned）就不淘汰在用的源，
 // 也不拒收它们：字节放宽到 S2A_SOURCE_HARD_BYTES，越过它或槽位满了才准确失败（-1）。
 // 短 key 与真实内容摘要前 8 字节不符时同样返回 -1（调用方按缺源处理，不写可能误命中的条目）。

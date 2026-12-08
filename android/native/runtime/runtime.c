@@ -266,6 +266,11 @@ static int run_common(const struct s2a_android_runtime_request *r,
         load_modules_from_source(r->module_source, names, (int)count);
     }
     else load_modules(r->module_dir, names, (int)count);
+    // 运行模式跟社区宽屏补丁（同苹果 host_main.c）：loader.c 装模块前已按读面补丁表把 S2A_DOCKED 切成 1（runtime/src/cpatch.c s2a_cpatch_docked_follow），
+    //   服务层的起局档位同一结论改成主机（C# HostConfiguration.Docked 与宿主表 SetMode 都按请求里的这一项）
+    struct s2a_android_services_request services_v1 = r->services;
+    { int s2a_cpatch_ws_source_needs_docked(void) __attribute__((weak));   // runtime/src/cpatch.c（游戏库链它；只链 runtime.c 的宿主单测没有 = 不改）
+      if (s2a_cpatch_ws_source_needs_docked && s2a_cpatch_ws_source_needs_docked() == 1) { services_v1.console_mode = 1; if (services_v2) services_v2->base.console_mode = 1; } }
     // 未解析导入不拦起局（12-02，同苹果 runtime/src/lifecycle.c 只记数）：这些位置起局绑在 unresolved_called 报错桩上，nn::ro 装进 NRO 后
     //   由 nro_rebind 补绑，真被调到才按桩报错中止、报出真名字。起局就拒等于把只在 NRO 装上后才用的符号判死（大乱斗 main 的
     //   lua2cpp::create_agent_* 1045 个由运行时装的 NRO 定义，原先一律 -103 起不来）
@@ -319,7 +324,7 @@ static int run_common(const struct s2a_android_runtime_request *r,
     g_services_attempted = 1;
     pthread_mutex_unlock(&g_lock);
     int rc = services_v2 ? s2a_android_services_start_v2(services_v2, &services)
-                         : s2a_android_services_start(&r->services, &services);
+                         : s2a_android_services_start(&services_v1, &services);
     fprintf(stderr, "[s2a] Android services start: v2=%d rc=%d state=%u error=%d\n",
             services_v2 ? 1 : 0, rc, services.state, services.error);
     if (rc || services.size < sizeof services || services.version != S2A_ANDROID_SERVICES_ABI ||

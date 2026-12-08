@@ -44,6 +44,19 @@ int main(void) {
       for (int i = 0; i < 5; i++) { n += nvk_pd_pass_begin(&t, NVK_PD_U_VTX_INPUT | NVK_PD_U_VS_BUF); nvk_pd_pass_end(&t, 0); }
       CHECK("⑫", n == 0); }
 
+    // ⑬ 只写图像的传输（贴图上传 / 清图）：图像不会被当顶点 / 索引 / 间接参数 / 常量缓冲读到，顶点前阶段只读缓冲 → 不补；
+    //   顶点前着色器采样图像 → 补；写缓冲的传输照旧挡顶点输入
+    { nvk_pd_track t = {0}; nvk_pd_note_write(&t, NVK_PD_W_XFER_IMG);
+      CHECK("⑬a", nvk_pd_pass_begin(&t, NVK_PD_U_VTX_INPUT | NVK_PD_U_INDIRECT | NVK_PD_U_VS_BUF) == 0);
+      CHECK("⑬b", nvk_pd_pass_begin(&t, NVK_PD_U_VS_TEX) == 1);
+      nvk_pd_note_write(&t, NVK_PD_W_XFER);
+      CHECK("⑬c", nvk_pd_pass_begin(&t, NVK_PD_U_VTX_INPUT) == 1); }
+    // ⑭ 只写图像的传输遇到顶点前着色器写 / 用法没看全：一律补
+    { nvk_pd_track t = {0}; nvk_pd_note_write(&t, NVK_PD_W_XFER_IMG); CHECK("⑭a", nvk_pd_pass_begin(&t, NVK_PD_U_VS_WRITE) == 1);
+      nvk_pd_note_write(&t, NVK_PD_W_XFER_IMG); CHECK("⑭b", nvk_pd_pass_begin(&t, NVK_PD_U_UNKNOWN) == 1); }
+    // ⑮ 可留到通道里再补的写正好是附件写和只写图像的传输两种（后端 pd_pass_begin 按这个掩码决定先不补）
+    CHECK("⑮", NVK_PD_W_IMG_ONLY == (NVK_PD_W_ATTACH | NVK_PD_W_XFER_IMG) && !(NVK_PD_W_IMG_ONLY & (NVK_PD_W_XFER | NVK_PD_W_COMPUTE | NVK_PD_W_GSTORE)));
+
     if (fails) { printf("nvk_pass_dep_test：%d / %d 条不通过\n", fails, checks); return 1; }
     printf("PASS: nvk_pass_dep %d 条\n", checks);
     return 0;

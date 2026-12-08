@@ -340,6 +340,41 @@ public final class TouchPadTest {
         check(store.load().button("A").x == 0.93, "valid transfer replaces previous geometry (negative control)");
         check(TouchLayout.read(store.exportBytes(reference)).button("A").x == 0.93,
                 "export chooses saved file over supplied default");
+
+        // Per-game preset (APK assets touch-layouts/TITLE.json). Expected geometry is PR #2625's phone
+        // formula at 844 x 390 with k = 1: A at (W - 86, H - 86) r40, evade (right stick) at A + (-156, +24) r25,
+        // floating left stick resting at (116, H - 108) r60. Short side 390, so pixels equal dp here.
+        java.io.File assets = new java.io.File(args[1]);
+        TouchLayoutStore.Presets fromAssets = path -> new java.io.FileInputStream(new java.io.File(assets, path));
+        String presetTitle = "01001b300b9be000";   // lower case on purpose: the store keys by upper case
+        TouchLayoutStore withPreset = new TouchLayoutStore(dir.toFile(), presetTitle, fromAssets);
+        TouchLayout preset = withPreset.load();
+        check(preset != null && preset.identifier.equals("preset-01001b300b9be000"), "title gets its preset");
+        if (preset != null) {
+            check(Math.abs(preset.button("A").x - 758.0 / 844) < 1e-12 && Math.abs(preset.button("A").y - 304.0 / 390) < 1e-12,
+                    "preset A centre");
+            TouchPad presetPad = new TouchPad();
+            presetPad.setLayout(preset);
+            presetPad.layout(0, 0, 844, 390);
+            TouchPad.Control presetA = find(presetPad, TouchPad.BUTTON, "A", 0);
+            check(Math.abs(presetA.x - 758) < 1e-3 && Math.abs(presetA.y - 304) < 1e-3 && Math.abs(presetA.radius - 40) < 1e-3,
+                    "preset A on screen");
+            TouchPad.Control evade = find(presetPad, TouchPad.STICK, null, 1);
+            check(Math.abs(evade.x - 602) < 1e-3 && Math.abs(evade.y - 328) < 1e-3 && Math.abs(evade.radius - 25) < 1e-3,
+                    "preset evade is the right stick");
+            TouchPad.Control move = find(presetPad, TouchPad.STICK, null, 0);
+            check(Math.abs(move.x - 116) < 1e-3 && Math.abs(move.y - 282) < 1e-3 && Math.abs(move.radius - 60) < 1e-3,
+                    "preset left stick rest point");
+            check(TouchLayout.read(withPreset.exportBytes(TouchLayout.androidDefault(2400, 1080))).identifier
+                    .equals(preset.identifier), "export without a saved layout is the preset");
+        }
+        check(new TouchLayoutStore(dir.toFile(), "0100ABCDEF000001", fromAssets).load() == null, "other title keeps built-in");
+        check(new TouchLayoutStore(dir.toFile(), null, fromAssets).load() == null, "app file has no preset");
+        withPreset.save(mine);
+        check(java.util.Arrays.equals(withPreset.load().jsonBytes(), mine.jsonBytes()), "saved layout wins over preset");
+        withPreset.reset();
+        check(withPreset.load() != null && withPreset.load().identifier.equals("preset-01001b300b9be000"),
+                "reset returns to the preset");
         if (failures > 0) System.exit(1);
         System.out.println("TouchPad: ok");
     }

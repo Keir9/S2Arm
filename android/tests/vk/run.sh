@@ -24,6 +24,7 @@
 # （.NET 10 SDK，在 PATH 上）、固定的 NDK 29.0.14206865（设 ANDROID_NDK_HOME，或放在 $ANDROID_HOME/ndk/、~/Android/Sdk/ndk/ 下）、
 # 首次联网还原 NuGet，所以只能在宿主上出（macOS 每次重出，Linux 缺 program.json 才出）；离线容器里跑不了。
 set -euo pipefail
+vk_fixture_reds=()   # 默认档独立夹具里红了的（见下面的夹具循环）
 
 repo=$(cd "$(dirname "$0")/../../.." && pwd)
 mode=${1:-}
@@ -146,10 +147,15 @@ in_container=${S2A_VULKAN_IMAGE_ID:+1}
 # 同参同源只编一次（12-02）：26 个独立夹具各用一条 cc 把同一套后端从头编成可执行文件，默认档 90 次编 backend_vulkan.c、占整步七成。
 #   ccshim/cc 把这类调用拆成逐个源文件经 ccache -c 并行编（同次与跨次复用都由 ccache 按全部 include 内容判），链接按原顺序回放；没有 ccache 原样直编。
 #   最外层设一次，嵌套调起的 run.sh / 夹具沿用；S2A_VK_CC_REUSE=0 关掉（照旧逐条直编）
-if [ "${S2A_VK_CC_REUSE:-1}" = 1 ] && [ -z "${S2A_VK_REAL_CC:-}" ] && command -v cc > /dev/null 2>&1; then
+#   cc 已是 tools/cc_cache.sh 的编译缓存入口（tools/ccshim/shim，GitHub android-vk 用 S2A_CCACHE_LINUX=1 开）就不再叠这层：
+#   那层本身就把一步编链拆成逐源 ccache -c、按核并行。叠上后两层互认对方为「真 cc」——入口按 PATH 找除自己外第一个 cc
+#   （= 本垫片），本垫片 exec S2A_VK_REAL_CC（= 入口），每次编译都在两者间无限 exec（12-03 起 CI 8 片全在第一次编译处 60 秒超时）
+vk_cc=$(command -v cc 2> /dev/null || true)
+if [ "${S2A_VK_CC_REUSE:-1}" = 1 ] && [ -z "${S2A_VK_REAL_CC:-}" ] && [ -n "$vk_cc" ] \
+   && [ "$(readlink -f "$vk_cc")" != "$(readlink -f "$repo/tools/ccshim/shim")" ]; then
     if [ -n "$in_container" ]; then vk_obj_root=/tmp/s2a-vk-objreuse; else vk_obj_root="$repo/build/vk-objreuse"; fi
     rm -rf "$vk_obj_root"   # 只放每次调用的临时目标文件（链接完即删），这里清掉上次被打断留下的
-    S2A_VK_REAL_CC=$(command -v cc); S2A_VK_OBJDIR="$vk_obj_root/$$"
+    S2A_VK_REAL_CC=$vk_cc; S2A_VK_OBJDIR="$vk_obj_root/$$"
     export S2A_VK_REAL_CC S2A_VK_OBJDIR PATH="$repo/android/tests/vk/ccshim:$PATH"
 fi
 if [ -z "$mode" ] && [ ! -f "$repo/build/696-real-compiler/compiled/program.json" ]; then
@@ -266,7 +272,11 @@ elif [ "$mode" = --clear-tex-core ]; then
     exec bash "$repo/android/tests/vk/run_replay_clear_tex.sh"
 fi
 if [ -z "$mode" ]; then
-    for f in "$repo"/android/tests/vk/standalone/*.sh; do bash "$f"; done
+    # 独立夹具彼此无关：一个红了记下、接着跑后面的，最后按红集合判（原先 set -e 下第一个红就整步退出，后面的夹具不跑，
+    #   一处已有的红会把同一棵树上别的红藏住；绿的结论不受影响——中途退出必定是非 0）
+    for f in "$repo"/android/tests/vk/standalone/*.sh; do
+        bash "$f" || { r=$?; vk_fixture_reds+=("${f##*/} rc=$r"); echo "【红】独立夹具 ${f##*/} rc=${r}（接着跑后面的夹具，最后汇总）" >&2; }
+    done
 fi
 if [[ "$mode" == --pool-table* ]]; then
     exec bash "$repo/android/tests/vk/pool_table.sh" "${mode#--pool-table}"
@@ -399,7 +409,6 @@ src=("$repo/android/tests/vk/t_backend_vk.c"
      "$repo/runtime/src/s2a_sha256.c"
      "$repo/graphics/nvn/replay/nvn_unimpl.c")
 inc+=(-I "$repo/graphics/nvn/gfx/tex")
-src+=("$repo/graphics/nvn/gfx/nvn/nvn_tex.c" "$repo/graphics/nvn/gfx/tex/nvn_deswizzle.c")
 bc_src=("$repo/android/tests/vk/t_bc_decode.c"
      "$repo/android/native/nvn/nvn_vk_bcdec.c"
      "$repo/android/native/direct/vk_device.c"
@@ -515,6 +524,9 @@ if [ "$mode" = "--tbuf-compiler-core" ]; then
          "$repo/runtime/src/s2a_sha256.c" "$repo/android/native/direct/json.c" "$repo/android/native/direct/jv.c" "$repo/android/native/direct/compile_request.c" "$repo/android/native/direct/compile_worker.c"
          "$repo/android/native/direct/offline_library.c" "$repo/android/native/direct/program_cache.c" "$repo/runtime/src/direct_host.c")
 fi
+# 各种核心夹具选定源文件后，再补上后端使用的格式表和解排实现。
+src+=("$repo/graphics/nvn/gfx/nvn/nvn_tex.c" "$repo/graphics/nvn/gfx/tex/nvn_deswizzle.c")
+
 if [[ "$mode" == --tbuf-neg-* ]]; then
     python3 - "$mode" "${src[1]}" "$out/tbuf_mutant.c" <<'PYTBUF'
 import pathlib, sys
@@ -535,8 +547,8 @@ if [ "$mode" = "--separate-neg-sampler" ]; then
     python3 - "$repo/graphics/nvn/replay/rp_draw.c" "$out/rp_draw_mutant.c" <<'PYMUT'
 import pathlib, sys
 s = pathlib.Path(sys.argv[1]).read_text()
-a = 'ts[st][i] = rp_samp_for_tex((int)(sh >> 20), h ? (int)(h & 0xFFFFF) : rp_S.tex_base);'
-b = 'ts[st][i] = rp_samp_for_tex((int)(h >> 20), h ? (int)(h & 0xFFFFF) : rp_S.tex_base); (void)sh;'
+a = 'ts[st][i] = rp_samp_or_default((int)(sh >> 20), h ? (int)(h & 0xFFFFF) : rp_S.tex_base);'
+b = 'ts[st][i] = rp_samp_or_default((int)(h >> 20), h ? (int)(h & 0xFFFFF) : rp_S.tex_base); (void)sh;'
 if s.count(a) != 1: raise SystemExit('sampler negative control anchor changed')
 pathlib.Path(sys.argv[2]).write_text(s.replace(a, b))
 PYMUT
@@ -1244,6 +1256,8 @@ if [ -z "$mode" ]; then
     (unset S2A_TEST_NVK_DQ; bash "$repo/android/tests/vk/run.sh" --present-only)
     S2A_TEST_NVK_DQ=1 bash "$repo/android/tests/vk/run.sh" --present-only
 fi
+
+if [ ${#vk_fixture_reds[@]} -gt 0 ]; then echo "【红】独立夹具红 ${#vk_fixture_reds[@]} 个：${vk_fixture_reds[*]}" >&2; exit 1; fi
 
 # 计算读回未证（见上）：其余全部跑完且没有红，整步仍按「环境验不了这一项」退 75
 if [ -n "${compute_read_unready:-}" ]; then echo "【未证】其余用例全绿；计算读回一项待新校验层的环境验证" >&2; exit 75; fi

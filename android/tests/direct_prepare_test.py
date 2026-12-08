@@ -164,7 +164,7 @@ class PrepareTests(unittest.TestCase):
         self.assertFalse(self.report.exists())
 
     def test_runtime_control_window_boundaries(self):
-        # hle_nvn.c prog_control_len: own in [0x760,0x880), otherwise
+        # Switch 1 control length (nvn_key.h nvn_key_ctl_len, hle_nvn.c prog_ctl_bytes): own in [0x760,0x880), otherwise
         # 0x880. Raw record length is NOT the runtime captured control length.
         for own, captured in ((0x75f, 0x880), (0x760, 0x760),
                               (0x87f, 0x87f), (0x880, 0x880), (0x88c, 0x880)):

@@ -69,8 +69,8 @@ class MakePackRewriterTest(unittest.TestCase):
         self.directory = Path(tempfile.mkdtemp(prefix=self._testMethodName + '-', dir=self.base))
         self.root = Path(pack.synthetic_root(str(self.directory)))
         # A legitimate non-overlapping fixture: data begins on a 16KiB boundary.
-        # The separate shared-page test retains the original layout and must pass
-        # only when the shared C/Python Android producer contract is actually fixed.
+        # The separate shared-page test retains the original layout: data shares the
+        # last text page, so the Android output carries LOAD_BIAS like Apple's.
         self.original_nso = (self.root / 'exefs/main').read_bytes()
         source = bytearray(self.original_nso)
         struct.pack_into('<I', source, 0x34, 0x4000)
@@ -124,7 +124,7 @@ class MakePackRewriterTest(unittest.TestCase):
                         "s=p.read_text()\n" +
                         "if fault=='target': p.write_text(s.replace('# TARGET\\tandroid', '# TARGET\\tapple'))\n" +
                         "if fault=='abi': p.write_text(s.replace('android-sp-safe-v1','android-below-sp-v1'))\n" +
-                        "if fault=='bias': p.write_text(s+'# LOAD_BIAS\\t0x1000\\n')\n" +
+                        "if fault=='bias': p.write_text(s+'# LOAD_BIAS\\t0x800\\n')\n" +
                         "if fault=='build': p.write_text(re.sub(r'(?m)^# BUILD_ID\\t.*$', '# BUILD_ID\\tinvalid', s))\n" +
                         "if fault=='duplicate': p.write_text(s+'# TARGET\\tandroid\\n')\n" +
                         "if fault=='missing': pathlib.Path(str(prefix)+'.gates.tsv').unlink()\n" +
@@ -232,36 +232,100 @@ class MakePackRewriterTest(unittest.TestCase):
         (index / 'INDEX.tsv').write_text('title_id\tpath\tkind\tlicense\n' +
                                          ''.join(f'0100000000ABCDEF\t{n}.pchtxt\tpchtxt\tMIT\n' for n in names))
         uid = {n: 'gfx:' + hashlib.sha256((index / f'{n}.pchtxt').read_bytes()).hexdigest()[:16] for n in names}
+        # 带补丁出包时 make_pack 按进包的补丁表重判能力清单（recaps），满屏值必须与产物根那份一致：合成根不在宽屏已验证名单，判定是 widen 0
+        (self.root / 's2a_caps.tsv').write_text('plat\tandroid\nwiden\t0\nfps60\t1\n')
         return str(index), uid
+
+    def test_job_prepared_widescreen_patch_reaches_package_and_caps(self):
+        """端到端（出包作业 → 安卓打包 → make_pack，12-04 真机局：作业查到 19 份补丁、包里一份没有、能力清单写「没有社区满屏补丁」）：
+        作业层 patches.prepare 按「S 级优化」缺省（请求不带 sgrade = 带）写进环境的补丁索引，经 pack/targets/android/package.build_environment 交给 make_pack，
+        一份 21:9 宽屏补丁（只写数据段 0x4010）进 modules/cpatch.tsv；包里的能力清单按这张表重判。期望手写：
+        cpatch.tsv 一行、编号 widescreen: 开头、画幅列 2.3333；s2a_caps.tsv widen 0、原因含「：有社区满屏补丁」。
+        负对照：① 打包环境放行表去掉补丁变量（修前）→ 包里没有 cpatch.tsv；② make_pack 不重判（修前）→ 原因仍是产物根那份、不提社区补丁"""
+        sys.path.insert(0, str(REPO / 'pack/jobs'))
+        sys.path.insert(0, str(REPO / 'pack/targets/android'))
+        import types
+        from unittest import mock
+        import patches
+        import package as android_package
+        build = (self.root / 'exefs/main').read_bytes()[0x40:0x4c].hex().upper()
+        index = self.directory / 'community' / 'widescreen'
+        index.mkdir(parents=True)
+        (index / 'ws.pchtxt').write_text(f'@nsobid-{build}\n@flag offset_shift 0x100\n@enabled\n00004010 AABBCCDD\n')
+        (index / 'INDEX.tsv').write_text('title_id\tpath\tkind\tlicense\taspect\n0100000000ABCDEF\tws.pchtxt\tpchtxt\tMIT\t21:9\n')
+        (self.root / 's2a_caps.tsv').write_text('plat\tandroid\n# 产物根那份（刷新时的能力阶段，看不到补丁）\n'
+                                                'widen\t0\t# 16:9：没有社区满屏补丁、也不在宽屏已验证名单\nfps60\t0\t# 原帧率\n')
+        job = {'PATH': os.environ.get('PATH', os.defpath)}
+        c = types.SimpleNamespace(r={}, private=str(self.directory / 'private'))   # 请求不带 sgrade：S 级优化缺省带
+        with mock.patch('cheats.fetch'), mock.patch('cheats.cheats_dir', return_value=self.directory / 'no-cheats'), \
+                mock.patch.object(patches, 'fetch', return_value=[str(index)]), mock.patch.object(patches, 'seed_sources', return_value=None), \
+                mock.patch.object(patches, 'packed_mark', return_value=None):
+            patches.prepare(c, {'id': '0100000000ABCDEF'}, str(self.root), job, target='android')
+        self.assertEqual(job.get('S2A_CPATCH_DIRS'), str(index))
+
+        def package_env(allowed=None):
+            with mock.patch.object(android_package, 'BUILD_ENV_ALLOWED', allowed or android_package.BUILD_ENV_ALLOWED):
+                env = android_package.build_environment(dict(os.environ, **job))
+            return {k: v for k, v in env.items() if k.startswith(('S2A_CPATCH', 'S2A_CHEATS', 'S2A_COMMUNITY'))}
+
+        def caps_widen(out):
+            return next(l for l in (out / 's2a_caps.tsv').read_text(encoding='utf-8').splitlines() if l.startswith('widen\t'))
+        out, result = self.make(**package_env())
+        rows = [l.split('\t') for l in (out / 'modules/cpatch.tsv').read_text(encoding='utf-8').splitlines()[1:]]
+        print(f'cpatch rows={[(r[0].split(":")[0], r[10]) for r in rows]} caps={caps_widen(out)!r}', flush=True)
+        self.assertEqual([(r[0].split(':')[0], r[10]) for r in rows], [('widescreen', '2.3333')])
+        self.assertTrue(caps_widen(out).startswith('widen\t0\t# ') and '：有社区满屏补丁' in caps_widen(out), caps_widen(out))
+        self.assertIn('能力清单：按进包的社区补丁表重判', result.stdout)
+        print('【负对照开始】', flush=True)   # 按设计红的反证输出不进门禁红步摘要（tools/test_wired_lint.py 负对照标记）
+        try:
+            old_allowed = android_package.BUILD_ENV_ALLOWED - {'S2A_CPATCH_DIRS', 'S2A_CPATCH', 'S2A_CHEATS_DIRS', 'S2A_COMMUNITY_SELECT'}
+            off, _ = self.make(out=self.directory / 'package-env-filtered', **package_env(old_allowed))
+            print('负对照①（打包环境滤掉补丁变量）：cpatch.tsv ' + ('在' if (off / 'modules/cpatch.tsv').exists() else '不在'), flush=True)
+            self.assertFalse((off / 'modules/cpatch.tsv').exists())
+            source = MAKE.read_text(encoding='utf-8')
+            wire = "        out = [(name, caps if name == 's2a_caps.tsv' else src) for name, src in out]\n"
+            self.assertEqual(source.count(wire), 1)
+            mutant = MAKE.with_name(f'.make_pack_no_recaps_{os.getpid()}.py')   # 同目录（兄弟模块按本脚本目录找）、隐藏名，用完即删
+            try:
+                mutant.write_text(source.replace(wire, ''), encoding='utf-8')
+                stale = self.directory / 'package-no-recaps'
+                r = self.command([sys.executable, str(mutant), str(stale), '--root', str(self.root)], dict(self.env, S2A_REWRITER='c', **package_env()))
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            finally:
+                mutant.unlink(missing_ok=True)
+            print('负对照②（不重判）：' + repr(caps_widen(stale)), flush=True)
+            self.assertTrue((stale / 'modules/cpatch.tsv').exists())
+            self.assertNotIn('：有社区满屏补丁', caps_widen(stale))
+        finally:
+            print('【负对照结束】', flush=True)
 
     def cpatch_calls(self, wrapper):
         path = Path(wrapper + '.cpatch.jsonl')
         return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
-    def test_community_patches_stay_out_unless_enabled(self):
-        # #48 D2：玩家包缺省不带上游补丁字节（S2A_COMMUNITY_PATCHES 没设）——有索引也不打、不进包；环境里漏进来的补丁行不交给改写器
+    def test_community_patches_stay_out_without_index_or_when_off(self):
+        # 同苹果改写阶段（pack/orch/stages.py community_selection）：没有补丁索引（出包作业没给 S2A_CPATCH_DIRS）不打；出包页取消 S 级优化（S2A_CPATCH=none）有索引也不打；
+        #   环境里漏进来的补丁行不交给改写器
         index, _ = self.community('good', 'data')
         stray = self.directory / 'stray-rows.tsv'
         stray.write_text('p\tmain\t104\td65f03c0\t52800040\t0\n')
         wrapper = self.wrapper('cpatch')
-        out, _ = self.make(S2A_REWRITER_C=wrapper, S2A_CPATCH_DIRS=index, S2A_CPATCH_TSV=str(stray))
+        out, _ = self.make(S2A_REWRITER_C=wrapper, S2A_CPATCH_TSV=str(stray))
         self.assertEqual({m: t for m, t, _ in self.cpatch_calls(wrapper)}, {'main': None, 'sdk': None})
         self.assertFalse((out / 'modules/cpatch.tsv').exists())
         self.assertFalse((out / 'cpatch.tsv').exists())
-        _, result = self.make(out=self.directory / 'package-none', S2A_REWRITER_C=wrapper, S2A_CPATCH_DIRS=index,
-                              S2A_COMMUNITY_PATCHES='1', S2A_CPATCH='none')
+        _, result = self.make(out=self.directory / 'package-none', S2A_REWRITER_C=wrapper, S2A_CPATCH_DIRS=index, S2A_CPATCH='none')
         self.assertFalse((self.directory / 'package-none' / 'modules/cpatch.tsv').exists())
 
     def test_community_patches_reach_rewriter_and_package(self):
-        # #48 D2：S2A_COMMUNITY_PATCHES=1 时按安卓改写器出表（同 pack/stage_rewrite.sh 的 plan → 带补丁行改写 → prune 循环）：
+        # #48 D2：有补丁索引就按安卓改写器出表（同 pack/stage_rewrite.sh 的 plan → 带补丁行改写 → prune 循环；玩家包同口径，不要额外开关）：
         #   bad 那份让改写器记了 cpatch 缺口 → 剔掉、重出表，good 与 data 进包；进包的装载器表与最后一轮交给改写器的补丁行是同一次 plan 出的
         index, uid = self.community('good', 'bad', 'data')
         plain, _ = self.make(out=self.directory / 'package-plain')
         stray = self.directory / 'stray-rows.tsv'
         stray.write_text('# 环境里的另一份\n')
         wrapper = self.wrapper('cpatch')
-        out, result = self.make(S2A_REWRITER_C=wrapper, S2A_CPATCH_DIRS=index, S2A_COMMUNITY_PATCHES='1',
-                                S2A_CPATCH=uid['good'], S2A_CPATCH_TSV=str(stray))
+        out, result = self.make(S2A_REWRITER_C=wrapper, S2A_CPATCH_DIRS=index, S2A_CPATCH=uid['good'], S2A_CPATCH_TSV=str(stray))
         calls = self.cpatch_calls(wrapper)
         self.assertEqual([t for _, t, _ in calls[:2]], [None, None], '第一轮不带补丁行（plan 预筛要不带补丁时的改写点）')
         rounds = [rows for _, t, rows in calls[2:] if t]
@@ -282,7 +346,7 @@ class MakePackRewriterTest(unittest.TestCase):
         # 带补丁行的那份全被剔了、只剩数据补丁：终稿模块必须是不带补丁行的改写（上一轮的双路字与缺口不能留在包里）
         index, uid = self.community('bad', 'data')
         plain, _ = self.make(out=self.directory / 'package-plain')
-        out, _ = self.make(S2A_CPATCH_DIRS=index, S2A_COMMUNITY_PATCHES='1')
+        out, _ = self.make(S2A_CPATCH_DIRS=index)
         self.assertEqual([line.split('\t')[0] for line in (out / 'modules/cpatch.tsv').read_text().splitlines()[1:]], [uid['data']])
         for name in ('main.patched.bin', 'main.fixups.tsv', 'main.gates.tsv'):
             self.assertEqual((out / 'modules' / name).read_bytes(), (plain / 'modules' / name).read_bytes(), name)
@@ -290,7 +354,7 @@ class MakePackRewriterTest(unittest.TestCase):
     def test_cheat_sources_ship_with_the_plan(self):
         # 随包金手指原文（第二片，#528）：同一次 cpatch.py plan 写在产物根的 cheat-src.<原文件名> 进 modules/，另写名单 cheat-src.list
         #   （安卓读面不能列目录：runtime/src/cpatch.c s2a_cheats_seed_source 按名单读；名单和原文随 modules/ 进包签名索引，读面按索引验签）。
-        #   门槛这片不碰（维护方另出一支对齐苹果）：S2A_COMMUNITY_PATCHES=1 时 plan 才跑，没设的玩家包照旧不带
+        #   门槛已对齐苹果（make_pack.community_patches 同 stages.community_selection）：有补丁索引、S2A_CPATCH 不是 none 就跑 plan，玩家包同样带
         index, _ = self.community('data')
         build = (self.root / 'exefs/main').read_bytes()[0x40:0x50].hex().upper()[:16]
         cheats = self.directory / 'cheats'; cheats.mkdir()
@@ -298,7 +362,7 @@ class MakePackRewriterTest(unittest.TestCase):
         (cheats / f'{build}.txt').write_bytes(mine)                                  # 版本对得上：随包
         (cheats / 'my cheats.txt').write_bytes(f'[x BID={build}]\n'.encode() + mine)   # 对得上但名字带空格：读面不认，不进包
         (cheats / 'FEDCBA9876543210.txt').write_bytes(mine)                          # 别的版本：plan 不收
-        out, result = self.make(S2A_CPATCH_DIRS=index, S2A_COMMUNITY_PATCHES='1', S2A_CHEATS_DIRS=str(cheats))
+        out, result = self.make(S2A_CPATCH_DIRS=index, S2A_CHEATS_DIRS=str(cheats))
         modules = out / 'modules'
         self.assertEqual(sorted(p.name for p in modules.glob('cheat-src.*')), sorted(['cheat-src.list', f'cheat-src.{build}.txt']))
         self.assertEqual((modules / f'cheat-src.{build}.txt').read_bytes(), mine)
@@ -309,13 +373,11 @@ class MakePackRewriterTest(unittest.TestCase):
         index_rows = (out / 'index.tsv').read_text(encoding='utf-8')
         self.assertIn('modules/cheat-src.list', index_rows)          # 进包签名索引：读面按它验签
         self.assertIn(f'modules/cheat-src.{build}.txt', index_rows)
-        plain, _ = self.make(out=self.directory / 'package-player', S2A_CPATCH_DIRS=index, S2A_CHEATS_DIRS=str(cheats))
-        self.assertEqual(list((plain / 'modules').glob('cheat-src.*')), [], '没设 S2A_COMMUNITY_PATCHES：门槛照旧，不带')
         # 原文只在 plan 跑的时候带：要有补丁索引、S2A_CPATCH 不是 none（make_pack.community_patches 同苹果 stages.community_selection）
-        off, _ = self.make(out=self.directory / 'package-cpatch-none', S2A_CPATCH_DIRS=index, S2A_COMMUNITY_PATCHES='1', S2A_CPATCH='none',
+        off, _ = self.make(out=self.directory / 'package-cpatch-none', S2A_CPATCH_DIRS=index, S2A_CPATCH='none',
                            S2A_CHEATS_DIRS=str(cheats))
         self.assertEqual(list((off / 'modules').glob('cheat-src.*')), [], 'S2A_CPATCH=none：plan 不跑，不带')
-        bare, _ = self.make(out=self.directory / 'package-no-index', S2A_COMMUNITY_PATCHES='1', S2A_CHEATS_DIRS=str(cheats))
+        bare, _ = self.make(out=self.directory / 'package-no-index', S2A_CHEATS_DIRS=str(cheats))
         self.assertEqual(list((bare / 'modules').glob('cheat-src.*')), [], '没有补丁索引：plan 不跑，不带')
 
     def test_selector_and_execution_failures_preserve_previous_output(self):
@@ -421,7 +483,12 @@ class MakePackRewriterTest(unittest.TestCase):
         (self.root/'exefs/sdk').unlink()
         out,_=self.make(backend)
         header=pack.fixups_header(str(out/'modules/main.fixups.tsv'))
-        self.assertEqual(int(header.get('LOAD_BIAS','0'),16),0)
+        # 原始夹具的数据段落在代码段末页里（共页）：安卓同苹果给装载偏置，「基址 + DATA_OFF」落在 16 KB 宿主页边界（D-7WE4；android/native/module.c 认）
+        text_end,data_off=int(header['TEXT_END'],16),int(header['DATA_OFF'],16)
+        self.assertLess(data_off,(text_end+0x3fff)&~0x3fff)
+        bias=int(header.get('LOAD_BIAS','0'),16)
+        self.assertEqual(bias,(0x4000-(data_off&0x3fff))&0x3fff)
+        self.assertTrue(bias and bias%0x1000==0 and (data_off+bias)%0x4000==0 and (int(header['KEY_PAGE_OFF'],16)+bias)%0x4000==0)
 
     def test_shared_page_android_contract_c(self):
         self.check_shared_page_contract('c')

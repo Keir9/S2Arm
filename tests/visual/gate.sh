@@ -88,7 +88,7 @@ if [ $need = 1 ]; then
     red=1; msg+=("参考录像缺：$RECS/list.tsv")
   elif s0=$SECONDS; ! { make -C graphics/metal OUT="$T/gal" "$T/gal/libnxgal.dylib" "$T/gal/gal_xc" "$T/gal/t_vraw/vs.spv" "$T/gal/t_vraw/fs.spv" -j"${S2A_CPU_GATE:-8}" && make -C graphics/dsx OUT="$T/dsx" "$T/dsx/libdsx.dylib"; } > "$T/make.log" 2>&1; then
     red=1; tail -5 "$T/make.log"; msg+=("libnxgal 编译失败")
-  elif tm 编渲染器 $s0; s0=$SECONDS; ! timeout 400 dotnet build -c Release --artifacts-path "$T/art" -p:OutDir="$T/play/" tests/visual/galplay > "$T/build.log" 2>&1; then
+  elif tm 编渲染器 $s0; s0=$SECONDS; ! env S2A_DOTNET_TIMEOUT_S=400 dotnet build -c Release --artifacts-path "$T/art" -p:OutDir="$T/play/" tests/visual/galplay > "$T/build.log" 2>&1; then
     red=1; grep -E ' error ' "$T/build.log" | sort -u | head -5; msg+=("galplay 编译失败")
   else
     tm 编回放器 $s0; cp "$T/gal/libnxgal.dylib" "$T/dsx/libdsx.dylib" "$T/play/"

@@ -5,6 +5,10 @@
 //   ④ micro 档只有方向键：它当左摇杆，推满右 (1, 0) → 左摇杆 X 32767，不出方向键位
 //   ⑤ 有左摇杆又有方向键：方向键下 → bit15，左摇杆照左摇杆读（推满上 (0, 1) → Y 32767）
 //   ⑥ 只有右摇杆：放到左摇杆（推满左 (−1, 0) → 左摇杆 X −32767、右摇杆 0）
+//   ⑦ 单只样式换回物理键位（s2a_pad_single_physical，表同服务层 InputPump.RotateSideways）：
+//      左只（8）：横握 A + L + R + 「+」+ Home、摇杆推满右 (32767, 0) → ↓ 15、SL 24、SR 25、− 11、Home 16；物理左摇杆 (0, −32767)
+//      右只（16）：横握 B + Y + 左摇杆按下 + L、摇杆推满上 (0, 32767) → A 0、B 1、右摇杆按下 5、SL 26；物理右摇杆 (−32767, 0)、左摇杆 0
+//      样式 1（Pro，游戏不收单只）：不动
 #import <Foundation/Foundation.h>
 #include <stdio.h>
 #include "pad_profile.h"
@@ -64,6 +68,14 @@ int main(void) {
         CHECK(k == 1u << 15 && ax[0] == 0 && ax[1] == 32767, "⑤ 方向键下 + 左摇杆推满上：期望 键 0x8000、左摇杆 (0, 32767) → 真结果 键 0x%x、左 (%d, %d)", k, ax[0], ax[1]);
         s2a_pad_profile_sample((GCPhysicalInputProfile *)profile(@[], @{GCInputRightThumbstick: [TDpad x:-1 y:0]}), R, &k, ax);
         CHECK(k == 0 && ax[0] == -32767 && ax[1] == 0 && ax[2] == 0, "⑥ 只有右摇杆、推满左：期望 左摇杆 (−32767, 0)、右摇杆 X 0 → 真结果 左 (%d, %d)、右 X %d", ax[0], ax[1], ax[2]);
+        k = 1u << 0 | 1u << 6 | 1u << 7 | 1u << 10 | 1u << 16; ax[0] = 32767; ax[1] = 0; ax[2] = 5; ax[3] = 5; s2a_pad_single_physical(8, &k, ax);
+        CHECK(k == (1u << 15 | 1u << 24 | 1u << 25 | 1u << 11 | 1u << 16) && ax[0] == 0 && ax[1] == -32767 && ax[2] == 0 && ax[3] == 0,
+              "⑦ 左只：期望 键 0x301_8800、左 (0, −32767)、右 0 → 真结果 键 0x%x、左 (%d, %d)、右 (%d, %d)", k, ax[0], ax[1], ax[2], ax[3]);
+        k = 1u << 1 | 1u << 3 | 1u << 4 | 1u << 6; ax[0] = 0; ax[1] = 32767; ax[2] = 0; ax[3] = 0; s2a_pad_single_physical(16, &k, ax);
+        CHECK(k == (1u << 0 | 1u << 1 | 1u << 5 | 1u << 26) && ax[0] == 0 && ax[1] == 0 && ax[2] == -32767 && ax[3] == 0,
+              "⑦ 右只：期望 键 0x400_0023、左 0、右 (−32767, 0) → 真结果 键 0x%x、左 (%d, %d)、右 (%d, %d)", k, ax[0], ax[1], ax[2], ax[3]);
+        k = 1u << 0; ax[0] = 100; ax[1] = 200; ax[2] = 0; ax[3] = 0; s2a_pad_single_physical(1, &k, ax);
+        CHECK(k == 1u && ax[0] == 100 && ax[1] == 200, "⑦ Pro 样式不动：期望 键 0x1、左 (100, 200) → 真结果 键 0x%x、左 (%d, %d)", k, ax[0], ax[1]);
     }
     printf("%s t_pad_profile：%u 项，%u 项不符\n", failed ? "✗" : "✓", checks, failed);
     return failed ? 1 : 0;

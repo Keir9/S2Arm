@@ -170,6 +170,28 @@ def problems(src):
         t = table.get('library_image_missing_text', '')
         need('%1$s.s2arm' in t and '%1$s.img' in t and '%2$s' in t and table.get('library_image_missing_title'),
              'image missing: sentence (%s) names both files and the folder' % lang)
+    # 差异表 #13：包起不来（和 App 版本不配 / 读不了 / 旧格式）也不从库里悄悄消失（同 iOS 坏包留在库里、说怎么修）——
+    #   照常列出（读不出就用目录名）、黄点，点开用玩家句说原因和办法、不起局；重新推过来（onGameAvailable）恢复成能玩
+    refused = a0[a0.index('if (mismatch != null) {'):a0.index('} else {', a0.index('if (mismatch != null) {'))]
+    need('listener.onGameUnusable(boot.titleId, info.name,' in refused and 'R.string.library_unusable_app_text);' in refused,
+         'unusable: app mismatch is listed')
+    need('listener.onGameUnusable(g.getName(), g.getName(), null, R.string.library_unusable_broken_text);' in a0[a0.index('catch (BootContract.BadGame'):],
+         'unusable: unreadable pack is listed under its folder name')
+    legacy = body(gamelib, 'private void describeLegacy(StringBuilder sb, File g)')
+    need('listener.onGameUnusable(info.titleId, info.name, null, R.string.library_unusable_app_text);' in legacy
+         and 'listener.onGameUnusable(g.getName(), g.getName(), null, R.string.library_unusable_broken_text);' in legacy, 'unusable: legacy package is listed')
+    shown = body(lib, 'public void onGameUnusable(String titleId, String name, java.io.File art, int reasonRes)')
+    need('shelf.setReady(titleId, false);' in shown and 'unusable.put(titleId, reasonRes);' in shown, 'unusable: marked on the shelf')
+    need('if (unusable.remove(titleId) != null) { names.put(titleId, name); shelf.addGame(titleId, name, art); shelf.setReady(titleId, true); }' in lib,
+         'unusable: sent again -> ready again')
+    need('Integer cannot = unusable.get(titleId);' in go and 'if (cannot != null) {' in go and '.setMessage(getString(cannot, names.getOrDefault(titleId, titleId)))' in go
+         and go.index('if (cannot != null) {') < go.index('Intent options'), 'unusable: tapping says why and what to do instead of launching')
+    for lang, table in (('en', en), ('zh', zh)):
+        for key in ('library_unusable_title', 'library_unusable_app_text', 'library_unusable_broken_text'):
+            t = table.get(key, '')
+            need(t and (key.endswith('_title') or '%1$s' in t)
+                 and not re.search(r'apk|sha|MiB|versionCode|titleId|signing|package|exception|签名|哈希|包名|异常', t, re.I),
+                 'unusable: sentence (%s) %s is plain' % (lang, key))
     # —— 用 S2Arm 打开
     manifest = src['manifest']
     activity = manifest[manifest.index('android:name=".LibraryActivity"'):manifest.index('</activity>', manifest.index('android:name=".LibraryActivity"'))]
@@ -261,9 +283,22 @@ class ImportUiTest(unittest.TestCase):
             ('library', '        TwoFileImport.clearFailures();', '        // cleared', 'refresh: clears remembered failures'),
             ('boot', '        if (!img.isFile()) throw new ImageMissing(', '        if (false) throw new ImageMissing(', 'image missing: BootContract reports'),
             ('gamelib', 'listener.onGameImageMissing(info.titleId, info.name,', 'listener.onGameAvailable(info.titleId, info.name,', 'image missing: still listed'),
-            ('library', '                shelf.setReady(titleId, false);', '', 'image missing: marked on the shelf'),
+            ('library', '                unusable.remove(titleId);\n                shelf.setReady(titleId, false);', '                unusable.remove(titleId);',
+             'image missing: marked on the shelf'),
             ('library', '        if (imageMissing.contains(titleId)) {', '        if (false) {', 'image missing: tapping says how'),
             ('zh', '一起放回「%2$s」文件夹', '一起放回导入文件夹', 'image missing: sentence (zh)'),
+            ('gamelib', 'listener.onGameUnusable(boot.titleId, info.name,', 'listener.onGameAvailable(boot.titleId, info.name,', 'unusable: app mismatch is listed'),
+            ('gamelib', '            listener.onGameUnusable(g.getName(), g.getName(), null, R.string.library_unusable_broken_text);\n'
+             '            sb.append("\\n").append(g.getName()).append(": unreadable (").append(e.getMessage()).append(")");\n        }\n    }\n\n    private GameSession',
+             '            sb.append("\\n").append(g.getName()).append(": unreadable (").append(e.getMessage()).append(")");\n        }\n    }\n\n    private GameSession',
+             'unusable: unreadable pack is listed'),
+            ('library', '                imageMissing.remove(titleId);\n                shelf.setReady(titleId, false);', '                imageMissing.remove(titleId);',
+             'unusable: marked on the shelf'),
+            ('library', 'if (unusable.remove(titleId) != null) { names.put(titleId, name); shelf.addGame(titleId, name, art); shelf.setReady(titleId, true); }', '',
+             'unusable: sent again'),
+            ('library', '        if (cannot != null) {', '        if (false) {', 'unusable: tapping says why'),
+            ('en', 'made for a different version of this app', 'made for versionCode 5 of this app', 'unusable: sentence (en) library_unusable_app_text'),
+            ('zh', '可能没传完或已损坏', '(BadPack: sha256 mismatch)', 'unusable: sentence (zh) library_unusable_broken_text'),
         ]:
             with self.subTest(mutant=key + ': ' + (new or old).strip()[:60]):
                 src = self.sources()

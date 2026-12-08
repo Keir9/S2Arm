@@ -151,6 +151,7 @@ static void depth_blit(struct nvn_gpu_cmd_s *c, struct nvn_gpu_view_s *sv, const
     nvn_gpu_pass_desc pass = {0}; pass.w = d->w >> dv->base_level; pass.h = d->h >> dv->base_level; if (!pass.w) pass.w = 1; if (!pass.h) pass.h = 1; pass.layers = 1;
     pass.depth.view = pass.stencil.view = dv; pass.depth.load = pass.stencil.load = NVN_GPU_LOAD_LOAD; pass.depth.store = pass.stencil.store = NVN_GPU_STORE_STORE;
     nvn_gpu_pass_begin(c, &pass); if (!rc_is(c->sticky, NVN_GPU_OK)) return;
+    pass_materialize(c);
     VkViewport vp = {(float)dr->xoffset, (float)dr->yoffset, (float)dr->width, (float)dr->height, 0, 1};
     VkRect2D sc = {{dr->xoffset, dr->yoffset}, {(uint32_t)dr->width, (uint32_t)dr->height}};
     struct { float origin_scale[4], destination[4]; uint32_t bit; } push = {{(float)sr->xoffset, (float)sr->yoffset, (float)sr->width / dr->width, (float)sr->height / dr->height}, {(float)dr->xoffset, (float)dr->yoffset, 0, 0}, 0};
@@ -270,6 +271,7 @@ static void depth_resolve_msaa(struct nvn_gpu_cmd_s *c, struct nvn_gpu_view_s *s
     pass.w = d->w >> dv->base_level; pass.h = d->h >> dv->base_level; if (!pass.w) pass.w = 1; if (!pass.h) pass.h = 1; pass.layers = 1;
     pass.depth.view = dv; pass.depth.load = NVN_GPU_LOAD_LOAD; pass.depth.store = NVN_GPU_STORE_STORE;
     nvn_gpu_pass_begin(c, &pass); if (!rc_is(c->sticky, NVN_GPU_OK)) return;
+    pass_materialize(c);
     VkViewport vp = {(float)dr->xoffset, (float)dr->yoffset, (float)dr->width, (float)dr->height, 0, 1};
     VkRect2D sc = {{dr->xoffset, dr->yoffset}, {(uint32_t)dr->width, (uint32_t)dr->height}};
     struct { float origin_scale[4], destination[4]; uint32_t bit; } push = {

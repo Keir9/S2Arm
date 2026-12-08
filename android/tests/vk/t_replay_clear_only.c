@@ -7,6 +7,7 @@
 #undef nvn_plat_flag
 #include "rp_exec.h"
 #include "rp_res.h"
+#include "replay_pre_cmd_fixture.h"
 #include "rp_state.h"
 #include "nvn_tex.h"
 
@@ -31,6 +32,7 @@ int nvn_plat_flag(const char *name, int dflt) {
 }
 void rp_perf_add(int index, uint64_t value) { (void)index; (void)value; }
 uint64_t rp_frame(void) { return 0; }
+void rp_draw_stats(uint64_t *draws, uint64_t *skips) { if (draws) *draws = 0; if (skips) *skips = 0; }   // rp_res.c 的写时间戳读它（rp_exec.c 不进本夹具）
 uint64_t rp_seg_serial(void) { return 1; }
 uint64_t rp_sub_serial(void) { return 1; }
 int rp_occl_want(void) { return 0; }

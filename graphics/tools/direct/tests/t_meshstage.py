@@ -97,6 +97,8 @@ def base(x): return re.sub(r'#ifdef S2A_MESH_EMU\n.*?#endif\n', '', x, flags=re.
 A, B, C = base(A0), base(B0), base(C0)
 ck('③ A：两个网格入口、有载荷参数、不带槽 29', A.count('[[mesh]] void main0(') == 1 and A.count('[[mesh]] void main0_z(') == 1 and 'const object_data dm_payload_t& dm_payload [[payload]]' in A and 'buffer(29)' not in A, A[-400:])
 ck('③ A：网格类型 64 顶点 126 图元无逐图元', 'using dm_mesh_t = metal::mesh<dm_vertex_t, void, 64, 126, metal::topology::triangle>;' in A)
+ck('③ A / B：输出顶点的位置带 invariant（深度预通道与着色通道两支网格算出同一个深度）', 'float4 position [[position, invariant]];' in A and 'float4 position [[position, invariant]];' in B and 'float4 position [[position]];' not in A0 + B0)
+ck('③ A / B：网格本体前关乘加融合（位置先写阶段内存，invariant 管不到写入前的运算）；任务 C 不加', all(x.count('#pragma METAL fp contract(off)\nstatic inline __attribute__((always_inline)) void dm_stage_body(') == 1 for x in (A, B)) and 'fp contract' not in C)
 ck('③ A：线程号取计算核的 gl_LocalInvocationID.x、不另加 dm_lid', 'for (uint i = gl_LocalInvocationID.x; i < 1444u; i += 32u) _35[i] = 0u;' in A and 'dm_lid' not in A)
 ck('③ A：载荷 64 字拷到输入（字 4 起），字 0 / 输入字 0 = 线程组号', 'for (uint i = gl_LocalInvocationID.x; i < 64u; i += 32u) _35[4u + i] = dm_payload.w[i];' in A and '{ _35[0] = dm_tg; _35[4] = dm_tg; }' in A)
 ck('③ A：块地址 68 + (n/32)·320 + n%32、属性 1 = 分量 8 / 9', 'uint b = 68u + (n / 32u) * 320u + n % 32u;' in A and 'v.a1 = float4(as_type<float>(_35[b + 256u]), as_type<float>(_35[b + 288u]), 0.0, 1.0);' in A)

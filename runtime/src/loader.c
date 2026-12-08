@@ -304,9 +304,6 @@ static void read_layout_text(module_t *m, struct loader_text *text) {
     if (!android_target) die("%s: 缺 TARGET " S2A_LOADER_TARGET "，不能执行苹果线程槽代码", path);
     if (!android_abi) die("%s: 缺 REWRITE_ABI " S2A_LOADER_ABI, path);
 #endif
-#if (defined(__ANDROID__) || defined(__OHOS__))
-    if (m->load_bias) die("%s: Android mapper does not support nonzero LOAD_BIAS", path);
-#endif
     if (!m->patch_off || (m->key_page_off + m->load_bias) % 0x4000 || m->key_page_size != 0x4000 || seen != (1u << KEY_N) - 1 || m->load_bias % 0x1000 || m->load_bias >= 0x4000)   // 键页按宿主页网格（基址前移 load_bias）对齐
         die("%s: 表头不全（PATCH_OFF / 键页 / 四把键），用 runtime/rewriter 重出", path);
     if (m->patch_off < 0 && (!m->image_size || !m->file_image_len || m->file_image_len % 0x4000 || m->patch_off % 0x4000 || m->key_page_off + m->key_page_size > m->image_size))
@@ -873,7 +870,7 @@ static void adopt_mapping(module_t *m, struct s2a_module *mapped) {
     if (l->patch_off != m->patch_off || l->key_page_off != m->key_page_off ||
         l->key_page_size != m->key_page_size || l->text_end != m->text_end ||
         l->image_size != m->image_size || l->file_image_len != m->file_image_len ||
-        l->patch2_off != m->patch2_off || l->patch2_len != m->patch2_len ||
+        l->patch2_off != m->patch2_off || l->patch2_len != m->patch2_len || l->load_bias != m->load_bias ||
         memcmp(l->key_idx, m->key_idx, sizeof m->key_idx)) {
         s2a_module_unmap(mapped);
         die("%s: 装载期间映射表头发生变化", m->name);
@@ -1125,7 +1122,8 @@ static void *ro_local_init(void) {
 //   老 SDK（11-13 一款第一方游戏）函数名是单数 RoModule::RestoreFunction、字段在 +0xb0，同样两条指令；
 //   更新的 SDK（11-13 两款 Switch 2 游戏）多一个回调参数 RestoreFunctions(RoModule*, void (*)(const char*))、开头先有一条 retab 早退，字段仍在 +0xc8：三个名字都认
 //   函数开头常有提前返回（表空就 ret；11-13 0100F7E00C70E000 的 SDK：第一个 ret 在 +0x24，那两条指令在 +0x90 / +0x94）：按符号表记的函数长度扫全身，
-//   不在第一个 ret 停；符号没记长度时照旧扫到 ret 为止（不越过模块映像末）。
+//   不在第一个 ret 停；符号没记长度时扫到认出那两条之后的第一个 ret 为止（最多 0x100 条、不越过模块映像末）——
+//   认出前遇到的 ret 是早退（改写器把开头的 retab 换成了 ret，见 pac_strip），不能停。
 //   记的长度越出模块映像（符号表与映像对不上）、或范围内认出两个不同偏移：报红回 -1，不猜
 static long ro_stub_off(void) {
     uint64_t size = 0; const module_t *m = NULL;
@@ -1141,7 +1139,7 @@ static long ro_stub_off(void) {
     uint64_t room = (end - at) / 4;
     int n = size ? (int)(size / 4 < 0x400 ? size / 4 : 0x400) : (int)(room < 0x100 ? room : 0x100);
     long found = -1;
-    for (int i = 1; i < n && (size || f[i - 1] != 0xd65f03c0); i++) {
+    for (int i = 1; i < n && (size || found < 0 || f[i - 1] != 0xd65f03c0); i++) {
         uint32_t s = f[i], l = f[i - 1];
         if ((s & 0xffe00c00) == 0xf8200800 && (l & 0xffc00000) == 0xf9400000 && ((l >> 5) & 31) == 0 && (l & 31) == (s & 31)) {
             long off = (long)((l >> 10) & 0xfff) * 8;
@@ -1335,6 +1333,12 @@ void load_modules_from_source(const struct s2a_loader_source *source, const char
     if (cpatch_rc != ENOENT && (cpatch_rc || (!cpatch.bytes && cpatch.length))) die("APK 读取 cpatch.tsv 失败 rc=%d", cpatch_rc);
     // 随包金手指原文（同目录装载 s2a_cpatch_load 里的 seed_cheats）：读面不能列目录，按名单 cheat-src.list 放进金手指目录（runtime/src/cpatch.c）
     { void s2a_cheats_seed_source(const struct s2a_loader_source *); s2a_cheats_seed_source(source); }
+    // 补丁优先（widen.c ws_yield）：读面没有模块目录，装模块前按这张表判好本款开没开社区满屏补丁（装宽屏点时就读屏幕宽）；没有这张表 = 没开
+    void s2a_cpatch_ws_source(const void *, size_t);
+    s2a_cpatch_ws_source(cpatch_rc == ENOENT ? NULL : cpatch.bytes, cpatch_rc == ENOENT ? 0 : cpatch.length);
+    // 运行模式（同苹果 host_main.c）：开着只改主机档渲染宽高的社区宽屏补丁 → 主机模式；要在宽屏装表（下面装模块）、服务层、档位梯子读 S2A_DOCKED 之前。
+    //   服务层的起局档位由安卓 runtime.c 装完模块后按同一结论改成主机
+    { int s2a_cpatch_ws_source_needs_docked(void); int s2a_cpatch_docked_follow(int needs); s2a_cpatch_docked_follow(s2a_cpatch_ws_source_needs_docked()); }
     create_keys();
     if (plat_tsd_init()) die("TSD 初始化失败");
     for (int i = 0; i < n; i++) {

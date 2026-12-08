@@ -28,6 +28,9 @@ static uint32_t cap_bit(GLenum cap) {
                    case 0x8DB9 /* GL_FRAMEBUFFER_SRGB */: return GLE_FB_SRGB;
                    case 0x92E0 /* GL_DEBUG_OUTPUT */: return GLE_DEBUG; case 0x8242 /* GL_DEBUG_OUTPUT_SYNCHRONOUS */: return GLE_DEBUG_SYNC; }   // 只记开关：本层不发调试消息
                    //   （glDebugMessageCallback 是安全空实现）；小丑牌 / LÖVE 起局 glDisable(GL_DEBUG_OUTPUT)，原先置 0x500、LÖVE 查到 GL 错误抛异常   // 只记开关（LÖVE 11 起局先 glIsEnabled 再 glDisable，原先两处都置 0x500）
+    // GL_CLIP_DISTANCE0..7（0x3000–0x3007，#2575 D-P4VB：游戏起局 glEnable(0x3000)，原先报「没实现」并置 0x500）：只记开关。
+    //   着色器写了 gl_ClipDistance[i] 时翻出的 MSL 带 [[clip_distance]]，Metal 恒按它裁 = GL 打开时的行为；关着时 GL 应忽略那一路，这里仍会裁（没写的不受影响）
+    if (cap >= 0x3000 && cap <= 0x3007) return (uint32_t)GLE_CLIP0 << (cap - 0x3000);
     return 0;
 }
 // 对 Metal 无作用的开关：GL_TEXTURE_2D（固定管线纹理，程序取代）、抖动、多重采样（单采样附件上无效）、程序点大小（着色器总写点大小）、立方体无缝（Metal 恒无缝）
@@ -455,6 +458,26 @@ GL(glCheckFramebufferStatus, GLenum, GLenum target) {
     id<MTLTexture> images[ATT_N] = {nil};
     for (int i = 0; i < ATT_N; i++) images[i] = att_tex(&f->att[i]);
     return fb_status(f, images);
+}
+// GL 4.5 直接状态访问（DSA，§6.1 / §8.1 / §9.2）：Create* 建出来就是对象（不用先绑定），按名字改对象的入口不动当前绑定。
+//   实现：临时把名字放进对应绑定槽、调同名的非 DSA 实现、放回。绑定槽里只是名字，绘制时才解析，临时换不触发任何副作用。
+//   D-3G2E / D-KZ5B（Yoku's Island Express，桌面 GL 4.5）：这一族全部交空实现回 0，纹理 / 帧缓冲一个没建，有声黑屏
+GL(glCreateFramebuffers, void, GLsizei n, GLuint *out) {
+    CTX(); gl_glGenFramebuffers(n, out);
+    for (GLsizei i = 0; i < n; i++) { struct gl_framebuffer *f = gl_name_get(&framebuffers, out[i]); if (f) f->used = 1; }
+}
+// 按名字挂纹理：2D 纹理挂第 level 级（同 glFramebufferTexture2D）；立方体 / 数组 / 3D 不带面或层的挂法是分层附件，本层没实现 → 报红、INVALID_OPERATION（不悄悄挂成别的）
+GL(glNamedFramebufferTexture, void, GLuint fb, GLenum attachment, GLuint tex, GLint level) {
+    CTX(); if (!fb || !gl_name_get(&framebuffers, fb)) { gl_set_error(GL_INVALID_OPERATION); return; }   // 0 号的附件不可改（同 draw_fb）
+    GLenum tt = tex ? gl_tex_target(tex) : 0x0DE1;
+    if (tt != 0x0DE1) { if (tt) GLRED1("glNamedFramebufferTexture 纹理 %u 目标 %#x：分层附件没实现（只有 2D）", tex, tt); gl_set_error(GL_INVALID_OPERATION); return; }
+    GLuint keep = gl_cur->fb_read; gl_cur->fb_read = fb; gl_glFramebufferTexture2D(0x8CA8, attachment, 0x0DE1, tex, level); gl_cur->fb_read = keep;
+}
+GL(glCheckNamedFramebufferStatus, GLenum, GLuint fb, GLenum target) {
+    CTX(0); if (target != GL_FRAMEBUFFER && target != 0x8CA9 && target != 0x8CA8) { gl_set_error(GL_INVALID_ENUM); return 0; }
+    if (fb && !gl_name_get(&framebuffers, fb)) { gl_set_error(GL_INVALID_OPERATION); return 0; }
+    GLuint keep = gl_cur->fb_read; gl_cur->fb_read = fb; GLenum r = gl_glCheckFramebufferStatus(0x8CA8); gl_cur->fb_read = keep;   // fb = 0：缺省帧缓冲（同非 DSA 的 0 号）
+    return r;
 }
 // Metal 不允许同一颜色贴图在一遍占多槽；按片元输出槽顺序保留第一路。
 static void unique_colors(gl_target *t) {

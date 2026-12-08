@@ -3,6 +3,8 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+#include <stdbool.h>
+#include "debug_gate.h"
 #include "s2a_hostapi.h"
 #include <errno.h>
 #include <limits.h>
@@ -78,6 +80,7 @@ int64_t plat_android_test_statm(const char *text, long page_size) {
 #include <unistd.h>
 #if defined(__ANDROID__) && !defined(S2A_UNIT_TEST)
 #include <android/log.h>
+#include <sys/system_properties.h>
 #endif
 
 #include "guest_signal.h"
@@ -148,6 +151,34 @@ int plat_thread_qos(int cls) {
     int nice_value;
     int rc = plat_qos_nice(cls, &nice_value);
     if (rc != 0) return rc;
+#if defined(SYS_gettid)
+    long tid = syscall(SYS_gettid);
+    if (tid <= 0) return errno ? errno : EIO;
+    if (setpriority(PRIO_PROCESS, (id_t)tid, nice_value) != 0) return errno;
+    return 0;
+#else
+    (void)nice_value;
+    return ENOTSUP;
+#endif
+}
+
+// Android 线程分级降 nice 开关（debug.s2a.nvk_qos_opt，缺省开；0 = 保持旧行为便于 A/B）。
+// 打破主 UI 线程 NI=-10 的 clone() 递归继承链，避免辅助/工作线程全被 EAS 顶死在大核/超大核。
+int s2a_android_qos_opt_on(void) {
+#if defined(__ANDROID__) && !defined(S2A_UNIT_TEST)
+    // 调试门（debug_gate.h）：只有调试包且 debug.s2a.debug_env=1 才认 debug.s2a.nvk_qos_opt；玩家包恒为缺省（开）
+    if (s2a_debug_entries_open()) {
+        char val[PROP_VALUE_MAX] = {0};
+        if (__system_property_get("debug.s2a.nvk_qos_opt", val) > 0 && val[0] == '0' && !val[1]) return 0;
+    }
+#endif
+    return 1;
+}
+
+int s2a_android_set_thread_nice(int nice_value) {
+    if (!s2a_android_qos_opt_on()) return 0;
+    if (nice_value < -20) nice_value = -20;
+    if (nice_value > 19) nice_value = 19;
 #if defined(SYS_gettid)
     long tid = syscall(SYS_gettid);
     if (tid <= 0) return errno ? errno : EIO;

@@ -109,6 +109,14 @@ cp $L/hf $L/host.log; printf '%s\n[s2a] 直连：出图层已挂到根视图 234
 ck "直连出图层 1.777 ≠ 屏比 2.173（差 18%）→ 帧率 / 能耗 未测、读数标「未满屏，读数不作数」" '[ "$fps" = 未测 ] && [ "$pw" = 未测 ] && grep -q "【未满屏，读数不作数：局内红：直连出图层宽高比 1.777，屏比 2.173】" <<< "$R"'
 cp $L/hf $L/host.log; printf '%s\n[s2a] 直连：出图层已挂到根视图 2868x1320 像素（宽高比 2.173，居中；宽屏第二层开）\n' "$SH" >> $L/host.log; R=$(sc $L --diag=1); IFS=$'\t' read -r _ _ _ _ _ fps _ <<< "$R"
 ck "直连出图层 2.173 = 屏比 → 照常判（帧率 绿）" '[ "$fps" = 绿 ] && ! grep -q 未满屏 <<< "$R"'
+# 竖屏分屏（上区游戏 440x416 点 = 1.058、下区按键）：出图层铺满游戏区才算满屏，不拿整屏 2.173 比（12-07 真机竖屏局曾误判未满屏）
+SV='[s2a] iOS 壳：朝向 竖屏（1），视图 440x956 点，屏幕 2868x1320 像素，屏幕宽（1080 高对应）1920'; SP='[S2A 布局] 分屏 开，游戏 0.0,62.0 440.0x416.0，按键 0.0,478.0 440.0x444.0'
+cp $L/hf $L/host.log; printf '%s\n%s\n[s2a] 直连：出图层已挂到根视图 1320x1248 像素（宽高比 1.058，居中；宽屏第二层关、直连第三层上下加高）\n' "$SV" "$SP" >> $L/host.log; R=$(sc $L --diag=1); IFS=$'\t' read -r _ _ _ _ _ fps _ <<< "$R"
+ck "竖屏分屏：出图层 1.058 = 游戏区 440x416 → 照常判（帧率 绿）" '[ "$fps" = 绿 ] && ! grep -q 未满屏 <<< "$R"'
+cp $L/hf $L/host.log; printf '%s\n%s\n[s2a] 直连：出图层已挂到根视图 1320x742 像素（宽高比 1.777，居中；宽屏第二层关）\n' "$SV" "$SP" >> $L/host.log; R=$(sc $L --diag=1); IFS=$'\t' read -r _ _ _ _ _ fps _ <<< "$R"
+ck "竖屏分屏：出图层 1.777 ≠ 游戏区 1.058 → 未测、标「未满屏」" '[ "$fps" = 未测 ] && grep -q "【未满屏，读数不作数：局内红：直连出图层宽高比 1.777，屏比 1.058】" <<< "$R"'
+cp $L/hf $L/host.log; printf '%s\n[S2A 布局] 分屏 关，游戏 0.0,0.0 440.0x956.0，按键 0.0,0.0 440.0x956.0\n[s2a] 直连：出图层已挂到根视图 1320x1248 像素（宽高比 1.058，居中）\n' "$SV" >> $L/host.log; R=$(sc $L --diag=1); IFS=$'\t' read -r _ _ _ _ _ fps _ <<< "$R"
+ck "分屏关：仍比整屏 2.173 → 1.058 判未满屏" '[ "$fps" = 未测 ] && grep -q "屏比 2.173" <<< "$R"'
 cp $L/hf $L/host.log; printf '%s\n[s2a] 直连：出图层已挂到根视图 2346x1320 像素（宽高比 1.777，居中；宽屏第二层关）\n[s2a] 直连：出图层已挂到根视图 2868x1320 像素（宽高比 2.173，居中；宽屏第二层开）\n' "$SH" >> $L/host.log; R=$(sc $L --diag=1); IFS=$'\t' read -r _ _ _ _ _ fps _ <<< "$R"
 ck "出图层重挂过、最后一次 = 屏比 → 照常判" '[ "$fps" = 绿 ]'
 cp $L/hf $L/host.log; echo '[gal] 【红】出图未满屏（几何，第 500 次出图起，累计第 1 次）：画面 1920x1080 上屏只占 2346 / 2868 像素宽（左右留边）' >> $L/host.log; R=$(sc $L --diag=1); IFS=$'\t' read -r _ _ _ _ _ fps _ <<< "$R"
@@ -171,6 +179,15 @@ big19 0; R=$(sc $L --diag=1); IFS=$'\t' read -r _ _ _ _ _ _ _ first _ rdg _ <<< 
 ck "19 个真实大帧：首局 红、读数「>100ms 19（我方 10、游戏加载停顿 9）」" '[ "$first" = 红 ] && grep -q ">100ms 19（我方 10、游戏加载停顿 9）" <<< "$rdg"'
 big19 1; R=$(sc $L --diag=1); IFS=$'\t' read -r _ _ _ _ _ _ _ first _ rdg _ <<< "$R"
 ck "只有 9 个游戏加载帧（我方 0）→ 首局 绿（10-24 起不要热局对照，按归因判）、读数「>100ms 9（我方 0、游戏加载停顿 9）」" '[ "$first" = 绿 ] && grep -q ">100ms 9（我方 0、游戏加载停顿 9）" <<< "$rdg"'
+# 直连局首遇编译（12-06 维护者）：帧表没有 xlate_n / pso_n 列，按 host.log「[longframe] frame N」分项认（longframe N = 帧表 N + 1）。
+#   造两帧 300 ms：帧表第 60 帧配 longframe 59「new pipelines 3 + shader libraries 2, 290.0 ms」→ 我方首遇编译；第 70 帧配 longframe 69「0 + 0」→ 游戏加载（反例）。
+#   手算：>100ms 2（我方 1，其中首遇编译 1、游戏加载停顿 1），首局 红（有我方大帧）；去掉 longframe 两行后两帧都归游戏加载，首局 绿
+awk 'NR>1 && ($1==60 || $1==70){$2=300000}1' OFS='\t' $L/f0 > $L/frames.tsv; cp $L/host.log $L/host.log.lf0
+printf '[s2a] [longframe] frame 59 (1.00 s) whole frame 300.0 ms, submit+present 298.0 ms, GPU 2.0 ms; new pipelines 3 + shader libraries 2, 290.0 ms in all; texture uploads 0 first\n[s2a] [longframe] frame 69 (1.30 s) whole frame 300.0 ms, submit+present 1.0 ms, GPU 1.5 ms; new pipelines 0 + shader libraries 0, 0.0 ms in all; texture uploads 0 first\n' >> $L/host.log
+R=$(sc $L --diag=1); IFS=$'\t' read -r _ _ _ _ _ _ _ first _ rdg _ <<< "$R"
+ck "直连局 longframe 分项：建管线那帧归我方首遇编译、0+0 那帧归游戏加载 → 首局 红、读数「>100ms 2（我方 1，其中首遇编译 1、游戏加载停顿 1）」" '[ "$first" = 红 ] && grep -q ">100ms 2（我方 1，其中首遇编译 1、游戏加载停顿 1）" <<< "$rdg"'
+mv $L/host.log.lf0 $L/host.log; R=$(sc $L --diag=1); IFS=$'\t' read -r _ _ _ _ _ _ _ first _ rdg _ <<< "$R"
+ck "同两帧、没有 longframe 行 → 都归游戏加载、首局 绿、读数「>100ms 2（我方 0、游戏加载停顿 2）」" '[ "$first" = 绿 ] && grep -q ">100ms 2（我方 0、游戏加载停顿 2）" <<< "$rdg"'
 mv $L/f0 $L/frames.tsv
 ck "好局：分配 绿" '[ "$alloc" = 绿 ]'
 ck "记分板写了表头 + 1 行" '[ "$(wc -l < $T/board.tsv)" -eq 2 ] && head -1 $T/board.tsv | grep -q "^时间	款	包提交	能玩"'

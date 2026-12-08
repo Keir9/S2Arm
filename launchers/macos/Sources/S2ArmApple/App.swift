@@ -7,7 +7,7 @@ import NX2AppleUI
 import S2ArmAppleAdapter
 
 enum Brand {
-    static let name = "S2Arm × NX2Apple"
+    static let name = "S2Arm"   // 界面上的产品名（窗口、菜单、关于面板）；NX2Apple 的署名留在 credits 与顶栏「UI by」
     static let credits = """
     S2Arm — Switch 2 games on Apple silicon.
     Interface derived from NX2Apple (MIT, LNPANDY and NX2Apple contributors; the reference port, seedds; d2r-mobile, jhaizhou).

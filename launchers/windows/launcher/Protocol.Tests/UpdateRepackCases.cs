@@ -28,12 +28,25 @@ public static class UpdateRepackCases
             "diagnostics: non-array or non-object facts → no rebuild");
         check(!UpdateRepack.Requested(J("""[{"code":"update_incomplete","facts":{"action":true}}]""")), "diagnostics: non-textual action → no rebuild");
 
-        // ---- 按钮下的建议 +「重新出包」：原因含 hostAbi，或上一次更新回了 repack，或刚找回原件 ----
-        check(!UpdateRepack.NoteNeeded(["shader"], false, false), "note: only a shader chain left → no whole-rebuild suggestion");
-        check(UpdateRepack.NoteNeeded(["hostAbi", "shader"], false, false), "note: hostAbi in the reasons → suggestion + rebuild button");
-        check(!UpdateRepack.NoteNeeded([], false, false), "note: no reason, no last repack, no relink → nothing");
-        check(UpdateRepack.NoteNeeded([], true, false), "note: last update returned repack → suggestion stays even after the reasons clear");
-        check(UpdateRepack.NoteNeeded([], false, true), "note: original just found again → suggestion + rebuild button");
+        // ---- 为什么要重出（facts.why）与带 action 那条黄字原句：建议句按原因出，画了建议句就不再重复列那条黄字 ----
+        var hostAbi = J("""[{"severity":"warning","code":"update_incomplete","summary":"没装工具"},{"severity":"warning","code":"update_incomplete","summary":"这款要整款重新出包才能更新完","facts":{"action":"repack","why":"hostAbi"}}]""");
+        check(UpdateRepack.Why(hostAbi) == "hostAbi" && UpdateRepack.ActionLine(hostAbi) == "这款要整款重新出包才能更新完",
+            "diagnostics: why and the player line come from the diagnostic that carries the action, not from another warning");
+        var shaderRelink = J("""[{"code":"update_incomplete","summary":"原件也不在","facts":{"action":"relinkSource","why":"shaderSource"}}]""");
+        check(UpdateRepack.Why(shaderRelink) == "shaderSource" && UpdateRepack.ActionLine(shaderRelink) == "原件也不在", "diagnostics: relinkSource carries why too (the suggestion after the original is found)");
+        check(UpdateRepack.Why(repack) is null && UpdateRepack.Why(plain) is null && UpdateRepack.ActionLine(plain) is null, "diagnostics: no why / no action → null");
+        check(UpdateRepack.NoteKey("hostAbi", []) == "update.repackNote.hostAbi", "note text: why = hostAbi → runtime contract changed");
+        check(UpdateRepack.NoteKey("shaderSource", ["hostAbi"]) == "update.repackNote.shaderSource", "note text: the job's why wins over the reasons");
+        check(UpdateRepack.NoteKey(null, ["shader", "hostAbi"]) == "update.repackNote.hostAbi", "note text: no why, hostAbi in the reasons → runtime contract changed");
+        check(UpdateRepack.NoteKey(null, ["shader"]) == "update.repackNote", "note text: reason unknown → the generic sentence (no made-up reason)");
+
+        // ---- 按钮下的建议 +「重新出包」：原因含 hostAbi，或上一次更新回了 repack，或刚找回原件；原件还没找回时不写 ----
+        check(!UpdateRepack.NoteNeeded(["shader"], false, false, false), "note: only a shader chain left → no whole-rebuild suggestion");
+        check(UpdateRepack.NoteNeeded(["hostAbi", "shader"], false, false, false), "note: hostAbi in the reasons → suggestion + rebuild button");
+        check(!UpdateRepack.NoteNeeded([], false, false, false), "note: no reason, no last repack, no relink → nothing");
+        check(UpdateRepack.NoteNeeded([], true, false, false), "note: last update returned repack → suggestion stays even after the reasons clear");
+        check(UpdateRepack.NoteNeeded([], false, true, false), "note: original just found again → suggestion + rebuild button");
+        check(!UpdateRepack.NoteNeeded(["hostAbi"], false, false, true), "note: original still missing → no rebuild yet, the warning asks for the original first");
 
         // ---- 排进批量出包的那一份：只有这款、只出 iPhone、出完不装设备 ----
         var plan = UpdateRepack.Plan("0100A00000000000");
@@ -69,8 +82,13 @@ public static class UpdateRepackCases
               repackMethod.Contains("batchControlPlatforms") && repackMethod.Contains("StartBatchAsync(plan.InstallAfterDevice)"),
             "wiring: the rebuild reuses OpenBatch → iPhone-only control platforms → StartBatchAsync (no install after)");
         var note = Body("Control? UpdateRepackNote(");
-        check(note.Contains("UpdateRepack.NoteNeeded(") && note.Contains("\"update.repackNote\"") && note.Contains("relink == \"done\""),
-            "wiring: the suggestion is driven by NoteNeeded (incl. a found original) and uses update.repackNote");
+        check(note.Contains("RepackNoteNeeded(game)") && note.Contains("T(UpdateRepack.NoteKey(") && Body("bool RepackNoteNeeded(").Contains("UpdateRepack.NoteNeeded(")
+              && Body("bool RepackNoteNeeded(").Contains("relink == \"done\""),
+            "wiring: the suggestion is driven by NoteNeeded (incl. a found original) and its text follows the real reason (NoteKey)");
+        check(Body("ExportChoice.Update UpdateStateOf(").Contains("RepackNoteNeeded(game) ? ExportChoice.Update.Suggested"),
+            "wiring: a pending whole rebuild never shows the grey「无需更新」button");
+        check(Body("Control? UpdateOutcomeLines(").Contains("gameActionLine") && acceptUpdate.Contains("UpdateRepack.ActionLine(") && acceptUpdate.Contains("UpdateRepack.Why("),
+            "wiring: the warning that carries the action is not listed again under the suggestion");
         check(note.Contains("InlineButton(\"update.repackButton\", () => _ = RepackWholeGameAsync(game)"),
             "wiring: the「重新出包」button under the suggestion queues this game's whole rebuild");
         // 整个前端只有这一处调整款重出：玩家点按钮才排（期望手写：1 处，在按钮回调里）

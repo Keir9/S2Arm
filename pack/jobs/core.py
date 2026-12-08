@@ -12,6 +12,7 @@ import filelock
 import winproc
 import overall as overall_progress
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
@@ -25,6 +26,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.request
 import uuid
 from progress_activity import BatchActivity
 from errors import Failure, device_of, estimate_low, explain, failure_summary, last_output_lines, recovery, library_lock_failure
@@ -559,6 +561,28 @@ def packed_by(engine):
     out = dict(packed_by_version=display_version(engine), packed_by_build=engine_commit(engine))
     return {k: v for k, v in out.items() if v}
 
+DOWNLOAD_TIMEOUT = 60   # 秒：连接、以及两次收到数据之间最多等多久（不是整份的总时长：大文件慢慢下照常，连上不给字节的在这么久后报错）
+DOWNLOAD_TRIES = 3      # 网络错（超时 / 断开 / 半截）重下的次数，每次从头写
+
+
+def download(url, dest, timeout=DOWNLOAD_TIMEOUT, tries=DOWNLOAD_TRIES):
+    """打包机取固定来源的件（随包 Python launchers/shared/runtime_cache.py、Impactor、rcodesign 共用）：下全才算，半截删掉；tries 次都失败抛最后一次的 OSError（带地址和原因）。
+    原先用 urllib.request.urlretrieve，它不设超时：12-06 Windows 出包机组装时连上了却一个字节不给，.part 停在 0 字节一直挂着"""
+    dest = Path(dest)
+    for attempt in range(1, tries + 1):
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "S2Arm-build"}), timeout=timeout) as r, open(dest, "wb") as f:
+                shutil.copyfileobj(r, f, 1 << 20)
+                want, got = r.headers.get("Content-Length"), f.tell()
+                if want and want.isdigit() and got != int(want):   # read(n) 遇对方提前断开只返回已收的、不报错：按声明长度核
+                    raise OSError(f"只收到 {got} / {want} 字节，连接就断了")
+            return dest
+        except (OSError, http.client.HTTPException) as error:   # 超时 / 连不上 / 中途断开（IncompleteRead 不是 OSError）
+            dest.unlink(missing_ok=True)
+            if attempt == tries:
+                raise OSError(f"{url} 下了 {tries} 次都没下全（每次最多 {timeout} 秒没有数据就放弃）：{type(error).__name__}: {error}") from error
+
+
 def digest(path, progress=None):
     h = _sha256()
     done = 0
@@ -894,10 +918,11 @@ class Context:
             self.seq += 1
             state = extra.pop("state", self.job["state"])
             transient = extra.pop("transient", False)   # 只给标准输出、不进事件记录（出包编排转发子作业事件：子作业自己的记录里已有，剃刀 H13）
+            updates = extra.pop("updates", None)   # 这一秒读到的各个计数（stage_progress）：只给整单进度算本步完成度，不进事件
             if kind == "plan":
                 self.overall.plan(extra.get("milestones"))
             overall = self.overall.feed(kind, now - self.t0, getattr(self, "milestone", None), state, self.number, self.count, done, total,
-                                        sub=kind == "progress" and "counters" in extra)   # 阶段工具的子计数（emit_stage_counter）
+                                        sub=kind == "progress" and "counters" in extra, updates=updates)   # 阶段工具的子计数（emit_stage_counter）
             if overall is not None:
                 extra["overall"] = overall
                 self.job["overall"] = overall
@@ -995,7 +1020,7 @@ class Context:
         seen = getattr(self, "_counters", None)
         if seen is None:
             seen = self._counters = {}
-        last, fine = None, None
+        last, fine, updates = None, None, {}
         # 行尾 \r\n 也认（协议是 LF；Windows 上用文本模式写的工具会写成 CRLF，末列带 \r 就整行判成不是数字、进度丢掉）
         lines = [line.rstrip("\r") for line in chunk[:end].decode(errors="replace").split("\n")]
         for line in lines:
@@ -1019,11 +1044,12 @@ class Context:
                 self._activity_counters = {}
             self._activity_counters[name] = c
             last = c
+            updates[name] = (name, done, total)   # 整单进度要这一秒读到的每个计数（几个计数并行时不只看主计数，overall.py ③）
             if total >= 20 or name.startswith("直连库·"):  # 非玩家句
                 fine = c
         if last is not None:
             main = fine or last
-            self.emit_stage_counter(main)
+            self.emit_stage_counter(main, updates=list(updates.values()))
             direct_space_recheck(self, seen)   # 直连段按本局实际消耗外推复核盘（#498 重构发进度后挪到这里）
         else:
             if previous and activity.data is None:
@@ -1032,7 +1058,7 @@ class Context:
                 self.stage_activity()
         return pos + end + 1
 
-    def emit_stage_counter(self, main, pulse=False):
+    def emit_stage_counter(self, main, pulse=False, updates=None):
         activity = getattr(self, "_batch_activity", None)
         data = activity.snapshot() if activity else None
         active = data is not None and data["stage"] == main["name"]
@@ -1049,9 +1075,9 @@ class Context:
             message += "（" + activity.describe(data) + "）"
             activity.sent()
         # 编批库的计数是源码 MB（Build.cs Ticker「直连库·编批库（MB）」）：单位照实写，原先一律「项」，界面显示「1894 / 64490 项」（#944）
-        unit = "MB" if main["name"].endswith("（MB）") else "项"  # 非玩家句
+        unit = "MB" if main["name"].endswith("（MB）") else "B" if main["name"].endswith("（字节）") else "项"  # 非玩家句（字节计数如 patches.PREFETCH 按字节显示）
         self.emit(message=message, done=main["done"], total=main["total"], unit=unit, counters=counters,
-                  **({"activity": data} if active else {}))
+                  **({"activity": data} if active else {}), **({"updates": updates} if updates is not None else {}))
 
     def stage_activity(self):
         activity = getattr(self, "_batch_activity", None)
@@ -1189,9 +1215,13 @@ class Context:
 
     @property
     def work_root(self):
-        """跨游戏的工具缓存（cache/、run/）：默认位置的 tool-cache/（游戏库结构 P3；原来库在私有目录里时 = 私有目录、否则 = 库/.s2arm-work，
-        layout._upgrade_4 搬过来）。库还没建好（setup 之前的环境检查等）退回 <私有目录>/tool-cache"""
-        return default_home(self.private, self.library) / "tool-cache"
+        """本作业的工具缓存根（cache/、run/）：请求针对某款时 = 这款所在存放位置的 tool-cache/，否则 = 默认位置的（layout.tool_root，#2660）"""
+        return self.tool_root(self.r.get("gameId"))
+
+    def tool_root(self, gid=None):
+        """这款所在存放位置的工具缓存根；gid 为空 = 默认位置的（layout.tool_root，#2660）"""
+        import layout
+        return layout.tool_root(self, gid)
 
     def env(self):
         env = dict(os.environ)
@@ -1213,6 +1243,7 @@ class Context:
         gid = self.r.get("gameId")
         if gid and self.operation in ("build", "ipa"):   # 直连缓存跟着游戏的存放位置走（外接盘时落外接盘，library.direct_cache_dir）
             import library
+            library.adopt_legacy_caches(self, gid)   # #2660 前放在这款文件夹 / 默认位置的直连、追加内容缓存挪到这款所在库的工具缓存下（同盘改名）
             env["S2A_DIRECT_CACHE"] = str(library.direct_cache_dir(self, gid))
             env["S2A_AOC_CACHE"] = str(library.aoc_cache_dir(self, gid))   # 追加内容缓存同样跟着游戏走（#1725）
         developer = self.r.get("developerDir") or self.default_developer   # 启动器传的 > 装着的最新 Xcode；都没有就不设
@@ -1266,6 +1297,9 @@ class Context:
         if os.name == "nt" and (runtime / "s2arm_env.cmd").is_file():   # Windows 随包运行时（launchers/windows/bundle_runtime_win.py）
             env.update(win_runtime_env(runtime, self.engine, env.get("SystemRoot") or r"C:\Windows"))
             env["S2A_METAL_BIN"] = win_metal_dir(os.environ)
+            return env
+        if sys.platform.startswith("linux") and (runtime / "s2arm_env.sh").is_file():   # Linux 随包运行时（launchers/linux/bundle_runtime_linux.py）
+            env.update(linux_runtime_env(runtime, self.engine))
             return env
         # 3、4、5 都是「作业 PATH 只有 Runtime + 系统目录」的便携运行环境。4 起不再带 oead / GNU timeout；5 起不再带 .NET 运行时；
         # 旧 schema 3 仍走这条 PATH（构建侧 build_app 会因 schema / runtimeDeps 不符而重打，不在这里改 PATH）。
@@ -1640,6 +1674,16 @@ def win_runtime_env(runtime, engine, system_root):
                 LC_ALL="C.UTF-8",   # 机器上设了 LANG=C / en_US 时 cygpath -m 在第一个中文字符处截断路径（#85：D:/浏览器下载/… → D:/）；与 MSYS 无语言变量时的缺省相同
                 S2A_PREBUILT_TOOLS=ntpath.join(str(engine), r"Binaries\Prepare"),
                 PYTHONPATH=ntpath.join(str(engine), r"pack\orch\site"))   # 子 Python 进程的长路径处理（pack/orch/winlong.py）
+
+
+LINUX_RUNTIME_PATH = ["python/bin", "zstd"]   # 同随包 launchers/linux/s2arm_env.sh 的 PATH（tests 核两处一致）
+
+
+def linux_runtime_env(runtime, engine):
+    """Linux 出包作业的环境（同随包 s2arm_env.sh）：随包 Python / zstd + 系统目录（bash 用系统 /bin/bash；不带 .NET：C# 件是 NativeAOT 单文件），预编件在引擎 Binaries/Prepare"""
+    paths = [str(Path(runtime) / d) for d in LINUX_RUNTIME_PATH] + ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+    return dict(PATH=os.pathsep.join(paths), S2A_BASH="/bin/bash", PYTHONUTF8="1", LC_ALL="C.UTF-8",
+                S2A_PREBUILT_TOOLS=str(Path(engine) / "Binaries/Prepare"))
 
 
 def pid_alive(pid):

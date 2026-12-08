@@ -33,6 +33,7 @@ body:
         - iPhone
         - iPad
         - Mac（前端里打包或启动）
+        - 安卓（Beta）
         - 出包的电脑（一键出包命令）
     validations:
       required: true
@@ -52,14 +53,14 @@ body:
     id: device
     attributes:
       label: 设备型号与系统版本
-      description: 诊断包里也有，但请在这里写一句方便分诊。iPhone / iPad 在「设置 → 通用 → 关于本机」查看；Mac 在「 → 关于本机」查看。
+      description: 诊断包里也有，但请在这里写一句方便分诊。iPhone / iPad 在「设置 → 通用 → 关于本机」查看；Mac 在「 → 关于本机」查看；安卓在「设置 → 关于手机」查看，请写上处理器（例如骁龙 8 Gen 3）和 Android 版本。
       placeholder: iPhone 17 Pro Max，iOS 27.0.1
     validations:
       required: true
   - type: dropdown
     id: install
     attributes:
-      label: iPhone / iPad 用什么装的包（Mac 问题可不填）
+      label: iPhone / iPad 用什么装的包（Mac、安卓问题可不填）
       options:
         - AltStore Classic
         - Xcode（个人团队）

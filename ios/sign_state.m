@@ -11,7 +11,8 @@
 #include <time.h>
 #include <sys/stat.h>
 
-enum { S2A_SIGN_OK = 0, S2A_SIGN_NO_CERT = 1, S2A_SIGN_OTHER_TEAM = 2, S2A_SIGN_REPLACED = 3, S2A_SIGN_OLD_FORMAT = 4, S2A_SIGN_COMPUTER = 5, S2A_SIGN_NOT_APP_CERT = 6 };
+enum { S2A_SIGN_OK = 0, S2A_SIGN_NO_CERT = 1, S2A_SIGN_OTHER_TEAM = 2, S2A_SIGN_REPLACED = 3, S2A_SIGN_OLD_FORMAT = 4, S2A_SIGN_COMPUTER = 5, S2A_SIGN_NOT_APP_CERT = 6,
+       S2A_SIGN_APPID_MISMATCH = 7 };
 
 static NSString *idir(const char *home) { return [@(home) stringByAppendingPathComponent:@"Library/Application Support/S2Arm/identity"]; }
 static NSDictionary *read_json(NSString *p) {
@@ -20,12 +21,13 @@ static NSDictionary *read_json(NSString *p) {
 }
 static NSString *str(id v) { return [v isKindOfClass:NSString.class] && [v length] ? v : nil; }
 
-typedef struct { NSString *team; NSSet<NSString *> *certs; } app_t;   // team nil = 读不到（ad-hoc / TrollStore 包）
+typedef struct { NSString *team; NSSet<NSString *> *certs; BOOL mismatch; } app_t;   // team nil = 读不到（ad-hoc / TrollStore 包）；mismatch = 描述文件的 App ID 与包名不符（app.json app_id_mismatch）
 static app_t app_read(const char *home) {
     NSDictionary *j = read_json([idir(home) stringByAppendingPathComponent:@"app.json"]);
     NSMutableSet *c = [NSMutableSet set]; id a = j[@"cert_sha1"];
     for (id x in [a isKindOfClass:NSArray.class] ? a : @[]) if (str(x)) [c addObject:[x lowercaseString]];
-    return (app_t){str(j[@"team"]), c};
+    id mm = j[@"app_id_mismatch"];
+    return (app_t){str(j[@"team"]), c, [mm isKindOfClass:NSNumber.class] && [mm boolValue]};
 }
 // 手机上的证书，按导入先后排（最后一个最新）：{sha, team, source, imported}
 static NSArray<NSDictionary *> *certs_read(const char *home) {
@@ -161,7 +163,9 @@ int s2a_cert_settle(const char *home) {
 // 这款的签名状态（游戏库列出时判，见文件头）：catalogue = 这款程序包清单的路径；rejected = 点开始时系统拒过它的签名、之后程序包和证书都没变。
 //   0 可玩；1 要手机签、手机上没有证书；2 手机上只有别的团队的证书；3 同团队证书已换 / 吊销；4 电脑签的签名本机不认（格式老）、手机上没证书重签；
 //   5 手机上有能用的证书、重签了仍被拒：只能回电脑重装（原「需要在电脑上更新」）；
-//   6 判不了 App 团队（App 包里没有描述文件：第三方签名工具 / ad-hoc 装的）、用导入的证书重签了仍被拒：这张证书不是装 App 用的那张（D-QFVY），手机上换一张能修
+//   6 判不了 App 团队（App 包里没有描述文件：第三方签名工具 / ad-hoc 装的）、用导入的证书重签了仍被拒：这张证书不是装 App 用的那张（D-QFVY），手机上换一张能修；
+//   7 同 5（有能用的证书、重签了仍被拒），且本 App 的包名和描述文件写的 App ID 对不上（#2714 显式描述文件保留原包名、或签名工具改了包名）：
+//     手机重签按「团队号.本包包名」签，和描述文件对不上，照规则验签的设备不认——说清原因，不笼统写「去电脑更新」；没被拒之前不预判
 int s2a_sign_state_at(const char *home, const char *catalogue, int rejected) {
     @autoreleasepool {
         if (!home || !catalogue) return S2A_SIGN_OK;
@@ -179,7 +183,7 @@ int s2a_sign_state_at(const char *home, const char *catalogue, int rejected) {
         BOOL fine = steam && [steam isEqualToString:app.team] && (!ssha || !app.certs.count || [app.certs containsObject:ssha]);
         if (fine && !rejected) return S2A_SIGN_OK;
         int p = lc_usable() > 0 ? 0 : s2a_cert_pick(home, NULL, 0, NULL, 0);   // LiveContainer 里：起局用它的证书重签；它那张解不开就同起局改看导入进 S2Arm 的
-        if (p == 0) return rejected ? S2A_SIGN_COMPUTER : S2A_SIGN_OK;   // 起局时用能用的那张重签
+        if (p == 0) return rejected ? (app.mismatch ? S2A_SIGN_APPID_MISMATCH : S2A_SIGN_COMPUTER) : S2A_SIGN_OK;   // 起局时用能用的那张重签
         if (p == 1) return rejected && fine ? S2A_SIGN_OLD_FORMAT : S2A_SIGN_NO_CERT;
         return p == 2 ? S2A_SIGN_OTHER_TEAM : S2A_SIGN_REPLACED;
     }

@@ -256,6 +256,11 @@
 "vpad.menu.stickTuning.note" = "Dead zone / Outer saturation / Response exponent";
 "vpad.menu.sticks" = "Sticks";
 "vpad.menu.title" = "Game settings";
+"vpad.warm.progress" = "Warming up shaders %1$@/%2$@";
+"vpad.warm.title" = "Warming up shaders";
+"vpad.warm.etaSeconds" = ", about %ld s";
+"vpad.warm.etaMinutes" = ", about %ld min";
+"vpad.warm.first" = " + %ld first-use";
 "vpad.rumble" = "Game rumble";
 "vpad.rumble.level.0" = "Weakest";
 "vpad.rumble.level.1" = "Weak";

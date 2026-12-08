@@ -151,6 +151,17 @@ final class DiagnosticBundleWriter {
      */
     static Result write(Path savesRoot, Path profileDir, Path outDir, Function<String, String> redactor, Map<String, Map<String, String>> info,
                         List<Map<String, Object>> exits, String word, long now, TimeZone zone, long maxZipBytes, String note) throws IOException {
+        return write(savesRoot, profileDir, outDir, redactor, info, exits, word, now, zone, maxZipBytes, note, null);
+    }
+
+    /**
+     * {@code unpackLog}: the last on-device pack's log (&lt;media&gt;/出包日志.txt, PackService), as logs/unpack.log: the schema-1 name
+     * ios/diag.m uses for its unpack log (the bundle protocol is not widened; DiagnosticBundlePolicy). Redacted and capped
+     * like a session log (head + tail). null or missing = no entry.
+     */
+    static Result write(Path savesRoot, Path profileDir, Path outDir, Function<String, String> redactor, Map<String, Map<String, String>> info,
+                        List<Map<String, Object>> exits, String word, long now, TimeZone zone, long maxZipBytes, String note,
+                        Path unpackLog) throws IOException {
         if (!WORD.matcher(word).matches()) throw new IllegalArgumentException("bundle word");
         Files.createDirectories(outDir);
         List<SessionLog> logs = sessionLogs(savesRoot);
@@ -192,6 +203,26 @@ final class DiagnosticBundleWriter {
                 session.put("modified", iso(log.modified));
                 session.put("current", sessions.isEmpty());
                 sessions.add(session);
+            }
+            if (unpackLog != null && Files.isRegularFile(unpackLog, LinkOption.NOFOLLOW_LINKS)) {
+                boolean[] truncated = {false};
+                byte[] raw = readCapped(unpackLog, DiagnosticBundlePolicy.MAX_TEXT_BYTES, truncated);
+                String text = StandardCharsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPLACE)
+                    .onUnmappableCharacter(CodingErrorAction.REPLACE).decode(ByteBuffer.wrap(raw)).toString();
+                byte[] clean = redactor.apply(text).getBytes(StandardCharsets.UTF_8);
+                if (clean.length > DiagnosticBundlePolicy.MAX_TEXT_BYTES) {
+                    clean = truncate(clean, DiagnosticBundlePolicy.MAX_TEXT_BYTES);
+                    truncated[0] = true;
+                }
+                if (clean.length <= budget) {
+                    budget -= clean.length;
+                    entries.put("logs/unpack.log", clean);
+                    Map<String, Object> file = new TreeMap<>();
+                    file.put("path", "logs/unpack.log");
+                    file.put("bytes", (long) clean.length);
+                    file.put("truncated", truncated[0]);
+                    files.add(file);
+                } else omitted++;
             }
             if (profileBytes != null) {   // after the logs: the first log's name depends on entries being empty
                 String name = "devprofile/" + profile.getFileName();

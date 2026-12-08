@@ -61,6 +61,12 @@ internal static class PhoneOverviewCases
         check(Acts(a1 with { Actions = [] }) == "exportShellIpa,pushS2arm,exportS2arm,handOverIdentity", "actions: external without job actions → the four defaults");
         check(Acts(Ph()) == "renewShell,handOverIdentity,updateSelected" && Acts(Ph(installed: false)).StartsWith("installShell,") && Acts(Ph(current: false)).StartsWith("updateShell,"),
             "actions: launcher phones keep install / update / renew + identity + update selected");
+        // #2461：同一个 Apple ID 在另一台电脑上用启动器装的（作业 sameAccount、actions 前面加 updateShell）才放出「更新 S2Arm」
+        var same = PhoneOverview.Parse(J("""{"phones":[{"device":"ALT-1","installed":true,"installedBy":"external","bundleId":"io.s2arm.games.example01","shellCurrent":null,"signMode":"appleId","sameAccount":true,"online":"usb","actions":["updateShell","exportShellIpa","pushS2arm","exportS2arm","handOverIdentity"]}]}"""))!.Phones[0];
+        check(same.SameAccount && !a1.SameAccount, "same account: parsed; absent → false");
+        check(Acts(same) == "updateShell,exportShellIpa,pushS2arm,exportS2arm,handOverIdentity", "actions: same Apple ID from another computer → update S2Arm first");
+        check(K(same) == "console.status.sameAccountApp", "status: same Apple ID from another computer has its own line");
+        check(Acts(a1 with { Actions = ["updateShell", "handOverIdentity"] }) == "handOverIdentity", "actions: plain external never shows update even if the job lists it");
         var st = ext.ConsoleState();
         Dictionary<string, object?> Inst(int i) => (Dictionary<string, object?>)st[i]["installed"]!;
         check((string?)Inst(0)["by"] == "other" && (string?)Inst(0)["bundleId"] == alt && st[0]["device"] as string == "ALT-1", "state: external → installed.by other with its bundle id");

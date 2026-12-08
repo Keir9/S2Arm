@@ -18,7 +18,7 @@ namespace S2A.Services.Tests
             {
                 SnapLog.NvReset(); int logged = 0;
                 byte[] e = new byte[] { 1 };
-                void Step(uint fd, uint ioc, byte[] arg) { int r = SnapLog.NvStep(1, fd, ioc, arg, () => e, out int[] map); if (r == 0) { logged++; SnapLog.NvMapped(map); } }
+                void Step(uint fd, uint ioc, byte[] arg) { int r = SnapLog.NvStep(1, fd, ioc, arg, out int[] map, out var wait); if (r == 2) SnapLog.NvKeepWait(wait, e); if (r == 0) { logged++; SnapLog.NvMapped(map); } }
                 byte[] U32(uint v) => BitConverter.GetBytes(v);
                 byte[] Wait(uint slot) { byte[] a = new byte[16]; BitConverter.TryWriteBytes(a.AsSpan(12), slot); return a; }
                 byte[] Map(params int[] hs) { byte[] a = new byte[12 + hs.Length * 8]; BitConverter.TryWriteBytes(a.AsSpan(0), hs.Length); for (int i = 0; i < hs.Length; i++) BitConverter.TryWriteBytes(a.AsSpan(12 + i * 8), hs[i]); return a; }

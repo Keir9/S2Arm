@@ -9,7 +9,8 @@
 //   ⑥ 每组清单每个没好的项：带 action → 有 install.action.<动作> 按钮、文案是体验表 install_landing.actions 给的键；带 url → 有「打开官方下载页」按钮；
 //      两样都不带 → 必须是体验表登记为只能人做（null）的项，否则红（真实清单上没按钮的情形）；
 //   ⑦ W2 impactor_login 的按钮是「打开 Impactor」，全页没有旧的「去设置」（install.go_settings）；⑧ GET /state 带 presented、清单项带 action；
-//   ⑨ InstallItem.Actions（解析白名单）= 体验表 install_landing.items.windows 用到的动作。
+//   ⑨ InstallItem.Actions（解析白名单）= 体验表 install_landing.items.windows 用到的动作；
+//   ⑩ GET /state 的 session 带整单进度 overall（作业事件里最新的 overall，没有为 null；同 Mac state()）。
 // 负对照（修前）：后端证书项不带 action → ② 404 / 409、⑥ devcert 没按钮。调用方核退出码 0 和末行「✓」。
 using System.Reflection;
 using System.Text;
@@ -150,6 +151,19 @@ static class InstallActionProbe
                 .Where(p => p.Value.ValueKind == JsonValueKind.String).SelectMany(p => p.Value.GetString()!.Split('|')).Where(x => x != "@url").ToHashSet();
             if (!used.SetEquals(InstallItem.Actions))
                 throw new InvalidOperationException($"体验表 {string.Join("/", used.Order())} ≠ 白名单 {string.Join("/", InstallItem.Actions.Order())}");
+        });
+        Case("⑩ GET /state 的 session 带 overall", w1, w =>
+        {
+            SetW(w, "phoneUpdating", true);
+            try
+            {
+                object? Overall() => ((Dictionary<string, object?>)((Dictionary<string, object?>)CallW(w, "ControlState")!)["session"]!)["overall"];
+                if (Overall() is not null) throw new InvalidOperationException($"还没有 overall 的事件：session.overall = {Overall()}，应为 null");
+                var track = GetW(w, "updateTrack")!;
+                track.GetType().GetField("Overall")!.SetValue(track, (double?)0.3125);
+                if (Overall() is not double o || o != 0.3125) throw new InvalidOperationException($"session.overall = {Overall() ?? "null"}，应为 0.3125");
+            }
+            finally { SetW(w, "phoneUpdating", false); }
         });
         Console.WriteLine($"{(fails == 0 ? "✓" : "✗")} 装机前清单按钮落点：{n} 例，不通 {fails}");
         return fails == 0 ? 0 : 1;

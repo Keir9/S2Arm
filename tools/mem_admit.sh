@@ -191,6 +191,28 @@ _ma_writeback() {
   [ -f "$MA_TAB" ] || : > "$MA_TAB"
   awk -F'\t' -v OFS='\t' -v c="$1" -v k="$2" -v g="$g" -v d="$(date +%F)" -v sg="$sig" -v rc="$4" '$1==c&&$2==k{next} {print} END{print c, k, g, "实", d, sg, rc}' "$MA_TAB" > "$MA_TAB.tmp.$$" && mv "$MA_TAB.tmp.$$" "$MA_TAB"
 }
+# 作业用到的工作树排队到结束 git worktree lock（12-07：清理器删过一棵正在排队等资源的分离头树，作业还没起、树就没了）。
+#   认 TREE_LOCK_PATHS 显式声明（空格隔开）、调用方当前目录、本脚本所在仓三处；只锁 .git 是文件的工作树（主检出不锁）。
+#   理由写「tree_lock pid <pid>：…」：持有进程没了（kill -9 没走到解锁）清理器按死锁解开再判；别人已锁的树不重锁、结束也不替人解
+MA_TREES=()
+_ma_tree_lock() {
+  local p d g
+  for p in ${TREE_LOCK_PATHS:-} "$PWD" "$MA_ROOT"; do
+    case $p in /*) ;; *) continue;; esac
+    d=$p; while [ -n "$d" ] && [ "$d" != / ] && [ ! -e "$d/.git" ]; do d=${d%/*}; done
+    [ -f "$d/.git" ] || continue
+    g=$(git -C "$d" rev-parse --absolute-git-dir 2> /dev/null) || continue
+    [ -e "$g/locked" ] && continue
+    git -C "$d" worktree lock --reason "tree_lock pid ${MA_ME}：mem_admit $1" "$d" 2> /dev/null && MA_TREES+=("$d")
+  done
+  return 0; }
+_ma_tree_unlock() {
+  local d g
+  for d in ${MA_TREES[@]+"${MA_TREES[@]}"}; do
+    g=$(git -C "$d" rev-parse --absolute-git-dir 2> /dev/null) || continue
+    grep -q "^tree_lock pid ${MA_ME}：" "$g/locked" 2> /dev/null && git -C "$d" worktree unlock "$d" 2> /dev/null
+  done
+  MA_TREES=(); return 0; }
 mem_admit() {
   local rc r lp t0=$SECONDS tsay=$SECONDS said= src smp pk new10 key cls
   cls=${1:?类别}; key=${2:?款/键}; shift 2
@@ -222,19 +244,20 @@ mem_admit() {
   MA_PRIO=; case " ${S2A_MEM_PRIO_CLASSES-appbuild} " in *" $MA_CLS "*) MA_PRIO=0;; esac
   MA_USE=$MA_DIR/use.$MA_ME; MA_TK=$MA_DIR/q.$MA_PRIO$(_ma_ns).$MA_ME
   printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$MA_ME" "$MA_NEED10" "$cls" "$key" "$(date +%s)" "$MA_CORES" > "$MA_TK"
+  _ma_tree_lock "$cls/$key"
   while :; do
     # 账锁只护一次判账的临界区。被占满 S2A_MEM_LOCK_S 秒（rc 1）= 别的作业在判账、本单这几轮没抢到（#2241：玩家一次更新十几款、10 核机每单占满核
     #   串着跑，十几张票各自每 2 秒进锁判一次，有一单连续 60 秒没抢到就报 125 不起）——不是故障，当这一轮没轮到、接着排（总时长仍受 S2A_MEM_WAIT_S）；
     #   只有持锁小进程起不来 / 锁文件打不开（rc 2）才报红不起
     plock_take "$MA_LOCK" "${S2A_MEM_LOCK_S:-60}"; rc=$?
-    [ $rc = 0 ] || [ $rc = 1 ] || { rm -f "$MA_TK"; _ma_wait_clear; _ma_say "【红】mem_admit：账锁 $MA_LOCK 取不到（rc=${rc}），$cls/$key 不起"; return 125; }
+    [ $rc = 0 ] || [ $rc = 1 ] || { rm -f "$MA_TK"; _ma_wait_clear; _ma_say "【红】mem_admit：账锁 $MA_LOCK 取不到（rc=${rc}），$cls/$key 不起"; _ma_tree_unlock; return 125; }
     if [ $rc = 0 ]; then lp=$PLOCK_PID; _ma_try; r=$?; plock_release "$lp"; [ $r = 0 ] && break
     else MA_WHY="账锁 $MA_LOCK 连续 ${S2A_MEM_LOCK_S:-60} 秒轮不到（同时排队的作业都在进锁判账），接着排"; fi
     if [ "$MA_WHY" != "$said" ] || [ $((SECONDS - tsay)) -ge "${S2A_MEM_SAY_S:-300}" ]; then
       _ma_say "【排队】mem_admit $cls/${key}：$MA_WHY"; _ma_wait_note "【排队】mem_admit $cls/${key}：$MA_WHY"; said=$MA_WHY; tsay=$SECONDS
     fi
     if [ $((SECONDS - t0)) -ge "${S2A_MEM_WAIT_S:-14400}" ]; then
-      rm -f "$MA_TK"; _ma_wait_clear; _ma_say "【红】mem_admit $cls/$key 排了 $((SECONDS - t0)) 秒仍没放行（${MA_WHY}），不起"; return 125
+      rm -f "$MA_TK"; _ma_wait_clear; _ma_say "【红】mem_admit $cls/$key 排了 $((SECONDS - t0)) 秒仍没放行（${MA_WHY}），不起"; _ma_tree_unlock; return 125
     fi
     sleep "${S2A_MEM_POLL:-2}"
   done
@@ -253,7 +276,7 @@ mem_admit() {
     _ma_say "mem_admit 记 $cls/${key}：实测峰值 $(_ma_gb "$new10") GB（预留 $(_ma_gb "$MA_NEED10") GB，rc=${rc}）已写回 peak.tsv"
     [ "$new10" -le "$MA_NEED10" ] || _ma_say "【黄】mem_admit $cls/${key}：实测 $(_ma_gb "$new10") GB 超过预留 $(_ma_gb "$MA_NEED10") GB（${src}），下次按实测"
   fi
-  rm -f "$MA_USE"; MA_CHILD=
+  rm -f "$MA_USE"; MA_CHILD=; _ma_tree_unlock
   return "$rc"
 }
 
@@ -263,6 +286,6 @@ if [ "${BASH_SOURCE[0]}" = "$0" ]; then
     echo '--- 实测峰值表 ---'; cat "$MA_TAB" 2> /dev/null; exit 0
   fi
   trap '[ -n "$MA_CHILD" ] && kill -TERM "$MA_CHILD" 2> /dev/null' TERM INT
-  trap 'rm -f "$MA_USE" "$MA_TK" 2> /dev/null; _ma_wait_clear' EXIT
+  trap 'rm -f "$MA_USE" "$MA_TK" 2> /dev/null; _ma_wait_clear; _ma_tree_unlock' EXIT
   mem_admit "$@"; exit $?
 fi

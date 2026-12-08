@@ -397,6 +397,8 @@ public final class S2ArmLauncherModel: ObservableObject {
     @Published var batchShown = false
     @Published var batchDraft: [BatchRow] = []
     @Published var batchLocation = ""
+    /// 这批安卓包出好推到哪台手机（adb 序列号，计划顶层 androidSerial）；启动器重开后为 nil（只出两个文件）
+    var batchAndroidSerial: String?
     @Published var batchState: [String: Any]? { didSet { pumpQueuedDeletes() } }   // 这批里排队删的款出完了：接着删
     @Published var batchRunning = false { didSet { pumpQueuedDeletes() } }
     /// 正在跑的那个批量出包编排作业（取消 = 取消它，剃刀 H13）
@@ -702,6 +704,9 @@ public final class S2ArmLauncherModel: ObservableObject {
                     // 0.6.0（开关后面）：启动器打开时快速比对「建议更新」、读一次总控台（都只读，秒回）。之后只在出包 / 手机作业做完时再读（finish），
                     //   不跟着每次重读游戏库起：出包过程中会重读好几次，每次多起两个作业进程是浪费（ExportStreamTests）
                     self.refreshUpdateHints(); self.refreshPhoneOverview()
+                    // adb 认出的安卓手机：总控台有 iPhone 或安卓手机任一就出。只在本机已有 adb 时问——没有 adb 时作业层会去下载，
+                    //   只用 iPhone 的玩家一开启动器就下东西不行；等玩家进出包页 / 批量页的安卓再按原流程拿 adb
+                    if self.adbPresent() { self.loadAndroidPhones(games: true) }
                 }
                 if self.selectedID == nil || !games.contains(where: { $0.id == self.selectedID }) { self.selectedID = games.first?.id }
             case .failure(let error):
@@ -741,6 +746,16 @@ public final class S2ArmLauncherModel: ObservableObject {
 
     enum EnvironmentState { case unknown, ready, readyMac, missing }
     /// ready = 准备、启动、打 iPhone 包都齐；readyMac = Mac 上准备/启动齐了、但打 iPhone 包还缺（如 iOS 平台组件只挡 ipa）。
+    /// 欢迎页第 1 步能不能往下走：Mac 上准备 / 启动都齐（ready / readyMac），或者还没过的「准备」项只有 Xcode / Metal——
+    ///   它们只在出 iPhone / iPad / Mac 包时用（作业层 build.py 出 Mac 版开头硬核 xcrun macosx sdk 与 metal，缺了报 xcode_unavailable / metal_unavailable；
+    ///   在这台 Mac 上玩要先出 Mac 版，所以也算「出 Mac 包」），出安卓包不用（安卓目标只要 python3），不挡只出安卓的玩家（不许堵门）
+    var welcomeEnvironmentReady: Bool {
+        if environmentState == .ready || environmentState == .readyMac { return true }
+        let missing = checks.filter { !$0.ok && $0.required(for: "prepare") }
+        return !missing.isEmpty && missing.allSatisfy { Self.appleBuildTools.contains($0.id) }
+    }
+    static let appleBuildTools: Set<String> = ["xcode", "metal"]
+
     var environmentState: EnvironmentState {
         if checks.isEmpty { return .unknown }
         guard provider.environment.ready(for: "prepare") else { return .missing }
@@ -1248,7 +1263,7 @@ public final class S2ArmLauncherModel: ObservableObject {
         var outcome = outcome
         outcome.seconds = Date().timeIntervalSince(run.platformStarted)
         run.outcomes[platform] = outcome
-        session.export = run; session.progress.finish()
+        session.export = run; session.progress.finish(succeeded: outcome.state == .completed)
         self.session = session
     }
 
@@ -1366,6 +1381,9 @@ public final class S2ArmLauncherModel: ObservableObject {
     /// 安卓（开关后，S2ArmLauncherModel+Android.swift）：androidDevices 作业回报的开关与已连接手机、玩家选的那台（nil = 只连一台就用它）
     @Published var androidEnabled = true   // 同后端缺省开；只有 androidDevices 明说关才关（S2ArmLauncherModel+Android）
     @Published var androidPhones: [[String: Any]] = []
+    @Published var androidUpdating: Set<String> = []   // 点了安卓「更新这款」、正在现读手机列表的款（按钮置灰，防连点出两单）
+    /// 本机已经有 adb 了没有（不下载，S2ArmLauncherModel.localADB）：启动时、点进总控台现查时只在有 adb 时顺带问安卓手机。单测换成固定值
+    var adbPresent: () -> Bool = { S2ArmLauncherModel.localADB() }
     @Published var androidPhoneChoice: String?
     @Published var appleTVs: [[String: Any]] = []
     @Published var appleTVChoice: String?
@@ -2065,7 +2083,7 @@ public final class S2ArmLauncherModel: ObservableObject {
             if session.log.last != message { session.log.append(message) }
         }
         session.reveal = reveal
-        session.progress.finish()
+        session.progress.finish(succeeded: state == .completed)
         session.ended = Date()
         setJob(slot, session)
         if session.isPhoneJob { lastPhoneSession = session; dynamicFinished(state) }

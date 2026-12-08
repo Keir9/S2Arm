@@ -28,10 +28,11 @@ public sealed record PhoneOverview(IReadOnlyList<PhoneOverview.Phone> Phones)
     /// <param name="Candidates">装着不止一个时的全部候选（选没选过都带，选过的据此给「换一个」）；只有一个或没探测 = 空</param>
     /// <param name="Kind">设备类型（作业 kind）："iPhone" / "iPad"；读不到 = ""（界面写「设备」，不写死 iPhone）</param>
     /// <param name="CertImported">别的工具装的 S2Arm 导没导入签名证书（作业 certImported，只对 installedBy = external 的设备有）；没给 = null</param>
+    /// <param name="SameAccount">别的工具装的这份其实是同一个 Apple ID 在另一台电脑上用启动器装的（作业 sameAccount，#2461）：作业照给「更新 S2Arm」，这台更新是原地覆盖</param>
     public sealed record Phone(string Device, string Name, bool Installed, bool ShellCurrent, DateTimeOffset? ExpiresAtEstimate,
         bool Probed, string? Online, DateTimeOffset? LastSeen, string? SignMode, IReadOnlyList<Game> Games,
         string? InstalledBy = null, string BundleId = "", IReadOnlyList<string>? Actions = null,
-        bool NeedsChoice = false, IReadOnlyList<Candidate>? Candidates = null, IReadOnlyList<App>? Apps = null, string Kind = "", bool? CertImported = null)
+        bool NeedsChoice = false, IReadOnlyList<Candidate>? Candidates = null, IReadOnlyList<App>? Apps = null, string Kind = "", bool? CertImported = null, bool SameAccount = false)
     {
         public bool KnownOffline => Probed && Online is null;
         public bool External => InstalledBy == "external";
@@ -46,7 +47,8 @@ public sealed record PhoneOverview(IReadOnlyList<PhoneOverview.Phone> Phones)
         public static readonly string[] All = [InstallShell, UpdateShell, RenewShell, ExportShellIpa, HandOverIdentity, UpdateSelected, PushS2arm, ExportS2arm, ChooseApp];
     }
 
-    /// <summary>这台手机显示哪些按钮（同 Mac consoleActions）。别的工具装的：按作业给的 actions（认不得的丢掉；没给按四个缺省），绝不出安装 / 续签 / 更新 S2Arm、更新所选；
+    /// <summary>这台手机显示哪些按钮（同 Mac consoleActions）。别的工具装的：按作业给的 actions（认不得的丢掉；没给按四个缺省），绝不出安装 / 续签 / 更新 S2Arm、更新所选——
+    /// 同一个 Apple ID 在另一台电脑上装的（SameAccount，#2461）例外：作业给了「更新 S2Arm」就出；
     /// 其余：① 安装 / 更新 / 续签 一颗 + 交签名身份，② 更新所选。装着不止一个、还没选（NeedsChoice）：只出「选用哪个 S2Arm」；选过了、候选不止一个：末尾加「换一个」</summary>
     public static IReadOnlyList<string> Actions(Phone p)
     {
@@ -54,7 +56,7 @@ public sealed record PhoneOverview(IReadOnlyList<PhoneOverview.Phone> Phones)
         string[] change = (p.Candidates?.Count ?? 0) > 1 ? [Act.ChooseApp] : [];
         if (p.External)
         {
-            string[] shell = [Act.InstallShell, Act.UpdateShell, Act.RenewShell, Act.UpdateSelected, Act.ChooseApp];
+            string[] shell = [Act.InstallShell, .. p.SameAccount ? Array.Empty<string>() : [Act.UpdateShell], Act.RenewShell, Act.UpdateSelected, Act.ChooseApp];
             var given = (p.Actions ?? []).Where(a => Act.All.Contains(a) && !shell.Contains(a)).ToArray();
             return [.. (given.Length > 0 ? given : [Act.ExportShellIpa, Act.PushS2arm, Act.ExportS2arm, Act.HandOverIdentity]), .. change];
         }
@@ -115,7 +117,8 @@ public sealed record PhoneOverview(IReadOnlyList<PhoneOverview.Phone> Phones)
                     p.TryGetProperty("online", out _), S(p, "online"), D(p, "lastSeen"), S(p, "signMode"), games,
                     S(p, "installedBy") is "launcher" or "external" ? S(p, "installedBy") : null, S(p, "bundleId") ?? "", actions,
                     B(p, "needsChoice"), candidates, apps, S(p, "kind")?.ToLowerInvariant() switch { "iphone" => "iPhone", "ipad" => "iPad", _ => "" },
-                    p.TryGetProperty("certImported", out var ci) && ci.ValueKind is JsonValueKind.True or JsonValueKind.False ? ci.GetBoolean() : null));
+                    p.TryGetProperty("certImported", out var ci) && ci.ValueKind is JsonValueKind.True or JsonValueKind.False ? ci.GetBoolean() : null,
+                    B(p, "sameAccount")));
             }
         return new PhoneOverview(phones);
     }
@@ -186,7 +189,7 @@ public sealed record PhoneOverview(IReadOnlyList<PhoneOverview.Phone> Phones)
         if (batchTotal > 0) return ("console.status.updating", [Math.Min(batchDone + 1, batchTotal), batchTotal]);
         if (p.KnownOffline) return p.LastSeen is { } seen ? ("console.status.notConnected", [seen]) : ("console.status.notConnectedNever", []);
         if (p.NeedsChoice) return ("console.status.chooseApp", []);   // 装着不止一个 S2Arm、玩家还没选用哪一个
-        if (p.External) return ("console.status.externalApp", []);   // 别的工具装的：没有我们的签名时刻与壳号，不判没装 / 有新版 / 到期
+        if (p.External) return (p.SameAccount ? "console.status.sameAccountApp" : "console.status.externalApp", []);   // 别的工具装的：没有我们的签名时刻与壳号，不判没装 / 有新版 / 到期；同一个 Apple ID 另一台电脑装的另写（#2461）
         if (!p.Installed) return ("console.status.notInstalled", []);
         if (!p.ShellCurrent) return ("console.status.appOutdated", []);
         int? days = p.ExpiresAtEstimate is { } end ? DaysLeft(end, now) : null;

@@ -15,7 +15,7 @@ native-test-nvn2_codec:
 	dav1d= && \
 	if [ "$(S2A_DAV1D_EFF)" != 0 ]; then dav1d=$$(bash services/dav1d/build.sh osx-arm64 | tail -1) && [ -f "$$dav1d" ]; fi && \
 	$(CC) $(CFLAGS) $(NATIVE_INC) -fobjc-arc -Igraphics/nvn/gfx/nvn -Igraphics/nvn/gfx/nvn/include -Igraphics/nvn/host -o $(BUILD)/tests/t_nvn2_codec \
-	  graphics/nvn/tests/t_nvn2_codec.c graphics/nvn/gfx/nvn/nvn2_codec.c graphics/nvn/gfx/nvn/nvn2.c graphics/nvn/gfx/tex/nvn_deswizzle.c graphics/nvn/gfx/nvn/nvn_tex.c "$$vpxlib" $${dav1d:+"$$dav1d"} $(call S2A_WEAK_U,nvntest) \
+	  graphics/nvn/tests/t_nvn2_codec.c graphics/nvn/gfx/nvn/nvn2_codec.c graphics/nvn/gfx/nvn/nvn2_vi.c graphics/nvn/gfx/nvn/nvn2.c graphics/nvn/gfx/tex/nvn_deswizzle.c graphics/nvn/gfx/nvn/nvn_tex.c "$$vpxlib" $${dav1d:+"$$dav1d"} $(call S2A_WEAK_U,nvntest) \
 	  -framework VideoToolbox -framework CoreMedia -framework CoreVideo -framework CoreFoundation
 	timeout 60 $(BUILD)/tests/t_nvn2_codec
 TEST_TARGETS += native-test-nvn2_codec

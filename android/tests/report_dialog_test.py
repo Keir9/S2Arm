@@ -167,7 +167,7 @@ def problems(src):
     for header in ('"Content-Type", "application/zip"', '"X-S2Arm-Client", client', '"User-Agent", "S2Arm/" + client'):
         need(f'c.setRequestProperty({header});' in r, f'report: header {header}')
     need('c.setRequestMethod("POST");' in r, 'report: POST')
-    need('DiagnosticBundleWriter.MAX_ZIP_BYTES, note).bundle;' in src['export'], 'export: the note goes into the bundle')
+    need('DiagnosticBundleWriter.MAX_ZIP_BYTES, note,' in src['export'], 'export: the note goes into the bundle')   # 之后是手机出包日志参数
 
     # 文案
     en, zh = android_strings(src['en']), android_strings(src['zh'])
@@ -237,7 +237,7 @@ class ReportDialogTest(unittest.TestCase):
              'static final String ENDPOINT = "https://s2arm-diag.workers.dev/v1/upload";', 'report: endpoint = ios/diag.m post_zip'),
             ('report', 'static final long TOTAL_MS = 90_000;', 'static final long TOTAL_MS = 120_000;', 'report: total limit = DIAG_UPLOAD_TOTAL_S'),
             ('report', 'c.setRequestProperty("X-S2Arm-Client", client);', '', 'report: header "X-S2Arm-Client", client'),
-            ('export', 'DiagnosticBundleWriter.MAX_ZIP_BYTES, note).bundle;', 'DiagnosticBundleWriter.MAX_ZIP_BYTES, "").bundle;',
+            ('export', 'DiagnosticBundleWriter.MAX_ZIP_BYTES, note,', 'DiagnosticBundleWriter.MAX_ZIP_BYTES, "",',
              'export: the note goes into the bundle'),
             ('zh', '<string name="report_copy">复制短码</string>', '<string name="report_copy">复制</string>', 'strings: zh report_copy = iOS diag.upload.copy'),
             ('en', '<string name="report_fallback">', '<string name="report_fallback_x">', 'strings: report_fallback in both values and values-zh'),

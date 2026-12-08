@@ -17,6 +17,7 @@
 #include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <string.h>
 
 // 连续失败多少次判死。3 次足够区分「开机瞬间抖动」（前两次会自愈）与「这个环境根本连不上」。
 #define S2A_HP_MAX_FAILS 3
@@ -89,6 +90,34 @@ static inline float s2a_hp_feel(float amplitude) {
 //   手柄的 GCDeviceHaptics 同时支持 LeftHandle / RightHandle 两个 locality（Xbox / DualSense / DualShock 等双转子马达）时，
 //   左右各建一个引擎、各播各的；只有 Default 的（单马达 / 系统不报分侧）照旧两侧合成一路。返回 true = 分两路
 static inline bool s2a_hp_split(bool has_left_handle, bool has_right_handle) { return has_left_handle && has_right_handle; }
+// 左右两侧各用哪个 locality（#2697）：先认系统的 LeftHandle / RightHandle；没有就认 "JoyCon (L)" / "JoyCon (R)"——
+//   一对第三方分体手柄（两只都报 057e:2009）系统合成一只时只报这两个名字，原先当「不分侧」两侧一起震。
+//   names[n] 是手柄报的 locality 名，left_handle / right_handle 是系统常量的字符串值（纯 C 里不写死）。
+//   out[0] / out[1] = 左 / 右在 names 里的下标，缺一侧两个都 -1（合成一路）
+static inline void s2a_hp_pick_sides(const char *const names[], int n, const char *left_handle, const char *right_handle, int out[2]) {
+    int hand[2] = {-1, -1}, joycon[2] = {-1, -1};
+    for (int i = 0; i < n; i++) {
+        const char *s = names[i]; if (!s) continue;
+        if (left_handle && !strcmp(s, left_handle)) hand[0] = i;
+        else if (right_handle && !strcmp(s, right_handle)) hand[1] = i;
+        else if (!strcmp(s, "JoyCon (L)")) joycon[0] = i;
+        else if (!strcmp(s, "JoyCon (R)")) joycon[1] = i;
+    }
+    if (hand[0] >= 0 && hand[1] >= 0) { out[0] = hand[0]; out[1] = hand[1]; }
+    else if (joycon[0] >= 0 && joycon[1] >= 0) { out[0] = joycon[0]; out[1] = joycon[1]; }
+    else out[0] = out[1] = -1;
+}
+#ifdef __OBJC__
+// 上面的 Objective-C 包装（Mac 前端 / iOS 两处共用）：side[0] / side[1] 填左 / 右 locality，返回是否分两路
+static inline bool s2a_hp_sides(NSSet<GCHapticsLocality> *loc, GCHapticsLocality __strong side[2]) {
+    NSArray<GCHapticsLocality> *all = loc.allObjects; const char *names[16]; int n = 0;
+    for (GCHapticsLocality l in all) { if (n == 16) break; names[n++] = l.UTF8String; }
+    int out[2]; s2a_hp_pick_sides(names, n, GCHapticsLocalityLeftHandle.UTF8String, GCHapticsLocalityRightHandle.UTF8String, out);
+    side[0] = out[0] >= 0 ? all[out[0]] : GCHapticsLocalityDefault;
+    side[1] = out[1] >= 0 ? all[out[1]] : GCHapticsLocalityDefault;
+    return s2a_hp_split(out[0] >= 0, out[1] >= 0);
+}
+#endif
 // n 侧（1 = 单侧，2 = 左右合成）的低 / 高频振幅与频率 → 一路的强度与锐度（合成算法与之前三处一致：强度取最大振幅，
 //   频率按振幅加权平均后映射到锐度 0–1，160 Hz 处 0.3，每高 160 Hz 加 0.5）。强度是原始振幅，手感曲线与档位倍率由调用方再乘
 static inline void s2a_hp_mix(int n, const float lo_amp[], const float hi_amp[], const float lo_hz[], const float hi_hz[], float *amplitude, float *sharpness) {

@@ -24,8 +24,7 @@ L=$OUT/libs2a_glslang.a
 [ -s "$L" ] && { echo "$L"; exit 0; }
 for t in cmake ninja; do command -v $t > /dev/null || { echo "🔴 glslang：要 ${t}（brew install cmake ninja）" >&2; exit 1; }; done
 # 几棵树同时编同一键时排队
-until mkdir "$C/.lock" 2> /dev/null; do p=$(cat "$C/.lock/pid" 2> /dev/null || true); [ -n "$p" ] && ! kill -0 "$p" 2> /dev/null && rm -rf "$C/.lock"; sleep 0.5; done
-echo $$ > "$C/.lock/pid"; trap 'rm -rf "$C/.lock"' EXIT
+source "$ROOT/tools/plock.sh"; plock_take "$C/.lock.flock" - || { echo "🔴 glslang：取不到编译锁（$C/.lock.flock）" >&2; exit 1; }   # 内核文件锁（tools/plock.sh）：持锁者退出（含 kill -9）内核即放锁；原 mkdir 锁在「建了锁目录、还没写 pid」时被杀会让后来者永远干等
 if [ ! -s "$L" ]; then
   TGZ=$(s2a_source_fetch "glslang-$VER.tar.gz" "https://github.com/KhronosGroup/glslang/archive/refs/tags/$VER.tar.gz" "$SHA") || { echo "🔴 glslang：取不到源码包" >&2; exit 1; }
   W=$OUT.tmp; rm -rf "$W"; mkdir -p "$W/src" "$W/out/include/glslang"

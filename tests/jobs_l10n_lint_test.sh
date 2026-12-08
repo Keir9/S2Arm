@@ -8,6 +8,7 @@
 #   ⑤ pack/jobs/tests/ 下的不扫
 #   ⑥ 真仓库：新增 0 处
 #   ⑦ 四语翻译表顶层出现中文键（没放进 text 表）→ 退出 1、点名文件与原句；挪进 text 后 → 退出 0；真仓库放错层 0 处
+#   ⑧ 标记写进多行字符串里（12-06 签名引导 App.swift 编译失败）→ 不算标记、退出 1、点名「写进了字符串里」；挪到结束行行尾注释 → 退出 0；真仓库 0 处
 set -u; H=$(cd "$(dirname "$0")/.." && pwd); T=$(cd "$(mktemp -d)" && pwd -P); trap 'rm -rf "$T"' EXIT; bad=0
 ck() { if eval "$2"; then echo "通 $1"; else echo "不通 $1"; bad=1; fi; }
 D=$H/tools/jobs_l10n_lint.py
@@ -54,4 +55,13 @@ o=$(python3 $D $R 2>&1); r=$?
 ck "⑦b 挪进 text 后 → 退出 0（${r}）、放错层 0 处" '[ $r = 0 ] && grep -q "放错层 0 处" <<< "$o"'
 o=$(python3 $D $H 2>&1)
 ck "⑦c 真仓库：放错层 0 处" 'grep -q "放错层 0 处" <<< "$o"'
+rm -rf $R/launchers/shared/l10n
+printf 'S = """import X  # 非玩家句\n中文模板\n"""\n' > $R/pack/jobs/c.py
+o=$(python3 $D $R 2>&1); r=$?
+ck "⑧a 标记在字符串里 → 退出 1（${r}）、点名 c.py:1 写进了字符串里、该句也不当已标记" '[ $r = 1 ] && grep -q "pack/jobs/c.py:1 「# 非玩家句」写进了字符串里" <<< "$o" && grep -q "c.py:1 玩家句没有英文" <<< "$o"'
+printf 'S = """import X\n中文模板\n"""  # 非玩家句\n' > $R/pack/jobs/c.py
+o=$(python3 $D $R 2>&1); r=$?
+ck "⑧b 挪到结束行行尾注释 → 退出 0（${r}）" '[ $r = 0 ] && ! grep -q "c.py" <<< "$o"'
+o=$(python3 $D $H 2>&1)
+ck "⑧c 真仓库：标记写进字符串 0 处" '! grep -q "写进了字符串里" <<< "$o"'
 [ $bad = 0 ] && echo "jobs_l10n_lint 单测全过" || { echo "jobs_l10n_lint 单测有不通"; exit 1; }

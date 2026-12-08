@@ -156,7 +156,8 @@ static void read_draw(void) {
     }
 }
 struct read_case { const char *name; int depth,stencil,sequence,load,discard; };
-// sequence: read/read; write/write; write/read; read/write/read; read/clear/read; mask-only read.
+// sequence: read/read; write/write; write/read; read/write/read; read/clear/read; mask-only read;
+// 9 = read/read with the caller releasing the attachment views right after pass_begin (legal: recorded commands keep them alive).
 static const struct read_case read_matrix[]={
     {"color-load",0,0,0,0,0},{"color-clear",0,0,0,1,0},{"color-discard",0,0,0,0,1},
     {"color-write",0,0,1,0,0},{"color-prior-write",0,0,2,0,0},
@@ -168,6 +169,7 @@ static const struct read_case read_matrix[]={
     {"color-mask-only",0,0,5,0,0},
     {"color-unsampled-write",0,0,7,0,0},{"depth-unsampled-write",1,0,7,0,0},
     {"color-next-pass-clear",0,0,8,0,0},
+    {"color-released-attachment",0,0,9,0,0},{"depth-released-attachment",1,0,9,1,0},
 };
 static void read_case_run(struct s2a_vk_device *device,const char *dir,const struct read_case *test) {
     observer_reset();read_np=read_bad_pass=read_bad_write=read_live=0;read_active=VK_NULL_HANDLE;
@@ -211,6 +213,7 @@ static void read_case_run(struct s2a_vk_device *device,const char *dir,const str
     if(!test->depth)nvn_gpu_copy_tex_buf(cmd,images[0],0,0,NULL,rb,128,16,64);
     src->load=test->load?NVN_GPU_LOAD_CLEAR:NVN_GPU_LOAD_LOAD;src->store=test->discard?NVN_GPU_STORE_DONTCARE:NVN_GPU_STORE_STORE;
     nvn_gpu_pass_begin(cmd,&p);
+    if(test->sequence==9)for(unsigned i=0;i<2;i++){nvn_gpu_view_release(views[i]);views[i]=NULL;}   // 放的是调用方的句柄；通道里拆通道续开不能把它当成放后再用
     nvn_gpu_binding b[2]={{0}};b[0].cls=NVN_GPU_RES_TEX;b[0].u.view=sample;b[1].ent=1;b[1].cls=NVN_GPU_RES_SAMP;b[1].u.samp=sampler;
     nvn_gpu_dyn dyn={0};dyn.nvp=1;dyn.vp[0][2]=dyn.vp[0][3]=4;dyn.vp[0][5]=1;dyn.has_sc=1;dyn.sc[2]=dyn.sc[3]=4;
     dyn.st_vmask[0]=dyn.st_vmask[1]=255;dyn.st_wmask[0]=dyn.st_wmask[1]=test->stencil==3?0:255;dyn.st_ref[0]=dyn.st_ref[1]=29;
@@ -228,9 +231,9 @@ static void read_case_run(struct s2a_vk_device *device,const char *dir,const str
     nvn_gpu_pass_end(cmd);nvn_gpu_copy_tex_buf(cmd,images[1],0,0,NULL,rb,0,16,64);
     if(!test->depth)nvn_gpu_copy_tex_buf(cmd,images[0],0,0,NULL,rb,64,16,64);
     nvn_gpu_samp_release(sampler);nvn_gpu_view_release(sample);
-    for(unsigned i=0;i<2;i++){nvn_gpu_view_release(views[i]);nvn_gpu_tex_release(images[i]);}
+    for(unsigned i=0;i<2;i++){if(views[i])nvn_gpu_view_release(views[i]);nvn_gpu_tex_release(images[i]);}
     GPU(nvn_gpu_cmd_commit(cmd,1,done,NULL,&err));GPU(nvn_gpu_fence_wait(1,S2A_TEST_FENCE_NS,&err));
-    int changes=(test->sequence>0&&test->sequence<5)||test->sequence>=7;
+    int changes=(test->sequence>0&&test->sequence<5)||test->sequence==7||test->sequence==8;
     unsigned expected=(changes? (test->depth?191:192):128),bad_pixels=0,source_diff=0;
     const unsigned char *bytes=nvn_gpu_buf_cpu(rb);
     if(read_trace)for(unsigned i=0;i<2;i++){
@@ -253,9 +256,122 @@ static void read_case_run(struct s2a_vk_device *device,const char *dir,const str
     failures+=!!bad;read_cases++;nvn_gpu_buf_release(rb,NULL,NULL);nvn_gpu_shader_release(vs);nvn_gpu_shader_release(fs[0]);nvn_gpu_shader_release(fs[1]);
     GPU(nvn_gpu_close(5000000000ull,&err));REQUIRE(!observed_early_destroy);
 }
+// 两个逻辑通道在同一命令段中；中间没有上传、读回或游戏屏障。
+// A 写每列不同的深度；B 保留深度测试并采列 2，把 3/8 编码到颜色目标。
+static void prefrag_case(struct s2a_vk_device *device, const char *dir, nvn_gpu_stage consumer, int detached) {
+    observer_reset();
+    read_np = read_nlayout = read_npipe = read_bound_sets = 0;
+    read_bad_write = read_bad_pass = read_live = 0;
+    read_active = VK_NULL_HANDLE;
+    read_bound_pipe = 64;
+    nvn_gpu_open_desc od = {.host_device = device, .app_label = "prefrag-depth"};
+    GPU(nvn_gpu_open(&od, &err));
+
+    nvn_gpu_layout_ent ent[2] = {
+        {.cls = NVN_GPU_RES_TEX, .count = 1, .access = NVN_GPU_ACC_R, .stages = 1u << consumer},
+        {.cls = NVN_GPU_RES_SAMP, .binding = 1, .count = 1, .access = NVN_GPU_ACC_R, .stages = 1u << consumer},
+    };
+    nvn_gpu_layout layout = {.ent = ent, .nent = 2};
+    nvn_gpu_shader fullscreen = shader(dir, "fullscreen.vert", NVN_GPU_SH_VS, NULL);
+    nvn_gpu_shader ramp = shader(dir, "prefrag-ramp.frag", NVN_GPU_SH_FS, NULL);
+    int vs = consumer == NVN_GPU_SH_VS;
+    nvn_gpu_shader read_vs = vs ? shader(dir, "prefrag_depth.vert", consumer, &layout) : fullscreen;
+    nvn_gpu_shader read_fs = shader(dir, vs ? "prefrag-pass.frag" : "prefrag-read.frag",
+                                    NVN_GPU_SH_FS, vs ? NULL : &layout);
+    nvn_gpu_pipe_desc pd = {0};
+    pd.poly.mode = NVN_POLYGON_MODE_FILL;
+    pd.color.logic_op = NVN_LOGIC_OP_COPY;
+    pd.prim = 4;
+    pd.samples = 1;
+    pd.cfmt[0] = NVN_FORMAT_RGBA8;
+    pd.dfmt = NVN_FORMAT_DEPTH32F;
+    pd.ds.dt = pd.ds.dw = 1;
+    pd.ds.df = 8; // ALWAYS
+    pd.chmask.mask = 15;
+    pd.st[NVN_GPU_SH_VS].sh = fullscreen;
+    pd.st[NVN_GPU_SH_FS].sh = ramp;
+    nvn_gpu_pipe producer, reader;
+    GPU(nvn_gpu_pipe_get(&pd, NVN_GPU_PIPE_SYNC, &producer, &err));
+    pd.ds.dw = 0;
+    if (detached) { pd.dfmt = 0; pd.ds.dt = 0; }
+    pd.st[NVN_GPU_SH_VS].sh = read_vs;
+    pd.st[NVN_GPU_SH_FS].sh = read_fs;
+    GPU(nvn_gpu_pipe_get(&pd, NVN_GPU_PIPE_SYNC, &reader, &err));
+
+    nvn_gpu_tex_desc td = {0};
+    td.d.target = NVN_TEXTURE_TARGET_2D;
+    td.d.width = td.d.height = 4;
+    td.d.depth = td.d.levels = 1;
+    td.usage = NVN_GPU_TEX_RENDER | NVN_GPU_TEX_SAMPLED;
+    nvn_gpu_tex depth, color;
+    nvn_gpu_view depth_view, color_view;
+    td.d.format = NVN_FORMAT_DEPTH32F;
+    GPU(nvn_gpu_tex_create(&td, &depth, &err));
+    GPU(nvn_gpu_view_create(depth, NULL, &depth_view, &err));
+    td.d.format = NVN_FORMAT_RGBA8;
+    GPU(nvn_gpu_tex_create(&td, &color, &err));
+    GPU(nvn_gpu_view_create(color, NULL, &color_view, &err));
+    samp_par sp = {0};
+    nvn_gpu_samp sampler;
+    GPU(nvn_gpu_samp_create(&sp, &sampler, &err));
+    nvn_gpu_buf result;
+    GPU(nvn_gpu_buf_create(64, NVN_GPU_MEM_SHARED, NULL, &result, &err));
+
+    nvn_gpu_pass_desc pass = {.w=4, .h=4, .layers=1, .ncolor=1};
+    pass.depth = (nvn_gpu_att){.view=depth_view, .load=NVN_GPU_LOAD_CLEAR, .store=NVN_GPU_STORE_STORE};
+    pass.color[0] = (nvn_gpu_att){.view=color_view, .load=NVN_GPU_LOAD_CLEAR, .store=NVN_GPU_STORE_STORE};
+    nvn_gpu_draw_args draw = {.prim=4, .count=3, .instances=1};
+    nvn_gpu_cmd cmd;
+    GPU(nvn_gpu_cmd_begin(NULL, &cmd, &err));
+    nvn_gpu_pass_begin(cmd, &pass);
+    nvn_gpu_set_pipe(cmd, producer);
+    nvn_gpu_draw(cmd, &draw);
+    nvn_gpu_pass_end(cmd);
+    pass.depth.load = NVN_GPU_LOAD_LOAD;
+    if (detached) pass.depth = (nvn_gpu_att){0};
+    pass.color[0].load = NVN_GPU_LOAD_LOAD;
+    nvn_gpu_pass_begin(cmd, &pass);
+    nvn_gpu_set_pipe(cmd, reader);
+    nvn_gpu_binding bindings[2] = {
+        {.cls=NVN_GPU_RES_TEX, .u.view=depth_view},
+        {.cls=NVN_GPU_RES_SAMP, .ent=1, .u.samp=sampler},
+    };
+    nvn_gpu_bind(cmd, consumer, bindings, 2);
+    nvn_gpu_draw(cmd, &draw);
+    nvn_gpu_pass_end(cmd);
+    nvn_gpu_copy_tex_buf(cmd, color, 0, 0, NULL, result, 0, 16, 64);
+    GPU(nvn_gpu_cmd_commit(cmd, 1, done, NULL, &err));
+    GPU(nvn_gpu_fence_wait(1, S2A_TEST_FENCE_NS, &err));
+    const unsigned char *pixels = nvn_gpu_buf_cpu(result);
+    const unsigned char rgba[] = {96, 0, 0, 255};
+    unsigned mismatches = 0;
+    for (unsigned i = 0; i < 16; ++i)
+        mismatches += memcmp(pixels + 4*i, rgba, sizeof rgba) != 0;
+    printf("prefrag consumer=%s direct=%d detached=%d draws=%u copies=%u live=%u bad_pixels=%u/16\n",
+           vs ? "VS" : "FS", read_mode, detached, observed_draws, observed_copies, read_live, mismatches);
+    REQUIRE(observed_draws == 2 && observed_copies == (unsigned)(!detached && !read_mode));
+    REQUIRE(read_live == (unsigned)(!detached && read_mode) && !read_bad_pass && !read_bad_write && !mismatches);
+    nvn_gpu_buf_release(result, NULL, NULL);
+    nvn_gpu_samp_release(sampler);
+    nvn_gpu_view_release(color_view);
+    nvn_gpu_view_release(depth_view);
+    nvn_gpu_tex_release(color);
+    nvn_gpu_tex_release(depth);
+    nvn_gpu_shader_release(read_fs);
+    if (vs) nvn_gpu_shader_release(read_vs);
+    nvn_gpu_shader_release(ramp);
+    nvn_gpu_shader_release(fullscreen);
+    GPU(nvn_gpu_close(5000000000ull, &err));
+}
+
 int main(int argc,char **argv) {
-    if(argc!=5&&argc!=6)return 2;
-    int mask_repro=argc==6&&!strcmp(argv[5],"--mask-repro");REQUIRE(argc==5||mask_repro);
+    if(argc<5 || argc>7)return 2;
+    int detached = argc == 7 && !strcmp(argv[6], "--detached");
+    if (argc == 7 && !detached) return 2;
+    int mask_repro=argc==6&&!strcmp(argv[5],"--mask-repro");
+    int prefrag_vs = argc >= 6 && !strcmp(argv[5], "--prefrag-vs");
+    int prefrag_fs = argc >= 6 && !strcmp(argv[5], "--prefrag-fs");
+    REQUIRE(argc==5 || mask_repro || prefrag_vs || prefrag_fs);
     read_trace=mask_repro;
     dq_mode=atoi(argv[2]);read_mode=atoi(argv[3]);hide_extension=atoi(argv[4]);
     observed_on_begin=read_begin;observed_on_draw=read_draw;
@@ -265,7 +381,8 @@ int main(int argc,char **argv) {
     uint32_t n=0;REQUIRE(__real_vkEnumerateDeviceExtensionProperties(device.physical,NULL,&n,NULL)==VK_SUCCESS);
     VkExtensionProperties *ext=calloc(n,sizeof *ext);REQUIRE(ext);REQUIRE(__real_vkEnumerateDeviceExtensionProperties(device.physical,NULL,&n,ext)==VK_SUCCESS);
     int advertised=0;for(uint32_t i=0;i<n;i++)advertised|=!strcmp(ext[i].extensionName,VK_EXT_LOAD_STORE_OP_NONE_EXTENSION_NAME);free(ext);REQUIRE(advertised);
-    if(mask_repro){const struct read_case test={"color-two-masked-draws",0,0,6,0,0};read_case_run(&device,argv[1],&test);}
+    if(prefrag_vs || prefrag_fs) prefrag_case(&device,argv[1],prefrag_vs ? NVN_GPU_SH_VS : NVN_GPU_SH_FS, detached);
+    else if(mask_repro){const struct read_case test={"color-two-masked-draws",0,0,6,0,0};read_case_run(&device,argv[1],&test);}
     else for(unsigned i=0;i<sizeof read_matrix/sizeof *read_matrix;i++)read_case_run(&device,argv[1],&read_matrix[i]);
     REQUIRE(!s2a_vk_device_destroy(&device,1));
     printf("feedback-read cases=%u failures=%u read=%d hidden=%d extension-enabled=%d\n",read_cases,failures,read_mode,hide_extension,enabled_none);

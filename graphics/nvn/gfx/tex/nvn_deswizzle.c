@@ -97,3 +97,25 @@ int nvn_deswizzle(const nvn_texdesc *d, unsigned level, unsigned layer, const vo
 int nvn_swizzle(const nvn_texdesc *d, unsigned level, unsigned layer, const void *src, size_t src_pitch, void *dst) {
     return move(d, level, layer, (uint8_t *)dst, (uint8_t *)src, src_pitch, 0);
 }
+
+// 以下同步自 S2Harmony（回放核心同步：rp_res.c 局部重传用）
+// 只解一个矩形（块线性、单切片：二维 / 二维数组 / 立方的一层一级）：本级行内字节 [x_bytes, x_bytes + w_bytes)、块行 [y_rows, y_rows + h_rows) → dst（每行 dst_pitch 字节，
+//   行 0 = 块行 y_rows）。x_bytes 要是 16 的倍数（一个 16 字节片在 GOB 里连续，见 move）；超出本级、三维 / 深分块、线性、多重采样返回 -1。
+//   局部重传用（rp_res.c upload_bl_dirty）：脏页换成的纹素矩形只解这一块，不解整级
+int nvn_deswizzle_rect(const nvn_texdesc *d, unsigned level, unsigned layer, const void *src, uint32_t x_bytes, uint32_t y_rows, uint32_t w_bytes, uint32_t h_rows,
+                       void *dst, size_t dst_pitch) {
+    if (d->flags & (0x10 | 0x40)) return -1;
+    uint32_t row_bytes, rows, slices, bpb; uint64_t base; unsigned th, td;
+    if (nvn_deswizzle_geom(d, level, layer, &row_bytes, &rows, &slices, &base, &th, &td, &bpb)) return -1;
+    if (slices != 1 || td || (x_bytes & 15) || !w_bytes || !h_rows || x_bytes > row_bytes || w_bytes > row_bytes - x_bytes || y_rows > rows || h_rows > rows - y_rows || dst_pitch < w_bytes) return -1;
+    const uint8_t *bl = (const uint8_t *)src + base; uint32_t lb = nvn_tex_level_gobs(d, level) * 64;
+    if (lb < row_bytes) lb = row_bytes;
+    for (uint32_t y = 0; y < h_rows; y++) {
+        uint8_t *row = (uint8_t *)dst + (size_t)y * dst_pitch;
+        for (uint32_t x = 0; x < w_bytes; x += 16) {
+            uint32_t n = w_bytes - x < 16 ? w_bytes - x : 16;
+            memcpy(row + x, bl + nvn_bl_offset(x_bytes + x, y_rows + y, 0, lb, rows, th, td), n);
+        }
+    }
+    return 0;
+}

@@ -9,6 +9,16 @@
 set -u
 G=${1:?款}; H=$(cd "$(dirname "$0")" && pwd); R=$(cd "$H/.." && pwd); source "$H/roots.sh"
 source "$H/stage_keyfiles.sh"; stage_deps_on || exit 1; SELF=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")   # 实际读入进键（声明表管调用到的代码，实际读入管真读了哪些文件和表）
+# 安卓 guest 的 /dev/shm 是 root:root 0000（glibc POSIX 具名信号量 + Python multiprocessing 共享内存堆）：
+# 只在本阶段进程树里经 libshmredirect.so（LD_PRELOAD）把 /dev/shm 改写到可写目录。抽取链全是
+# Python；dotnet（nx_unpack / dsh_batch）对 libc 插桩敏感，别的阶段一律不罩。桌面上没有这个
+# .so，整段空转。
+SHM_LIB=$(dirname "$R")/lib/libshmredirect.so
+if [ -f "$SHM_LIB" ]; then
+  S2A_SHM_DIR=${S2A_SHM_DIR:-${TMPDIR:-/tmp}/s2a-shm}; export S2A_SHM_DIR
+  mkdir -p "$S2A_SHM_DIR" 2> /dev/null || :
+  LD_PRELOAD="$SHM_LIB${LD_PRELOAD:+:$LD_PRELOAD}"; export LD_PRELOAD
+fi
 CUR=$(root_cur "$G"); [ -n "$CUR" ] && { [ -d "$CUR/romfs" ] || [ -f "$CUR/romfs.std" ]; } && [ -f "$CUR/exefs/main" ] || { echo "【红】$G 现行产物根没有 romfs/（或镜像 romfs.std）或 exefs/main"; exit 1; }   # RomFS 目录或镜像都行（romfs_list.py image_of）
 bash "$H/stage_direct_profile.sh" "$G" --require-consumer || exit $?   # 配置档同直连库阶段（零配置推导 / 手写档），抽取按同一份档
 CUR=$(root_cur "$G")
@@ -67,10 +77,14 @@ if decoder_need "$R" "$W/romfs" || [ "$GN" = yes ]; then
     #   No rule to make target `Support/S2Arm/engines/…/tools/toolchain.env'）：-C、ROOT 与 C# / vpx / opus 缓存一律换无空格别名（同 pack/ipa.sh）
     ( source "$R/tools/nospace.sh"; RN=$(s2a_nospace "$R") || { echo "建不了引擎目录的无空格别名（${R}）"; exit 1; }
       for v in S2A_CS_CACHE S2A_VPX_CACHE S2A_OPUS_CACHE; do [ -n "${!v:-}" ] || continue; mkdir -p "${!v}" && a=$(s2a_nospace "${!v}") && export "$v=$a" || { echo "建不了 $v 的无空格别名"; exit 1; }; done
-      S2A_CS=$HCS bash "$R/tools/host_build.sh" --tree "$RN" ROOT="$RN" ) > "$W/host_build.log" 2>&1 || { echo "【红】$G 编译 Mac 宿主失败（$(tail -2 "$W/host_build.log" | tr '\n' ' ' | cut -c1-200)）"; root_abort "$G" "$TAG"; exit 1; }
+      S2A_CS=$HCS bash "$R/tools/host_build.sh" --tree "$RN" ROOT="$RN" ) > "$W/host_build.log" 2>&1; HBRC=$?
+      if [ $HBRC != 0 ] && [ $HBRC != 3 ]; then echo "【红】$G 编译 Mac 宿主失败（$(tail -2 "$W/host_build.log" | tr '\n' ' ' | cut -c1-200)）"; root_abort "$G" "$TAG"; exit 1; fi
   fi
 fi
-if [ -n "$RTO" ]; then   # 试跑：不调抽取器，按抽取缺口走（extract.py 退 3 同一条路：下面写 direct_gap.txt，直连库阶段出运行时现编空库）
+HBGAP=; [ "${HBRC:-0}" = 3 ] && HBGAP=$(grep -a '【黄】host_build：' "$W/host_build.log" 2> /dev/null | tail -1 | sed 's/^.*【黄】host_build：//')
+if [ -n "$HBGAP" ]; then   # 设备端出包：宿主要 C# 服务层（LZ5 / GLSLC 款），载荷编不出——按直连缺口走（同退 3：direct_gap.txt，直连库阶段出运行时现编空库）
+  echo "直连库失败：${HBGAP}" > "$W/extract.log"; xrc=3
+elif [ -n "$RTO" ]; then   # 试跑：不调抽取器，按抽取缺口走（extract.py 退 3 同一条路：下面写 direct_gap.txt，直连库阶段出运行时现编空库）
   echo "直连库失败：试跑 S2A_DIRECT_RUNTIME_ONLY=1，不抽不预编，运行时首遇现编" > "$W/extract.log"; xrc=3
 else
 DM_GAMES_DIR="$(dirname "$PDIR")${DM_GAMES_DIR:+:$DM_GAMES_DIR}" DM_GAMES_FIRST=1 DM_GAME=$TID "$VPY" "$R/graphics/tools/direct/extract.py" "$W" "$W/extract" > "$W/extract.log" 2>&1; xrc=$?

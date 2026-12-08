@@ -65,7 +65,7 @@ private func pack(_ files: [String: Data], dirs: [String] = []) throws -> URL {
     let model = S2ArmShellHostModel(catalogue: Catalogue.parse(data, baseDirectory: URL(fileURLWithPath: "/")), play: { _ in },
                                     stores: .init(game: { _ in nil }, app: defaults), installState: { _ in 1 }, gamesRoot: root,
                                     needsHostUpdate: { _ in false }, signState: { _ in 0 })
-    let want = "Shader build failed—expect stutter. On your computer: “Update this game” → “Export…” here."
+    let want = "No prebuilt shaders—new scenes stutter the first time. If your computer offers “Update this game”, update, then “Export…” here."
     #expect(model.games.first { $0.id == a }?.game.libraryNotice == want)
     #expect(model.games.first { $0.id == b }?.game.libraryNotice == nil)
     #expect(model.games.first { $0.id == a }?.game.state == .playable, "只是一句说明，不改状态、不挡开始")

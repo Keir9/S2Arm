@@ -141,10 +141,18 @@ static int widen_setting_on(void) {
 // 补丁优先（11-13 维护者「补丁的优先级比咱们自己的高，满画幅是一样的」）：本款开着社区宽屏类补丁（runtime/src/cpatch.c s2a_cpatch_ws_enabled）→ 我方满屏整体让位
 //   （屏幕宽按 1920、各层宽屏不开，游戏按补丁画幅画、上屏按补丁画幅铺满），压过 S2A_WIDEN_VERIFIED / 满屏明确开，不拉宽两次。装载前不知道、不缓存
 __attribute__((weak)) int s2a_cpatch_ws_enabled(const char *dir) { (void)dir; return 0; }   // cpatch.c 强定义；只链 widen.c 的单测用这个
+#if (defined(__ANDROID__) || defined(__OHOS__))
+__attribute__((weak)) int s2a_cpatch_ws_source_enabled(void) { return 0; }   // cpatch.c 强定义（读面那张补丁表的结论，-1 = 还没读到）；只链 widen.c 的单测用这个
+#endif
 static int ws_yield(void) {
     if (g_ws_yield >= 0) return g_ws_yield;
-    const char *d = s2a_module_dir(); if (!d || !d[0]) return 0;
-    g_ws_yield = s2a_cpatch_ws_enabled(d);
+    int y;
+#if (defined(__ANDROID__) || defined(__OHOS__))
+    // APK 读面起局没有模块目录：补丁表在读面里，loader.c 装模块前已按同一口径扫好（cpatch.c s2a_cpatch_ws_source）；还没读到 = 不知道，不缓存
+    if (g_android_source) { y = s2a_cpatch_ws_source_enabled(); if (y < 0) return 0; } else
+#endif
+    { const char *d = s2a_module_dir(); if (!d || !d[0]) return 0; y = s2a_cpatch_ws_enabled(d); }
+    g_ws_yield = y;
     if (g_ws_yield) LOG("宽屏：开着社区宽屏补丁，S2Arm 满屏让位（补丁优先），整局按补丁画幅铺满");
     return g_ws_yield;
 }
@@ -290,10 +298,16 @@ int s2a_screen_fit(int pw, int ph) {
     double r = (double)pw / ph;
     return s2a_screen_switch(((int)(1080.0 * r)) & ~1, r * 9 < 16 ? ((int)(1920.0 / r)) & ~1 : 1080);
 }
+// 真屏宽高比（社区补丁画幅用，cpatch.c 装载时与下面换屏时同一口径）：w 是「1080 高对应的宽」、h 是「1920 宽对应的高」（比 16:9 宽时 1080；
+//   iOS s2a_ios_screen_w / h 与安卓 s2a_android_screen_metrics 都按这个归一）。两者口径不同不能直接相除（Duo 内屏 1534 ÷ 1350 = 1.136，真屏 1.42）：
+//   窄屏按 1920 ÷ 高、宽屏按 宽 ÷ 1080。纯函数，t_widen 测
+double s2a_norm_screen_aspect(int w, int h) { return h > 1080 ? 1920.0 / h : w / 1080.0; }
 #if TARGET_OS_IPHONE
-// iOS 当前屏的宽高比（自适应画幅补丁用，cpatch.c 装载时与下面换屏时同一口径）。s2a_ios_screen_w 是「1080 高对应的宽」、s2a_ios_screen_h 是
-//   「1920 宽对应的高」（比 16:9 宽时 1080），两者口径不同不能直接相除（Duo 内屏 1534 ÷ 1350 = 1.136，真屏 1.42）：窄屏按 1920 ÷ 高、宽屏按 宽 ÷ 1080
-double s2a_ios_screen_aspect(void) { int h = s2a_ios_screen_h(); return h > 1080 ? 1920.0 / h : s2a_ios_screen_w() / 1080.0; }
+double s2a_ios_screen_aspect(void) { return s2a_norm_screen_aspect(s2a_ios_screen_w(), s2a_ios_screen_h()); }   // iOS 当前屏
+#endif
+#if (defined(__ANDROID__) || defined(__OHOS__))
+// 安卓 / 鸿蒙当前屏（同 iOS s2a_ios_screen_aspect）：Surface 尺寸还没报上来回 0
+double s2a_android_screen_aspect(void) { int w, h; return s2a_android_screen_metrics(&w, &h) ? s2a_norm_screen_aspect(w, h) : 0; }
 #endif
 int s2a_screen_reaspect(void) {
     if (g_force_native) return 0;   // 玩家选了退回原生 16:9：App 壳布局回调不许把屏宽改回真屏

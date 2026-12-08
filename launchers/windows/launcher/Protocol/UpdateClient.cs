@@ -27,6 +27,20 @@ public static class UpdateClient
     }
 
     /// <summary>跑一条 updater 命令，逐行交 JSON，返回最后一行；起不来或超时返回 null。</summary>
+    /// <summary>点了更新后多久以内，installer.log 被占才算「安装程序还在装」（Inno 静默装约 1–3 分钟，留足余量）</summary>
+    public static readonly TimeSpan InstallerYieldWindow = TimeSpan.FromMinutes(10);
+
+    /// <summary>安装程序是否还在跑：待装标记写于 InstallerYieldWindow 内，且 installer.log 有写者占着（Inno 写日志时只允许别人读，按只读共享打开即撞共享冲突 ERROR_SHARING_VIOLATION=32）。
+    /// 日志不在、能打开、或是别的错误（没权限等）都算不在装</summary>
+    public static bool InstallerStillRunning(DateTime markerWrittenUtc, DateTime nowUtc, string installerLog)
+    {
+        var age = nowUtc - markerWrittenUtc;
+        if (age < TimeSpan.Zero || age > InstallerYieldWindow || !File.Exists(installerLog)) return false;
+        try { using var _ = new FileStream(installerLog, FileMode.Open, FileAccess.Read, FileShare.Read); return false; }
+        catch (IOException error) when ((error.HResult & 0xFFFF) == 32) { return true; }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException) { return false; }
+    }
+
     public static Task<JsonElement?> RunAsync(LauncherPaths paths, IEnumerable<string> command, Action<JsonElement>? onEvent, TimeSpan limit) =>
         RunScriptAsync(paths, "updater.py", command, onEvent, limit);
 
@@ -34,7 +48,9 @@ public static class UpdateClient
     /// 超时 / 读失败时连子进程树一起结束：不然超时的下载还在后台跑，玩家点重试会再起一份同时写同一个暂存目录。</summary>
     internal static async Task<JsonElement?> RunScriptAsync(LauncherPaths paths, string script, IEnumerable<string> command, Action<JsonElement>? onEvent, TimeSpan limit)
     {
-        var python = Path.Combine(Path.GetFullPath(paths.Runtime), "python", "python.exe");
+        var python = OperatingSystem.IsLinux()   // 随包 Python 的布局：Linux 是 python/bin/python3（launchers/linux 打包），其余照 Windows 的 python/python.exe（门禁在 Mac 上也按这个布局测）
+            ? Path.Combine(Path.GetFullPath(paths.Runtime), "python", "bin", "python3")
+            : Path.Combine(Path.GetFullPath(paths.Runtime), "python", "python.exe");
         var scriptPath = Path.Combine(Path.GetFullPath(paths.Engine), "pack", "jobs", script);
         JsonElement? last = null;
         using var cancel = new CancellationTokenSource(limit);

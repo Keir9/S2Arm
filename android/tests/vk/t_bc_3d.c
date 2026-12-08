@@ -44,17 +44,21 @@ VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkAllocateMemory(VkDevice device, const Vk
     return __real_vkAllocateMemory(device, info, allocator, memory);
 }
 
+// 与产品同一读法（nvk_opt_flag → nvn_plat_flag）：子分配开着时首次落的是一整块 8 MiB slab
+static int bc_tex_suballoc_on(void) { return nvn_plat_flag("nvk_tex_suballoc", 1) != 0; }
+
 static void bc_texmem_probe(void) {
     const VkDeviceSize bytes = 128 * 1024;
+    const VkDeviceSize expected = bc_tex_suballoc_on() ? (8ull << 20) : bytes;
     texmem_test_need = bytes;
     nvn_gpu_tex first = make_tex(4, 4, NVN_FORMAT_RGBA8, NVN_GPU_TEX_SAMPLED);
     nvn_gpu_tex_release(first);
     nvn_gpu_tex second = make_tex(4, 4, NVN_FORMAT_RGBA8, NVN_GPU_TEX_SAMPLED);
     texmem_test_need = 0;
     CHECK(first && second && real_requirements2 && texmem_queries == 2 &&
-          texmem_allocs == 1 && texmem_allocation == bytes,
+          texmem_allocs == 1 && texmem_allocation == expected,
           "BC3D Requirements2 and texture pool should query twice and reuse the %llu-byte allocation",
-          (unsigned long long)bytes);
+          (unsigned long long)expected);
     printf("BC3D Requirements2 texture pool: queries=%u allocations=%u bytes=%llu\n",
            texmem_queries, texmem_allocs, (unsigned long long)texmem_allocation);
     nvn_gpu_tex_release(second);

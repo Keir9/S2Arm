@@ -6,6 +6,11 @@
 #   ③ 8 个进程同时抢、临界区里「读计数 → 睡 → 写计数 + 1」并记进出：计数正好 8、进出不交叠（原先 mkdir + 判死删锁的窗口会让两个同时进）
 #   ④ 锁路径是旧版 mkdir 锁留下的目录 → 返回 2 并报红，不当「被占」空等
 #   ⑤ plock_release 只结束持锁小进程：给一个普通进程的 pid 不杀它
+#   ⑦ 负对照（12-05 全仓 mkdir 锁改本锁的缘由）：旧写法「mkdir 锁目录 → 写 pid」在两步之间被杀 = 只剩空目录，旧等锁循环 3 秒内拿不到（判不了死活，永远等）
+#   ⑧ 等待上限「-」= 不设上限：持有者 2 秒后正常退出，等待者等到并拿到（返回 0）
+#   ⑨ 持锁者持锁时起一个后台子进程（sleep 30），随后持锁者退出 / 显式放锁：子进程还活着，等待者 1 秒内拿到（锁的描述符只在持锁小进程里，
+#      调用方 shell 和它起的子进程都不持有）。负对照：在 shell 里 exec 9> 开描述符再 flock，后台子进程继承 9 号，父 shell 退出后等待者 1 秒拿不到
+#   ⑩ Windows（uname 为 MINGW / MSYS / CYGWIN，PLOCK_OS 注入）：plock_take 返回 2、报「本平台没有内核文件锁」；本机照常取到
 set -u; H=$(cd "$(dirname "$0")/.." && pwd); T=$(mktemp -d); trap 'rm -rf "$T"' EXIT; bad=0
 ck() { if eval "$2"; then echo "通 $1"; else echo "不通 $1"; bad=1; fi; }
 source "$H/tools/plock.sh"
@@ -95,4 +100,35 @@ for case in ("dead", "zombie", "race", "missing", "denied", "unsupported"):
         holder.wait()
 PY
 r6=$?; ck "⑥ Linux 登记边界全部通过" '[ $r6 = 0 ]'
+echo "【负对照开始】"
+mkdir "$T/old.lock"
+( until mkdir "$T/old.lock" 2> /dev/null; do p=$(cat "$T/old.lock/pid" 2> /dev/null || true); [ -n "$p" ] && ! kill -0 "$p" 2> /dev/null && rm -rf "$T/old.lock"; sleep 0.2; done; echo got > "$T/old.got" ) & w=$!
+sleep 3; kill "$w" 2> /dev/null; wait "$w" 2> /dev/null
+ck "⑦ 负对照：旧写法遇到没有 pid 的锁目录，3 秒拿不到（真 $( [ -e "$T/old.got" ] && echo 拿到了 || echo 没拿到)）" '[ ! -e "$T/old.got" ]'
+echo "【负对照结束】"
+bash -c "source '$H/tools/plock.sh'; plock_take '$T/c.flock' 0 && sleep 2" & h=$!; sleep 0.5
+t0=$SECONDS; r8=$(bash -c "source '$H/tools/plock.sh'; PLOCK_POLL_S=0.2 plock_take '$T/c.flock' -; echo \$?")
+ck "⑧ 上限「-」：持有者 2 秒后退出，等待者等到并拿到（真 返回 ${r8}、等了 $((SECONDS - t0)) 秒）" '[ "$r8" = 0 ] && [ $((SECONDS - t0)) -ge 1 ]'
+wait "$h"
+for how in exit release; do
+  bash -c "source '$H/tools/plock.sh'; plock_take '$T/d-$how.flock' 0 || exit 3; sleep 30 & echo \$! > '$T/d-$how.child'; [ $how = release ] && plock_release \$PLOCK_PID; [ $how = release ] && sleep 30; exit 0" & hp=$!
+  for i in $(seq 1 50); do [ -s "$T/d-$how.child" ] && break; sleep 0.1; done; [ $how = exit ] && wait "$hp"; sleep 0.3
+  cp=$(cat "$T/d-$how.child" 2> /dev/null); t0=$(python3 -c 'import time; print(time.time())')
+  r9=$(bash -c "source '$H/tools/plock.sh'; PLOCK_POLL_S=0.1 plock_take '$T/d-$how.flock' 1; echo \$?"); t1=$(python3 -c 'import time; print(time.time())')
+  alive=$(kill -0 "$cp" 2> /dev/null && echo 活着 || echo 已退)
+  ck "⑨ 持锁者起了后台子进程后${how}：子进程${alive}，等待者拿到（真 返回 ${r9}、用 $(python3 -c "print(round($t1-$t0,2))") 秒）" '[ "$r9" = 0 ] && [ "$alive" = 活着 ]'
+  kill "$cp" "$hp" 2> /dev/null; wait "$hp" 2> /dev/null
+done
+echo "【负对照开始】"
+bash -c "exec 9> '$T/e.flock'; python3 -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX)'; sleep 30 & echo \$! > '$T/e.child'; exit 0"; sleep 0.3
+ec=$(cat "$T/e.child" 2> /dev/null); r9n=$(bash -c "source '$H/tools/plock.sh'; PLOCK_POLL_S=0.1 plock_take '$T/e.flock' 1; echo \$?")
+ck "⑨ 负对照：shell 自己持描述符加 flock，后台子进程继承后父 shell 退出，等待者 1 秒拿不到（真 返回 ${r9n}）" '[ "$r9n" = 1 ]'
+kill "$ec" 2> /dev/null
+echo "【负对照结束】"
+for os_ in MINGW64_NT-10.0-26100 MSYS_NT-10.0 CYGWIN_NT-10.0; do
+  o10=$(PLOCK_OS=$os_ bash -c "source '$H/tools/plock.sh'; plock_take '$T/w.flock' 0; echo rc=\$?" 2>&1)
+  ck "⑩ Windows（${os_}）：取锁返回 2、报「没有内核文件锁」（真 $(echo "$o10" | tail -1)）" '[[ "$o10" == *"rc=2"* ]] && [[ "$o10" == *"没有内核文件锁"* ]]'
+done
+o10m=$(bash -c "source '$H/tools/plock.sh'; plock_take '$T/w2.flock' 0; echo rc=\$?; plock_release \$PLOCK_PID" 2>&1)
+ck "⑩ 本机（$(uname -s)）照常取到（真 $(echo "$o10m" | grep -o 'rc=[0-9]*')）" '[[ "$o10m" == *"rc=0"* ]] && [[ "$o10m" != *"没有内核文件锁"* ]]'
 [ $bad = 0 ] && echo "plock 单测全过" || { echo "plock 单测有不通"; exit 1; }

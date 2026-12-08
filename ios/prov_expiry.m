@@ -50,7 +50,9 @@ int s2a_prov_signing_ids_self(char *team, size_t team_n, char *appid, size_t app
 }
 
 // 本 App 的签名身份写给电脑读（0.6.0 通用壳，AltStore / SideStore 装的 App 也走手机自签）：Library/Application Support/S2Arm/identity/app.json =
-//   {schema, bundle_id, team, app_id, expires（unix 秒）, cert_sha1: [描述文件 DeveloperCertificates 各张 DER 的 sha1], alt_installer}，不含私钥。
+//   {schema, bundle_id, team, app_id, app_id_mismatch, expires（unix 秒）, cert_sha1: [描述文件 DeveloperCertificates 各张 DER 的 sha1], alt_installer}，不含私钥。
+//   app_id_mismatch：描述文件写的 App ID 和「团队号.本包包名」对不上（s2a_prov_signing_ids 返回 1；显式描述文件保留原包名的独立 App、#968 那类改了包名的签名工具），
+//   手机上重签被拒时游戏库据此说清原因（ios/sign_state.m 7）
 //   alt_installer：本 App 的 Info.plist 有 ALTDeviceID / ALTServerID（AltStore 重签时写；SideStore 是它的分支，同样会写，两者分不出），电脑据此推荐「在 SideStore 里导出证书」。
 //   侧载工具重签时会改包名、换团队（玩家在那边登录的 Apple ID）：电脑交身份 / 推游戏前读它，团队和启动器登录的不同就先告诉玩家，不推一份手机不认的。
 //   读不到描述文件（ad-hoc / TrollStore 包）写 team 空串。内容没变不重写。返回 0 = 写了或没变；-1 = 写不进
@@ -58,7 +60,7 @@ int s2a_prov_app_json(const char *prov_path, const char *bundle_id, int alt_inst
     @autoreleasepool {
         if (!out_path) return -1;
         NSDictionary *pl = prov_read(prov_path);
-        char team[64] = "", appid[512] = ""; s2a_prov_signing_ids(prov_path, bundle_id, team, sizeof team, appid, sizeof appid);
+        char team[64] = "", appid[512] = ""; int ids = s2a_prov_signing_ids(prov_path, bundle_id, team, sizeof team, appid, sizeof appid);
         NSMutableArray *shas = [NSMutableArray array];
         id certs = pl[@"DeveloperCertificates"];
         for (id c in [certs isKindOfClass:NSArray.class] ? certs : @[]) {
@@ -68,7 +70,7 @@ int s2a_prov_app_json(const char *prov_path, const char *bundle_id, int alt_inst
             [shas addObject:x];
         }
         id e = pl[@"ExpirationDate"];
-        NSDictionary *o = @{@"schema": @1, @"bundle_id": @(bundle_id ? bundle_id : ""), @"team": @(team), @"app_id": @(appid),
+        NSDictionary *o = @{@"schema": @1, @"bundle_id": @(bundle_id ? bundle_id : ""), @"team": @(team), @"app_id": @(appid), @"app_id_mismatch": @(ids == 1),
                             @"expires": [e isKindOfClass:NSDate.class] ? @((long long)((NSDate *)e).timeIntervalSince1970) : @0, @"cert_sha1": shas,
                             @"alt_installer": @(alt_installer != 0)};
         NSData *d = [NSJSONSerialization dataWithJSONObject:o options:NSJSONWritingSortedKeys error:nil]; if (!d) return -1;

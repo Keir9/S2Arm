@@ -1009,8 +1009,9 @@ import S2ArmAppleAdapter
             }
             for frame in names {
                 XCTAssertGreaterThan(frame.width, 0)
-                // OCR 测的是不同首字母的字形边界，容许 3 pt 字面差异；原 iOS 行缺列会偏移 36 pt。
-                XCTAssertEqual(frame.minX, names[0].minX, accuracy: 3, "包括 iOS 组件在内的四行工具名应左对齐（实际字形边界）")
+                // OCR 测的是不同首字母的字形边界（X / M / i / A 起笔不同），容许 6 pt 字面差异；原 iOS 行缺列会偏移 36 pt。
+                //   12-05 Xcode / Metal 两行下多一行「出 iPhone / iPad / Mac 包时需要」后，四行肉眼同列，OCR 量得 954.9 / 957.2 / 956.4 / 958.5，差 3.56 超了原 3 pt
+                XCTAssertEqual(frame.minX, names[0].minX, accuracy: 6, "包括 iOS 组件在内的四行工具名应左对齐（实际字形边界）")
             }
             print("welcome-tool-columns \(language.code): \(names.map(\.minX))")
         }

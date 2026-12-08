@@ -75,6 +75,14 @@ internal static class LibraryJobCases
         var kindGames = LibraryCatalog.Parse(LibraryJobResult.Parse(kinds, 0, "catalog-test", "catalog").Result).Games;
         check(SharedText.DeviceKind(kindGames[0].IphoneInstallKind) == "iPad", "library status: pushed device kind is read from the install record");
         check(kindGames[1].IphoneInstallKind == "" && SharedText.DeviceKind(kindGames[1].IphoneInstallKind) == "iPhone / iPad", "library status: old install record without kind reads iPhone / iPad");
+        // 0.7.2 安卓状态（作业层 android_export.catalog_status 的形状，期望手写）：出过 → androidReady + android.update；没出过 → android = null；旧作业层两个字段都没有
+        const string androids = """
+        {"schema":1,"jobId":"catalog-test","taskId":"catalog-test","seq":1,"type":"result","operation":"catalog","state":"succeeded","message":"操作完成","result":{"games":[{"id":"0100000000000006","name":"Packed","display":"","cover":"","hidden":false,"missing":[],"androidReady":true,"android":{"s2arm":"D:\\lib\\Android\\0100000000000006\\a.s2arm","img":"D:\\lib\\Android\\0100000000000006\\a.img","folder":"D:\\lib\\Android\\0100000000000006","packedBy":{"version":"0.7.2"},"at":1764900000,"update":["game","engine"]}},{"id":"0100000000000007","name":"Never","display":"","cover":"","hidden":false,"missing":[],"androidReady":false,"android":null},{"id":"0100000000000008","name":"Old","display":"","cover":"","hidden":false,"missing":[]}],"keys":{"ready":true,"verified":true,"message":""}}}
+        """;
+        var androidGames = LibraryCatalog.Parse(LibraryJobResult.Parse(androids, 0, "catalog-test", "catalog").Result).Games;
+        check(androidGames[0].AndroidReady && androidGames[0].AndroidUpdate is ["game", "engine"], "android: packed game reads androidReady and update codes");
+        check(!androidGames[1].AndroidReady && androidGames[1].AndroidUpdate is null, "android: never packed (android = null) reads not ready, no update");
+        check(!androidGames[2].AndroidReady && androidGames[2].AndroidUpdate is null, "android: older job layer without the fields reads not ready, no error");
         var prefs = Path.Combine(Path.GetTempPath(), "s2a-remind-" + Guid.NewGuid().ToString("N"));
         try
         {

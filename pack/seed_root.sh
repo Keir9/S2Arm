@@ -21,12 +21,14 @@ if [ "${S2A_SEED_AOC:-0}" = 1 ] && { [ -d "$SRC/aoc" ] || [ -f "$SRC/aoc.tsv" ];
 for d in "${SEED_DIRS[@]}"; do
   [ -d "$SRC/$d" ] || continue
   _root_rm "${W:?}/$d"
-  python3 "$H/../tools/clonedir.py" "$(cd -P "$SRC/$d" && pwd)" "$W/$d" || { root_abort "$G" "$TAG"; echo "【红】克隆 $d 失败"; exit 1; }
+  # 追加内容是不可变的游戏输入：--consume 下软链到解包那一份（clonedir --link；见 roots.sh root_share），不再整份实拷
+  ln=(); [ "$d" = aoc ] && ln=(--link '*')
+  python3 "$H/../tools/clonedir.py" ${ln[@]+"${ln[@]}"} "$(cd -P "$SRC/$d" && pwd)" "$W/$d" || { root_abort "$G" "$TAG"; echo "【红】克隆 $d 失败"; exit 1; }
 done
 # RomFS 镜像（romfs.std，标准 RomFS，与 romfs/ 同级，graphics/nvn/tools/romfs_list.py image_of）：源只有镜像、没有 romfs/ 时克隆这一个文件（APFS 不占新空间）；
-#   RomFS 只留源的那一种形态：播镜像就删现行克隆来的 romfs（存储软链），播目录就删现行克隆来的旧镜像
+#   RomFS 只留源的那一种形态：播镜像就删现行克隆来的 romfs（存储软链），播目录就删现行克隆来的旧镜像；--consume 下软链（root_share）
 if [ -f "$SRC/romfs.std" ] && [ ! -d "$SRC/romfs" ]; then
-  _root_rm "$W/romfs"; _root_rm "$W/romfs.std"; root_copy 播种 "$SRC/romfs.std" "$W/romfs.std" || { root_abort "$G" "$TAG"; echo "【红】克隆 romfs.std 失败：$(printf '%s' "$COPY_ERR" | tr '\n' ' ')"; exit 1; }
+  _root_rm "$W/romfs"; _root_rm "$W/romfs.std"; root_share 播种 "$SRC/romfs.std" "$W/romfs.std" || { root_abort "$G" "$TAG"; echo "【红】克隆 romfs.std 失败：$(printf '%s' "$COPY_ERR" | tr '\n' ' ')"; exit 1; }
 elif [ -d "$SRC/romfs" ]; then _root_rm "$W/romfs.std"; fi
 if [ "${S2A_SEED_AOC:-0}" = 1 ] && [ -f "$SRC/aoc.tsv" ]; then
   root_copy 播种 "$SRC/aoc.tsv" "$W/aoc.tsv" || { root_abort "$G" "$TAG"; echo "【红】拷 aoc.tsv 失败：$(printf '%s' "$COPY_ERR" | tr '\n' ' ')"; exit 1; }

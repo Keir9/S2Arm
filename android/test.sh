@@ -75,6 +75,8 @@ s2a_gate_step bash "$android_dir/tools/nvn_vk_desc_cache_test.sh"
 # 纹理子分配：块归属（释放 B 不能回填到 A）、对齐（512 请求不能返回 256）、切分余量、跨块不串、满块失败。
 # 第一版生产代码在这里错过：先搬末条覆盖本条、再读本条偏移 → 两张在用的纹理落到同一段内存。
 s2a_gate_step bash "$android_dir/tools/nvn_vk_tex_suballoc_test.sh"
+# AAudio 省电模式（deep_buffer 路由 + 回退 + 缓冲钳位）：固定省电、失败回退低延迟、用途恒为 GAME、容量上限校验。
+s2a_gate_step bash "$android_dir/tests/aaudio_power_save_test.sh"
 # 程序结果里 bindings 超出容量必须准确失败（F1：绝不静默截断）；含撤守卫的反例说明。
 s2a_gate_step bash "$android_dir/tools/nvn_vk_program_binding_cap.sh"
 s2a_gate_step bash "$android_dir/tools/vk_poolahb_alias_test.sh"
@@ -82,6 +84,8 @@ s2a_gate_step bash "$android_dir/tools/vk_poolahb_alias_test.sh"
 s2a_gate_step bash "$android_dir/tools/nvn_vk_frame_log_test.sh"
 # WSI actual-present diagnostics: NDK declarations, partial batches and generation isolation.
 s2a_gate_step bash "$android_dir/tests/nvk_shown_timing_test.sh"
+# WSI preTransform (4 corners x 4 orientations, scissor, selection, and shader parity).
+s2a_gate_step bash "$android_dir/tests/nvk_wsi_prerot_test.sh"
 # 设备 / 实例扩展查询：枚举失败（能力未知、报红）与确实不支持分开；VK_INCOMPLETE 重取。
 s2a_gate_step bash "$android_dir/tests/vk_dev_ext_test.sh"
 # 支持范围下限：GPU 只支持 Vulkan 1.0（物理设备 apiVersion < 1.1）具名拒绝，原因短语与外壳 PlayerError 一致；3 个负对照。
@@ -189,6 +193,29 @@ s2a_gate_step javac -encoding UTF-8 -d "$out/java" \
     "$android_dir/tests/CapProbeStoreTest.java"
 s2a_gate_step java -cp "$out/java" org.s2arm.android.CapProbeVerdictTest
 s2a_gate_step java -cp "$out/java" org.s2arm.android.CapProbeStoreTest
+# 设备端出包的 glibc 执行层（宿主 JDK，无设备）：PackEnv 路径 / 变量 / 缺文件报全；GlibcProcess 的跳板 argv、继承 LD_* 清理、
+#   假 linker 脚本真起进程（逐行回调、退出码），假 /proc 认顶层并按进程组（跳板 setsid）先停再杀。AndroidSignals 用 android.system，不在这里编
+#   PackPayload / Tar：宿主 tar 两种格式的环境包解包、越界负对照、戳记与重建（修补按序、出错不写戳记）、guest 变量
+s2a_gate_step javac -encoding UTF-8 -Xlint:all -Werror -d "$out/java" \
+    "$android_dir/app/src/main/java/org/s2arm/android/pack/PackEnv.java" \
+    "$android_dir/app/src/main/java/org/s2arm/android/pack/ProcTree.java" \
+    "$android_dir/app/src/main/java/org/s2arm/android/pack/GlibcProcess.java" \
+    "$android_dir/app/src/main/java/org/s2arm/android/pack/Tar.java" \
+    "$android_dir/app/src/main/java/org/s2arm/android/pack/PackPayload.java" \
+    "$android_dir/tests/pack/PackEnvTest.java" \
+    "$android_dir/tests/pack/GlibcProcessTest.java" \
+    "$android_dir/tests/pack/PackPayloadTest.java"
+s2a_gate_step java -cp "$out/java" org.s2arm.android.pack.PackEnvTest
+s2a_gate_step java -cp "$out/java" org.s2arm.android.pack.GlibcProcessTest
+s2a_gate_step java -cp "$out/java" org.s2arm.android.pack.PackPayloadTest
+# 出包 execve 垫片的改写判定（include 垫片源码，最终 exec / spawn 换成记录桩）：bionic 目标剥掉 glibc 预载原样 exec，
+#   glibc 目标照旧走跳板，静态 ELF / 没设 S2A_LDSO 不动。垫片只在 glibc 上编得过：只在 Linux 跑，macOS 由 Linux 门禁执行
+if [ "$(uname -s)" = Linux ]; then
+    s2a_gate_step "${CC:-cc}" -std=gnu11 -Wall -Wextra -Werror "$android_dir/tests/execld_shim_test.c" -o "$out/execld-shim-test" -ldl
+    s2a_gate_step "$out/execld-shim-test"
+    # 手机出包原地读：原件按路径打不开、只有 App 交下来的描述符时，垫片把只读 open / stat / access 改走描述符（含负对照）
+    s2a_gate_step python3 "$android_dir/tests/execld_srcfd_test.py"
+fi
 # #1456 capprobe 进程模型（宿主，无设备）：父进程另一线程持锁跑探测，posix_spawn
 # 经系统 linker 起的助手仍在限时内出合同行；同场景下 fork 出的子进程拿不到锁
 # 必卡死（负对照，对应门检反馈）。fake linker 断言 exec 目标=linker、argv[1]
@@ -237,6 +264,8 @@ s2a_gate_step javac -encoding UTF-8 -d "$out/java" \
     "$android_dir/tests/VulkanDirectChoiceTest.java"
 s2a_gate_step java -cp "$out/java" org.s2arm.android.VulkanDirectChoiceTest "$android_dir/native/direct_choice.h"
 s2a_gate_step bash "$android_dir/tests/exit_order_test.sh"
+# 面板 / 游戏内返回键（12-05）：游戏库面板返回 / 「✕ 关闭」/ 遮罩同一入口收起并注销回调；编辑按键时返回只取消编辑；两页清单都声明返回回调
+s2a_gate_step "$PY" "$android_dir/tests/panel_back_test.py"
 # 存档原子态（#961）：缺服务层出口时轮询答「未知」（负数、红一次），Java 不当原因位提示；各带一个回退负对照。
 s2a_gate_step bash "$android_dir/tests/save_atomic_poll_test.sh" "$out/save-atomic-poll"
 s2a_gate_step "$PY" "$android_dir/tests/save_atomic_probe_test.py" --out "$out/save-atomic-probe"
@@ -256,7 +285,8 @@ s2a_gate_step javac -encoding UTF-8 -d "$out/java" -cp "$out/java" \
     "$android_dir/tests/TouchPadTest.java" \
     "$android_dir/tests/TouchPadDpadEdgeTest.java" \
     "$android_dir/tests/TouchRoutingTest.java"
-s2a_gate_step java -cp "$out/java" org.s2arm.android.TouchPadTest "$repo_dir/ios/layouts/classic-reference.json"
+s2a_gate_step java -cp "$out/java" org.s2arm.android.TouchPadTest "$repo_dir/ios/layouts/classic-reference.json" \
+    "$android_dir/app/src/main/assets"
 s2a_gate_step java -cp "$out/java" org.s2arm.android.TouchPadDpadEdgeTest
 s2a_gate_step java -cp "$out/java" org.s2arm.android.TouchRoutingTest
 # 触屏菜单文案：英文默认和 values-zh 必须成对，MainActivity 不再硬编码（#528 第 11 项）
@@ -344,6 +374,8 @@ s2a_gate_step "$PY" "$android_dir/tests/host_link_test.py"   # 宿主单测链�
 # 新回放层：真实图形/计算请求生产入口的贴图池容量、超限与调试读数。
 s2a_gate_step "$PY" "$android_dir/tests/shader_key_fields_test.py"   # 着色器合并键用到装载参数的每个字段
 s2a_gate_step "$PY" "$android_dir/tests/nvk_shader_pool_test.py"
+s2a_gate_step "$PY" "$android_dir/tests/nvk_shader_pool_test.py" --fill-facts
+s2a_gate_step "$PY" "$android_dir/tests/nvk_shader_pool_test.py" --binding-index
 s2a_gate_step "$PY" "$android_dir/tests/nvk_shader_pool_test.py" --withdraw
 # 事实复用放宽（#2166）：高槽直连事实不拆程序 / 请求开关依赖来源可复用；尾部事实判据、掩码越界、请求来源白名单、高槽句柄拦截、
 #   开关（含关闭态 --fact-wide-off、生产缺省档 --fact-wide-default 各单独起进程）与命中计数各撤一处，对应用例必红
@@ -351,6 +383,7 @@ s2a_gate_step "$PY" "$android_dir/tests/nvk_shader_pool_test.py" --fact-wide-mut
 # 几何着色器走出包预编库的负对照（正例在上面无参那一步里单独起进程跑）：撤掉接线各一处，--gs-libpack 必红
 s2a_gate_step "$PY" "$android_dir/tests/nvk_shader_pool_test.py" --gs-libpack-mutants
 s2a_gate_step "$PY" "$android_dir/tests/nvk_shader_pool_test.py" --lp-output
+s2a_gate_step "$PY" "$android_dir/tests/nvk_shader_pool_test.py" --lp-prepared
 # 计算程序出包预编库的非对齐闸负对照（#496085）：撤掉 state_ok 对 ckey 的生效，--cs-libpack 必红
 s2a_gate_step "$PY" "$android_dir/tests/nvk_shader_pool_test.py" --cs-libpack-mutants
 # 图形程序出包预编库的六条状态闸与读数（正例 --lp-gate 在上面无参那一步里单独起进程跑）：六条闸各撤一位、直方图两处累加 / 快照落位 / 并列顺序各改一处，--lp-gate 必红；
@@ -380,6 +413,8 @@ s2a_gate_step "$out/spv-compliance-test"
 s2a_gate_step "$PY" "$android_dir/tests/nvk_shutdown_test.py"
 # 上屏线程 CPU（rp_present.c，#1501 差距 9）：同线程配对 / 跨线程与时间倒退不计 / 首次只记起点 / 取走清零 / 会话清起点 / 上屏接线，6 个点变异各撤一处必红（纯宿主 C）
 s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/present_tc_mutation_test.py"
+# 上屏接社区满屏补丁画幅（rp_present.c s2a_cpatch_present_aspect，同 Metal 上屏）：补丁开着时 16:9 的图按补丁画幅拉满；撤接线的负对照必红（纯宿主 C）
+s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/present_cpatch_mutation_test.py"
 # GS 脏位、阶段绑定、管线和原始图元拒绝的独立回退反证。
 s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/gs_replay_mutation_test.py"
 # 变异测试共用的进程内目标文件复用（tools/cc_cache.py）：命中 / 只改头文件必须重编 / 改源文件 / 关缓存 / 编译错误照报
@@ -391,6 +426,18 @@ s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/storage_unmapped_mutation_test
 # 计算派发里「贴图字在游戏常量缓冲里的类型 3 句柄」（#1594 片 10）：读计算阶段绑的常量缓冲、采样器号 = 字高位 | 池下标 + 池起点、没登记绑默认采样器 / 建不出具名跳过、
 #   形状校验、取视图带声明；7 个点变异各撤一处必红（纯宿主 C）
 s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/cs_ubo_sampler_mutation_test.py"
+# 回放核心负对照（同步自 S2Harmony：回放核心只在本仓改，守它的变异测试一起在这里跑）
+s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/pass_area_mutation_test.py"
+s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/thin_pass_mutation_test.py"
+s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/gwp_seq_mutation_test.py"
+s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/bind_dirty_split_mutation_test.py"
+# DRV0 结构性解耦：只有布局里有 NVN_RB_DRV0 的阶段才按 base_instance 判重建；空阶段零条已在后端时跳过。旧行为 / 漏重建 / 不跳过各必红（纯宿主 C）
+s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/drv0_binst_mutation_test.py"
+s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/bind_part_mutation_test.py"
+s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/hot_cheap_mutation_test.py"
+s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/view_reuse_mutation_test.py"
+s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/tex_bl_dirty_mutation_test.py"
+s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/ts_true_mutation_test.py"
 # ReadTexels 读 GPU 内容（rp_read_texels.inc / 旁路段 / rp_entry 分支）：等之前的活、提交锁、行距片距、READBACK 与块对齐、栅栏推进、提交内拒绝、修前，各撤一处必红（纯宿主 C）
 s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/read_texels_gpu_mutation_test.py"
 # 通道里着色器写之后的游戏屏障（rp_pass.c rp_pass_barrier / rp_pass_prepare_draw，rp_draw.c prog_shader_writes）：开着的通道里已有绘制写了存储缓冲 / 存储图像、其后游戏发了带顺序位的屏障 → 下一笔绘制前结束该通道；
@@ -415,6 +462,7 @@ s2a_gate_step "$PY" "$android_dir/tests/tbuf_compiler_chain_test.py"
 s2a_gate_step "$PY" "$android_dir/tests/libpack_tbuf_withdraw_test.py"
 # 计算取库的原因码（s2a_libpack_why）：正例 + 改坏 libpack_vk.c 的原因码各一处必红（诊断按码分类，不读报错文本）
 s2a_gate_step "$PY" "$android_dir/tests/libpack_reason_code_test.py"
+s2a_gate_step "$PY" "$android_dir/tests/libpack_shard_map_test.py"
 # 图形阶段「用到哪几个存储缓冲槽」（s2a_libpack_stage_sbuf_slots，引擎判断非对齐绑定是否影响程序的依据）：正例 + 改坏判据各一处必红（说不准一律不猜：少报会把按对齐翻的库件交给非对齐的绑定）
 s2a_gate_step "$PY" "$android_dir/tests/libpack_sbuf_slots_test.py"
 # Pool-backed TBUF replay: both stages, synchronization and three mutations.
@@ -502,6 +550,11 @@ s2a_gate_step javac -encoding UTF-8 -d "$out/java" \
     "$android_dir/app/src/main/java/org/s2arm/android/FpsCapNotice.java" \
     "$android_dir/tests/FpsCapNoticeTest.java"
 s2a_gate_step java -cp "$out/java" org.s2arm.android.FpsCapNoticeTest "$android_dir/app/src/main/res" "$android_dir/../ios/l10n"
+# 局内菜单的后台预热行（WarmLine，#502：「后台预热 35k/40k，约 N 秒 + 首遇 n」、编完消失），用例同 iOS t_warm_line.m，文案逐字对 iOS vpad.warm.*
+s2a_gate_step javac -encoding UTF-8 -d "$out/java" \
+    "$android_dir/app/src/main/java/org/s2arm/android/WarmLine.java" \
+    "$android_dir/tests/WarmLineTest.java"
+s2a_gate_step java -cp "$out/java" org.s2arm.android.WarmLineTest "$android_dir/app/src/main/res" "$android_dir/../ios/l10n"
 # 局内 FPS 浮层「NN 帧 · X.X GB」（PerfBrief / PssSampler，#528 第 15 项第二片）：核对匿名常驻量、客体背板、周期与失败显示，文案对 s2a_ui_text.h
 s2a_gate_step javac -encoding UTF-8 -d "$out/java" \
     "$android_dir/app/src/main/java/org/s2arm/android/PerfBrief.java" \
@@ -532,6 +585,17 @@ s2a_gate_step java -cp "$out/java" org.s2arm.android.GamePackTest
 s2a_gate_step java -cp "$out/java" org.s2arm.android.GameInstallTest
 # 两件套导入（.s2arm + .img）App 侧：扫导入文件夹、配对、.img 同卷改名、版本目录 game.img 链接、起局按头核资源包号
 s2a_gate_step java -cp "$out/java" org.s2arm.android.TwoFileImportTest
+# 在手机上出包（OnDevicePack，宿主，无设备）：全新出包目录、出包命令（fd_exec.py 收原件后 exec oneclick.sh）/ two_piece 参数、
+#   桩原件来源 + 桩 guest 走整条流程进「放这里导入」、prod.keys 拷进本次目录、失败不放半个包、断点续传下载（本机 HttpServer）、R2 → GitHub 顺序
+s2a_gate_step javac -encoding UTF-8 -d "$out/java" -cp "$out/java" \
+    "$android_dir/app/src/main/java/org/s2arm/android/Json.java" \
+    "$android_dir/app/src/main/java/org/s2arm/android/OnDevicePack.java" \
+    "$android_dir/tests/OnDevicePackTest.java"
+s2a_gate_step java -cp "$out/java" org.s2arm.android.OnDevicePackTest
+# 手机出包从 App 收原件描述符（fd_exec.py）：socketpair + SCM_RIGHTS，软链名 / 指向 / 可继承，清单不符、路径外跳、对端早断都报错
+s2a_gate_step "$PY" "$android_dir/tests/fd_exec_test.py"
+# 出包前问一次通知权限（NotifyAsk + PackActivity 接线）：只问一次、等回答才开始、答什么都开始、回答前重建不重复请求；负对照各红在对应用例
+s2a_gate_step "$PY" "$android_dir/tests/notify_ask_test.py"
 # 游戏库界面看「放这里导入」：位置说法、游戏名、用 S2Arm 打开落下的文件名（对 TwoFileImport.receive 真结果）
 s2a_gate_step javac -encoding UTF-8 -d "$out/java" -cp "$out/java" \
     "$android_dir/app/src/main/java/org/s2arm/android/ImportFolder.java" \
@@ -566,6 +630,13 @@ s2a_gate_step javac -encoding UTF-8 -d "$out/java" \
 s2a_gate_step java -cp "$out/java" org.s2arm.android.GameLanguagesTest "$android_dir/.." "$android_dir/app/src/main/res"
 s2a_gate_step "$PY" "$android_dir/tests/game_language_reference_test.py"
 s2a_gate_step "$PY" "$android_dir/tests/game_language_settings_test.py"
+# 游戏音量（GameVolume / GameVolumeSettings，按款 0–100，同 iOS #1186）：五档、起局变量与「100 不设」、文案对 iOS，按款文件读写；
+# 起局设 S2A_AUDIO_VOLUME、局内五档当场走 JNI、游戏库滑条、接线（含负对照）。真 AAudio 会话乘它（一半 / 原样 / 局中）见 tests/android_game_volume_test.sh
+s2a_gate_step javac -encoding UTF-8 -d "$out/java" \
+    "$android_dir/app/src/main/java/org/s2arm/android/GameVolume.java" \
+    "$android_dir/tests/GameVolumeTest.java"
+s2a_gate_step java -cp "$out/java" org.s2arm.android.GameVolumeTest "$android_dir/.." "$android_dir/app/src/main/res"
+s2a_gate_step "$PY" "$android_dir/tests/game_volume_settings_test.py"
 # 游戏内金手指面板（Cheats / CheatsPanel，同 iOS，四指菜单进入）：切段、列哪些、版本口径（Mac #2489：公开库来源且不符不列，全等）、开关 / 状态文件、导入、文案对 iOS；
 # 切段逐个对服务层 Cheats.Parse 原文、列表逐个对启动器 listing()（C# / Python 当参照，含负对照）；接线（JNI 登记、起局顺序、四指菜单、目录、状态表、范围）
 s2a_gate_step javac -encoding UTF-8 -d "$out/java" \
@@ -658,6 +729,8 @@ s2a_gate_step "$PY" "$android_dir/contracts/validate.py"
 s2a_gate_step "$PY" "$android_dir/tests/contract_validation_test.py"
 # 出包版本 / 运行版本（12-03）出包侧：artifact 记 packed_by_*、导出树写运行版本（手机侧见 RunVersionTest / BootContractTest）
 s2a_gate_step "$PY" "$android_dir/tests/pack_run_version_test.py"
+# 「打安卓包」步内进度（12-05）：make_pack 拷资源字节计数、进本步先报 0、名字与里程碑标签一致
+s2a_gate_step "$PY" "$android_dir/tests/pack_progress_test.py"
 s2a_gate_step "$PY" "$android_dir/tests/copy_3d_depth_test.py"
 s2a_gate_step "$PY" "$android_dir/tests/guest_window_crop_test.py"
 s2a_gate_step "$PY" "$android_dir/core-runtime/metrics-tests/cli_test.py"

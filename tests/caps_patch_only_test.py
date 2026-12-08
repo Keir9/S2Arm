@@ -52,7 +52,11 @@ with tempfile.TemporaryDirectory() as d:
     r2 = cp.decide(REPO, root(os.path.join(d, 'r2'), own=True))
     ck(f'② 只有我方表 → 全 0（{r2}）', r2['fps60'][0] == 0 and r2['widen'][0] == 0 and r2['fps60_display'] == 0)
     r3 = cp.decide(REPO, root(os.path.join(d, 'r3'), ws_patch=True))
-    ck(f'③ 只有宽屏补丁 → fps60 0、widen 0（{r3}）', r3['fps60'][0] == 0 and r3['widen'][0] == 0)
+    ck(f'③ 只有宽屏补丁 → fps60 0、widen 0、原因说有社区满屏补丁（{r3}）', r3['fps60'][0] == 0 and r3['widen'][0] == 0 and '：有社区满屏补丁' in r3['widen'][1])
+    # ③b 表不在产物根、经 cpatch 参数交（安卓出包时改写才出表，android/tools/make_pack.py recaps）：同一张表同一结论；不交 → 原因是没有社区满屏补丁
+    import shutil; r3b = os.path.join(d, 'r3b'); os.makedirs(r3b); shutil.move(os.path.join(d, 'r3', 'cpatch.tsv'), os.path.join(r3b, 'cpatch.tsv'))
+    w3, w3n = cp.decide(REPO, os.path.join(d, 'r3'), cpatch=os.path.join(r3b, 'cpatch.tsv'))['widen'], cp.decide(REPO, os.path.join(d, 'r3'))['widen']
+    ck(f'③b 补丁表经 cpatch 参数交 → 同③；不交 → 没有社区满屏补丁（{w3} / {w3n}）', w3 == r3['widen'] and w3n[0] == 0 and '没有社区满屏补丁' in w3n[1])
     r5 = cp.decide(REPO, root(os.path.join(d, 'r5'), verified=True))
     ck(f'④ 在宽屏已验证名单、没有补丁 → widen 1（{r5["widen"]}）', r5['widen'][0] == 1 and '已验证名单' in r5['widen'][1])
     os.environ['S2A_CAPS_OWN'] = '1'

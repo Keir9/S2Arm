@@ -43,6 +43,7 @@ class RewriteRefreshTests(unittest.TestCase):
         # 12-03：同一程序 + 同一补丁记号 + 同一逐款表的 S 级改写只做一次，第二次取缓存。期望手写：
         #   ① 同输入两次 → 改写 1 次、产物内容相同 ② kit 里的改写产物（main.patched.bin）变了 → 仍命中 ③ 原件程序模块改一个字节 → 再改写
         #   ④ kit 里的逐款表（widen_sites.tsv）变了 → 再改写 ⑤ 补丁记号变了 → 再改写 ⑦ 换一款 → 再改写 ⑥ 留 2 份时存了 4 份 → 只剩最近 2 份
+        #   ⑧ seed.txt / sgrade_state.json / save-identity.json 变了 → 仍命中
         kit = self.tmp / "kit"; kit.mkdir(); (kit / "main.patched.bin").write_bytes(b"old"); (kit / "widen_sites.tsv").write_text("w1")
         calls = []
         def fake(c, game, base, exefs, target, work, **k):
@@ -58,6 +59,8 @@ class RewriteRefreshTests(unittest.TestCase):
             self.assertEqual(len(calls), 1, "① 同输入第二次应取缓存"); self.assertEqual(first, second)
             (kit / "main.patched.bin").write_bytes(b"applied"); run()
             self.assertEqual(len(calls), 1, "② kit 里的改写产物变了不该失效")
+            (kit / "seed.txt").write_text("tag=seed-2"); (kit / "sgrade_state.json").write_text("{}"); (kit / "save-identity.json").write_text("{}"); run()
+            self.assertEqual(len(calls), 1, "⑧ 出包来源标签 / 装机状态 / 存档身份变了不该失效（改写不读它们，12-07）")
             (self.exefs / "main").write_bytes(b"y"); run(); self.assertEqual(len(calls), 2, "③ 原件程序变了要再改写")
             (kit / "widen_sites.tsv").write_text("w2"); run(); self.assertEqual(len(calls), 3, "④ 逐款表变了要再改写")
             run("k2"); self.assertEqual(len(calls), 4, "⑤ 补丁记号变了要再改写")
@@ -106,7 +109,7 @@ class RewriteRefreshTests(unittest.TestCase):
         binary = fake_rewriter(self.tmp, hits, key)
         real = rr.rewrite_modules   # 真的那份：桩里只在「这款要失败」时拦，其余照真函数跑假改写器
         cur = {}
-        def exefs_of(c, game, work):
+        def exefs_of(c, game, work, kit=None):
             cur["g"] = game["id"]; return self.exefs
         def rewrite(binary_, env, exefs, out, widen, **kw):
             if cur.get("g") in fail:
@@ -143,6 +146,14 @@ class RewriteRefreshTests(unittest.TestCase):
         self.assertEqual(updated, ["0100A"])
         self.assertEqual((kits["0100A"] / "sdk.patched.bin").read_bytes(), b"new-sdk")
         self.assertEqual((kits["0100A"] / "main.patched.bin").read_bytes(), b"old-main")
+
+    def test_pac_strip_module_counts_as_affected(self):
+        # 12-06 指针认证去密钥（#2542 / #2612）：统计行 pac_* 或 ldra > 0 的模块产物会变，要换新产物
+        for key in ("pac_ret", "pac_hint", "ldra"):
+            self.info.clear()
+            updated, kits = self.run_refresh(["0100A"], hits=["sdk"], key=key)
+            self.assertEqual(updated, ["0100A"], key)
+            self.assertEqual((kits["0100A"] / "sdk.patched.bin").read_bytes(), b"new-sdk", key)
 
     def test_sainit_counts_only_with_static_big_claim(self):
         # 11-20 分配器初始化闸：几乎每款 sdk 都挂得上（统计 sdk_sainit > 0），只有地址表认出开局大区（别名区GB ≠ 0）的款算受影响：
@@ -384,6 +395,38 @@ class RewriteRefreshTests(unittest.TestCase):
         with patch.object(sgrade, "saved_program", return_value=None), patch.object(build, "extract_valid", return_value=False), \
              patch.object(rr.layout, "image_mac", return_value=mac):
             self.assertEqual(rr.original_exefs(self.c, {"id": "0100A"}, self.tmp), mac / "exefs")
+
+    # 12-05：只认和 kit 同一构建的原始程序（测试链导入的原件 / 存着的原始程序是别的版本时，拿它重改会让手机跑错版本的程序）
+    def test_original_exefs_only_takes_same_build_as_kit(self):
+        # 期望手写：存着的是构建 A、Mac 运行版本带的是构建 B ① kit 记 main:B → 跳过 A、取 Mac 那份 ② kit 记 main:C → 都不认、原件也没有 → None
+        #   ③ 不给 kit（出包页 / 补 S 级的老调用）→ 照旧取存着的 A
+        import build, library, sgrade
+        def nso(name, bid):
+            d = self.tmp / name; d.mkdir(); (d / "main").write_bytes(b"NSO0" + bytes(0x3c) + bid); (d / "main.npdm").write_bytes(b"x"); return d
+        a, b, c = bytes([1]) * 32, bytes([2]) * 32, bytes([3]) * 32
+        saved = nso("saved", a); mac = self.tmp / "img-mac"; mac.mkdir(); nso("img-mac/exefs", b)
+        def kit(bid):
+            k = self.tmp / ("k" + bid[:1].hex()); k.mkdir(exist_ok=True); (k / "unpack.tsv").write_text("builds\tmain:" + bid[:16].hex() + "\n"); return k
+        with patch.object(sgrade, "saved_program", return_value=saved), patch.object(build, "extract_valid", return_value=False), \
+             patch.object(rr.layout, "image_mac", return_value=mac), patch.object(library, "selected_packages", return_value=[]):
+            self.assertEqual(rr.original_exefs(self.c, {"id": "0100A"}, self.tmp, kit=kit(b)), mac / "exefs", "①")
+            self.assertIsNone(rr.original_exefs(self.c, {"id": "0100A"}, self.tmp, kit=kit(c)), "②")
+            self.assertEqual(rr.original_exefs(self.c, {"id": "0100A"}, self.tmp), saved, "③")
+
+    def test_record_of_another_build_is_not_skipped(self):
+        # 期望手写：改写器指纹没变、记录里的 mainBid 与 kit 的构建号 ① 对得上 → skip，不取原始程序 ② 对不上（旧版拿错配的原始程序改过）→ 重核
+        calls = []
+        def run(bid):
+            self.info["0100A"] = {"ios": {"rewriterId": "rid-new", "mainBid": "AAAAAAAAAAAAAAAA", "tablesId": ""}}
+            k = self.kit("0100A"); (k / "unpack.tsv").write_text("builds\tmain:" + bid + "\n")
+            with patch.object(rr, "rewriter_id", return_value="rid-new"), patch.object(rr, "sgrade_off", return_value=True), \
+                 patch.object(rr, "tables_id", return_value=""), patch.object(rr.layout, "game_info", side_effect=lambda c, g: self.info.get(g, {})), \
+                 patch.object(rr, "original_exefs", side_effect=lambda *a, **k: calls.append(1)):
+                return rr.check_and_update(self.c, "0100A", k, "ios", "rid-new")
+        self.assertEqual(run("aaaaaaaaaaaaaaaa" + "0" * 16), "skip", "①")
+        self.assertEqual(calls, [])
+        self.assertEqual(run("bbbbbbbbbbbbbbbb" + "0" * 16), "unavailable", "② 重核（这里原始程序取不到 → unavailable）")
+        self.assertEqual(calls, [1])
 
     # 补不上的款不悄悄跳过：点名、说怎么补
     def test_unavailable_games_are_named(self):

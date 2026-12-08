@@ -4,6 +4,8 @@
 // automatic: 被测生产路径；manual: 外置完整屏障控制；no-producer: 无计算写控制。
 #include "rp_exec.h"
 #include "vk_die.h"
+#include "replay_single_layer_fixture.h"
+#include "replay_view_track_fixture.h"   // 同步后回放核心的视图沿用 / 线程上传计数（rp_draw.c、rp_draw_same.inc 引用）
 #include "rp_state.h"
 #include "rp_res.h"
 #include "rp_shader.h"
@@ -42,6 +44,7 @@ static nvn_gpu_shader shader(const char *dir,const char *name,nvn_gpu_stage stag
  nvn_gpu_shader h=NULL;GPU(nvn_gpu_shader_load(&s,&h,&err));free(data);return h;
 }
 // 受控替身：程序来源、通道、池登记。镜像分配、GPU 写区间排除、地址解析、派发与 Vulkan 都是真的。
+const char *nvn_plat_dir(int which) { (void)which; return NULL; }
 int g_s2a_logfd=2,s2a_nvn_rast_flip;
 static alignas(4096) unsigned char guest[4096];
 static struct rp_prog prog,graphics;static uint32_t pending;
@@ -54,6 +57,11 @@ void rp_pass_force_feedback(void) {
 }
 void rp_pass_barrier(uint32_t bits){pending|=bits;}
 uint32_t rp_pass_take_barrier(void){uint32_t b=pending;pending=0;return b;}
+// 首遇推演（rp_pass.c rp_pass_peek_*，rp_draw.c rp_peek.inc 调）：本用例不链 rp_pass.c，推演不出任何目标，首遇管线照真绘制现建
+void rp_pass_peek_init(struct rp_pass_peek *k){memset(k,0,sizeof *k);}
+int rp_pass_peek_set_rt(struct rp_pass_peek *k,const p_set_rt *r){(void)k;(void)r;return 0;}
+void rp_pass_peek_end(struct rp_pass_peek *k,int ds_cleared){(void)k;(void)ds_cleared;}
+int rp_pass_peek_draw(struct rp_pass_peek *k,uint32_t color_write_mask,int uses_ds,const void *rec,uint32_t chmask,uint8_t *colors,int *ds_att){(void)k;(void)color_write_mask;(void)uses_ds;(void)rec;(void)chmask;*colors=0;*ds_att=0;return 0;}
 int rp_pass_sb_hit(uint64_t lo, uint64_t hi) { (void)lo; (void)hi; return 0; } void rp_pass_sb_note(uint64_t lo, uint64_t hi) { (void)lo; (void)hi; } int rp_pass_has_draws(void) { return 0; } void rp_pass_order_split(nvn_gpu_cmd c) { (void)c; }   // 前光栅写同址的通道账：本用例不测，不相交、不拆
 uint64_t nvn_ga2ca(uint64_t a){return a;}
 int nvn_dpool_base(const void *p,int t){(void)p;(void)t;return 0;}
@@ -78,6 +86,7 @@ static const int untracked=0;
 uint64_t nvn_dirty_mapping_generation(void){return 1;}int nvn_dirty_tracking_unreliable(void){return untracked;}
 const void *nvn_dirty_span(const void *a,size_t n){(void)n;return untracked?NULL:a;}
 long nvn_dirty_page_gens(const void *s,const void *a,size_t l,uint64_t *g,size_t n){(void)s;(void)a;(void)l;if(untracked){return -1;}for(size_t i=0;i<n;i++){g[i]=1;}return (long)n;}
+#include "replay_single_page_fixture.h"
 void nvn_dirty_protect(const void *a,size_t n){(void)a;(void)n;}
 // 本夹具只模拟逐页代号，没有追加日志或真实写保护；返回不可用，不能
 // 假报日志为空/页面已武装。resources 夹具 include 本文件，使用同一套语义。
@@ -91,12 +100,20 @@ nvn_gpu_view rp_view_by_id(int i,nvn_gpu_cmd c,tex_t *t){(void)c;if(t)memset(t,0
 nvn_gpu_view rp_view_by_id_decl(int i,uint8_t t,uint8_t k,int e,nvn_gpu_cmd c,tex_t *o){(void)t;(void)k;(void)e;return rp_view_by_id(i,c,o);}
 nvn_gpu_view rp_view_by_ubo_handle_decl(int i,uint8_t t,uint8_t k,nvn_gpu_cmd c,tex_t *o){return rp_view_by_id_decl(i,t,k,0,c,o);}   // 夹具不另判「没登记」：同 rp_view_by_id_decl 替身
 void rp_decl_probe_begin(void){} int rp_decl_probe_end(void){return 0;}
-nvn_gpu_pool_table rp_pool_table(nvn_gpu_cmd c,int samp,int base,uint32_t n,uint8_t dtt,uint8_t dcls,const char **why){(void)c;(void)samp;(void)base;(void)n;(void)dtt;(void)dcls;if(why)*why="pool_table_unresolved";return NULL;}   // 本夹具不出整池数组
+static nvn_gpu_pool_table resource_image_pool;
+static uint32_t resource_pool_length;
+nvn_gpu_pool_table rp_pool_table(nvn_gpu_cmd c,int samp,int base,uint32_t n,uint8_t dtt,uint8_t dcls,const char **why){
+ (void)c;(void)dtt;(void)dcls;
+ if (!samp && !base && n == resource_pool_length && resource_image_pool) return resource_image_pool;
+ if(why)*why="pool_table_unresolved";
+ return NULL;
+}
 // 本夹具不提供格式重解释；不认识的视图严格拒绝。
 nvn_gpu_view rp_view_for(const tex_t *t,const view_t *v,nvn_gpu_cmd c){(void)t;(void)v;(void)c;return NULL;}
 uint32_t rp_storage_srgb_alias(uint32_t f){(void)f;return 0;}
 nvn_gpu_samp rp_samp_by_id(int i){return i==1?resource_sampler:NULL;}
 nvn_gpu_samp rp_samp_for_tex(int sid, int tid){(void)tid;return rp_samp_by_id(sid);}
+nvn_gpu_samp rp_samp_or_default(int sid, int tid) { return rp_samp_for_tex(sid, tid); }   // 同 rp_samp_for_tex：替身不给默认采样器（产品 rp_res.c 没登记的号绑默认采样器）
 nvn_gpu_samp rp_samp_for_const_handle(int sid, int tid, int pb, int pn){(void)pb;(void)pn;return rp_samp_for_tex(sid,tid);}   // 同 rp_samp_for_tex：替身不给默认采样器
 // 夹具不提供查询采样器；请求该能力时返回不可用。
 nvn_gpu_samp rp_sampler_for_query(void) { return NULL; }
@@ -116,6 +133,7 @@ static void pass(nvn_gpu_cmd c,int clear){
 }
 int rp_pass_begin(nvn_gpu_cmd c){if(!pass_open)pass(c,0);return 1;}
 void rp_pass_flush(nvn_gpu_cmd c){if(pass_open){nvn_gpu_pass_end(c);pass_open=0;}}
+void rp_pass_end(nvn_gpu_cmd cmd) { rp_pass_flush(cmd); }
 // Vulkan 调用观察器：动态入口与直接符号均转发真函数，不能把未支持入口伪造成可用。
 static int explicit_settings=1,trace_window,normalize_dependencies,cross_segment;
 static unsigned nbar,ndispatch,ndraw,ncompute_bar;
@@ -155,6 +173,9 @@ VkResult __wrap_vkCreateRenderPass(VkDevice d,const VkRenderPassCreateInfo *ci,c
   deps=calloc(ci->dependencyCount,sizeof *deps);REQUIRE(deps);memcpy(deps,ci->pDependencies,ci->dependencyCount*sizeof *deps);
   for(uint32_t i=0;i<ci->dependencyCount;i++){
    if(deps[i].srcStageMask==VK_PIPELINE_STAGE_ALL_COMMANDS_BIT)deps[i].srcStageMask=VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT;
+   // 窄依赖（nvk_rp_dep_narrow）逐位列阶段：同一个等价口径，非图形阶段（计算 / 传输 / 宿主）不进源范围
+   else{deps[i].srcStageMask&=~(VkPipelineStageFlags)(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_TRANSFER_BIT|VK_PIPELINE_STAGE_HOST_BIT);
+    deps[i].srcAccessMask&=~(VkAccessFlags)(VK_ACCESS_TRANSFER_WRITE_BIT|VK_ACCESS_HOST_WRITE_BIT);}   // 源阶段没了，对应的写访问也去掉（否则依赖本身不合法）
    if(deps[i].dstStageMask==VK_PIPELINE_STAGE_ALL_COMMANDS_BIT)deps[i].dstStageMask=VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT;
   }copy.pDependencies=deps;ci=&copy;
  }

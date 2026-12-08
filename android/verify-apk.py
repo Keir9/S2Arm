@@ -28,6 +28,7 @@ LICENSE_MARKERS = [
     (b'libopus ', ['assets/licenses/opus-COPYING.txt']),                                      # BSD-3-Clause
     (b'WebM Project VP8 Decoder', ['assets/licenses/libvpx-LICENSE.txt',
                                    'assets/licenses/libvpx-PATENTS.txt']),                    # BSD-3-Clause + patent grant
+    (b'dav1d-worker', ['assets/licenses/dav1d-COPYING.txt']),                                 # BSD-2-Clause（dav1d 工作线程名，src/thread_task.c）
     (b'adrenotools-libvulkan', ['assets/licenses/libadrenotools-LICENSE.txt',
                                 'assets/licenses/liblinkernsbypass-LICENSE.txt']),           # BSD-2-Clause
     (b'S2ARM_EASU_ffx_fsr1_mit', ['assets/licenses/easu-fsr1-LICENSE.txt']),                 # AMD FidelityFX FSR1 EASU (MIT)
@@ -61,9 +62,11 @@ def verify(path):
         # (openssl/build.sh) are optional. The capprobe
         # helper (an executable packaged as lib*.so through a jniLibs source directory —
         # AGP only packages shared libraries) is required: without it the device probe
-        # cannot spawn and every fingerprint silently reports unsupported.
+        # cannot spawn and every fingerprint silently reports unsupported. The on-device packer's
+        # bionic trampoline (libs2a_gldboot.so, same jniLibs route; the gldbootJniLibs task fails the
+        # build when it is not produced) is declared here.
         if {'lib/arm64-v8a/libs2arm_android.so', 'lib/arm64-v8a/libs2a_capprobe.so'} - names or names - {
-                'lib/arm64-v8a/' + n for n in ('libs2arm_android.so', 'libs2a_capprobe.so',
+                'lib/arm64-v8a/' + n for n in ('libs2arm_android.so', 'libs2a_capprobe.so', 'libs2a_gldboot.so',
                                                'libs2a_cs_probe.so', 'libs2a_cs.so',
                                                'libssl.so', 'libcrypto.so',
                                                # 外挂 Vulkan 驱动：libadrenotools 与两个 hook 库（只在选择驱动时加载）

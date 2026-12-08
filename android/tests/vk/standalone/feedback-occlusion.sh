@@ -37,8 +37,8 @@ for dq in 0 1; do
         timeout 120 "$out/test" "$out/shaders" "$dq" "$stale" 2>&1 | tee "$out/dq$dq-stale$stale.log"
         rc=${PIPESTATUS[0]}
         set -e
-        if [ "$rc" -ne 0 ] || grep -qE 'Validation Error|VUID-' "$out/dq$dq-stale$stale.log" ||
-           ! grep -q 'feedback-occlusion cases=10 failures=0' "$out/dq$dq-stale$stale.log"; then
+        if [ "$rc" -ne 0 ] || grep -qE 'Validation Error|VUID-|SYNC-HAZARD-' "$out/dq$dq-stale$stale.log" ||
+           ! grep -q 'feedback-occlusion cases=14 failures=0' "$out/dq$dq-stale$stale.log"; then
             echo "【红】feedback-occlusion DQ=$dq stale=$stale rc=$rc or validation failure" >&2; failed=1
         fi
     done

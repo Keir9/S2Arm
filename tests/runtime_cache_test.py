@@ -4,13 +4,19 @@
 """随包运行时下载件缓存：命中不联网、未命中才下、哈希不符拒打；期望按规则手写。"""
 import hashlib
 from pathlib import Path
+import socket
 import sys
 import tempfile
+import threading
+import time
 import unittest
+import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "launchers/shared"))
 import runtime_cache  # noqa: E402
+sys.path.insert(0, str(ROOT / "pack/jobs"))
+from core import download  # noqa: E402  （打包机下载的实现在作业层，runtime_cache.download 转调它）
 
 GOOD = b"official bytes"
 SHA = hashlib.sha256(GOOD).hexdigest()
@@ -74,6 +80,69 @@ class RealTables(unittest.TestCase):
         for platform in ("win_amd64", "macos_arm64"):
             self.assertEqual(set(runtime_cache.WHEELS[platform]), pins, platform)
 
+
+
+class Server:
+    """本机假服务器：mode = stall（收下请求、一个字节不回）/ short（声明 100 字节只给 10 字节就断）/ ok（给 GOOD）"""
+    def __init__(self, mode):
+        self.mode, self.sock, self.held = mode, socket.socket(), []
+        self.sock.bind(("127.0.0.1", 0)); self.sock.listen(8)
+        self.url = "http://127.0.0.1:%d/a.zip" % self.sock.getsockname()[1]
+        threading.Thread(target=self.serve, daemon=True).start()
+
+    def serve(self):
+        while True:
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                return
+            conn.recv(65536)
+            if self.mode == "stall":
+                self.held.append(conn); continue   # 连接留着不关、不回：客户端只能靠超时出来
+            body = GOOD if self.mode == "ok" else GOOD[:10]
+            length = len(GOOD) if self.mode == "ok" else 100
+            conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: close\r\n\r\n" % length + body); conn.close()
+
+    def close(self):
+        self.sock.close()
+        for c in self.held: c.close()
+
+
+class Download(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
+        self.dest = Path(self.tmp.name) / "a.zip"
+
+    def test_stalled_server_gives_up_and_reports(self):
+        # 12-06 Windows 出包机：连上了一个字节不给，urlretrieve 的 .part 停在 0 字节一直挂着。期望：timeout=1、tries=2 → 约 2 秒内报错，地址在报错里，不留文件
+        srv = Server("stall"); self.addCleanup(srv.close)
+        t0 = time.monotonic()
+        with self.assertRaises(OSError) as e:
+            download(srv.url, self.dest, timeout=1, tries=2)
+        self.assertLess(time.monotonic() - t0, 6)
+        self.assertIn(srv.url, str(e.exception)); self.assertIn("2 次", str(e.exception))
+        self.assertFalse(self.dest.exists())
+
+    def test_old_urlretrieve_hangs_on_same_server(self):
+        # 反证：同一个假服务器，原先的 urlretrieve 4 秒后还挂着（不是假服务器自己会断）
+        srv = Server("stall"); self.addCleanup(srv.close)
+        def old():
+            try:
+                urllib.request.urlretrieve(srv.url, self.dest)
+            except OSError:   # 收尾关假服务器时它才断开，不是自己超时
+                pass
+        t = threading.Thread(target=old, daemon=True); t.start(); t.join(4)
+        self.assertTrue(t.is_alive())
+
+    def test_truncated_body_is_an_error(self):
+        srv = Server("short"); self.addCleanup(srv.close)
+        with self.assertRaises(OSError):
+            download(srv.url, self.dest, timeout=2, tries=2)
+        self.assertFalse(self.dest.exists())
+
+    def test_ok(self):
+        srv = Server("ok"); self.addCleanup(srv.close)
+        self.assertEqual(download(srv.url, self.dest, timeout=2).read_bytes(), GOOD)
 
 if __name__ == "__main__":
     unittest.main()

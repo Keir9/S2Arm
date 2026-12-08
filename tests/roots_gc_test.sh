@@ -44,4 +44,12 @@ mk; ( sleep 60 ) & SP=$!; printf '%s %s\n' "$SP" "$(_root_lstart $SP)" > "$S2A_R
 root_begin g v5 > /dev/null && root_commit g v5; ck "⑪a 最后一笔提交：活钉的 v2 剪不动、漏给出包收尾" "g@v2 g@v4 g@v5 " "$(ls_roots)"
 kill $SP; wait $SP 2> /dev/null; SP=
 S2A_ROOT_GC_FORCE=1 root_gc g; ck "⑪b 出包收尾强制回收：段进程已退出（钉失效），收成现行 + 上一版" "g@v4 g@v5 " "$(ls_roots)"
+# ⑫ 精简模式（S2A_ROOTS_LEAN=1，设备端出包：没有块克隆，上一版是整份实拷）：只留现行；活进程的钉 2 分钟内写过才算，
+#   陈旧钉不挡修剪；删在前台做完（.trash 不留东西）。期望手算：v1–v4，现行 v4 → 只剩 v4；v2 的钉新鲜 → v2 留。
+mk; ( sleep 60 ) & SP=$!; printf '%s %s\n' "$SP" "$(_root_lstart $SP)" > "$S2A_ROOTS/.pin.g@v1.$SP"; touch -t 202601010000 "$S2A_ROOTS/.pin.g@v1.$SP"
+printf '%s %s\n' "$SP" "$(_root_lstart $SP)" > "$S2A_ROOTS/.pin.g@v2.$SP"
+S2A_ROOTS_LEAN=1 S2A_ROOT_GC_FORCE=1 root_gc g 2> /dev/null
+ck "⑫a 精简模式：只留现行 v4 + 新鲜钉住的 v2；陈旧钉的 v1 与无钉的 v3 收掉" "g@v2 g@v4 " "$(ls_roots)"
+ck "⑫b 精简模式：前台删完，.trash 里没有残留" "0" "$(ls -A "$S2A_ROOTS/.trash" 2> /dev/null | wc -l | tr -d ' ')"
+kill $SP; wait $SP 2> /dev/null; SP=
 [ $bad = 0 ] && echo "roots_gc 单测全过" || { echo "roots_gc 单测有不通"; exit 1; }

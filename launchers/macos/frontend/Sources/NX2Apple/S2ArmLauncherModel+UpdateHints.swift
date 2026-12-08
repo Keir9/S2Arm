@@ -15,9 +15,13 @@ struct GameUpdateRun: Equatable {
     var repack = false
     var relinking = false
     var relinked = false
+    /// 为什么要整款重出（作业 facts.why：hostAbi / shaderSource）与带 action 的那条黄字原句：建议句按原因出，画了建议句就不再重复列这条黄字
+    var why: String?
+    var actionLine: String?
 }
 
-/// 详情区「更新」按钮的三种样子：没做过 iPhone 版不显示；做过、没有原因 → 灰色「无需更新」；有原因 → 主色「更新这款」+ 橙色原因行
+/// 详情区「更新」按钮的三种样子：没做过 iPhone 版不显示；做过、没有原因 → 灰色「无需更新」；有原因 → 主色「更新这款」+ 橙色原因行。
+///   要整款重新出包（repackNoteNeeded）算「有事要做」：就算原因已清空也是主色「更新这款」，不出灰色「无需更新」和下方「要重新出包」并存
 enum UpdateButtonState: Equatable { case hidden, upToDate, update([String]) }
 
 /// 0.6.0「建议更新」：启动器打开、出包 / 手机作业做完时快速比对（作业 updateHints，只读指纹），对不上的款封面出角标、详情区写原因。
@@ -34,11 +38,11 @@ extension S2ArmLauncherModel {
     /// 这款对不上的原因（空 = 不用提示）
     func updateReasons(_ game: GameSummary) -> [String] { updateHints[game.id.uppercased()] ?? [] }
 
-    /// 详情区更新按钮：判据只看做没做过 iPhone 版（iphoneReady）和 updateHints 的原因——updateHints 只判做过 iPhone 版的款
+    /// 详情区更新按钮：判据看做没做过 iPhone 版（iphoneReady）、updateHints 的原因（只判做过 iPhone 版的款）和要不要整款重新出包
     func updateButton(_ game: GameSummary) -> UpdateButtonState {
         guard game.iphoneReady else { return .hidden }
         let reasons = updateReasons(game)
-        return reasons.isEmpty ? .upToDate : .update(reasons)
+        return reasons.isEmpty && !repackNoteNeeded(game) ? .upToDate : .update(reasons)
     }
 
     func gameUpdate(_ game: GameSummary) -> GameUpdateRun? { gameUpdates[game.id.uppercased()] }
@@ -84,6 +88,8 @@ extension S2ArmLauncherModel {
                 run.incomplete = r.incomplete
                 run.relinkSource = r.relinkSource
                 run.repack = r.repack
+                run.why = r.why
+                run.actionLine = r.actionLine
                 if r.reasons.isEmpty { self.updateHints[id] = nil } else { self.updateHints[id] = r.reasons }
             } catch {
                 run.failure = (error as? JobFailure)?.errorDescription ?? error.localizedDescription
@@ -96,9 +102,30 @@ extension S2ArmLauncherModel {
     }
 
     /// 按钮下的建议重新出包 +「重新出包」按钮：这款的原因里有 hostAbi（宿主约定号变了、只换库不够），或上一次「更新这款」回了要整款重出，
-    ///   或刚「重新添加原件…」找回了原件。只建议、不自动排（整款重出要几小时，玩家没点就开始会很崩溃）；不点旧包照旧能玩
+    ///   或刚「重新添加原件…」找回了原件。原件还没找回（黄字带「重新添加原件…」）时不给：下一步是先找回原件，那条黄字已说清。
+    ///   只建议、不自动排（整款重出要几小时，玩家没点就开始会很崩溃）
     func repackNoteNeeded(_ game: GameSummary) -> Bool {
-        updateReasons(game).contains("hostAbi") || gameUpdate(game)?.repack == true || gameUpdate(game)?.relinked == true
+        let run = gameUpdate(game)
+        if run?.relinkSource == true { return false }
+        return updateReasons(game).contains("hostAbi") || run?.repack == true || run?.relinked == true
+    }
+
+    /// 按钮下的黄字（作业层 update_incomplete 原句，更新中不列）：画了按原因的建议句时，作业层那条带 action 的黄字不再重复列——
+    ///   建议句已说清为什么要重出、「重新出包」按钮就在下面，只一处叫玩家点「重新出包」
+    func updateIncompleteLines(_ game: GameSummary) -> [String] {
+        guard let run = gameUpdate(game), !run.running else { return [] }
+        let note = repackNoteNeeded(game)
+        return run.incomplete.filter { !note || $0 != run.actionLine }
+    }
+
+    /// 建议句按真实原因出（共享文案键，六种语言）：作业说的 why 优先（hostAbi 运行环境约定变了 / shaderSource 重编着色器库的原料不在），
+    ///   没有就看原因里有没有 hostAbi；都不知道给不带原因的通用句（不编原因）
+    func repackNoteKey(_ game: GameSummary) -> String {
+        switch gameUpdate(game)?.why ?? (updateReasons(game).contains("hostAbi") ? "hostAbi" : nil) {
+        case "hostAbi": return "update.repackNote.hostAbi"
+        case "shaderSource": return "update.repackNote.shaderSource"
+        default: return "update.repackNote"
+        }
     }
 
     /// 把这款排进从原件整款重出（#1961，只由玩家点「重新出包」触发）：复用「更新并重新出这几款」那条（update.confirm.repack → updatePhone(repack:) → phoneUpdateEnded 的 openBatch → createBatch），

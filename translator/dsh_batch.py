@@ -37,7 +37,9 @@ def src_digest(proj):   # 工程按内容的摘要：ProjectReference 闭包里�
                 one = re.sub(r'\$\((\w+)\)', lambda m: PROPS.get(m.group(1), m.group(0)), one).replace('\\', '/')
                 if '*' in one or '$(' in one or '@(' in one: continue   # 通配的都在已整目录收的工程目录里
                 f = os.path.normpath(os.path.join(d, one))
-                if kind == 'ProjectReference': todo.append(f)
+                # 设备端出包环境不带 compat（裁剪），闭包里缺的工程跳过——环境包里的 .src_digest
+                #   由 android/builder/prebuilt_vklib.sh 按同一裁剪集、同一函数算出，两边文件集相同才相等；桌面树工程都在，结果不变
+                if kind == 'ProjectReference' and os.path.isfile(f): todo.append(f)
                 elif os.path.isfile(f): files.add(f)
     h = hashlib.sha256()
     for f in sorted(files):

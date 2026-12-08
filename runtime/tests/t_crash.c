@@ -11,7 +11,7 @@
 #include <unistd.h>
 void s2a_crash_install(void);
 
-module_t *module_of(const void *p) { (void)p; return NULL; }
+module_t *module_of(const void *p) { for (int i = 0; i < g_nmod; i++) if ((const uint8_t *)p >= g_mod[i].base && (const uint8_t *)p < g_mod[i].base + g_mod[i].size) return &g_mod[i]; return NULL; }   // ⑫ 要按假模块认地址；别的用例 g_nmod = 0 时照旧全 NULL
 S2A_TEST_MOD_TABLE(64); int g_nmod;   // 装载器的模块表（崩溃原始现场列模块用；本测试不装模块）
 // crash.c 取了地址的两个（装载时就要绑定，不能留给动态查找）；回溯路径上不调
 int s2a_track_emul_ok(uint64_t a, uint64_t n) { (void)a; (void)n; return 0; }
@@ -36,6 +36,9 @@ static _Atomic int g_gate;
 static void gate_wait(void) { atomic_fetch_add(&g_gate, 1); while (atomic_load(&g_gate) < 2) {} }
 static void *crash_0x10(void *u) { (void)u; gate_wait(); volatile int *z = (int *)0x10; (void)*z; return NULL; }
 static void *crash_0x20(void *u) { (void)u; gate_wait(); volatile int *z = (int *)0x20; (void)*z; return NULL; }
+static void *ring_writer(void *u) {   // ⑪：别的线程记的管线也要出现在崩溃线程的行里
+    (void)u; s2a_fatal_pipe_note(0x1111111111111111ull, 0x2222222222222222ull, 0); s2a_fatal_pipe_note(0x0102030405060708ull, 0, 1);
+    s2a_fatal_pipe_note(0x3333333333333333ull, 0x4444444444444444ull, 0); return NULL; }
 static int bad, n;
 static void eq(const char *what, long long want, long long got) { n++; if (want != got) { printf("✗ %s：期望 %lld → 真结果 %lld\n", what, want, got); bad++; } }
 // 跑一次回溯、日志落临时文件，数「  #」开头的行
@@ -107,8 +110,10 @@ int main(void) {
       eq("④ 寄存器行、帧链行都在", 1, strstr(out, "[s2a]   x 0") != NULL && strstr(out, "[s2a]   帧链") != NULL);
       char *raw = strstr(out, "崩溃原始现场"), *rich = strstr(out, "CRASH 信号");
       eq("④ 第一段在第二段之前", 1, raw && rich && raw < rich);
+      eq("④ 还没记过管线：原始现场行不带 recent=", 0, strstr(out, " recent=") != NULL);
       // 11-21 宿主代执行记录：完整报告里有这一段；装崩溃处理时这条线程已分配记录区、读空指针不走任何代执行 → 「本线程 0 次」
-      eq("④ 完整报告带宿主代执行记录（本线程 0 次）", 1, strstr(out, "宿主代执行记录：本线程 0 次") != NULL); }
+      eq("④ 完整报告带宿主代执行记录（本线程 0 次）", 1, strstr(out, "宿主代执行记录：本线程 0 次") != NULL);
+      eq("④ pc 不是空地址：不打「跳到空地址」", 0, strstr(out, "跳到空地址") != NULL); }
     // ⑤ 两条线程同时崩（1-2-Switch 10-29：第二条崩的线程直接 _exit 整个进程，第一条的现场写到一半，host.log 断在行中间、rc=138）：
     //   子进程两条线程过同一屏障后各读一个坏地址（0x10 / 0x20）。期望两份原始现场都在、第一条的完整报告写到收尾、没有被插断的行、
     //   最后被 SIGSEGV 结束（#141：现场写完重抛默认处置，让 macOS / iOS 出系统崩溃报告；原先 _exit(139) 是正常退出）
@@ -229,7 +234,42 @@ int main(void) {
       int ws = 0; waitpid(c, &ws, 0); close(fd); unlink(path);
       eq("⑩ 页已被放开、钩子没认领：重执行后写成功（子进程退 0）", 1, WIFEXITED(ws) && WEXITSTATUS(ws) == 0);
       munmap((void *)ro, 0x4000); }
+    // ⑪ 最近绑定的管线环（runtime/src/fatal_pipe_ring.inc，苹果接在崩溃原始现场第一行尾）：子进程里另一条线程记 3 笔（图形、计算、图形）后主线程读空指针。
+    //   期望按记法手算写死：新在前，图形「vs:fs」、计算「cs<键>」，16 位十六进制；行尾就是它（之后紧跟换行）
+    { char path[] = "/tmp/t_crash_ring_XXXXXX"; int fd = mkstemp(path);
+      pid_t c = fork();
+      if (c == 0) { g_s2a_logfd = fd; s2a_crash_install(); pthread_t t; pthread_create(&t, NULL, ring_writer, NULL); pthread_join(t, NULL);
+                    volatile int *z = NULL; (void)*z; _exit(0); }
+      int ws = 0; waitpid(c, &ws, 0);
+      char out[8192]; lseek(fd, 0, SEEK_SET); ssize_t k = read(fd, out, sizeof out - 1); out[k > 0 ? k : 0] = 0; close(fd); unlink(path);
+      const char *raw = strstr(out, "崩溃原始现场 信号"), *eol = raw ? strchr(raw, '\n') : NULL;
+      static const char want[] = " recent=3333333333333333:4444444444444444,cs0102030405060708,1111111111111111:2222222222222222\n";
+      eq("⑪ 原始现场第一行尾 = 最近 3 笔管线（新在前）", 1, raw && eol && eol + 1 - raw >= (long)sizeof want - 1 && !memcmp(eol + 1 - (sizeof want - 1), want, sizeof want - 1)); }
+    // ⑫ 跳到空地址（D-CHDX：宿主调 SDK 入口 → 导入跳板进游戏代码 → 按空函数指针 br 到 0，pc 0、lr 在宿主）：子进程搭假模块 subsdk0
+    //   （+0x1008 是 JMPREL 里名为 nnTestImport 的导入槽，+0x2000 起 12 条 nop），x16 = 槽、x17 = +0x2000、x9 = +0x3000，x8 = 0 后 br x8。
+    //   期望按构造：x16 行带槽名、x17 处 12 条 nop（首条加 [ ]）、x9 落在模块 +0x3000；pc 非空的普通崩溃不打这几行（④ 已核）
+    { char path[] = "/tmp/t_crash_null_XXXXXX"; int fd = mkstemp(path);
+      pid_t c = fork();
+      if (c == 0) {
+          uint8_t *img = mmap(NULL, 0x8000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+          for (int i = 0; i < 12; i++) ((uint32_t *)(img + 0x2000))[i] = 0xd503201fu;
+          static Elf64_Sym sym[2]; static const char str[] = "\0nnTestImport"; sym[1].st_name = 1;
+          Elf64_Rela *rel = (Elf64_Rela *)(img + 0x6000); rel[0] = (Elf64_Rela){.r_offset = 0x1008, .r_info = ((uint64_t)1 << 32) | 1026, .r_addend = 0};
+          static Elf64_Dyn dyn[3]; dyn[0] = (Elf64_Dyn){23, {.d_ptr = 0x6000}}; dyn[1] = (Elf64_Dyn){2, {.d_val = sizeof(Elf64_Rela)}}; dyn[2] = (Elf64_Dyn){0, {0}};
+          memset(&g_mod[0], 0, sizeof g_mod[0]); memcpy(g_mod[0].name, "subsdk0", 8); g_mod[0].base = img; g_mod[0].size = 0x8000; g_mod[0].patch_off = 0x8000;   // 补丁区在映像尾外：模块内偏移不标「补丁区」
+          g_mod[0].dyn = dyn; g_mod[0].symtab = sym; g_mod[0].strtab = str; g_nmod = 1;
+          g_s2a_logfd = fd; s2a_crash_install();
+          register uint64_t r16 __asm__("x16") = (uint64_t)img + 0x1008, r17 __asm__("x17") = (uint64_t)img + 0x2000, r9 __asm__("x9") = (uint64_t)img + 0x3000;
+          __asm__ volatile("mov x8, xzr\n br x8" :: "r"(r16), "r"(r17), "r"(r9) : "x8", "memory");
+          _exit(0); }
+      int ws = 0; waitpid(c, &ws, 0);
+      char out[16384]; lseek(fd, 0, SEEK_SET); ssize_t k = read(fd, out, sizeof out - 1); out[k > 0 ? k : 0] = 0; close(fd); unlink(path);
+      eq("⑫ 子进程崩了", 1, !(WIFEXITED(ws) && WEXITSTATUS(ws) == 0));
+      const char *l16 = strstr(out, "跳到空地址：x16 = subsdk0+0x1008"), *e16 = l16 ? strchr(l16, '\n') : NULL;
+      eq("⑫ x16 行：模块+偏移 + 导入槽名 nnTestImport", 1, l16 && e16 && memmem(l16, (size_t)(e16 - l16), "导入槽 nnTestImport", strlen("导入槽 nnTestImport")) != NULL);
+      eq("⑫ x17 处 12 条指令（首条 [ ]）", 1, strstr(out, "跳到空地址：x17 处 subsdk0+0x2000 起 12 条指令：[d503201f] d503201f d503201f d503201f d503201f d503201f d503201f d503201f d503201f d503201f d503201f d503201f\n") != NULL);
+      eq("⑫ 落在模块的寄存器里有 x9 = subsdk0+0x3000", 1, strstr(out, " x9=subsdk0+0x3000") != NULL); }
     if (bad) { printf("✗ t_crash：%d/%d 项不符\n", bad, n); return 1; }
-    printf("✓ t_crash：%d 项崩溃现场全符（回溯好链、坏指针不二次缺页、未映射起点、两段式第一段先落盘、两线程同时崩两份现场都在、调用点反查导入名）\n", n);
+    printf("✓ t_crash：%d 项崩溃现场全符（回溯好链、坏指针不二次缺页、未映射起点、两段式第一段先落盘、两线程同时崩两份现场都在、调用点反查导入名、崩溃行带最近绑定管线）\n", n);
     return 0;
 }

@@ -84,6 +84,8 @@ static void par_check_dead_write(void) {   // 起局（打开归档目录时）�
 static _Atomic uint64_t g_par_compiled;   // 真现编的管线条数（不从随包 / 本机归档取；归档关着也计）：加载页剩余时间按它的速率估（loadprog.c）
 static const char *g_par_harvest;                                        // S2A_PSO_HARVEST: the folder the harvest writes into (nvn_pso_harvest); writes at once instead of noting
 static _Atomic uint64_t g_par_hits, g_par_misses, g_par_written, g_par_write_failed, g_par_stale, g_par_ga_removed;
+static _Atomic int g_par_refused_logs;   // Metal 不收进归档的管线列了几次（par_write_batch，前 2 次）
+static _Atomic uint64_t g_par_refused;   // Metal 不收进归档的管线条数（不算写盘失败）
 static _Atomic uint64_t g_par_ser_failed;   // 序列化没成的批（Metal 返回失败；它的 error 不读，见 par_write_batch）
 static __thread int par_write_in_place;                                  // the prewarm's threads: what they compile is noted for writing (par_flush_bg)
 static NSMutableArray *g_par_todo;                                       // @[key, descriptor] noted by the prewarm, written beside it (par_writer)
@@ -394,7 +396,7 @@ static void par_write_batch(NSArray<NSArray *> *items) {
     if (!todo.count) return;
     NSString *name = [NSString stringWithFormat:@"batch-%llx-%d.metalarchive", (unsigned long long)clock_gettime_nsec_np(CLOCK_REALTIME), getpid()];
     NSString *path = [g_par_dir stringByAppendingPathComponent:name], *temp = [path stringByAppendingString:@".tmp"];
-    NSMutableArray<NSString *> *keys = [NSMutableArray array]; NSError *e = nil; BOOL ok = NO;
+    NSMutableArray<NSString *> *keys = [NSMutableArray array]; NSMutableArray<NSArray *> *refused = [NSMutableArray array]; NSError *e = nil; BOOL ok = NO;
     pthread_mutex_lock(&g_par_wmu); int lk = par_ga_lock();
     NSSet<NSString *> *before = par_ga_list(0);
     // #618：已在收局就不写（par_may_write）
@@ -405,7 +407,15 @@ static void par_write_batch(NSArray<NSArray *> *items) {
         //   Metal 在失败路径交回的 error 指针返回那一刻就已失效，读它（哪怕只是 ARC 的写回 retain）就崩。失败只看返回值、计数（g_par_ser_failed），这一批下次再写
         for (NSArray *it in todo) { id desc = it[1];
             BOOL one = a && ([desc isKindOfClass:MTLRenderPipelineDescriptor.class] ? [a addRenderPipelineFunctionsWithDescriptor:desc error:nil] : [desc isKindOfClass:MTLMeshRenderPipelineDescriptor.class] ? [a addMeshRenderPipelineFunctionsWithDescriptor:desc error:nil] : [a addComputePipelineFunctionsWithDescriptor:desc error:nil]);
-            if (one) [keys addObject:it[0]]; else atomic_fetch_add(&g_par_write_failed, 1); }
+            if (one) [keys addObject:it[0]]; else { [refused addObject:it]; atomic_fetch_add(&g_par_refused, 1); } }
+        // Metal 不收进归档的管线（12-05 D-G632 复测局，iPhone 每局 2 条：原先整批被拒时报成红行「写不进这一批（0 条）：序列化或改名 / 索引失败」，都不是）。
+        //   诊断局读到的 Metal 原因：片元写深度、管线没有深度附件（depthAttachmentPixelFormat is not valid and shader writes to depth）——Switch 上合法（没有深度缓冲、
+        //   写的深度丢掉），运行时照样建得出、画得对，只是归档按规则不收，这几条每局在后台预热里再编（提交线程首遇现建 0 条）。不是写盘缺陷：不报红、不计写盘失败，
+        //   前 2 次列出是哪几条（同崩溃现场格式），error 照旧不取（见上）
+        if (refused.count && atomic_fetch_add(&g_par_refused_logs, 1) < 2) {
+            char buf[3072]; size_t bn = par_crumb_fill(buf, sizeof buf, name, refused, g_par_dir, temp);
+            MLOG("pipeline archive: Metal does not archive %lu of %lu pipelines in this batch (e.g. a fragment shader that writes depth with no depth attachment): they are built again in each run's prewarm; %lu archived:\n%.*s",
+                 (unsigned long)refused.count, (unsigned long)todo.count, (unsigned long)keys.count, (int)bn, buf); }
         BOOL ser = YES;
         if (keys.count) { atomic_store(&g_par_crumb_n, par_crumb_fill(g_par_crumb, sizeof g_par_crumb, name, todo, g_par_dir, temp)); g_par_ser_thr = pthread_self(); atomic_store(&g_par_in_ser, 1);
                           ser = par_serialize(a, temp); atomic_store(&g_par_in_ser, 0); }
@@ -420,7 +430,7 @@ static void par_write_batch(NSArray<NSArray *> *items) {
     }
     par_ga_unlock(lk); pthread_mutex_unlock(&g_par_wmu);
     if (!ok) { unlink(temp.fileSystemRepresentation);
-               if (atomic_fetch_add(&g_par_write_failed, 1) < 4) MLOG("【红】 pipeline archive: cannot write the batch %s (%lu pipelines): %s (serializations failed so far %llu)", name.UTF8String, (unsigned long)keys.count, e ? e.localizedDescription.UTF8String : "serializing failed (Metal's error not read), or rename / index failed", (unsigned long long)atomic_load(&g_par_ser_failed)); return; }
+               if (keys.count && atomic_fetch_add(&g_par_write_failed, 1) < 4) MLOG("【红】 pipeline archive: cannot write the batch %s (%lu pipelines): %s (serializations failed so far %llu)", name.UTF8String, (unsigned long)keys.count, e ? e.localizedDescription.UTF8String : "serializing failed (Metal's error not read), or rename / index failed", (unsigned long long)atomic_load(&g_par_ser_failed)); return; }
     pthread_mutex_lock(&g_par_mu); for (NSString *k in keys) { g_par_bmap[k] = name; [g_par_have addObject:k]; } pthread_mutex_unlock(&g_par_mu);
     atomic_fetch_add(&g_par_written, keys.count);
 }
@@ -468,8 +478,8 @@ static void pb_footprint_line(uint64_t built, uint64_t hit, uint64_t compiled); 
 static void par_count(int hit) {
     uint64_t h = hit ? atomic_fetch_add(&g_par_hits, 1) + 1 : atomic_load(&g_par_hits), m = hit ? atomic_load(&g_par_misses) : atomic_fetch_add(&g_par_misses, 1) + 1;
     if (!((h + m) & 255)) pb_footprint_line(h + m, h, m);
-    if (!((h + m) & (h + m - 1)) && h + m >= 256) MLOG("pipeline archive: %llu builds, %llu from the archive, %llu compiled; %llu written this run, %llu stale files rewritten; %llu waited for the same key another thread was building (%.1f ms in all)",
-                                                      (unsigned long long)(h + m), (unsigned long long)h, (unsigned long long)m, (unsigned long long)atomic_load(&g_par_written), (unsigned long long)atomic_load(&g_par_stale),
+    if (!((h + m) & (h + m - 1)) && h + m >= 256) MLOG("pipeline archive: %llu builds, %llu from the archive, %llu compiled; %llu written this run, %llu not archivable (Metal refused), %llu stale files rewritten; %llu waited for the same key another thread was building (%.1f ms in all)",
+                                                      (unsigned long long)(h + m), (unsigned long long)h, (unsigned long long)m, (unsigned long long)atomic_load(&g_par_written), (unsigned long long)atomic_load(&g_par_refused), (unsigned long long)atomic_load(&g_par_stale),
                                                       (unsigned long long)atomic_load(&g_par_dedup), atomic_load(&g_par_dedup_ns) / 1e6);
 }
 // 在途去重（11-05 能耗线）：同一归档键同时只编一次。预热工人（warm_task，utility QoS）、提交线程（pso_get_ 首遇）、并行预编都经 par_render / par_compute；

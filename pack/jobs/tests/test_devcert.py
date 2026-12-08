@@ -73,6 +73,18 @@ class Parse(unittest.TestCase):
             with self.subTest(appid=appid):
                 self.assertEqual(devcert.bundle_id(devcert.parse_profile(profile(appid)), gid), want)
 
+    def test_keep_original_bundle_only_for_explicit_standalone(self):
+        # #2714 keep：显式描述文件的独立 App 保留组装时的原包名 io.s2arm.games.app.<程序号小写>、算「能自己定」，签名 App ID = 团队号.原包名；
+        #   反例：通配 / 前缀通配本来就按款各起包名，keep 不改；不给 gid（通用壳）keep 不起作用，显式仍只有那一个
+        gid = "0100ABCD0000E000"
+        explicit = devcert.parse_profile(profile(f"{TEAM}.com.foo.bar"))
+        self.assertEqual(devcert.bundle_id(explicit, gid, keep=True), ("io.s2arm.games.app.0100abcd0000e000", True))
+        self.assertEqual(devcert.entitlements(explicit, "io.s2arm.games.app.0100abcd0000e000")["application-identifier"], f"{TEAM}.io.s2arm.games.app.0100abcd0000e000")
+        self.assertEqual(devcert.bundle_id(explicit, keep=True), ("com.foo.bar", False))
+        for appid, want in ((f"{TEAM}.*", ("io.s2arm.games.abcde12345.0100abcd0000e000", True)), (f"{TEAM}.com.foo.*", ("com.foo.s2arm.0100abcd0000e000", True))):
+            with self.subTest(appid=appid):
+                self.assertEqual(devcert.bundle_id(devcert.parse_profile(profile(appid)), gid, keep=True), want)
+
     def test_entitlements_are_profile_intersection(self):
         # 描述文件只开了提高内存上限：签进去的只有身份三项 + 这一项；钥匙串组等 S2Arm 不要的不带
         p = devcert.parse_profile(profile(ents={EVA: None}))

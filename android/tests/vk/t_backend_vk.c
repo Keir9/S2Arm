@@ -302,6 +302,19 @@ VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkCreatePipelineCache(VkDevice device, con
     return r;
 }
 VKAPI_ATTR VkResult VKAPI_CALL __real_vkGetPipelineCacheData(VkDevice, VkPipelineCache, size_t *, void *);
+// Mesa 26.2.0–26.2.7 的 lavapipe（Ubuntu 26.04 的 26.2.4 即是，12-02 起 GitHub android-vk 用它）取数据时写满 32 字节文件头，
+//   却把 *pDataSize 回成 20（lvp_GetPipelineCacheData 写死 5 * sizeof(uint32_t)，26.2.8 改回头长度）：比文件头自己声明的头长度还短，
+//   违反规范（数据以 VkPipelineCacheHeaderVersionOne 开头）。这里按文件头第一个 u32 把回报的大小补回实写的长度，
+//   让用例看到的是符合规范的驱动：被测后端拿到的是按规范补回后的长度，真机驱动不会走到这个分支。
+static VkResult plc_real_get(VkDevice device, VkPipelineCache cache, size_t *size, void *data) {
+    size_t cap = data ? *size : 0;
+    VkResult r = __real_vkGetPipelineCacheData(device, cache, size, data);
+    if (data && r == VK_SUCCESS && *size >= 4) {
+        uint32_t hs; memcpy(&hs, data, sizeof hs);
+        if (hs >= 16 && hs > *size && hs <= cap) *size = hs;
+    }
+    return r;
+}
 VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkGetPipelineCacheData(VkDevice device, VkPipelineCache cache, size_t *size, void *data) {
     size_t extra = g_plc_extra;
     size_t per_pipe = g_plc_per_pipe;
@@ -309,7 +322,7 @@ VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkGetPipelineCacheData(VkDevice device, Vk
         extra += per_pipe * (size_t)(__atomic_load_n(&g_plc_rec.gp, __ATOMIC_RELAXED) + __atomic_load_n(&g_plc_rec.cp, __ATOMIC_RELAXED) - g_plc_pipe_base);
     VkResult r;
     if (!extra) {
-        r = __real_vkGetPipelineCacheData(device, cache, size, data);
+        r = plc_real_get(device, cache, size, data);
         if (data && r == VK_SUCCESS) __atomic_store_n(&g_plc_rec.last_data, *size, __ATOMIC_RELAXED);   // C89：局中补写在建管线的线程里取数据，两个线程同时建管线时这里会并发
         return r;
     }
@@ -318,7 +331,7 @@ VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkGetPipelineCacheData(VkDevice device, Vk
     if (r != VK_SUCCESS) return r;
     if (!data) { *size = rs + extra; return VK_SUCCESS; }
     size_t cap = *size, w = cap < rs ? cap : rs;
-    r = __real_vkGetPipelineCacheData(device, cache, &w, data);
+    r = plc_real_get(device, cache, &w, data);
     if (r != VK_SUCCESS && r != VK_INCOMPLETE) return r;
     size_t fill = 0;
     if (w == rs) { fill = cap - w < extra ? cap - w : extra; memset((char *)data + rs, 0xA5, fill); }
@@ -436,6 +449,7 @@ extern uint32_t nvn_gpu_vk_test_cmd_refseen_hits(nvn_gpu_cmd c);   // #1194：�
 extern void nvn_gpu_vk_test_ref_seen(int on);               // #1194：对照档：0 = 备忘关（每次都走原路径），1 = 产品行为
 extern void nvn_gpu_vk_test_emit_counts(nvn_gpu_cmd c, uint32_t out[9]);   // #708：管线、视口、裁剪、混合常量、模板、深度偏移、顶点缓冲、索引缓冲、push 各录了几次
 extern void nvn_gpu_vk_test_set_fault(int mode);
+extern void nvn_gpu_vk_test_device_lost(int on);
 extern void nvn_gpu_vk_test_diag_timing(int on, uint64_t draw_log_ns);   // C207：直接开 / 关诊断计时，并改逐笔读数的周期（0 = 还原 5 秒）
 extern void nvn_gpu_vk_test_fail_fence(uint64_t signal);
 extern void nvn_gpu_vk_test_delay_segment(uint64_t signal, uint32_t ms);
@@ -1660,6 +1674,12 @@ static void c71_present(void) {
         while (nanosleep(&pause, &pause) && errno == EINTR) {}
     }
 
+    // 设备丢失：取图返回 E_DEVICE（终态），不能当「没有空闲图」的 E_TIMEOUT——上屏层按超时会悄悄丢帧、一行报错都没有
+    { nvn_gpu_drawable dl; memset(&dl, 0, sizeof dl);
+      nvn_gpu_vk_test_device_lost(1);
+      r = nvn_gpu_drawable_acquire(sf, 1000000000ull, NULL, &dl, &e);
+      nvn_gpu_vk_test_device_lost(0);
+      CHECK(r.code == NVN_GPU_E_DEVICE && !dl.token, "C71 设备丢失后取图应 E_DEVICE，得 %d %s", r.code, e.why); }
     // 取了不呈现：交回后下一次取到的是同一张
     nvn_gpu_drawable a, b; memset(&a, 0, sizeof a); memset(&b, 0, sizeof b);
     CHECK(OK(nvn_gpu_drawable_acquire(sf, 1000000000ull, NULL, &a, &e)), "C71 acquire 2：%d %s", e.rc.code, e.why);
@@ -1924,9 +1944,11 @@ static void c193_bc_readback_rejected(void) {
     nvn_gpu_tex_release(bc); nvn_gpu_buf_release(rb, NULL, NULL);
 }
 
-// 等段释放（工作线程在完成后回收段的临时资源）：最多 2 秒，看解码临时图归零。
+// 等段释放（工作线程在完成后回收段的临时资源）：最多 2 秒，看解码临时图归零。段释放时临时资源回复用池（nvk_bc_pool_mb），
+//   池里闲着的项不算悬空：每轮先清池再数（段还没释放的项不在池里，清不掉）。
 static int bc_track_wait_drained(void) {
     for (int i = 0; i < 2000; i++) {
+        nvn_vk_bc_pool_trim();
         pthread_mutex_lock(&g_bc_track_mu); int live = g_bc_img_live; pthread_mutex_unlock(&g_bc_track_mu);
         if (!live) return 1;
         struct timespec ts = {0, 1000000}; nanosleep(&ts, NULL);
@@ -1946,6 +1968,7 @@ static void c196_bc_abort_reclaim(void) {
     nvn_gpu_tex_upload(c, bc, 0, 0, NULL, red, 8, 8);
     CHECK(g_bc_img_live == 2, "C196 ① 上传后段内持有临时图 + 解码输入图 2 张，实得 %d", g_bc_img_live);
     nvn_gpu_cmd_abort(c);
+    nvn_vk_bc_pool_trim();   // 放弃的段把临时资源放回复用池：清掉池里闲着的，剩下的才是悬空
     CHECK(g_bc_img_live == 0, "C196 ① abort 后解码临时资源应全部回收，剩 %d", g_bc_img_live);
     nvn_gpu_tex_release(bc);
     nvn_gpu_err e; nvn_gpu_rc r = nvn_gpu_close(5000000000ull, &e);
@@ -6621,6 +6644,14 @@ static void c204_arm(const char *dir, int arm) {
                 for (int i = 0; i < MANY; i++) { const uint32_t k1[4] = {100u + (uint32_t)i, T_SSBO, 1, S_CS}; if (nvn_vk_dbg_dlay_get(k1, 1) != hm[i]) same = 0; }
                 CHECK(same, "C204 臂 N ① 翻倍重排之后按同样的结构再取：句柄应逐个相同");
                 C204_EQ("① 再取 300 次：全部命中", nvn_vk_dbg_dset_stat(21) - hit_before, MANY); C204_EQ("① 再取 300 次：布局表项不再增加", nvn_vk_dbg_dset_stat(19) - n1, 6 + MANY);
+                // ② 一组装多于 32 条：上限与整条管线的合并上限同为 64（原来写死 32，vs+fs 合起来 33–64 条落在同一组的管线被拒建）
+                {
+                    uint32_t kb[65 * 4];
+                    for (uint32_t i = 0; i < 65; i++) { kb[4 * i] = i; kb[4 * i + 1] = i < 8 ? T_UBO : T_SSBO; kb[4 * i + 2] = 1; kb[4 * i + 3] = S_VS | S_FS; }
+                    const uint64_t h33 = nvn_vk_dbg_dlay_get(kb, 33), h64 = nvn_vk_dbg_dlay_get(kb, 64), h65 = nvn_vk_dbg_dlay_get(kb, 65);
+                    CHECK(h33 != 0 && h64 != 0 && h33 != h64, "C204 臂 N ② 一组 33 条 / 64 条都应建得出、且是不同句柄：%llx / %llx", (unsigned long long)h33, (unsigned long long)h64);
+                    CHECK(h65 == 0, "C204 臂 N ② 一组 65 条超过上限应拒：%llx", (unsigned long long)h65);
+                }
             }
         } else if (arm == 7) {
             nvn_vk_dbg_dset_cap(15);
@@ -10269,6 +10300,7 @@ static void c697_bc4_3d(void) {
                                       NVN_GPU_TEX_SAMPLED | NVN_GPU_TEX_CPU_UPLOAD);
     nvn_gpu_tex plain = NULL; nvn_gpu_buf rb = NULL;
     if (!bc) return; // 基线必须红在真实 tex_create，不继续使用空句柄。
+    bc_track_reset(); g_bc_track = 1;   // 数段内解码临时图：注入循环前要等第 1 段把它们放回复用池再清掉（见下）
     plain = make_tex_3d_levels(7, 5, 4, 3, NVN_FORMAT_R8, NVN_GPU_TEX_SAMPLED);
     rb = make_buf(436, NVN_GPU_MEM_SHARED, NULL);
     if (!plain || !rb) goto done;
@@ -10296,8 +10328,13 @@ static void c697_bc4_3d(void) {
     if (!OK(rc)) goto done;
     rc = nvn_gpu_fence_wait(1, S2A_TEST_FENCE_NS, &e);
     CHECK(OK(rc), "C697 BC4 3D wait：%s", e.why); if (!OK(rc)) goto done;
+    // 第 1 段的临时资源由工作线程在段释放时放回复用池，这一步晚于 fence：fence_wait 返回后立刻清池可能清个空，
+    //   随后它们才进池，下面第一轮上传池命中、不新建临时图，注入点落空（12-06 main 红：只红第 2 片、第 3 片照常）。等临时图归零（每轮清池）再进循环。
+    CHECK(bc_track_wait_drained(), "C697 BC4 第 1 段的解码临时资源 2 秒内没放回复用池，剩 %d", g_bc_img_live);
     // 后片分配失败：前面切片的解码与目标图拷贝都还在待提交段中，abort 不得改旧内容。
+    //   每轮先清复用池：前面几段的临时资源在池里，不清的话后面切片池命中、不新建，注入点（第 N 张临时图）落空。
     for (int fail_at = 2; fail_at <= 3; fail_at++) {
+        nvn_vk_bc_pool_trim();   // 每轮都清：上一轮放弃的段也把临时资源放回了池
         c = begin_cmd(); g_bc4_temp_seen = 0; g_bc4_fail_temp = fail_at;
         nvn_gpu_tex_upload(c, bc, 0, 0, NULL, blocks, 24, 184);
         g_bc4_fail_temp = 0;
@@ -10397,6 +10434,7 @@ static void c697_bc4_3d(void) {
         if (cmp) nvn_gpu_buf_release(cmp, NULL, NULL);
     }
 done:
+    g_bc_track = 0;
     if (bc) nvn_gpu_tex_release(bc);
     if (plain) nvn_gpu_tex_release(plain);
     if (rb) nvn_gpu_buf_release(rb, NULL, NULL);

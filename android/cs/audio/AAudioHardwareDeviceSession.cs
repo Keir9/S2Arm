@@ -109,7 +109,6 @@ namespace S2A.Audio.AAudio
                     }
 
                     AAudioSink.s2a_aaudio_service(_sink);
-                    AAudioSink.s2a_aaudio_set_volume(_sink, Math.Clamp(_volume * _driver.Volume, 0f, 1f));
                     FeedLocked();
                     AAudioSink.Stats stats;
                     AAudioSink.s2a_aaudio_stats(_sink, &stats);
@@ -158,9 +157,40 @@ namespace S2A.Audio.AAudio
             }
         }
 
+        // The ring applies its volume when the callback reads (native/pcm_ring.c), so it is set before
+        // every write: samples a game queues go out at the volume chosen when they were queued.
+        // Game volume (S2Arm, per game, as on iOS): runtime/src/game_volume.c holds 0-100, set from
+        // S2A_AUDIO_VOLUME at start and by S2A_AudioSetVolume from the in-game menu. 100 is a factor of
+        // exactly 1, and the ring skips scaling at 1, so the output is unchanged when it was never set.
+        private void ApplyVolumeLocked()
+        {
+            AAudioSink.s2a_aaudio_set_volume(_sink, Math.Clamp(_volume * _driver.Volume * GameVolume(), 0f, 1f));
+        }
+
+        private static bool _gameVolumeMissing;
+
+        private static float GameVolume()
+        {
+            if (_gameVolumeMissing)
+            {
+                return 1f;
+            }
+
+            try
+            {
+                return Math.Clamp(AAudioSink.s2a_audio_volume(), 0, 100) / 100f;
+            }
+            catch (EntryPointNotFoundException)
+            {
+                _gameVolumeMissing = true;   // a host library without game_volume.c (the single library links it)
+                return 1f;
+            }
+        }
+
         // Move queued samples into the ring while it has room (whole frames only).
         private void FeedLocked()
         {
+            ApplyVolumeLocked();
             Span<byte> chunk = stackalloc byte[4096];
             while (true)
             {

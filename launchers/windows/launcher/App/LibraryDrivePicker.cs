@@ -49,7 +49,8 @@ public sealed partial class EnvironmentWindow
             try
             {
                 if (!d.IsReady || d.DriveType is not (DriveType.Fixed or DriveType.Removable)) continue;
-                if (d.DriveFormat is not ("NTFS" or "ReFS")) continue;
+                // Windows 只列能放库的 NTFS / ReFS；Linux 的 ext4 / btrfs / xfs 都能放，不再按格式筛。
+                if (OperatingSystem.IsWindows() && d.DriveFormat is not ("NTFS" or "ReFS")) continue;
                 list.Add((d.RootDirectory.FullName, d.DriveFormat, d.AvailableFreeSpace));
             }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }   // 读不了的盘不列

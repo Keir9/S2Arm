@@ -179,6 +179,21 @@ import S2ArmAppleAdapter
         XCTAssertEqual(m.consoleActions(m.consolePhone!).first, .updateShell)
     }
 
+    func testSameAppleIdOtherComputerGetsUpdateShell() throws {
+        // #2461：同一个 Apple ID 在另一台电脑上用启动器装的——作业标 sameAccount、actions 前面加 updateShell；只有这种才放出「更新 S2Arm」
+        let o = PhoneOverview(result: ["phones": [
+            ["device": "ALT-1", "installed": true, "installedBy": "external", "bundleId": alt, "shellCurrent": NSNull(), "signMode": "appleId", "sameAccount": true,
+             "online": "usb", "actions": ["updateShell", "exportShellIpa", "pushS2arm", "exportS2arm", "handOverIdentity"]]]])
+        XCTAssertEqual(o?.phones.first?.sameAccount, true)
+        let m = try makeModel()
+        m.phoneOverview = o
+        XCTAssertEqual(m.consoleStatus(now: now), .sameAccountApp)
+        XCTAssertEqual(m.consoleActions(m.consolePhone!), [.updateShell] + externalFour, "主按钮是更新 S2Arm，其余照别的工具那一套")
+        m.phoneOverview = PhoneOverview(phones: [externalPhone(actions: ["updateShell", "installShell", "renewShell", "handOverIdentity"])])
+        XCTAssertEqual(m.consoleActions(m.consolePhone!), [.handOverIdentity], "没标 sameAccount：作业就算给了更新也不出")
+        XCTAssertEqual(m.consoleStatus(now: now), .externalApp)
+    }
+
     func testControlStatePhoneConsoleSameSourceAsUI() throws {
         let m = try makeModel()
         let o = PhoneOverview(phones: [externalPhone(), phone(device: "P1"), phone(installed: false, device: "NEW")])

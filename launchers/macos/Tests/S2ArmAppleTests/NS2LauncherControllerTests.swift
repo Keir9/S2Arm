@@ -253,6 +253,21 @@ final class NS2LauncherControllerTests: XCTestCase {
         XCTAssertTrue(controller.flashingPlayers.isEmpty, "0.6 秒后熄")
     }
 
+    /// #2697：报 0x2009 的分体手柄半只按设备信息认机身；兜底列表去掉已按一代半只认的设备
+    func testGen1BodyFromDeviceInfo() {
+        var r = [UInt8](repeating: 0, count: 20); r[0] = 0x21; r[13] = 0x82; r[14] = 0x02; r[15] = 0x04; r[16] = 0x33
+        r[17] = 1; XCTAssertEqual(Gen1HIDWatcher.bodySide(report: r), 0, "机身 1 → 左只")
+        r[17] = 2; XCTAssertEqual(Gen1HIDWatcher.bodySide(report: r), 1, "机身 2 → 右只")
+        r[17] = 3; XCTAssertEqual(Gen1HIDWatcher.bodySide(report: r), 2, "机身 3 → Pro（不算一代）")
+        r[14] = 0x10; XCTAssertNil(Gen1HIDWatcher.bodySide(report: r), "别的子命令应答不认")
+        r[14] = 0x02; r[13] = 0x02; XCTAssertNil(Gen1HIDWatcher.bodySide(report: r), "应答失败不认")
+        XCTAssertNil(Gen1HIDWatcher.bodySide(report: Array(r.prefix(17))), "太短不认")
+        let devices = [HIDFallbackPads.Device(name: "Pro Controller", id: "aa"), HIDFallbackPads.Device(name: "Pro Controller", id: "bb"),
+                       HIDFallbackPads.Device(name: "Stadia Controller", id: nil)]
+        XCTAssertEqual(HIDFallbackPads.names(devices, gen1: ["aa"]), ["Pro Controller", "Stadia Controller"], "认成一代半只的那只不再列成 Pro")
+        XCTAssertEqual(HIDFallbackPads.names(devices, gen1: []), ["Pro Controller", "Pro Controller", "Stadia Controller"], "没认出的照列")
+    }
+
     func testGen1ButtonsFromReport() {
         // 一代 Joy-Con 报告里按着的键：全报告 0x30 第 3–5 字节；简单报告 0x3F 第 1–2 字节 + 方向（8 = 没按）
         var full = [UInt8](repeating: 0, count: 49); full[0] = 0x30

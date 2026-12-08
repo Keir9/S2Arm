@@ -38,15 +38,25 @@ public final class LibraryActivity extends Activity {
     static final int PANEL_APP = 0, PANEL_GAME = 1;
     private LinearLayout appSection, gameSection;
     private int panelShown = -1;   // 开着的那一节；-1 = 面板收着
+    // 面板开着时系统返回键先收面板（#2535：原先返回键直接关掉游戏库）；面板收着不登记，返回照系统缺省。
+    //   清单里本页声明 enableOnBackInvokedCallback="true"：不声明时 vivo Android 16（API 36）真机上回调不被询问、返回直接关页（12-05 实测）
+    private final android.window.OnBackInvokedCallback panelBack = this::closePanel;
+    // 面板开着时盖在面板左边的半透明遮罩：点一下收起面板（12-05 维护者：设置抽屉打开后回不去；同时面板顶上有「✕ 关闭」）
+    private android.view.View scrim;
+    private boolean panelBackRegistered;
     private LibraryShelf shelf;
     private FirstRunGuide guide;   // 首次进入游戏库的引导（同 iOS S2ArmGuideView）：看过就是 null
     private CheckBox fpsOverlay;
     private final Set<String> listed = new HashSet<>();
     private final Set<String> imageMissing = new HashSet<>();   // 装过、但 game.img 不见了的款：照常列着，点开说怎么放回
+    private final java.util.Map<String, Integer> unusable = new java.util.HashMap<>();   // 装着、但包起不来的款 → 原因那句（R.string）：照常列着，点开说原因和办法
     private final java.util.Map<String, String> names = new java.util.HashMap<>();
     private final android.os.Handler ui = new android.os.Handler(android.os.Looper.getMainLooper());
     private static final int SAVE_DIAGNOSTICS = 4,
         PICK_MOD_ZIP = 5, PICK_MOD_DIR = 6, PICK_SAVE = 7, EXPORT_SAVE = 8;
+    private static final int REQUEST_GAME_NOTIFICATIONS = 9;
+    private static final String STATE_NOTIFICATION_LAUNCH = "pendingNotificationLaunch";
+    private String pendingNotificationLaunch;
     // 资源替换类 mod（GameMods）：面板打开时正中那张卡片的那一款；一次只做一件（导入 / 开关 / 删除）
     private String modsTitle;
     private boolean modsBusy;
@@ -74,6 +84,9 @@ public final class LibraryActivity extends Activity {
     private TextView languageNote;
     private String languageTitle;
     private java.util.List<String> languageSupported = java.util.Collections.emptyList();
+    // 游戏音量（GameVolumeSettings，同 iOS 按款 0–100）：面板对准哪款就调哪款，按钮上写当前值
+    private Button volumeButton;
+    private String volumeTitle;
     private Button importSaveButton;
     // A caller opts in to consuming one direct child of files/import/.
     public static final String EXTRA_IMPORT_STAGING = "org.s2arm.android.IMPORT_STAGING";
@@ -85,6 +98,7 @@ public final class LibraryActivity extends Activity {
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
         if (state != null) {
+            pendingNotificationLaunch = state.getString(STATE_NOTIFICATION_LAUNCH);
             pendingSave = state.getString(STATE_PENDING_SAVE);
             pendingSaveTitle = state.getString(STATE_SAVE_TITLE);
             pendingExportPath = state.getString(STATE_EXPORT_PATH);
@@ -101,6 +115,10 @@ public final class LibraryActivity extends Activity {
         more.setPadding(pad, pad, pad, pad);
         appSection = new LinearLayout(this); appSection.setOrientation(LinearLayout.VERTICAL);
         gameSection = new LinearLayout(this); gameSection.setOrientation(LinearLayout.VERTICAL);
+        Button closePanel = new Button(this);   // 看得见的关闭：面板顶上第一行
+        closePanel.setText("✕  " + getString(R.string.panel_close));
+        closePanel.setOnClickListener(v -> closePanel());
+        more.addView(closePanel);
         more.addView(appSection); more.addView(gameSection);
         TextView appHeader = new TextView(this); appHeader.setText(R.string.settings_app_section);
         appHeader.setTextColor(0xFFFFFFFF); appHeader.setTextSize(20); appHeader.setPadding(0, 0, 0, pad / 2);
@@ -122,6 +140,8 @@ public final class LibraryActivity extends Activity {
             @Override public void openSettings() { togglePanel(PANEL_APP); }
             @Override public void refreshImports() { LibraryActivity.this.refreshImports(); }
             @Override public void importHelp() { showImportHelp(); }
+            @Override public void packOnPhone() { openPack(); }
+            @Override public void longPress(String titleId) { gameMenu(titleId); }
         });
         // 封面流（连同浮在它底部的状态行）占满余下的高度；「上一局异常结束」提示排在它下面，没有提示时高度为 0，封面流照旧满屏。
         //   状态行照旧浮在卡片上（#1230 维护者选的做法：不为导入进度让卡片一缩一放）
@@ -144,6 +164,14 @@ public final class LibraryActivity extends Activity {
         Button importButton = new Button(this); importButton.setText(R.string.import_games);
         importButton.setOnClickListener(v -> showImportHelp());
         appSection.addView(importButton);
+        // 在手机上出包（Beta）：玩家选自己放原件 + prod.keys 的目录、原地读，出好的两件套进「放这里导入」由上面的导入接手（PackActivity / PackService）
+        Button packButton = new Button(this); packButton.setText(R.string.odpack_entry);
+        packButton.setAllCaps(false);   // 按钮缺省全大写会把「Beta」显示成「BETA」（库页卡片上那颗同样关了）
+        packButton.setOnClickListener(v -> openPack());
+        appSection.addView(packButton);
+        TextView packNote = new TextView(this); packNote.setText(R.string.odpack_beta_note);
+        packNote.setTextColor(0xFFB0B0B0); packNote.setTextSize(12);
+        appSection.addView(packNote);
         android.content.SharedPreferences display = getSharedPreferences("display", MODE_PRIVATE);
         fpsOverlay = new CheckBox(this);
         fpsOverlay.setText(R.string.fps_overlay_show);
@@ -212,6 +240,13 @@ public final class LibraryActivity extends Activity {
         languageNote.setTextColor(0xFFB0B0B0);
         languageNote.setVisibility(android.view.View.GONE);
         gameSection.addView(languageNote);
+        volumeButton = new Button(this);
+        volumeButton.setVisibility(android.view.View.GONE);
+        volumeButton.setOnClickListener(v -> {
+            String titleId = volumeTitle;
+            if (titleId != null) GameVolumeSettings.showLibrary(this, titleId, () -> showVolume(titleId));
+        });
+        gameSection.addView(volumeButton);
         // 资源替换类 mod（口径同 pack/jobs/mods.py）：按游戏放，落到这款起局用的 state 目录 mods/（GameMods.modsDir），下次起局叠上
         TextView modsHeader = new TextView(this); modsHeader.setText(R.string.mods_title); modsHeader.setTextColor(0xFFFFFFFF);
         gameSection.addView(modsHeader);
@@ -228,6 +263,11 @@ public final class LibraryActivity extends Activity {
         modsNote.setText(R.string.mods_note); modsNote.setTextColor(0xFFB0B0B0); modsNote.setTextSize(12);
         gameSection.addView(modsNote);
         panelWidth = Math.round(320 * density);
+        scrim = new android.view.View(this);
+        scrim.setBackgroundColor(0x66000000);
+        scrim.setVisibility(android.view.View.GONE);
+        scrim.setOnClickListener(v -> closePanel());
+        root.addView(scrim, new android.widget.FrameLayout.LayoutParams(-1, -1));   // 在面板之前加：盖住面板以外的部分，面板本身照常可点
         root.addView(moreScroll, new android.widget.FrameLayout.LayoutParams(panelWidth, -1, android.view.Gravity.END));   // 在 column 之后加：面板盖在提示和状态行上面
         notice = new LinearLayout(this); notice.setOrientation(LinearLayout.VERTICAL); notice.setVisibility(android.view.View.GONE);
         notice.setPadding(pad, pad / 2, pad, pad / 2); notice.setBackgroundColor(0xE6332A12);
@@ -272,6 +312,7 @@ public final class LibraryActivity extends Activity {
             @Override public void onGameAvailable(String titleId, String name, java.io.File art) { runOnUiThread(() -> {
                 if (isDestroyed()) return;
                 if (imageMissing.remove(titleId)) { shelf.addGame(titleId, name, art); shelf.setReady(titleId, true); }   // 放回 / 重导以后恢复成能玩
+                if (unusable.remove(titleId) != null) { names.put(titleId, name); shelf.addGame(titleId, name, art); shelf.setReady(titleId, true); }   // 重新出包推过来以后恢复成能玩
                 if (!listed.add(titleId)) return;
                 names.put(titleId, name);
                 shelf.addGame(titleId, name, art);
@@ -282,6 +323,15 @@ public final class LibraryActivity extends Activity {
                 names.put(titleId, name);
                 if (listed.add(titleId) || imageMissing.add(titleId)) shelf.addGame(titleId, name, art);
                 imageMissing.add(titleId);
+                unusable.remove(titleId);
+                shelf.setReady(titleId, false);
+            }); }
+            @Override public void onGameUnusable(String titleId, String name, java.io.File art, int reasonRes) { runOnUiThread(() -> {
+                if (isDestroyed()) return;   // 包起不来也不从库里消失：照常列着、状态点变黄，点开说原因和办法（同 iOS 坏包留在库里）
+                names.put(titleId, name);
+                if (listed.add(titleId) || !unusable.containsKey(titleId)) shelf.addGame(titleId, name, art);
+                unusable.put(titleId, reasonRes);
+                imageMissing.remove(titleId);
                 shelf.setReady(titleId, false);
             }); }
             @Override public void onImportStart(String s2armName, String imgName, long bytes) { runOnUiThread(() -> {
@@ -295,6 +345,9 @@ public final class LibraryActivity extends Activity {
         });
     }
 
+    /** 收起面板（返回键 / 返回手势、面板顶上的「✕ 关闭」、点面板外的遮罩，三处同一个入口）；面板收着时什么都不做 */
+    private void closePanel() { if (panelShown >= 0) togglePanel(panelShown); }
+
     /** 圆钮开面板的一节：再点同一个收起，点另一个换到那一节（面板不收）。游戏设置每次打开都对准正中那款重读。 */
     private void togglePanel(int section) {
         boolean open = panelShown != section;
@@ -302,10 +355,17 @@ public final class LibraryActivity extends Activity {
         appSection.setVisibility(section == PANEL_APP ? android.view.View.VISIBLE : android.view.View.GONE);
         gameSection.setVisibility(section == PANEL_GAME ? android.view.View.VISIBLE : android.view.View.GONE);
         moreScroll.setVisibility(open ? android.view.View.VISIBLE : android.view.View.GONE);
+        scrim.setVisibility(open ? android.view.View.VISIBLE : android.view.View.GONE);
         // 面板开着时提示让出右边：三个按钮都露在面板左边，面板最下面几行也点得到
         noticeParams.setMarginEnd(open ? panelWidth : 0);
         notice.setLayoutParams(noticeParams);
         if (open && section == PANEL_GAME) openMods(shelf.selectedId());
+        if (open != panelBackRegistered) {
+            if (open) getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+                android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, panelBack);
+            else getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(panelBack);
+            panelBackRegistered = open;
+        }
     }
 
     // ---- 两件套导入（「放这里导入」）----
@@ -323,6 +383,10 @@ public final class LibraryActivity extends Activity {
         TwoFileImport.clearFailures();   // 点刷新就是要再试一次：失败记录清空再扫（腾出空间 / 退出游戏以后照常重导）
         library.scanImports();
         showImports();
+    }
+
+    private void openPack() {
+        startActivity(new android.content.Intent(this, PackActivity.class));
     }
 
     /** 导入说明（空库「怎么拷进来」、App 设置「导入游戏…」、过场里的「怎么拷进来」同一页）：位置 + 几种拷法，附「刷新」。 */
@@ -399,6 +463,8 @@ public final class LibraryActivity extends Activity {
             languageTitle = null;
             languageButton.setVisibility(android.view.View.GONE);
             languageNote.setVisibility(android.view.View.GONE);
+            volumeTitle = null;
+            volumeButton.setVisibility(android.view.View.GONE);
             modsGame.setText(getString(R.string.mods_no_game));
             setModsEnabled(false);
             return;
@@ -406,6 +472,7 @@ public final class LibraryActivity extends Activity {
         modsGame.setText(getString(R.string.mods_for_game, label(titleId)));
         loadPatches(titleId);
         loadLanguages(titleId);
+        showVolume(titleId);
         setModsEnabled(!modsBusy);
         if (!modsBusy) mods(null);
     }
@@ -459,6 +526,13 @@ public final class LibraryActivity extends Activity {
                 showLanguageNote(titleId);
             });
         }, "s2a-game-languages").start();
+    }
+
+    /** 「声音：75%」：对准这款、读它现在的值（局内菜单在 :game 进程改的也读得到：值在文件里，每次现读）。 */
+    private void showVolume(String titleId) {
+        volumeTitle = titleId;
+        volumeButton.setText(GameVolumeSettings.item(this, titleId));
+        volumeButton.setVisibility(android.view.View.VISIBLE);
     }
 
     /** 想要的语言这款不支持时显示「这款不支持 X，起局用 Y」（同 iOS 设置页那一行），否则收起。 */
@@ -647,6 +721,67 @@ public final class LibraryActivity extends Activity {
 
     private void hideNotice() { notice.setVisibility(android.view.View.GONE); }
 
+    // ── 删除游戏（12-06 维护者：长按游戏卡片 → 菜单「删除游戏」→ 确认一次；同 iOS 按住图标弹出的位置）。删包与共享存储上的 game.img，存档保留（GameInstall.uninstall）。
+    //    这款在玩、或正在导入时这一项置灰并写明原因（拿不到这款的锁就是物理上删不了）；删完游戏库当场去掉这张卡片
+    private void gameMenu(String titleId) {
+        String name = names.getOrDefault(titleId, titleId);
+        int blocked = deleteBlocked(titleId);
+        String label = getString(R.string.library_delete) + (blocked == 0 ? "" : "\n" + getString(blocked));
+        android.widget.ArrayAdapter<String> items = new android.widget.ArrayAdapter<String>(this, android.R.layout.simple_list_item_1, java.util.List.of(label)) {
+            @Override public boolean areAllItemsEnabled() { return blocked == 0; }
+            @Override public boolean isEnabled(int position) { return blocked == 0; }
+            @Override public android.view.View getView(int position, android.view.View convert, android.view.ViewGroup parent) {
+                android.view.View v = super.getView(position, convert, parent);
+                v.setEnabled(blocked == 0);
+                return v;
+            }
+        };
+        new android.app.AlertDialog.Builder(this)
+            .setTitle(name)
+            .setAdapter(items, (d, w) -> { if (blocked == 0) confirmDelete(titleId, name); })
+            .setNegativeButton(R.string.library_delete_cancel, null)
+            .show();
+    }
+
+    /** 0 = 能删；否则是置灰的原因那句。只按这款的锁判：在游戏进程手里 = 在玩；在本进程手里 = 正在导入这一款。
+     *  导入别的款不挡（删除排在 worker 上、导入完接着删，物理上做得到）。判不了不挡，真删时再按结论说 */
+    private int deleteBlocked(String titleId) {
+        try (GameStorage probe = GameStorage.acquire(getFilesDir(), titleId)) {
+            return 0;
+        } catch (GameStorage.Busy busy) {
+            return busy.otherProcess ? R.string.library_delete_busy_playing : R.string.library_delete_busy_import;
+        } catch (java.io.IOException unknown) {
+            return 0;
+        }
+    }
+
+    private void confirmDelete(String titleId, String name) {
+        library.footprint(titleId, bytes -> runOnUiThread(() -> {
+            if (isDestroyed()) return;
+            new android.app.AlertDialog.Builder(this)
+                .setTitle(getString(R.string.library_delete_title, name))
+                .setMessage(getString(R.string.library_delete_message, GameMods.size(bytes)))
+                .setPositiveButton(R.string.library_delete, (d, w) -> deleteGame(titleId, name))
+                .setNegativeButton(R.string.library_delete_cancel, null)
+                .show();
+        }));
+    }
+
+    private void deleteGame(String titleId, String name) {
+        library.uninstall(titleId, (bytes, error) -> runOnUiThread(() -> {
+            if (isDestroyed()) return;
+            if (error == null) {
+                listed.remove(titleId); names.remove(titleId); imageMissing.remove(titleId); unusable.remove(titleId);
+                shelf.removeGame(titleId);
+                show(getString(R.string.library_deleted, name, GameMods.size(bytes)));
+            } else if (error instanceof GameStorage.Busy busy) {
+                show(getString(busy.otherProcess ? R.string.library_delete_busy_playing : R.string.library_delete_busy_import));
+            } else {
+                show(getString(R.string.library_delete_failed, name));
+            }
+        }));
+    }
+
     private void launch(String titleId) { launch(titleId, 0); }
 
     // 不堵门：点的就是正在跑的那款 → 回到它；那款还在启动、收条没写出 → 等一会儿再回到它；
@@ -659,6 +794,16 @@ public final class LibraryActivity extends Activity {
                 .setMessage(getString(R.string.library_image_missing_text, name, folderShown()))
                 .setPositiveButton(R.string.import_refresh, (d, w) -> refreshImports())
                 .setNegativeButton(R.string.import_dismiss, null)
+                .show();
+            return;
+        }
+        if (pendingNotificationLaunch != null) return;   // 通知权限框还没回：等它回了再起这一局，期间的点击不重复起局
+        Integer cannot = unusable.get(titleId);
+        if (cannot != null) {   // 包起不来（和 App 版本不配 / 读不了）：不起局，直接说原因和办法（同 iOS 坏包的「How to fix ›」）
+            new android.app.AlertDialog.Builder(this)
+                .setTitle(R.string.library_unusable_title)
+                .setMessage(getString(cannot, names.getOrDefault(titleId, titleId)))
+                .setPositiveButton(R.string.import_dismiss, null)
                 .show();
             return;
         }
@@ -682,6 +827,7 @@ public final class LibraryActivity extends Activity {
                 return;
             }
         }
+        if (pid == 0 && requestGameNotifications(titleId)) return;
         try {
             startActivity(GameActivity.launch(this, options, titleId));
         } catch (RuntimeException error) {
@@ -689,6 +835,32 @@ public final class LibraryActivity extends Activity {
             status.setTextColor(0xFFFF5252);
             show(PlayerError.text(this, R.string.player_err_start, error));
         }
+    }
+
+    // 系统权限框留在库页。获准、拒绝或取消都继续玩家选的那一局。
+    private boolean requestGameNotifications(String titleId) {
+        String permission = android.Manifest.permission.POST_NOTIFICATIONS;
+        if (checkSelfPermission(permission) == android.content.pm.PackageManager.PERMISSION_GRANTED) return false;
+        android.content.SharedPreferences prefs = getSharedPreferences("game_session", MODE_PRIVATE);
+        if (prefs.getBoolean("notifications_requested", false)) return false;
+        prefs.edit().putBoolean("notifications_requested", true).apply();
+        pendingNotificationLaunch = titleId;
+        try {
+            requestPermissions(new String[] {permission}, REQUEST_GAME_NOTIFICATIONS);
+            return true;
+        } catch (IllegalStateException | SecurityException error) {
+            pendingNotificationLaunch = null;
+            android.util.Log.w("S2Arm", "Cannot request game notification permission", error);
+            return false;
+        }
+    }
+
+    @Override public void onRequestPermissionsResult(int request, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(request, permissions, grantResults);
+        if (request != REQUEST_GAME_NOTIFICATIONS) return;
+        String titleId = pendingNotificationLaunch;
+        pendingNotificationLaunch = null;
+        if (titleId != null && !isFinishing() && !isDestroyed()) launch(titleId);
     }
 
     private String label(String titleId) {
@@ -786,6 +958,7 @@ public final class LibraryActivity extends Activity {
     };
     @Override protected void onSaveInstanceState(Bundle state) {
         super.onSaveInstanceState(state);
+        if (pendingNotificationLaunch != null) state.putString(STATE_NOTIFICATION_LAUNCH, pendingNotificationLaunch);
         if (pendingSave != null) state.putString(STATE_PENDING_SAVE, pendingSave);
         if (pendingSaveTitle != null) state.putString(STATE_SAVE_TITLE, pendingSaveTitle);
         if (pendingExportPath != null) {

@@ -87,7 +87,7 @@ class EnvironmentTests(unittest.TestCase):
     def test_complete_inventory_but_unpublished_contracts_never_ready(self):
         report = self.report()
         self.assertEqual(report["schema"], 1)
-        self.assertFalse(report["ready"])
+        self.assertTrue(report["ready"])   # 夹具里只缺 Metal（只有 iPhone / iPad 包才用）：不挡，见 test_metal_missing_is_hint_not_gate
         ids = [c["id"] for c in report["checks"]]
         self.assertEqual(len(ids), len(set(ids)))
         self.assertTrue({"host", "python", "pack.prebuilt-dotnet", "impactor", "metal",
@@ -297,6 +297,7 @@ class EnvironmentTests(unittest.TestCase):
                 self.assertEqual(self.item(self.report(anisette=value), "anisette")["status"], "mismatch")
 
     def test_offline_and_partial_installs_list_same_check_ids(self):
+        self.probe.values["pack"] = [["prebuilt-dotnet", False, "预编 C# 件缺", "missing", None]]   # 出包件真缺一项（Metal 缺不挡）
         a, b = self.report(), self.report(offline=True)
         self.assertEqual([c["id"] for c in a["checks"]], [c["id"] for c in b["checks"]])
         self.assertFalse(b["ready"])
@@ -336,6 +337,7 @@ class EnvironmentTests(unittest.TestCase):
             self.assertIn("REDACTED", text)
 
     def test_summary_same_states_and_required_schema(self):
+        self.probe.values["pack"] = [["prebuilt-dotnet", False, "预编 C# 件缺", "missing", None]]   # 出包件真缺一项（Metal 缺不挡）
         report = self.report()
         rendered = self.mod.render(report)
         self.assertIn("未就绪", rendered)
@@ -514,6 +516,24 @@ class EnvironmentTests(unittest.TestCase):
         self.assertEqual(c["status"], "missing")
         self.assertIn("找过：官方默认目录：D:\\X\\bin\\metal.exe → 没有", c["message"])
         self.assertEqual(c["help"], c["message"])
+
+    def test_metal_missing_is_hint_not_gate(self):
+        # Metal 只预编 iPhone / iPad 包的着色器库（缺了 iPhone 包也照出、首次进画面现编；安卓包不碰它）：缺 / 版本不符都只提示，
+        #   不拖 ready（欢迎页第一步照常打勾往下走），检查项名写明出 iPhone / iPad 包用，requiredFor 仍标 prepare / ipa
+        self.capabilities()
+        for status, value in (("missing", FileNotFoundError()), ("missing", {"output": "Some other compiler version 1"})):
+            with self.subTest(status=status, value=value):
+                self.probe.values["metal"] = value
+                report = self.report()
+                c = self.item(report, "metal")
+                self.assertEqual(c["status"], status)
+                self.assertFalse(c["blocking"])
+                self.assertEqual(c["requiredFor"], ["prepare", "ipa"])
+                self.assertIn("iPhone / iPad", c["name"])
+                self.assertTrue(c["url"].startswith("https://developer.apple.com/"))   # 「打开官方页面」照给
+                self.assertTrue(report["ready"], "只缺 Metal 时环境就绪")
+        self.probe.values["pack"] = [["prebuilt-dotnet", False, "预编 C# 件缺", "missing", None]]
+        self.assertFalse(self.report()["ready"], "别的出包件真缺照旧挡")
 
     def test_cap_metal_missing_still_lists_usb_and_disk(self):
         self.capabilities()
@@ -820,7 +840,8 @@ class EnvironmentTests(unittest.TestCase):
         import library
         stubs = [patch.object(library, "_unpacked_on_disk", lambda c, g: False),
                  patch.object(library, "_pack_paths", lambda c, g: (Path(c.library), Path(c.library))),   # 存放位置与工具缓存同在夹具游戏库（同卷：合成一项）
-                 patch.object(library, "_volume", lambda _: "fixture-volume")]
+                 patch.object(library, "_volume", lambda _: "fixture-volume"),
+                 patch.object(library, "volume_format", lambda _: "")]   # 卷格式固定为读不到：期望按平台手算，不随门禁机真实盘（Linux ext4 会按不能克隆多算一份）
         if need:
             stubs.append(patch.object(library, "pack_need_bytes", need))
         for stub in stubs:
@@ -1074,6 +1095,7 @@ class RecoveryMappingTests(unittest.TestCase):
                 self.assertNotIn("PRIVATE", json.dumps(report))
 
     def test_recovery_ok_items_have_null_code_and_action(self):
+        self.probe.values["pack"] = [["prebuilt-dotnet", False, "预编 C# 件缺", "missing", None]]   # 出包件真缺一项（Metal 缺不挡）
         report = self.report()
         ok = [row for row in report["checks"] if row["ok"]]
         self.assertGreater(len(ok), 0)

@@ -39,7 +39,7 @@
 extern "C" {
 #endif
 
-#define NVN_GPU_CONTRACT_VERSION 31   // 改任何签名或语义 +1；两个后端与核心同批改，t_nvn_backend.c 的签名表同批改
+#define NVN_GPU_CONTRACT_VERSION 32   // 改任何签名或语义 +1；两个后端与核心同批改，t_nvn_backend.c 的签名表同批改
 /* 定稿 #1（调用形式）：链接期直接调用 nvn_gpu_*。每个平台构建只链一个后端，Metal 3 / 4 的选择留在 Metal 后端内部。
    理由：零间接、可内联；同进程 A/B 对照没有真实消费者，不为它新增注册实体（vickwv 同意）。 */
 
@@ -116,6 +116,7 @@ enum {
                                                //   Metal 后端不置位（iOS 由 nvn_mtl.m draw_tex 自己画），核心照旧记「未接 op OP_DRAW_TEX」跳过
     NVN_GPU_CAP_BC1_SNAPSHOT      = 1u << 25,  // v22：后端接收整图 CPU 快照，决定 BC1 存储或记录透明度诊断
     NVN_GPU_CAP_XFB_DRAW          = 1u << 26,  // v30：按捕获量画（NVN DrawTransformFeedback；nvn_gpu_draw_args.xfb_cnt，Vulkan transformFeedbackDraw）
+    NVN_GPU_CAP_REPORT_TS_DEVICE  = 1u << 27,  // v31（同步自 S2Harmony #336，那边是第 26 位；本仓第 26 位是 XFB_DRAW，规范值 27，反向对齐时改）：逐报告位置的时间戳是设备自己的钟（没校准到主机）：dev_ns 有效时同一设备上可以相减。只在没有 REPORT_TIMESTAMP 时置位
 };
 // 绑定资源类别（布局项 cls；描述符上限按它分）
 enum { NVN_GPU_RES_UBO = 0, NVN_GPU_RES_SSBO, NVN_GPU_RES_TEX, NVN_GPU_RES_SAMP, NVN_GPU_RES_TEX_SAMP, NVN_GPU_RES_IMAGE,
@@ -154,6 +155,7 @@ enum {
     NVN_GPU_FMT_READBACK = 1u << 10,  // nvn_gpu_copy_tex_buf 拷出来的就是 NVN 的逐字节内容（ReadTexels 读 GPU 内容的前提）。不含：SUBST 的、深度模板合一的
                                       //   （只拷得出深度面）、D24（深度面高 8 位未定义）。后端 copy_tex_buf 拒收的格式一定没有这一位（两处用同一个判断）
     NVN_GPU_FMT_CLEAR_FOLD = 1u << 11, // 同格式清图与附件载入清除保留相同的分量和值。
+    NVN_GPU_FMT_BLIT = 1u << 12,      // v31 规范值第 12 位（第 11 位是 CLEAR_FOLD）；S2Harmony 现用第 11 位，反向对齐时改到 12：同格式两端的缩放拷贝（nvn_gpu_blit）画得了：颜色要 blit 源 / 目标与线性过滤
 };
 typedef struct {
     void *host_device;       // 平台层已建好的设备（定稿 A2：后端不另建设备）。Apple：平台给的 MTLDevice 指针；安卓：Prepare 按 profile 建好的设备上下文（含 enabled 记录）
@@ -469,6 +471,9 @@ nvn_gpu_rc nvn_gpu_pool_update(nvn_gpu_pool_table old, const nvn_gpu_pool_patch 
                               nvn_gpu_pool_table *out, nvn_gpu_err *err) __attribute__((weak));
 // 当前快照保活的真实图像。零槽和类型不符的槽没有唤醒对象。
 nvn_gpu_tex nvn_gpu_pool_texture_at(nvn_gpu_pool_table table, uint32_t index) __attribute__((weak));
+// Borrow the i-th effective image view from this immutable snapshot, including its dummy.
+// Enumeration may collapse duplicate views; NULL ends it. i is not a descriptor index.
+nvn_gpu_view nvn_gpu_pool_access_view(nvn_gpu_pool_table table, uint32_t i) __attribute__((weak));
 nvn_gpu_rc nvn_gpu_pool_bind(nvn_gpu_cmd c, nvn_gpu_stage st, uint32_t ent, nvn_gpu_pool_table table, nvn_gpu_err *err);
 void nvn_gpu_pool_release(nvn_gpu_pool_table table);
 // v21：已建的图像快照是否引用这份贴图（任意子资源）。查实际描述符，包含已替换进去的占位视图。
@@ -578,7 +583,7 @@ typedef struct {
     float depth_value; uint32_t stencil_value;
     int32_t x, y; uint32_t w, h;
 } nvn_gpu_clear;
-// 通道外，按数组顺序兑现已在本命令段保活的视图。同底图的清除保持写入顺序。
+// v32（#2524，安卓独立底图清除合批）：通道外，按数组顺序兑现已在本命令段保活的视图。同底图的清除保持写入顺序。
 typedef struct { nvn_gpu_view view; const nvn_gpu_clear *value; int is_int; } nvn_gpu_kept_clear;
 void nvn_gpu_clear_kept_batch(nvn_gpu_cmd c, const nvn_gpu_kept_clear *items, unsigned count);
 // 线程：[提交]，通道内。出错：粘滞 ORDER（通道外）/ ARG（下标越界、通道没有该附件、矩形越界或为空、什么都不清、掩码为 0）。
@@ -621,6 +626,10 @@ void nvn_gpu_xfb_set(nvn_gpu_cmd c, const nvn_gpu_xfb_desc *d);
 /* 定稿 #7：核心只表达 NVN 的顺序与访问语义（这个位、这次拷贝、这次附件写）；Vulkan 后端自己跟踪每个子资源的 layout / stage / access 并据此发屏障，
    VkImageLayout 不进核心；Metal 4 后端同理自己补编码器间屏障，Metal 3 交给自动冒险追踪。经裸 GPU 地址的写后读只有 NVN 位能表达，核心照游戏原样传。 */
 void nvn_gpu_barrier(nvn_gpu_cmd c, uint32_t nvn_barrier_bits);
+// v31（同步自 S2Harmony）：游戏发屏障的那一刻告诉后端（反馈快照按屏障分代）。只记账、不发 GPU 命令。没有这套分代的后端可以什么都不做。线程：[提交]。
+void nvn_gpu_barrier_note(nvn_gpu_cmd c, uint32_t nvn_barrier_bits);
+// v31：1 = 通道中间收通道交段不改变反馈采样语义（没有沿用中的反馈快照）；不能判定的后端返回 0（核心就不在通道中间交段）。
+int nvn_gpu_cmd_pass_cut_ok(nvn_gpu_cmd c);
 // 游戏发了让此前对贴图的写对之后采样可见的屏障（纹理失效 / 片元顺序位）：核心在这之后的第一笔绘制前告诉后端。只记账、不录命令、不拆通道。
 //   后端的反馈快照据此判断「上次快照之后有没有屏障」：没有就可以接着采样上一份快照（NVN 下没发屏障时读到旧值本来就是硬件允许的结果）。
 // 线程：[提交]。弱链接：没有实现的后端（宿主替身）不调。
@@ -663,7 +672,7 @@ void nvn_gpu_label(nvn_gpu_cmd c, const char *text);   // 调试标签压栈，N
 // abort 不产生结果；查询资源活到 done 返回。无校准、不可用及失败结果不能伪装成主机时间。
 enum { NVN_GPU_TIMESTAMP_SLOTS = 64 };
 void nvn_gpu_timestamp(nvn_gpu_cmd c, uint32_t slot, uint32_t nvn_counter_type);
-typedef struct { uint64_t host_ns; uint8_t valid; } nvn_gpu_timestamp_result; // 0 是合法时间，必须看 valid
+typedef struct { uint64_t host_ns; uint8_t valid, dev_valid; uint64_t dev_ns; } nvn_gpu_timestamp_result; // 0 是合法时间，必须看 valid；dev_ns：设备钟纳秒（CAP_REPORT_TS_DEVICE，v31），看 dev_valid
 
 // ---------- 提交与完成（定稿 A4 / A6） ----------
 enum {
@@ -671,7 +680,7 @@ enum {
     NVN_GPU_DONE_FAULT = 1,   // 已执行完但 GPU 报了故障（rc = NVN_GPU_E_GPU_FAULT）：非终态，时间线照常推进，核心照做回写并决定隔离（Metal 现行口径）
     NVN_GPU_DONE_FAILED = 2,  // 没有执行或执行结果不可信（提交失败、带粘滞错误、设备丢失、排在失败段之后）：核心不得做任何成功回写
 };
-enum { NVN_GPU_TIME_NONE = 0, NVN_GPU_TIME_DURATION = 1, NVN_GPU_TIME_HOST = 2 };
+enum { NVN_GPU_TIME_NONE = 0, NVN_GPU_TIME_DURATION = 1, NVN_GPU_TIME_HOST = 2, NVN_GPU_TIME_DEVICE = 3 };   // v31：DEVICE = gpu_t0 / gpu_t1 是设备自己的钟（同设备各段可相减；回放核心的显卡空等统计用，同步自 S2Harmony）
 typedef struct {
     uint64_t signal;          // 本段的时间线值：严格大于上一段（所以从不为 0）；违约被拒的段回调时是调用方给的原值
     uint32_t status;          // NVN_GPU_DONE_*
@@ -725,7 +734,9 @@ typedef struct {
     int32_t dst[4];                      // 核心按 nvn_present_fit.h 算好；矩形外后端清黑
     uint32_t filter;                     // 0 最近点 1 线性 2 后端的抗锯齿缩放
     double at;                           // 期望呈现时刻（主机单调秒；0 = 尽快）
-    uint8_t flip_y, _rsv[7];             // 1 = 源是自下而上存的（NVN 窗口原点在左下）：呈现时上下翻过来（v3 新增）
+    uint8_t flip_y;                      // 1 = 源是自下而上存的（NVN 窗口原点在左下）：呈现时上下翻过来（v3 新增）
+    uint8_t repeat_last;                 // v31（同步自 S2Harmony）：1 = 不看 src，把这个面上一次合成好的整屏原样再交一次（上屏补帧）；后端没有留底时返回 NVN_GPU_E_UNSUPPORTED 并收回 drawable（同其它失败，只交回一次）
+    uint8_t _rsv[6];
 } nvn_gpu_present_desc;
 enum { NVN_GPU_SHOWN_AT = 0, NVN_GPU_SHOWN_DROPPED = 1, NVN_GPU_SHOWN_UNKNOWN = 2 };
 typedef struct { uint64_t ticket; uint32_t status; double at; } nvn_gpu_shown;   // at 只在 SHOWN_AT 时有意义（主机单调秒）

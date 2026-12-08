@@ -39,6 +39,10 @@ PACK = "pack/orch/oneclick_win.py:env_items"   # 出包件自检的唯一来源�
 PACK_OWN = {"python", "metal"}
 # 只有签名装机才用：不是导入和出包的前提，缺了或认不出都只提示，装机时真失败再说具体原因
 SIGNING_ONLY = {"impactor", "anisette", "apple_driver", "apple_usb"}
+# 只有 iPhone / iPad 包才用、且缺了也照出（Metal 只预编着色器库：缺了 oneclick_win 黄字提示、不带库照出，首次进画面现编）：
+#   不是导入、出安卓包的前提，缺了只提示「出 iPhone / iPad 包时需要」，不挡欢迎页第一步（不许堵门）
+IPA_ONLY = {"metal"}
+METAL_NAME = "Metal 编译器（出 iPhone / iPad 包用）"   # 检查项名（玩家看得到）：Metal 只是 iPhone / iPad 包的着色器预编工具
 OFFICIAL = {"metal": "https://developer.apple.com/download/all/?q=metal%20developer%20tools%20for%20windows",   # 苹果下载区里直接搜好 Metal Developer Tools for Windows（要登录 Apple 账号，免费的就行）。原先指 /metal/tools/ 总介绍页：英文、首屏是 Mac 上的 Xcode，Windows 下载藏在页面中段（11-11 新用户首装实测）
             "apple_driver": "https://apps.microsoft.com/detail/9np83lwlpz9k",    # 微软商店 Apple Devices
             "anisette": "https://apps.microsoft.com/detail/9pktq5699m62"}        # 微软商店 iCloud（本机设备信息，不用公共服务器）   # 这两项本模块核得更细（钉版依赖、Metal 版本对锁），出包件那份不重复列
@@ -616,7 +620,7 @@ def _metal(request, probe):
             raise ValueError()
         tested = rows[0]
     except Exception as exc:
-        return _failure("metal", "官方Windows Metal编译器", exc, METAL_LOCK)
+        return _failure("metal", METAL_NAME, exc, METAL_LOCK)
     try:
         output = probe("metal", executable=request.get("metal"))["output"]
         if not isinstance(output, str) or len(output.encode("utf-8")) > LIMIT:
@@ -626,18 +630,18 @@ def _metal(request, probe):
             # 带上输出原文（D-NJGH：metal.exe 找到了、--version 也跑了却认不出，诊断里没原文定不了因）；只取末尾一段，换行并成「 / 」
             raw = " / ".join(line.strip() for line in output.strip().splitlines() if line.strip())[-400:]
             said = "未取得有效Apple metal version。--version 输出：" + (raw or "（空）") + "。"  # 非玩家句
-            return _item("metal", "官方Windows Metal编译器", "missing", said + hint, METAL_LOCK)
+            return _item("metal", METAL_NAME, "missing", said + hint, METAL_LOCK)
         actual = "Apple metal version " + versions[0]
         message = actual
         if actual != tested:
             message += "；与测试版本 " + tested + " 不同，仅需重编。"  # 非玩家句
-        return _item("metal", "官方Windows Metal编译器", "ok", message, METAL_LOCK,
+        return _item("metal", METAL_NAME, "ok", message, METAL_LOCK,
                      {"version": actual, "testedVersion": tested})
     except Exception as exc:
         detail = getattr(exc, "detail", "")
         if isinstance(exc, ProbeError) and exc.nonzero:
             exc = ProbeError("Metal版本命令失败退出", missing=True)  # 非玩家句
-        c = _failure("metal", "官方Windows Metal编译器", exc, METAL_LOCK)
+        c = _failure("metal", METAL_NAME, exc, METAL_LOCK)
         c["message"] += hint + (" " + _safe(detail) if detail else "")
         c["help"] = c["message"]
         return c
@@ -924,8 +928,9 @@ def check(request, *, probe=None):
     for c in checks:
         signing = c["id"] in SIGNING_ONLY
         c["requiredFor"] = ["install"] if signing else ["prepare", "ipa"]
-        # 只有「确实缺 / 确实不符」才挡；认不出（unverified / error）和探测失败只提示
-        c["blocking"] = not signing and c["status"] in ("missing", "mismatch") and not c.pop("probeUnknown", False)
+        # 只有「确实缺 / 确实不符」才挡；认不出（unverified / error）和探测失败只提示；只有 iPhone / iPad 包才用的件只提示
+        c["blocking"] = (not signing and c["id"] not in IPA_ONLY and c["status"] in ("missing", "mismatch")
+                         and not c.pop("probeUnknown", False))
     return {"schema": 1, "ready": bool(checks) and not any(c["blocking"] for c in checks), "checks": checks}
 
 

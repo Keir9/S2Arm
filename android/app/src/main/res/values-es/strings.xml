@@ -5,6 +5,7 @@
     <string name="preview_description">Versión de puesta en marcha del host de Android. La ejecución de juegos aún no está conectada.</string>
     <string name="native_unavailable">No se pudo iniciar el host nativo. Consulta el registro de S2Arm para ver los detalles.</string>
     <string name="import_game">Importar paquete de juego…</string>
+    <string name="panel_close">Cerrar</string>
     <string name="import_save">Importar copia de seguridad de partidas…</string>
     <string name="import_save_select_game">Elige primero el juego cuya partida guardada quieres importar.</string>
     <string name="import_save_reading">Comprobando la copia de seguridad…</string>
@@ -139,6 +140,11 @@
     <string name="console_mode_switched">Modo de consola cambiado.</string>
     <string name="console_mode_saved">Modo de consola guardado. Se aplicará la próxima vez que se inicie el juego.</string>
     <string name="touch_menu_title">Controles táctiles</string>
+    <string name="warm_progress">Preparando sombreadores %1$s/%2$s</string>
+    <string name="warm_title">Preparando sombreadores</string>
+    <string name="warm_eta_seconds">, unos %d s</string>
+    <string name="warm_eta_minutes">, unos %d min</string>
+    <string name="warm_first">\u0020+ %d de primer uso</string>
     <string name="touch_menu_edit_positions">Editar posición de los botones</string>
     <string name="touch_menu_restore_default">Restaurar disposición predeterminada</string>
     <string name="touch_menu_show_pad">Mostrar botones en pantalla</string>
@@ -184,6 +190,14 @@
     <string name="library_switch_waiting">Cerrando %1$s…</string>
     <string name="library_switch_timeout">El juego en marcha no se cerró en 20 segundos. Espera un momento y vuelve a tocar.</string>
     <string name="library_switch_cancel">Cancelar</string>
+    <string name="library_delete">Eliminar juego</string>
+    <string name="library_delete_cancel">Cancelar</string>
+    <string name="library_delete_title">¿Eliminar «%1$s»?</string>
+    <string name="library_delete_message">Se eliminará el paquete del juego y se liberarán unos %1$s.\n\nTus partidas guardadas se conservan: si vuelves a importar el mismo juego, podrás seguir donde lo dejaste.\n\nNo se puede deshacer.</string>
+    <string name="library_delete_busy_playing">Este juego se está ejecutando. Sal del juego y luego elimínalo.</string>
+    <string name="library_delete_busy_import">Se está importando un juego. Elimínalo cuando termine la importación.</string>
+    <string name="library_deleted">Se eliminó «%1$s» y se liberaron %2$s. Tus partidas guardadas se conservan.</string>
+    <string name="library_delete_failed">No se pudo eliminar «%1$s». Vuelve a abrir S2Arm e inténtalo de nuevo; si sigue fallando, informa del problema en Ajustes.</string>
     <string name="library_your_games">TUS JUEGOS</string>
     <string name="library_position">%1$d de %2$d</string>
     <string name="library_empty">Aún no hay juegos</string>
@@ -269,6 +283,11 @@
     <string name="game_language_restart">Se aplicará la próxima vez que abras este juego.</string>
     <string name="game_language_fallback">Este juego no tiene %1$s; se inicia en %2$s.</string>
     <string name="game_language_got_it">Entendido</string>
+    <!-- 游戏音量（GameVolumeSettings，文案同 iOS vpad.menu.volume / vpad.volume.mute） -->
+    <string name="game_volume">Sonido</string>
+    <string name="game_volume_item">Sonido: %1$s</string>
+    <string name="game_volume_mute">Silenciar</string>
+    <string name="game_volume_save_failed">No se pudo guardar el ajuste de sonido de este juego.</string>
     <string name="cheats_title">Trucos</string>
     <string name="cheats_import">Importar .txt</string>
     <string name="cheats_footer">Activa las entradas una por una; cada una tarda aproximadamente un segundo en aplicarse, sin necesidad de reiniciar. Los trucos pueden afectar las partidas guardadas, así que haz una copia de seguridad primero.</string>
@@ -332,6 +351,9 @@
     <string name="import_version_mismatch">%1$s: el .s2arm y el .img se exportaron desde versiones distintas de este juego (juego base o actualización distintos). Usa un par exportado desde la misma versión.</string>
     <string name="library_image_missing_title">Faltan datos del juego</string>
     <string name="library_image_missing_text">Los datos de %1$s (su .img) ya no están: puede que se hayan movido o borrado. Vuelve a poner %1$s.s2arm y %1$s.img de tu ordenador en la carpeta \"%2$s\"; se importarán de nuevo cuando vuelvas aquí.</string>
+    <string name="library_unusable_title">No se puede iniciar este juego</string>
+    <string name="library_unusable_app_text">%1$s se exportó para otra versión de esta app, así que no puede iniciarse. En tu ordenador, vuelve a exportarlo con el lanzador más reciente y envíalo de nuevo al teléfono.</string>
+    <string name="library_unusable_broken_text">No se puede leer %1$s: puede que no se terminara de copiar o que esté dañado. Vuelve a enviarlo al teléfono desde tu ordenador.</string>
     <string name="ingame_settings">Ajustes</string>
     <!-- 首次进入游戏库的引导（FirstRunGuide，同 iOS S2ArmGuideView 三页） -->
     <string name="guide_kicker_settings">Ajustes</string>
@@ -353,4 +375,33 @@
     <string name="guide_next">Siguiente</string>
     <string name="guide_start">Empezar a jugar</string>
     <string name="guide_art_code_hint">Pega este código en el chat del grupo o en un issue de GitHub</string>
+    <string name="odpack_entry">Empaquetar en este teléfono (Beta)</string>
+    <string name="odpack_beta_note">Beta: mejor que lo prueben primero los desarrolladores. Se agradecen comentarios para mejorarlo juntos.</string>
+    <string name="odpack_how">Elige la carpeta del teléfono donde están los archivos del juego (NSP / XCI: juego base, actualización y DLC) y tu prod.keys. Se leen donde están; no hace falta moverlos. Tarda decenas de minutos y la pantalla se mantiene encendida. Algunos teléfonos (vivo, por ejemplo) lo pausan cuando S2Arm pasa a segundo plano y sigue al volver; para que continúe en segundo plano, permite que S2Arm se ejecute en segundo plano en los ajustes del sistema. El juego terminado se importa a la biblioteca automáticamente.</string>
+    <string name="odpack_bg_settings">Permitir ejecución en segundo plano</string>
+    <string name="odpack_folder">Carpeta de juegos: %1$s</string>
+    <string name="odpack_folder_none">Aún no has elegido una carpeta de juegos</string>
+    <string name="odpack_pick_folder">Elegir carpeta de juegos</string>
+    <string name="odpack_change_folder">Cambiar carpeta</string>
+    <string name="odpack_pick_keys_note">Esta carpeta no tiene prod.keys. Elige tu archivo prod.keys.</string>
+    <string name="odpack_scanning">Leyendo la carpeta de juegos…</string>
+    <string name="odpack_no_games">No hay archivos .nsp / .xci / .nsz / .xcz en %1$s</string>
+    <string name="odpack_space">Archivos del juego: %1$s. El empaquetado necesita unos %2$s de espacio libre adicional mientras se ejecuta (libre ahora: %3$s). Si se acaba el espacio, se detiene con un error.</string>
+    <string name="odpack_no_folder">Primero elige la carpeta con los archivos del juego.</string>
+    <string name="odpack_start">Empezar</string>
+    <string name="odpack_cancel">Cancelar</string>
+    <string name="odpack_back">Volver</string>
+    <string name="odpack_step_download">Descargando el entorno de empaquetado</string>
+    <string name="odpack_step_prepare">Preparando el entorno de empaquetado</string>
+    <string name="odpack_step_pack">Empaquetando: extraer, reescribir, datos del sistema, shaders</string>
+    <string name="odpack_step_assemble">Creando los dos archivos</string>
+    <string name="odpack_step_deliver">Moviéndolos a la carpeta de importación</string>
+    <string name="odpack_done">Listo: %1$s se está importando a la biblioteca</string>
+    <string name="odpack_failed">Error al empaquetar: %1$s</string>
+    <string name="odpack_cancelled">Cancelado</string>
+    <string name="odpack_no_payload">Esta versión de la app no puede empaquetar juegos en el teléfono. Descarga la app oficial de S2Arm para Android desde la página de versiones y vuelve a intentarlo.</string>
+    <string name="odpack_notification">Empaquetando un juego</string>
+    <string name="odpack_channel">Empaquetado</string>
+    <string name="game_session_channel">Sesiones de juego</string>
+    <string name="game_session_active">Juego en curso; sigue activo en segundo plano</string>
 </resources>

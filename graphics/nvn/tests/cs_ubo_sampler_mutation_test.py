@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from mut_red import red_exit   # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[3]
 OUT = ROOT / 'build/cs-ubo-sampler-mutations'
@@ -18,11 +19,11 @@ CC = os.environ.get('CC', 'cc')
 DRAW = 'graphics/nvn/replay/rp_draw.c'
 
 HEAD = 'if (e->src_kind == NVN_RB_TEXU) {   // 贴图字在游戏用户常量缓冲里的类型 3 句柄（#1594 片 10）'
-SHAPE = 'if (e->count != 1 || e->src_reg2 >= pg->nusrc) { skip("uniform_handle_shape", rec); goto done; }'
-STAGE = 'const char *bad = usrc_ids(5, &pg->usrc[e->src_reg2], &tid, &sid);'
+SHAPE = 'if (e->count != 1 || e->src_reg2 >= pg->nusrc) return "uniform_handle_shape";'
+STAGE = 'const char *bad = usrc_ids(st, &pg->usrc[e->src_reg2], &tid, &sid);'   # 合并后计算路径按派发阶段 st（5 派发 / 0 顶点转计算）取，见 rp_draw.c 计算绑定处
 VIEW = 'tv[i] = rp_view_by_ubo_handle_decl(tid, pg->dtt[0][i], pg->dcls[0][i], c, NULL);'
-SAMP = 'ts[i] = const_samp ? rp_samp_for_const_handle(sid, tid, rp_S.samp_base, rp_S.samp_pool_n) : rp_samp_for_tex(sid, tid);'
-FAIL = 'if (!ts[i] && const_samp) { skip("const_sampler_unresolved", rec); goto done; }'
+SAMP = 'ts[i] = const_samp ? rp_samp_for_const_handle(sid, tid, rp_S.samp_base, rp_S.samp_pool_n) : rp_samp_or_default(sid, tid);'
+FAIL = 'if (!ts[i] && const_samp) return "const_sampler_unresolved";'   # 合并后计算路径的绑定抽成返回原因字串的函数（同 SHAPE）
 
 mutations = [
     ('计算阶段不处理 NVN_RB_TEXU（退回修前：这一项落到「不是 NVN_RB_TEX 就略过」）', [(HEAD, 'if (0 && e->src_kind == NVN_RB_TEXU) {   // 变异')],
@@ -33,9 +34,9 @@ mutations = [
      'g_ndisp == d0 + 5 && g_cb[0].u.ts.view'),
     ('登记了但后端建不出的采样器不具名跳过', [(FAIL, '')],
      'nvn_unimpl_count("draw", "const_sampler_unresolved") == 1 && rp_const_samp_default_count() == fail_csd0'),
-    ('形状校验不看数组（count > 1 照样往下取）', [(SHAPE, 'if (e->src_reg2 >= pg->nusrc) { skip("uniform_handle_shape", rec); goto done; }')],
+    ('形状校验不看数组（count > 1 照样往下取）', [(SHAPE, 'if (e->src_reg2 >= pg->nusrc) return "uniform_handle_shape";')],
      'nvn_unimpl_count("draw", "uniform_handle_shape") == 1'),
-    ('形状校验不看句柄来源表下标（越界下标照样往下取）', [(SHAPE, 'if (e->count != 1) { skip("uniform_handle_shape", rec); goto done; }')],
+    ('形状校验不看句柄来源表下标（越界下标照样往下取）', [(SHAPE, 'if (e->count != 1) return "uniform_handle_shape";')],
      'nvn_unimpl_count("draw", "uniform_handle_shape") == 2'),
     ('取视图时不带着色器声明的目标 / 数值类（空槽建不出声明类型的零贴图）', [(VIEW, 'tv[i] = rp_view_by_ubo_handle_decl(tid, 0, 0, c, NULL);')],
      'g_cb[0].u.ts.view->of->d.d.width == 1 && g_cb[0].u.ts.view->of->d.d.format == NVN_FORMAT_RGBA8 && rp_ubo_zero_count() == uz0 + 1'),
@@ -68,7 +69,7 @@ def main():
     base = (ROOT / DRAW).read_text(encoding='utf-8')
     pos = run('positive', base)
     if pos.returncode:
-        raise SystemExit('正对照没过\n' + pos.stdout[-2000:] + pos.stderr[-1000:])
+        red_exit('正对照没过', pos)
     print('正对照：', [l for l in pos.stdout.splitlines() if '项检查' in l][-1:], flush=True)
     for i, (name, edits, want) in enumerate(mutations):
         code = base

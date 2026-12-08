@@ -20,6 +20,7 @@ class Ctx:
     def __init__(self, root):
         self.library, self.engine, self.private, self.r = root / "lib", root / "engine", root / "priv", {"gameId": GID}
         self.work_root = root / "work"   # 程序缓存 cache/programs（pack/jobs/programs.py）
+        self.tool_root = lambda gid=None: self.work_root   # 这款所在库的工具缓存（core.Context.tool_root）
         table = self.engine / community.SETTINGS_TABLE   # 定义表用仓库里的真表
         table.parent.mkdir(parents=True, exist_ok=True); shutil.copyfile(REPO / community.SETTINGS_TABLE, table)
     def begin(self, *a): pass

@@ -154,7 +154,8 @@ side_join() {   # 汇合旁路（只一次）：打它的输出，红就退 1
   [ -n "$SIDE_DONE" ] && return 0; SIDE_DONE=1; wait "$P_side"; local rc; rc=$(cat "$L/side.rc" 2>/dev/null || echo 9); cat "$L/side.out"
   [ "$rc" = 0 ] || { echo "【红】$G 刷新停在旁路（改写 / 系统数据 / 能力表 / RomFS 索引，rc=${rc}），现行 = $(basename "$(root_cur "$G")")"; exit 1; }; }
 wait "$P_aoc" "$P_uilayout"; chk aoc; chk uilayout; rt 2
-( ( for s in rewrite sysdata; do while [ ! -s "$L/$s.rc" ]; do sleep 0.2; done; chk $s; done
+# 旁路等改写 / 系统数据：这两段是主 shell 起的兄弟进程，本子 shell 不能 wait 它们；等到 rc 文件写出，或那段进程已不在为止（不在又没写 rc = 被杀，chk 按 rc 9 报红），不再无限干等
+( ( for s in rewrite sysdata; do eval "sp=\$P_$s"; while [ ! -s "$L/$s.rc" ] && kill -0 "$sp" 2> /dev/null; do sleep 0.2; done; chk $s; done
   st1 caps
   [ "${S2A_WIDEN_PKG:-0}" = 1 ] && bash "$H/../graphics/widen/scan/auto_pkg.sh" start "$G" handheld
   st1 romfsidx
@@ -175,7 +176,7 @@ run_profile
 #   要游戏自带解码器的款（Oodle / LZ5，pack/decoder_need.sh：抽取在 Mac 宿主工具模式里跑游戏的解压代码，同样要 main.fixups.tsv）一样等（11-07 DOOM Eternal 新根两次 0 支）
 source "$H/decoder_need.sh"
 if { [ "$("${S2A_PY:-python3}" "$H/../translator/glslc_offline.py" --need "$(root_cur "$G")" 2> /dev/null)" = yes ] || PY=${S2A_PY:-python3} decoder_need "$H/.." "$(root_cur "$G")/romfs"; } ; then
-  while [ ! -s "$L/rewrite.rc" ]; do sleep 0.2; done
+  wait "$P_rewrite"   # 主 shell 自己起的子进程：直接等它退出（原先轮询 rc 文件，那段进程没写 rc 就退出时会无限干等）
   [ "$(cat "$L/rewrite.rc")" = 0 ] || side_join
 fi
 run_extract

@@ -133,7 +133,8 @@ public static class PackJobClient
         var privateRoot = Path.GetFullPath(request.PrivateRoot);
         using var file = PrivateJobRequest.Create(privateRoot, JsonOut.Serialize(Payload(request, jobId)));
         var info = EnvironmentProbe.StartInfo(request.Paths, file.FilePath);
-        info.Arguments = "/d /v:off /s /c \"\"%S2A_UI_RUNTIME%\\s2arm_env.cmd\" && cd /d \"%S2A_UI_ENGINE%\" && python -X utf8 pack/jobs/main.py run --request \"%S2A_UI_REQUEST%\"\"";
+        info.Arguments = EnvironmentProbe.Arguments("python -X utf8 pack/jobs/main.py run --request \"%S2A_UI_REQUEST%\"",
+            "python3 -X utf8 pack/jobs/main.py run --request \"$S2A_UI_REQUEST\"");
         foreach (var (key, value) in request.Secrets ?? new Dictionary<string, string>()) info.Environment[key] = value;
         var reader = new JobEventReader(jobId, request.Operation);
         using var process = EnvironmentProbe.StartProcess(info);
@@ -198,7 +199,8 @@ public static class PackJobClient
             var control = EnvironmentProbe.StartInfo(paths, requestFile);
             control.Environment["S2A_UI_PRIVATE"] = privateRoot;
             control.Environment["S2A_UI_JOB"] = jobId;
-            control.Arguments = "/d /v:off /s /c \"\"%S2A_UI_RUNTIME%\\s2arm_env.cmd\" && cd /d \"%S2A_UI_ENGINE%\" && python -X utf8 pack/jobs/main.py cancel --private-root \"%S2A_UI_PRIVATE%\" --task \"%S2A_UI_JOB%\"\"";
+            control.Arguments = EnvironmentProbe.Arguments("python -X utf8 pack/jobs/main.py cancel --private-root \"%S2A_UI_PRIVATE%\" --task \"%S2A_UI_JOB%\"",
+                "python3 -X utf8 pack/jobs/main.py cancel --private-root \"$S2A_UI_PRIVATE\" --task \"$S2A_UI_JOB\"");
             await EnvironmentProbe.RunProcessAsync(control, limit.Token);
         }
         catch (Exception error) when (error is IOException or OperationCanceledException or

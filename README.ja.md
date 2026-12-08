@@ -5,13 +5,25 @@
 > [!NOTE]
 > **[s2arm.com](https://s2arm.com) は S2Arm の公式サイトです。** S2Arm は無料のオープンソースで、寄付は一切受け付けていません。S2Arm は [s2arm.com](https://s2arm.com) またはこの GitHub リポジトリからのみ入手してください。
 
-**あなた自身の Switch ゲームを、iPhone・iPad・Mac でネイティブに。** ゲームのコードはネイティブの ARM64 に書き換えられ、デバイスのプロセッサで直接動きます。グラフィックスは Metal に直結します。0.6.0 からは、スマホに入れる S2Arm App はひとつだけで、すべてのゲームはそのライブラリに入ります。Mac または Windows のランチャーでゲームを 1 本ずつ「iPhone に送る」だけで遊べます。
+**あなた自身の Switch ゲームを、iPhone・iPad・Mac・Android（Beta）でネイティブに。** ゲームのコードはネイティブの ARM64 に書き換えられ、デバイスのプロセッサで直接動きます。グラフィックスは Apple デバイスでは Metal に直結し、Android では Vulkan を使います。0.6.0 からは、スマホに入れる S2Arm App はひとつだけで、すべてのゲームはそのライブラリに入ります。Mac または Windows のランチャーでゲームを 1 本ずつ「iPhone に送る」だけで遊べます。
 
-対応環境：iPhone / iPad（iOS / iPadOS 18 以降）· Mac（Apple シリコン、macOS 15 以降）· Mac または Windows のランチャー · ライセンス：Apache-2.0 · **ゲームは各自でご用意ください**
+対応環境：iPhone / iPad（iOS / iPadOS 18 以降）· Mac（Apple シリコン、macOS 15 以降）· Android（Beta：Snapdragon 8+ Gen 1 / Dimensity 9000 以降、Android 14 以降）· Mac または Windows のランチャー · ライセンス：Apache-2.0 · **ゲームは各自でご用意ください**
 
 [ランチャーをダウンロード](https://s2arm.com) · [すべてのリリース](https://github.com/jhaizhou-ops/S2Arm/releases) · [検証資料](docs/validation/EVIDENCE.md)
 
 <p align="center"><img src="docs/images/v060/poster-01.en.png" width="420" alt="ひとつの App にすべてのゲーム"></p>
+
+## 0.7.0 の新機能
+
+### Android（Beta）
+
+Android 版を初めて公開します。Beta 版です。開発者の皆さんと一緒にテストし、改善していきたいと考えています。iPhone と同じく、スマホには汎用の S2Arm Android App を一度入れるだけ（リリースページの添付ファイル `S2Arm-Android.apk`）。各ゲームは Mac または Windows のランチャーで書き出すときに「Android」を選ぶと、同じ書き出しから `.s2arm` と `.img` の 2 ファイルができます。App の取り込みフォルダに入れれば遊べます。スマホをケーブルでつないでいれば、ランチャーがそのまま送ります。
+
+対応機種：Snapdragon 8+ Gen 1 以降、Dimensity 9000 以降、Android 14 以降。インストールの詳細と、ゲームプレイまで確認できたタイトルは [0.7.0 リリースノート](https://github.com/jhaizhou-ops/S2Arm/releases/tag/v0.7.0)をご覧ください。
+
+### 0.7.0 のその他の改善
+
+スナップショットからの復元がより安定しました（0.6.13 の既知の問題 2 件を修正）。起動直後に終了していた Switch 2 ゲームの一部が起動するようになりました。0.6.11 以降、プログラマブルブレンディングで一部の描画の GPU 時間が数倍になっていた問題を根本修正しました。メモリに余裕のないデバイスがシステムに終了されにくくなりました。Mac にゲーム内チートパネルを追加しました。詳しくはリリースノートをご覧ください。
 
 ## 0.6.0 の新機能
 
@@ -75,6 +87,12 @@ Mac で直接遊ぶこともできます。「この Mac」を選ぶだけです
 
 注意：1 つの Apple ID は 1 台のパソコンの AltServer だけで管理してください。2 台で使うと互いの証明書が無効になり、AltStore に「Multiple AltServers」と表示されます。7 日の期限が来る前に AltStore で「Refresh All」をタップするだけで、S2Arm 側の操作は不要です。
 
+### Android（Beta）
+
+1. [リリースページ](https://github.com/jhaizhou-ops/S2Arm/releases/tag/v0.7.0)から `S2Arm-Android.apk` をダウンロードしてスマホにインストールします。機種によっては（vivo など）「安全性が確認されていない」という画面が出ます。画面下のチェックを入れてから「インストールを続ける」をタップしてください。以前に自己署名の S2Arm Android App や、ゲームごとに 1 つずつの旧パッケージを入れていた場合は、先にアンインストールしてください。
+2. Mac または Windows のランチャーでゲームを選び、書き出し先に「Android」を選びます。
+3. スマホをケーブルでつないでいれば、ランチャーが 2 ファイルを送って App を開きます。つないでいない場合は `.s2arm` と `.img` をスマホの `Android/media/org.s2arm.android/放这里导入/`（このフォルダはどのスマホでもこの中国語の名前です）にコピーして App を開くと、自動で取り込まれます。2 つのファイルは同じ書き出しのものである必要があります。
+
 ### 0.5 からのアップグレード
 
 スマホにあるゲーム・セーブデータ・ゲームデータはすべて残ります。エクスポートし直す必要も、ゲームデータを送り直す必要もありません。
@@ -132,8 +150,9 @@ AI は次のコマンドで一歩ずつ進めます。各手順はランチャ�
 | プラットフォーム | 対応内容 |
 |---|---|
 | iPhone / iPad | iOS / iPadOS 18 以降。ひとつの S2Arm App にすべてのゲーム |
-| Mac | Apple シリコン、macOS 15 以降。ランチャーで App を入れてゲームを送れるほか、Mac で直接遊ぶこともできます |
-| Windows | グラフィカルなランチャー：App のインストール、ゲームの送信、.s2arm の書き出し |
+| Mac | Apple シリコン、macOS 15 以降。ランチャーで App を入れてゲームを送れるほか、Mac で直接遊ぶこともできます。Android 向けの書き出しも可能 |
+| Windows | グラフィカルなランチャー：App のインストール、ゲームの送信、.s2arm の書き出し、Android 向けの書き出し |
+| Android（Beta） | Android 14 以降、Snapdragon 8+ Gen 1 / Dimensity 9000 以降。汎用の S2Arm App ひとつに、ゲームごとに 2 ファイル |
 
 [検証資料](docs/validation/EVIDENCE.md#platforms)
 

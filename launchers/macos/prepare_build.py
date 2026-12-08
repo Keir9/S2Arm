@@ -183,7 +183,7 @@ def prepare_gmake(check_only):
     cache.parent.mkdir(parents=True, exist_ok=True)
     if not cache.is_file() or hashlib.sha256(cache.read_bytes()).hexdigest() != GMAKE_SHA256:
         cache.unlink(missing_ok=True)
-        p = run(["curl", "-fsSL", "--retry", "5", "--retry-all-errors", "-o", cache, GMAKE_URL])
+        p = run(["curl", "-fsSL", "--connect-timeout", "30", "--speed-limit", "1", "--speed-time", "60", "--retry", "3", "--retry-all-errors", "-o", cache, GMAKE_URL])
         if p.returncode != 0 or not cache.is_file() or hashlib.sha256(cache.read_bytes()).hexdigest() != GMAKE_SHA256:
             row("GNU Make 4", False, f"钉版源码下载 / 校验失败：{(p.stderr or p.stdout).strip()[-200:]}")
             return None

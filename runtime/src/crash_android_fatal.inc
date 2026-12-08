@@ -342,6 +342,12 @@ void s2a_fatal_note(const char *text) {
     if (n >= S2A_FATAL_NOTE_LEN) n = S2A_FATAL_NOTE_LEN - 1;
     memcpy(t, text, n); t[n] = 0;
 }
+// 最近绑定的管线环：环本体与格式化在 fatal_pipe_ring.inc（安卓 / 鸿蒙 / 苹果共用一份），这里只把它接到致命行尾
+#include "fatal_pipe_ring.inc"
+static void s2a_fatal_pipe_write(s2a_w_t *w) {
+    char r[S2A_FATAL_PIPE_TEXT];
+    s2a_w_mem(w, r, s2a_fatal_pipe_recent(r, sizeof r));
+}
 static const char *s2a_fatal_note_mine(void) {
     const uintptr_t me = s2a_fatal_note_self();
     for (int i = 0; i < S2A_FATAL_NOTE_SLOTS; ++i)
@@ -455,6 +461,8 @@ static size_t s2a_android_fatal_scene(char *out, size_t cap, const void *context
         for (int i = 0; i < 29; ++i) x[i] = u->uc_mcontext.regs[i];
         fp = u->uc_mcontext.regs[29]; lr = u->uc_mcontext.regs[30]; sp = u->uc_mcontext.sp;
         cpc = u->uc_mcontext.pc; pst = u->uc_mcontext.pstate;
+#elif defined(__linux__) && defined(__x86_64__)
+        cpc = (uint64_t)u->uc_mcontext.gregs[REG_RIP]; have = 0;   // 寄存器行只按 arm64 格式打；指令与段仍取现场 pc
 #else
         (void)u; have = 0;
 #endif
@@ -465,8 +473,8 @@ static size_t s2a_android_fatal_scene(char *out, size_t cap, const void *context
             const char *l[] = {" fp=", " lr=", " sp=", " pc=", " pst="};
             for (unsigned i = 0; i < 5; ++i) { s2a_w_raw(&w, l[i]); s2a_w_hex(&w, v[i]); }
             s2a_w_ch(&w, '\n');
-            if (cpc) pc = cpc;   // 指令与段以现场 pc 为准（调用方传的 pc 可能为 0）
         }
+        if (cpc) pc = cpc;   // 指令与段以现场 pc 为准（调用方传的 pc 可能为 0）
     }
     static const char h[] = "0123456789abcdef";
     uint64_t base = (pc >= 32 ? pc - 32 : 0) & ~3ull;
@@ -515,6 +523,7 @@ static void s2a_android_fatal_line(int sig, uintptr_t addr, uintptr_t pc, uintpt
     }
     const char *note = s2a_fatal_note_mine();
     if (note) { s2a_w_raw(&w, " doing="); s2a_w_raw(&w, note); }
+    s2a_fatal_pipe_write(&w);
     // 行尾标 chained = 本次将链回旧处置（旧处置可能「认领」返回让进程续跑；不标的是恢复重放路径）。
     if (chained) s2a_w_raw(&w, " chained");
     s2a_w_ch(&w, '\n');

@@ -147,22 +147,6 @@ def _iml_device_hint(c, tgt, gid):
         pass
 
 
-WIN_MILESTONES = (("播种", "refresh"), ("八个轻阶段", "direct"), ("抽取 + 直连库", "ipa"))  # 非玩家句
-# 每步开头行「[时刻] 开始：步名」→ 这一步所属的段：一开始就切过去（社区贡献者补丁 #8：原先只认上一步收尾行，解包读完到播种结束前一直停在「解包 100%」）
-WIN_START_MILESTONES = (("播种", "refresh"), ("八个轻阶段", "refresh"), ("抽取 + 直连库", "direct"), ("组工作根", "ipa"), ("ipa 收尾", "ipa"))  # 非玩家句
-
-
-def win_milestone(text):
-    """Windows 一键出包（oneclick_win）每步收尾打「[时刻] 步名：N 秒」，成功收尾 = 进下一段 → 下一段名；不是收尾行 / 这步失败（收尾行带「（rc=非 0）」）→ None。
-    失败的步也打收尾行：原先照样进下一段，#244 / #269 的直连库失败被摘要报成「编 App 与签名」，把排查带偏"""
-    if re.search(r"（rc=(?!0）)\d+）", text):
-        return None
-    started = re.search(r"] 开始：(.+)$", text)  # 非玩家句
-    if started:
-        return next((stage for step, stage in WIN_START_MILESTONES if started.group(1).startswith(step)), None)
-    return next((stage for step, stage in WIN_MILESTONES if f"] {step}：" in text), None)
-
-
 def bundled_shell(c):
     """随包预编壳（Windows --shell / Mac S2A_SHELL）：请求给的 shellDir > 应用资源 Shell/（发版随包，壳号与引擎相同；Mac 上 pack/shell_build.sh 出）"""
     d = Path(c.r.get("shellDir") or Path(c.r.get("resources") or c.private) / "Shell")
@@ -260,7 +244,8 @@ def _build(c):
     size_gb = sum(p.get("size", 0) for p in {p["sha256"]: p for p in selected_packages(game)}.values()) / 1e9
     ms.plan(c, size_gb, "ipa_dual")
     ms.enter(c, "unpack")
-    watcher = early = source_stage = None
+    lines = ms.OneclickLines(c, out / "roots", "ipa")   # 一键出包逐行输出 → 里程碑（与出安卓包共用）
+    early = source_stage = None
     ipa_log = c.logs / (c.task + "-ipa.log")   # 失败报告认这份（早装线程也调 Context.run，会改 c.last_log）
     try:
         env = c.env()
@@ -275,7 +260,7 @@ def _build(c):
         from build import ensure_extract, seed_from_sibling, oneclick_kuan
         logs = c.logs / c.task
         make_dirs(logs)
-        extraction = ensure_extract(c, game, selected_packages(game), env, logs)
+        extraction = ensure_extract(c, game, selected_packages(game), env, logs, prefetch=True)
         import patches   # 金手指 / 社区补丁（11-12）：解包后按真构建号查库，交改写阶段（同 build.prepare）
         patches.prepare(c, game, extraction, env, target="ios")   # iPhone 包不带画面类补丁（patches.fetch）
         env["S2A_NRO_KEPT_DIR"] = str(layout.nro_kept(c, gid))   # 运行时留下的 NRO（#8be819；装 iPhone 前从机上拉回，install.pull_kept_nros）
@@ -324,23 +309,6 @@ def _build(c):
         if c.r.get("installAfter") and os.name != "nt" and not LINUX and not _inst.mac_plume(c):
             from early import EarlyInstall
             early = EarlyInstall(c, gid, env, out).start()
-
-        def line(text):
-            nonlocal watcher
-            m = re.search(r"款 ([^）\s，,]+)", text)  # 非玩家句
-            if m and "款" not in state:  # 非玩家句
-                state["款"] = m.group(1)  # 非玩家句
-            if "④ 刷新" in text and watcher is None:  # 非玩家句
-                ms.enter(c, "refresh")
-                watcher = ms.DirectWatcher(c, out / "roots", state.get("款", ""))  # 非玩家句
-                watcher.__enter__()
-            if "④ 出包" in text:  # 非玩家句
-                if watcher:
-                    watcher.__exit__(None, None, None)
-                ms.enter(c, "ipa")
-            stage = win_milestone(text)   # Windows 一键出包：这步开头 / 上一步成功收尾 = 进这一段（同一段不重复进，免得计时清零）
-            if stage and stage != getattr(c, "milestone", None):
-                ms.enter(c, stage)
         # 交付物 / 包号 / 画面模式从一键出包的事件流取（--events，最后一条 result；10-26 照上游 --progress json），不按人读完成行的字面抠
         events = c.logs / (c.task + "-ipa.events.jsonl")
         make_dirs(events.parent); events.write_text("")   # 先清空：只认本轮写的 result
@@ -350,7 +318,7 @@ def _build(c):
         try:
             if os.name == "nt" or LINUX:
                 from library import source_path
-                win_oneclick(c, oneclick, extraction, fonts, out, events, ipa_log, env, line,
+                win_oneclick(c, oneclick, extraction, fonts, out, events, ipa_log, env, lines,
                              sources=list(dict.fromkeys(source_path(c, p) for p in selected_packages(game))), gid=gid)
             else:
                 from library import stage_sources
@@ -358,7 +326,7 @@ def _build(c):
                 stage_sources(c, selected_packages(game), source_stage)
                 env["S2A_SUBPROGRAM_SOURCES"] = str(source_stage)
                 c.run(["bash", oneclick, "--from-extract", extraction, "--fonts", fonts, "--out", out, "--events", events],
-                      ipa_log, env, on_line=line)
+                      ipa_log, env, on_line=lines)
         except Failure as error:
             if error.code != "tool_exit":
                 raise
@@ -370,8 +338,7 @@ def _build(c):
             early.core.finish()
         raise
     finally:
-        if watcher:
-            watcher.__exit__(None, None, None)
+        lines.close()
         if source_stage is not None:
             shutil.rmtree(source_stage, ignore_errors=True)
     # 不在输出目录里按修改时间挑：目录里留着别的 / 更「新」的旧 IPA 时会把旧包当成本轮结果，配上本轮包号（#67 qidian99 反证）
@@ -532,20 +499,27 @@ def deliver(c, gid, root, pack_dir, ipa):
 
 
 def adopt_identity(root, want, shell_id):
-    """收产物的身份：资源包号 + 产物根各文件（路径与内容）+ 本引擎壳号。同一身份再收一次 = 什么都不会变"""
+    """收产物的身份：资源包号 + 本引擎壳号 + 收程序件要读的产物根文件（library.kit_files，同 save_container_kit 存的那份；路径、长度、内容）。
+    同一身份再收一次 = 什么都不会变。按块读、边读边算：12-06 原先对产物根 rglob 全部文件、每个整读进内存再拼成一串，
+    产物根里带 16 GB 的 romfs.std（收程序件根本不读它）时进程峰值 28 GB、卡在拼接里 20 分钟以上，心跳线程拿不到 GIL、作业事件停写"""
     import hashlib
+    from library import kit_files
     h = hashlib.sha256(f"{want}\0{shell_id}\0".encode())
-    for p in sorted(Path(root).rglob("*")):
-        if p.is_file():
-            h.update(p.relative_to(root).as_posix().encode() + b"\0" + p.read_bytes() + b"\0")
+    for rel, p in kit_files(root):
+        h.update(f"{rel}\0{p.stat().st_size}\0".encode())
+        with open(p, "rb") as f:
+            for b in iter(lambda: f.read(1 << 20), b""):
+                h.update(b)
     return h.hexdigest()[:24]
 
 
 def adopt_product(c):
     """作业 adoptProduct（内部真机测试链）：别处已出好的 iPhone 产物收进本游戏库，等同这款刚「打 iPhone 包」完，之后「安装 / 更新 S2Arm」「推到 iPhone」照常走。
     请求：gameId；productRoot = 产物根（顶层程序件、ctl/control.nacp、programs/<n>/，同 save_container_kit 读的那些；不需要 RomFS）；
-    packDir = 资源包（manifest.json 带 index_sha256）。资源包原样收、不转 game.img（文件形态手机照读，pack_apply.c img_toc 没有 game.img 走文件；
-    转 IMG 要产物根里的完整 RomFS）。拷进游戏库，不动来源。→ {gameId, kit, pack, packId}"""
+    packDir = 资源包（manifest.json 带 index_sha256）。克隆进游戏库后和出包收尾（deliver → to_img）一样转成单一 IMG（game.img），不动来源。
+    12-07：原先原样收、不转 game.img（理由「转 IMG 要产物根里的完整 RomFS」），同一款在手机上就有文件形态（romfs.std，推时现拼 romfs.img）和
+    IMG 形态（game.img）两种布局，测试局在两种来源的包之间一换，15–19 GB 镜像整份重推（真机测试连续三局各推约 18 GB）。
+    产物根没有 RomFS 时 pack/img.py write 取资源包里那份原版镜像 romfs.std。→ {gameId, kit, pack, packId}"""
     from library import save_container_kit, _rm
     from core import trace
     gid = str(c.r.get("gameId") or "").upper()
@@ -556,10 +530,13 @@ def adopt_product(c):
     # 同一份产物、同一引擎再收（测试链同一棵树重投）：什么都不会变，原样留着游戏库里的程序件 / 资源包 / 记录——尤其装机时已补进的 S 级优化与补丁记号。
     #   原先每次整份重收、把记录整份换掉，补丁记号丢了，装机时同一程序每局整份重改（12-03 一局 523 秒），收产物本身也几分钟
     ident = adopt_identity(root, want, current_shell_id(c))
-    if ((layout.game_info(c, gid).get("ios") or {}).get("adoptedFrom") == ident and layout.has_ios_kit(c, gid)
-            and read(layout.ios_pack(c, gid) / "manifest.json", {}).get("index_sha256") == want):
+    ios = layout.game_info(c, gid).get("ios") or {}
+    # 库里那份是上次收进来转好的 IMG（adoptedPack 在）且没写坏（清单号 = 记录的 ios.pack）。不比 adoptedPack 本身：装机时按 game.img 重编着色器库会换资源包号、
+    #   同步记进 ios.pack（12-07 真机：比 adoptedPack 每局都重收，把重编好的着色器库换回产物里的旧库，下一次装机又整份重编，install 596 秒）
+    if (ios.get("adoptedFrom") == ident and layout.has_ios_kit(c, gid) and ios.get("adoptedPack") and ios.get("pack")
+            and read(layout.ios_pack(c, gid) / "manifest.json", {}).get("index_sha256") == ios.get("pack")):
         trace(c, f"adoptProduct：同一份产物（{ident}）已收过，程序件 / 资源包 / 记录原样留着，跳过")  # 非玩家句
-        return dict(gameId=gid, kit=str(layout.ios_kit(c, gid)), pack=str(layout.ios_pack(c, gid)), packId=want, skipped=True)
+        return dict(gameId=gid, kit=str(layout.ios_kit(c, gid)), pack=str(layout.ios_pack(c, gid)), packId=ios["pack"], skipped=True)
     import time
     marks, t = [], time.time()
     def lap(name):   # 各步耗时记进日志（12-03 一次收资源包 11 分钟、锁里换包 8 分钟，没有分步计时，定不了卡在哪一步）
@@ -584,6 +561,10 @@ def adopt_product(c):
     from core import clone_tree
     whole = clone_tree(src, tmp)
     lap("克隆资源包" + ("（整棵一次）" if whole else "（逐文件）"))  # 非玩家句
+    if read(tmp / "manifest.json", {}).get("format") != "img":   # 已是 IMG 形态（来源本来就是出包交付件）不再转
+        to_img(c, gid, root, tmp, consume=False)
+        want = read(tmp / "manifest.json", {}).get("index_sha256") or want
+        lap("转单一 IMG")  # 非玩家句
     with program_locks(c, [gid]):
         old = _swap_pack(c, gid, tmp, want)
     lap("锁里换包")  # 非玩家句
@@ -591,7 +572,7 @@ def adopt_product(c):
         _rm(c, layout.root_of(c, gid), old)
     lap("删旧包")  # 非玩家句
     finish_kit_state(c, gid)
-    layout.update_info(c, gid, ios=dict(layout.game_info(c, gid).get("ios") or {}, adoptedFrom=ident))
+    layout.update_info(c, gid, ios=dict(layout.game_info(c, gid).get("ios") or {}, adoptedFrom=ident, adoptedPack=want))
     lap("记 S 级状态")  # 非玩家句
     trace(c, "adoptProduct 分段：" + "，".join(marks))  # 非玩家句
     return dict(gameId=gid, kit=str(layout.ios_kit(c, gid)), pack=str(layout.ios_pack(c, gid)), packId=want)
@@ -660,16 +641,17 @@ def drop_half_consumed(c, gid):
         clear_build(c, gid)
 
 
-def to_img(c, gid, root, pack_dir):
+def to_img(c, gid, root, pack_dir, consume=None):
     """资源包就地转单一 IMG 形态（v0.3.0，pack/img.py convert）：游戏原始资源进 game.img（之后字节不变），着色器库 / 覆盖层照旧按文件。
-    多程序合集的 programs/ 一并进 IMG（#1545）。转失败 = 出包失败（不交一半）"""
+    多程序合集的 programs/ 一并进 IMG（#1545）。转失败 = 出包失败（不交一半）。
+    consume：None = 出包收尾的规矩（不接着出别的平台就边写边删产物根 RomFS）；adoptProduct 传 False（产物根是别处的来源，不动）"""
     c.begin("把游戏资源写成单一 IMG（game.img）")
     # 按作业分份（#1880）：原先所有游戏、所有作业共用一份 logs/img.log 追加写，失败摘要取它末尾 16000 字节、归因也读它，
     #   前一款写 IMG 的输出（别的游戏的路径、它当时的盘满）串进这一款的失败里。<作业号>-img.log 归这次作业：诊断包、错误摘要都按作业号收
     log = c.logs / (c.task + "-img.log")
     # 边写边删解包出来的 RomFS（#746）：出包收尾本来就清掉整个出包工作目录（prune_unless_follow_up），提前到写 IMG 时，峰值少一整份游戏大小。
     #   同一款接着还要出别的平台（followUp）要留着解包，不删
-    consume = c.r.get("followUp") is not True
+    consume = c.r.get("followUp") is not True if consume is None else consume
     mark = layout.ios_work(c, gid) / CONSUME_MARK
     if consume:
         mark.write_text(c.task, encoding="utf-8")   # 进程被杀、来不及走下面的清理时，下次出包靠它认出产物根已残缺（drop_half_consumed）

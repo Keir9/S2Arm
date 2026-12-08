@@ -263,7 +263,7 @@ class PackageFailures(JobCase):
                          "ipa.resolve_target = lambda c, required=True: {'gpuArch': 'applegpu_g18p', 'os': 27}\n"
                          "ipa._iml_device_hint = lambda *a: None\n"
                          "library.check_pack_space = lambda *a, **kw: None\n"
-                         "import build\nbuild.ensure_extract = lambda *a: Path(" + repr(str(self.extraction)) + ")\nbuild.seed_from_sibling = lambda *a: False\n"
+                         "import build\nbuild.ensure_extract = lambda *a, **k: Path(" + repr(str(self.extraction)) + ")\nbuild.seed_from_sibling = lambda *a: False\n"
                          "Context.fonts_dir = lambda c: Path(" + repr(str(self.fonts)) + ")\n"
                          "raise SystemExit(main.main())\n")
         result, terminal = self.worker("ipa", entrypoint=entry, engineDir=str(self.engine), gameId="0100000000000000")

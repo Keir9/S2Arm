@@ -732,16 +732,21 @@ int s2a_android_vk_skip_module(const char *name) {
 //   游戏导入的 nv::（GPU 驱动启动层）与 nn::vi（显示层）解析到宿主，条件同 nvnBootstrapLoader：选择事务已冻结为 NVN 直连。
 //   不接的后果：nv::InitializeGraphics 落到 sdk 原实现，经 nn::gs::sdk::BootGraphicsSystem → nn::gsv::BootWithRemoteMemory →
 //   nn::am::GetGraphicsSupervisor 去起游戏自带的 NVN2 驱动，轮询 ISelfController 命令 2000（服务层没有），游戏永远黑屏。
-//   Switch 1 进程两个入口都回 NULL（nvn2_on 为 0）。nn::codec / syncpt / gs 那一族（s2a_codec_entry，nvn2_codec.c，含 Apple 视频解码）安卓没链，不在这里。
+//   nn::codec 视频 / nn::syncpt / nn::gs / NVN2 原生图像（s2a_codec_entry，共用实现 graphics/nvn/gfx/nvn/nvn2_codec.c）最后问，同 gfxmode.c 与鸿蒙 plat_ohos.c：
+//   不接的后果：nn::codec::video::Initialize 落到 sdk 原实现，经 nn::gsv::GetUserSession() 要 gsv 会话，直连档没人建、回空，
+//   InitializeServerContext 锁空指针（ldr w9, [x0]，x0 = 0）崩在 sdk 里——进片头 / 过场视频即闪退（D-EVGS、D-MY45）。
+//   Switch 1 进程三个入口都回 NULL（nvn2_on 为 0）。
 static void *ns2_sdk_entry(const char *name) {
     if (strncmp(name, "_Z", 2) && strncmp(name, "Nv", 2)) return NULL;
     const struct s2a_direct_selection *selection = s2a_direct_selection_current();
     if (!selection || selection->mode != 1) return NULL;
     extern void *nvn2_vi_entry(const char *name) __attribute__((weak));
     extern void *s2a_nv_entry(const char *name) __attribute__((weak));
+    extern void *s2a_codec_entry(const char *name) __attribute__((weak));
     void *f = NULL;
     if ((!strncmp(name, "_ZN2nn2vi", 9) || !strncmp(name, "_ZNK2nn2vi", 10)) && nvn2_vi_entry) f = nvn2_vi_entry(name);
     if (!f && s2a_nv_entry) f = s2a_nv_entry(name);
+    if (!f && s2a_codec_entry) f = s2a_codec_entry(name);
     return f;
 }
 uint64_t s2a_direct_lookup(const char *name) {

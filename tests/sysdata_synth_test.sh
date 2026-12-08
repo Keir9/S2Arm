@@ -32,7 +32,7 @@ $SY 0100000000000999 $T/x > /dev/null 2>&1; rc=$?
 ck "未登记的号退出非 0（${rc}）" '[ $rc != 0 ]'
 if [ -z "$DOTNET" ]; then   # 没有 .NET SDK：验证器编不了，前面的合成检查照判；都通就退 75（这支只跑了一半），不把缺 SDK 记成代码红
   echo "sysdata_synth：没有 .NET SDK，验证器没跑（环境未就绪）"; [ $bad = 0 ] && exit 75; echo "sysdata_synth 单测有不通"; exit 1; fi
-MSBUILDDISABLENODEREUSE=1 timeout 400 "$DOTNET" build -c Release "$H/tests/ngword_verify/NgWordVerify.csproj" --artifacts-path "$T/art" -nologo -v q 2>&1 | grep -E " error " | sort -u
+MSBUILDDISABLENODEREUSE=1 env S2A_DOTNET_TIMEOUT_S=400 "$DOTNET" build -c Release "$H/tests/ngword_verify/NgWordVerify.csproj" --artifacts-path "$T/art" -nologo -v q 2>&1 | grep -E " error " | sort -u
 V=$T/art/bin/NgWordVerify/release/NgWordVerify.dll
 ck "验证器编译" '[ -f $V ]'
 if [ -f $V ]; then

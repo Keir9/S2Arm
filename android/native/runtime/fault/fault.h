@@ -73,8 +73,8 @@ int s2a_android_guest_writers_ready(void);
 int s2a_android_guest_writers_installed(void);
 int s2a_android_vm_writer_held(void);   // 本线程持有 VM epoch（svc_mem.c 改表断言用）
 int s2a_android_guest_writers_begin(void);
-// 0x2C 全空宿主页增页：只串行、发布 epoch，不停其他 writer；条件不成立时由
-// s2a_android_guest_writers_quiesce 升级为全体停稳。
+// 0x2C 全空宿主页增页 / 0x2D 无别名引用的解除（不合并相邻段的平台）：只串行、发布 epoch，不停其他 writer；
+// 条件不成立时由 s2a_android_guest_writers_quiesce 升级为全体停稳。只串行期间各停车点（屏障、宿主 / 参与者安全点）不停驻。
 int s2a_android_guest_writers_begin_serial(void);
 int s2a_android_guest_writers_quiesce(void);
 int s2a_android_guest_writers_serial_only(void);

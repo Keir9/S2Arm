@@ -726,3 +726,11 @@
 20261203-2210-pl-builtin-font-set-2020.patch
 20261204-1804-audio-depth-drop-backlog.patch
 20261204-0956-ro-nro-rewrite-here.patch
+20261204-2352-apple-audio-queue-invalidated.patch
+20261205-0130-ampere-handle-register-forms.patch
+20261206-0037-ampere-pixld-myindex.patch
+20261206-0314-ampere-c1-not-sbuf-base.patch
+20261206-0627-nvdec-h264-dpb-ref-count.patch
+20261206-0905-audio-credit-sort-no-alloc.patch
+20261206-1251-audio-depth-wait-min-sleep.patch
+20261207-0835-shader-outer-reroll.patch

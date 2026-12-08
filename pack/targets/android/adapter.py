@@ -8,7 +8,6 @@ from pathlib import Path
 import platform
 import shutil
 import sys
-import tempfile
 
 from pack.contracts.validate import ContractError, validate
 
@@ -22,17 +21,6 @@ def check_request(request):
     system, arch = platform.system(), platform.machine()
     if (system, arch) not in {('Darwin', 'arm64'), ('Linux', 'x86_64'), ('Linux', 'aarch64'), ('Windows', 'AMD64')}:
         raise ContractError('Android 宿主目标需要 Apple Silicon Mac、Linux x64/arm64 或 64 位 Windows。')
-
-
-def selected_sources(c, packages, stage):
-    """出包输入：游戏库里这款选中的原件（library.source_path：导入时记的绝对路径，原地只读）。不复制、不重算整份哈希——
-    库里的包身份按 NCA content ID 算（library.source_identity，11-09 起），不是整文件 SHA-256；原件在不在由 require_game 核。
-    同 iPhone 出包：macOS / Linux 在 stage 里按身份软链（library.stage_sources），返回 [stage]；Windows 建软链要权限，直接返回原件路径（oneclick_win 收多个原件）。"""
-    from library import source_path, stage_sources
-    if os.name == 'nt':
-        return list(dict.fromkeys(str(source_path(c, p)) for p in packages))
-    stage_sources(c, packages, stage)
-    return [str(stage)]
 
 
 HOST_ABI = 'android-arm64'   # s2arm.json / catalogue.json 的 host_abi：手机上的通用 App 只认这个值（拿了 iPhone 的 .s2arm 报 abi_mismatch）
@@ -58,10 +46,11 @@ def catalogue(c, gid, game, program, pack):
     return cat
 
 
-def deliver(c, gid, game, out, program, pack):
+def deliver(c, gid, game, out, program, pack, image=None):
     """本轮交付（package.py 的 program/ + pack/）→ 两件套 <out>/<名字>.s2arm + <名字>.img（格式同 iOS export_s2arm）：
     .s2arm = program/（改写模块 + catalogue.json）+ pack/（版本目录根要的派生件、index.tsv、manifest.json、game-build-artifact.json；不含 game.img），
     pack = 资源包 manifest.json 的 index_sha256（同 iOS），signer = None；.img = 资源包里的 game.img 同目录改名（不拷字节）。交付目录用完即删。
+    image：game.img 不在 pack/ 里时它在哪（package.py --img-dir 直接写到交付落点那块盘上的）；改名到 <out>/<名字>.img，要与 out 同一挂载（改名不拷字节，跨挂载改名失败照实报错）。
     → (s2arm 路径, img 路径)"""
     import install
     cat = catalogue(c, gid, game, program, pack)
@@ -71,13 +60,14 @@ def deliver(c, gid, game, out, program, pack):
                                pack_id=manifest['index_sha256'], signer=None)
     s2arm = install.put_s2arm(Path(out) / install.s2arm_name(c, gid), data)
     img = s2arm.with_suffix('.img')
-    os.replace(Path(pack) / 'game.img', img)
+    os.replace(Path(image) if image else Path(pack) / 'game.img', img)
     shutil.rmtree(Path(program).parent, ignore_errors=True)
     return s2arm, img
 
 
-def build(c, extra_env=None):
+def build(c, extra_env=None, on_line=None):
     """extra_env：作业层给的少数 S2A_* 设置（c.env() 会清掉它们）：S2A_ANDROID_ENGINE 预编引擎目录（取 identity.json）、S2A_ANDROID_BANNER 游戏库商店横图。
+    on_line：一键出包逐行输出交给它（作业层的里程碑认行器 milestones.OneclickLines，同打 iPhone 包）。
     → {target, s2arm, img, folder, outputBytes}；装到手机由作业层（pack/jobs/android_export.py build_job）接着做"""
     from core import Failure, contained
     from library import require_game, selected_packages
@@ -90,9 +80,10 @@ def build(c, extra_env=None):
         if not game:
             raise Failure('游戏库里没有这款游戏。')
         require_game(c, game)
-        # 发版应用（请求带 engineBundle）与 Windows：C# 件随发版预编（S2A_PREBUILT_TOOLS，core.Context.env），运行不要任何 .NET SDK；
+        # 发版应用（请求带 engineBundle）、Windows 与 Linux 随包运行时：C# 件随发版预编（S2A_PREBUILT_TOOLS，core.Context.env），运行不要任何 .NET SDK；
         #   只有源码树开发构建才要外部 SDK（同 iPhone 出包 pack/jobs/ipa.py 的判法）
-        packaged = os.name == 'nt' or bool(c.r.get('engineBundle'))
+        env = c.env()
+        packaged = os.name == 'nt' or bool(c.r.get('engineBundle')) or bool(env.get('S2A_PREBUILT_TOOLS'))
         home, exe = (None, None) if packaged else dotnet_sdk()
         if not exe and not packaged:
             raise Failure('安卓出包需要 .NET 10 SDK，请先在设置中准备环境。', code='dotnet_sdk_missing')
@@ -101,32 +92,37 @@ def build(c, extra_env=None):
             raise Failure('没有共享字体：指定含 .bfttf 文件的字体目录，或先安装 pack/fonts/requirements.txt 并运行 python3 pack/fonts/make_open_fonts.py <目录> 生成开源替代字体。')
         out = contained(c.library, c.library / 'Android' / gid)
         out.mkdir(parents=True, exist_ok=True)
-        stage = Path(tempfile.mkdtemp(prefix='android-src-', dir=c.private))
         events = c.private / 'logs' / (c.task + '-android.events.jsonl')
         events.parent.mkdir(parents=True, exist_ok=True)
         events.write_text('')
         try:
-            sources = selected_sources(c, selected_packages(game), stage)
+            # 同 iPhone 出包（pack/jobs/ipa.py）：各平台共用解包（游戏库/cache/<程序号>/extract，校验快照对得上就复用），一键出包从这里往下（--from-extract）；
+            #   解包后按真构建号查社区补丁 / 金手指（patches.prepare，按出包页「S 级优化」勾选；手机包过滤口径同 iOS），结果经环境交改写阶段（android/tools/make_pack.py）
+            from build import ensure_extract
+            import patches
+            logs = c.private / 'logs' / c.task
+            logs.mkdir(parents=True, exist_ok=True)
+            extraction = ensure_extract(c, game, selected_packages(game), env, logs, prefetch=True)
+            patches.prepare(c, game, extraction, env, target='android')
             c.begin('安卓出包')
-            env = c.env()
             if exe:
                 for name in tuple(env):
                     if name.startswith('DOTNET_ROOT_'):
                         env.pop(name)
                 env.update(DOTNET=str(exe), DOTNET_ROOT=str(home), DOTNET_MULTILEVEL_LOOKUP='0',
                            PATH=os.pathsep.join(dict.fromkeys([str(exe.parent), str(home), env['PATH']])))
-            if packaged and os.name != 'nt':   # Mac 发版应用：自带读取器（NativeAOT 单文件，同 ipa.py），oneclick.sh 见它与 S2A_PREBUILT_TOOLS 就不找 .NET SDK
+            if packaged and sys.platform == 'darwin':   # Mac 发版应用：自带读取器（NativeAOT 单文件，同 ipa.py），oneclick.sh 见它与 S2A_PREBUILT_TOOLS 就不找 .NET SDK
                 from toolchain import reader
                 env['S2A_NX_UNPACK'] = str(reader(c))
             env.update({k: v for k, v in (extra_env or {}).items() if k in ('S2A_ANDROID_ENGINE', 'S2A_ANDROID_BANNER')})
             log = c.private / 'logs' / (c.task + '-android.log')
-            if os.name == 'nt':   # Windows：同 iPhone 的 win_oneclick，原生 Python 编排（pack/orch/oneclick_win.py --target android），从引擎根按包起
+            if os.name == 'nt' or sys.platform.startswith('linux'):   # Windows / Linux：原生 Python 编排（pack/orch/oneclick_win.py --target android，同 iPhone 的 win_oneclick），从引擎根按包起
                 env.update(S2A_FONTS=str(fonts), S2A_KEYS=str(c.keys))
-                c.run([sys.executable, '-X', 'utf8', '-m', 'pack.orch.oneclick_win', *sources, '--target', 'android', '--out', out,
-                       '--title-id', gid, '--events', events], log, env=env, cwd=c.engine)
+                c.run([sys.executable, '-X', 'utf8', '-m', 'pack.orch.oneclick_win', '--from-extract', extraction, '--target', 'android', '--out', out,
+                       '--events', events], log, env=env, cwd=c.engine, on_line=on_line)
             else:
-                c.run(['bash', c.engine / 'pack/oneclick/oneclick.sh', *sources, '--target', 'android', '--keys', c.keys, '--fonts', fonts,
-                       '--out', out, '--title-id', gid, '--events', events], log, env=env)
+                c.run(['bash', c.engine / 'pack/oneclick/oneclick.sh', '--from-extract', extraction, '--target', 'android', '--keys', c.keys, '--fonts', fonts,
+                       '--out', out, '--events', events], log, env=env, on_line=on_line)
             result = oneclick_result(events) or {}
             if not result.get('ok'):
                 raise Failure('安卓出包没有报告本轮交付物。')
@@ -140,5 +136,3 @@ def build(c, extra_env=None):
                         outputBytes=s2arm.stat().st_size + img.stat().st_size)
         except (OSError, KeyError, ValueError, ContractError) as error:
             raise Failure('安卓交付物校验失败，请查看任务日志。', code='artifact_invalid') from error
-        finally:
-            shutil.rmtree(stage, ignore_errors=True)

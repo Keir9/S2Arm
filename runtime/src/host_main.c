@@ -295,10 +295,8 @@ static int host_run(int argc, char **argv) {
     // 开着只改主机档渲染尺寸的社区宽屏补丁 → 主机模式（11-13 实机：宽屏补丁是给模拟器写的、只改主机档渲染宽高；掌机档下渲染目标按掌机 1280×720 分配、
     //   视口却按补丁的主机宽高算成 2064×864，每遍只画进左上一块，整局画面放大错位）。出包已把另一档补齐的自适应满屏（模式 both）不切，运行模式归玩家；
     //   要在档位梯子、服务层、宽屏装表读 S2A_DOCKED 之前
-    { int s2a_cpatch_ws_needs_docked(const char *dir);
-      const char *dk = getenv("S2A_DOCKED");
-      if (lc->module_dir[0] && !(dk && !strcmp(dk, "1")) && s2a_cpatch_ws_needs_docked(lc->module_dir)) {
-          setenv("S2A_DOCKED", "1", 1); LOG("运行模式：开着社区宽屏补丁，按主机模式跑（补丁只改主机档渲染宽高；原 S2A_DOCKED=%s）", dk ? dk : "未设"); } }
+    { int s2a_cpatch_ws_needs_docked(const char *dir); int s2a_cpatch_docked_follow(int needs);   // runtime/src/cpatch.c（安卓读面起局同一入口，loader.c）
+      if (lc->module_dir[0]) s2a_cpatch_docked_follow(s2a_cpatch_ws_needs_docked(lc->module_dir)); }
 #if TARGET_OS_OSX
     // 文件句柄软上限（10-24 gate-host 实测）：macOS 的 Terminal / ssh / 图形 App 缺省软上限 256，硬上限不限；动森带存档起局读存档时
     //   「Too many open files」、游戏随即 Break。iOS 上是 2560。起局时把软上限抬到 min(硬上限, 10240)（OPEN_MAX，setrlimit 认的最大值）

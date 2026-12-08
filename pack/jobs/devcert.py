@@ -33,7 +33,7 @@ import threading
 import zipfile
 from pathlib import Path
 
-from core import Failure, atomic, read, replace_retrying, make_dirs
+from core import Failure, atomic, download, read, replace_retrying, make_dirs
 from errors import device_of, on_device
 
 # S2Arm 要的权限：提高内存上限（大游戏必需，Apple ID 模式也带）+ 扩展寻址（付费账号才有，大地址窗口）；描述文件没开就不带、提示大游戏可能闪退
@@ -82,7 +82,7 @@ def rcodesign_cache():
 
 def fetch_rcodesign(dest, side, cache=None):
     """发版打包用：取 side（mac / win）的官方发布包（cache 里有就用，没有下载），核 SHA-256，解出 rcodesign 与许可原文 COPYING 到 dest"""
-    import hashlib as _h, tarfile, urllib.request
+    import hashlib as _h, tarfile
     name, want, member = RCODESIGN_RELEASE[side]
     cache, dest = Path(cache or rcodesign_cache()), Path(dest)
     make_dirs(cache)
@@ -90,7 +90,7 @@ def fetch_rcodesign(dest, side, cache=None):
     if not src.is_file():
         tmp = src.with_suffix(".part")
         try:
-            urllib.request.urlretrieve(RCODESIGN_DOWNLOAD + name, tmp)
+            download(RCODESIGN_DOWNLOAD + name, tmp)   # 超时 + 有限次重试 + 核收全
         except OSError as e:
             raise SystemExit(f"【红】取不到 {RCODESIGN_DOWNLOAD + name}（{e}）：在能连 GitHub 的机器上下好放进 {cache}（或用 S2A_RCODESIGN_CACHE 指过去）再打")  # 非玩家句
         os.replace(tmp, src)
@@ -188,10 +188,13 @@ def iso_date(s):
     return d if d.tzinfo else d.replace(tzinfo=datetime.timezone.utc)
 
 
-def bundle_id(profile, gid=None):
+def bundle_id(profile, gid=None, keep=False):
     """包名 → (包名, 能不能自己定)：描述文件的 application-identifier 去掉前缀；通配 * → io.s2arm.games.<小写团队号>（同 Apple ID 模式）；前缀通配 com.x.* → com.x.s2arm。
     gid（独立 App，一 App 一游戏）：通配 → io.s2arm.games.<小写团队号>.<程序号 16 位小写>（install.app_bundle_id，不用前 8 位：前 8 位会撞）；
-    前缀通配 → com.x.s2arm.<程序号小写>；显式描述文件只有它那一个包名（第二个 False：通用壳与各款独立 App 都只能用它，装一个顶掉另一个）"""
+    前缀通配 → com.x.s2arm.<程序号小写>；显式描述文件只有它那一个包名（第二个 False：通用壳与各款独立 App 都只能用它，装一个顶掉另一个）。
+    keep（#2714，只对显式描述文件的独立 App 起作用）：保留组装时的原包名 io.s2arm.games.app.<程序号小写>（ipa.standalone_bundle），签名里的 App ID 跟着写成
+    「团队号.原包名」（entitlements 按 bid 拼）——同主流签名工具的做法，各款包名不同、能同时装；和描述文件对不上，照规则验签的设备会拒（装机失败照实报）。
+    调用方在同一次出多款、或这款已按原包名装在手机上时才给（install.keep_app_bundle）；只出一款维持只用描述文件那一个包名"""
     from install import app_bundle_id, container_bundle_id
     prefix = (profile.get("ApplicationIdentifierPrefix") or [""])[0]
     team = (profile.get("TeamIdentifier") or [prefix])[0]
@@ -201,6 +204,9 @@ def bundle_id(profile, gid=None):
         return (app_bundle_id(team, gid) if gid else container_bundle_id(team)), True
     if rest.endswith(".*"):
         return rest[:-1] + "s2arm" + (f".{gid.lower()}" if gid else ""), True
+    if gid and keep:
+        from ipa import standalone_bundle
+        return standalone_bundle(gid), True
     return rest, False
 
 

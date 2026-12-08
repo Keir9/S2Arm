@@ -9,18 +9,7 @@
 #pragma once
 #include <stdint.h>
 
-typedef struct {
-    int phase;       // WARM_*：没有清单 / 加载页（首帧在等）/ 后台继续 / 全部完成
-    int why;         // 转后台的原因 WARM_WHY_*（phase 为后台或完成时有意义）
-    long total;      // 本款预热清单的行数（管线 / 着色器）
-    long done;       // 已完成的行数
-    double rate;     // 本机实测速率：最近 WARM_RATE_WIN_NS 内每秒完成几行（窗口内样本不足时按已有样本算，没有样本 0）
-    double elapsed;  // 预热开始以来的秒数
-} s2a_warm_state;
-enum { WARM_NONE, WARM_FRONT, WARM_BG, WARM_DONE };
-enum { WARM_WHY_NONE, WARM_WHY_PLAYER, WARM_WHY_STALL, WARM_WHY_LIMIT, WARM_WHY_CONFIG, WARM_WHY_TAIL, WARM_WHY_LATER, WARM_WHY_FRONT };   // FRONT（11-28）：加载页前端放行（原因在它自己的「加载页：不再等预热（…）」行：首装开局那一段到点 / 长时间没进展等），原先一律记成 PLAYER   // LATER（11-27）：之后的启动、前端说本包已完整预热过，首帧前不等（nvn_mtl.m warm_prepare）；TAIL（11-06）：清单都已领走、只剩在编的几条，不再挡首帧（nvn_mtl.m warm_prepare）；CONFIG：DM_PSO_PREPARE=0（11-05 起缺省开、上限 15 s；11-02–11-05 曾缺省不开）一开始就在后台
-
-int s2a_warm_progress(s2a_warm_state *out);   // 1 = 填好；out 为空返回 0
+#include "s2a_warm.h"   // 宿主读的进度：s2a_warm_state、WARM_* / WARM_WHY_*、s2a_warm_progress（公开接口）
 void s2a_warm_cloud_arrived(const char *path);  // ios/cloud_seed.m：云端管线种子写好时调（path = 写下的 pso_cloud.tsv）
 
 // 云端管线种子按需建（11-29 #1842：0.6.11 把全体玩家的并集种子整张交给后台预热，iPad 上一款大型开放世界游戏（01007EF00011E000）8.7 万行 → 后台 2 路编 231 秒、常驻渲染管线 3 万条，

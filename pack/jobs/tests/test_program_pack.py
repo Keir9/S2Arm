@@ -372,6 +372,31 @@ class AwaitImportTests(JobCase):
         with mock.patch.object(self.install, "IMPORT_WAIT_S", (0, 0)):
             self.assertEqual(self.install.await_import(self.c, FakePhone(True, cl), GID, "v-a-s2arm"), "已送到手机，打开 S2Arm 时自动装好。")
 
+    def test_background_app_brought_front_then_imports(self):
+        """App 在后台（进程在、被挂起）：先调到前台再等，导入换上 → 装好"""
+        cl = ImportClient([([f"{GID}.s2arm"], "v-old-pc"), ([], "v-a-s2arm")])
+        ph = FakePhone(True, cl); called = []
+        ph.bring_front = lambda: called.append(1) or True
+        self.assertIsNone(self.install.await_import(self.c, ph, GID, "v-a-s2arm"))
+        self.assertEqual(called, [1])
+
+    def test_cannot_bring_front_says_sent_without_waiting(self):
+        """调不到前台（锁屏 / 断连）：不等上限，当场报「已送到手机」（负对照：原先等满 300 秒）"""
+        ph = FakePhone(True, ImportClient([([f"{GID}.s2arm"], "v-old-pc")]))
+        ph.bring_front = lambda: False
+        with mock.patch.object(self.install, "IMPORT_WAIT_S", (999, 999)), \
+                mock.patch.object(self.install.time, "monotonic", side_effect=AssertionError("不该进等待")):
+            self.assertEqual(self.install.await_import(self.c, ph, GID, "v-a-s2arm"), "已送到手机，打开 S2Arm 时自动装好。")
+        self.assertEqual(ph.made, 0)
+
+    def test_bring_front_calls_devicectl_launch(self):
+        seen = []
+        with mock.patch("diag.devicectl", lambda c, *a, **k: seen.append(a) or (0, {}, "")):
+            self.assertTrue(self.install.bring_front(self.c, "dev", "io.s2arm.x"))
+        self.assertEqual(seen, [("device", "process", "launch", "--device", "dev", "io.s2arm.x")])
+        with mock.patch("diag.devicectl", lambda c, *a, **k: (1, {}, "locked")):
+            self.assertFalse(self.install.bring_front(self.c, "dev", "io.s2arm.x"))
+
     def test_unknown_running_uses_short_window(self):
         cl = ImportClient([([f"{GID}.s2arm"], None)])
         with mock.patch.object(self.install, "IMPORT_WAIT_S", (999, 0)):

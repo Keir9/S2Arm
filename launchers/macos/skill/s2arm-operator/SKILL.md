@@ -149,6 +149,7 @@ s2armctl state | errors [游戏号] | logs <任务号|游戏号> [--lines N]
 | `container_would_drop` | ask | 手机上有几款是在别的电脑装的，这次会暂时不能玩（存档和资源包还在手机上，回原来那台电脑再装一次就回来）：把报错里列的游戏名告诉玩家，同意了再 `install <游戏号> --accept-dropped`（删除用 `uninstall <游戏号> --accept-dropped`） |
 | `free_app_limit` | human | 这台 iPhone 上免费签名的自签 App 已满 3 个：请玩家删掉一个不玩的自签 App 再装 |
 | `app_other_signer` | human | 手机上已有用别的签名装的 S2Arm（包名相同，系统不让覆盖）：请玩家继续用原签名工具更新它，或在 iPhone 上删掉它（先导出存档）再装 |
+| `app_kept_bundle_rejected` | human | 显式描述文件一次推多款时每款保留了原包名，这台设备验签拒装（错误里写了是哪项校验）：请玩家向证书发放人要通配（*）描述文件、在出包页重新导入后再推；或改成一次只推一款 |
 | `bundle_id_switched`（警告） | auto | 原包名被别的签名占用，已自动换新包名装好；告诉玩家手机上可能有两个 S2Arm，旧的不需要可删（先导出存档） |
 | `team_changed` | human | 这个 Apple ID 进不去手机上原来那个 S2Arm 的团队，继续会多装一个 S2Arm、旧存档留在原来那个里；问玩家要不要继续（带 acceptTeamChange 重发），或换回当初的 Apple ID |
 | `signing_server_unreachable` | human | 连不上 Impactor 签名要用的服务器 mac-ani.jkcoxson.com（已自动重试一次）：请玩家检查网络、换 DNS 或开关代理，然后重装 |

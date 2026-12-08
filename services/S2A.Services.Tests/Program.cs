@@ -385,6 +385,24 @@ namespace S2A.Services.Tests
 
         // 陀螺零偏补偿（#1935、D-BYT6）：期望值按构造手算——静置 2 秒、零偏 (−4.68, 0.30, 0.20) 度/秒、X 轴 ±0.3 交替抖动 → 学到的就是零偏，扣完只剩抖动；
         //   绕重力轴匀速 90 度/秒（加速度不变、陀螺不抖）超过零偏上限不学；手里晃（陀螺 ±20 交替）不学
+        // 体感诊断行（#1671 DM_MOTION_LOG）：期望按构造手算——左路 1.000 秒内 201 笔（每 5 ms），加速度恒 (0.1, −0.2, 0.98)，
+        //   角速度绕 Z 交替 +10 / −30（偶数笔 101 个、奇数笔 100 个）→ 均值 (101×10 − 100×30) / 201 = −9.90、峰值 30；
+        //   前 200 笔不出行，第 201 笔（满 1 秒）出一行；右路同时间只喂 1 笔、不出行（各路分开计）
+        static void MotionDiagLogTest()
+        {
+            var log = new MotionDiagLog();
+            int nulls = 0; string line = null;
+            var bias = new System.Numerics.Vector3(0.1f, 0.2f, 0.3f);
+            for (int i = 0; i <= 200; i++)
+            {
+                string l = log.Add(0, 0, "JoyDual", new System.Numerics.Vector3(0.1f, -0.2f, 0.98f), new System.Numerics.Vector3(0, 0, i % 2 == 0 ? 10 : -30), bias, true, 5_000_000L + i * 5_000L);
+                if (l == null) nulls++; else line = l;
+            }
+            string right = log.Add(0, 1, "JoyDual", default, default, bias, false, 6_000_000L);
+            Check("体感诊断行：满 1 秒出一行、各路分开计", "200 次不出 / [体感诊断] t=1s player=0 左路 样式=JoyDual 笔数=201 加速度均值g=(0.10,-0.20,0.98) 角速度均值=(0.0,0.0,-9.9) 峰值=(0,0,30) 度/秒 零偏=(0.10,0.20,0.30) / 右路 null",
+                $"{nulls} 次不出 / {line} / 右路 {right ?? "null"}");
+        }
+
         static void GyroZeroDriftTest()
         {
             var still = new System.Numerics.Vector3(0, 0, 1);
@@ -911,6 +929,7 @@ namespace S2A.Services.Tests
                 Check("单只 Joy-Con 横握换物理键：右只 A / 上推、右只 B+ / 右推、左只 A+Y / 上推、右只竖握、Pro", "X(-32767,0) / A, Plus(0,32767) / DpadUp, DpadDown(32767,0) / A(0,32767) / A(0,32767)", got);
             }
             GyroZeroDriftTest();
+            MotionDiagLogTest();
             StickButtonsTest();
             TwoPadsTest();
 

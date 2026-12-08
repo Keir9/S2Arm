@@ -73,6 +73,7 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
                 AstOptimizer.Optimize(context);
 
                 TailChainFlattening.Flatten(context);   // S2A：深尾嵌套选择链拉平（见 TailChainFlattening.cs）
+                OuterReroll.Reroll(context);            // S2A：顶层同构段收回运行时循环（见 OuterReroll.cs）
 
                 context.LeaveFunction();
             }

@@ -54,6 +54,12 @@ nvn_gpu_tex nvn_gpu_pool_texture_at(nvn_gpu_pool_table t, uint32_t index) {
     return v ? v->tex : NULL;
 }
 
+nvn_gpu_view nvn_gpu_pool_access_view(nvn_gpu_pool_table t, uint32_t i) {
+    if (!t || t->kind != NVN_GPU_POOL_IMAGE) return NULL;
+    if (t->uviews) return i < t->nuniq ? t->uviews[i] : NULL;
+    return i <= t->count ? t->objects[i] : NULL;
+}
+
 static int pool_view_class(const struct nvn_gpu_view_s *v) {
     nvn_fmt_info info;
     if (!v || !v->tex || !v->view || !nvn_fmt_info_of(v->nvn_format, &info)) return -1;

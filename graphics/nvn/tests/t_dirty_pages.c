@@ -19,6 +19,12 @@ static int far_stub(uint64_t a, uint64_t n) { return g_far_hi && a >= g_far_lo &
 extern int (*nvn_dirty_mp_hook)(void *addr, size_t len, int prot);
 static int g_mp_calls;
 static int count_mp(void *addr, size_t len, int prot) { (void)addr; (void)len; (void)prot; g_mp_calls++; return 0; }
+// 第 8 组用：页在 mprotect(可写) 那一刻，查询是否已说「写过」（之后别的线程写这页不再缺页，代号必须先于此推）
+static const uint8_t *volatile g_rw_addr; static volatile size_t g_rw_len; static volatile uint64_t g_rw_stamp; static volatile int g_rw_seen = -1, g_rw_n;   // volatile：赋值和读都隔着一次缺页，编译器看不见
+static int check_rw(void *addr, size_t len, int prot) {
+    if ((prot & PROT_WRITE) && g_rw_addr && (const uint8_t *)addr <= g_rw_addr && g_rw_addr + g_rw_len <= (const uint8_t *)addr + len) { g_rw_n++; g_rw_seen = nvn_dirty_since(g_rw_addr, g_rw_len, g_rw_stamp); }
+    return 0;
+}
 static int fails;
 #define CK(c, ...) do { if (!(c)) { fails++; printf("✗ "); printf(__VA_ARGS__); printf("\n"); } } while (0)
 
@@ -61,7 +67,18 @@ int main(void) {
         CK(nvn_dirty_tracked(tex, len) == 1, "普通池照常跟踪");
         g_far_hi = 0; nvn_dirty_far_fn = NULL;
     }
+    {   // 第 8 组（12-07）：缺页解保护时，写代号要在变可写之前发布。原先 mprotect(可写) 之后才推代号：这段空窗里别的线程写这页不缺页，
+        //   查询仍说没写过；打包贴图的后台哈希就在此时把新字节收进哈希并定 PH_OK，之后按哈希判「没变」不重传（无声坏图）。
+        //   期望手写：钩子在 mprotect(可写) 被调时查 nvn_dirty_since(该页, 保护后的时间戳) = 1，且只调到 1 次。反证：代号推回 mprotect 之后，这里得 0
+        volatile uint8_t *w = tex + pg + pg / 4;   // 第 2 页（第 0 组之后已重新保护）
+        nvn_dirty_mp_hook = check_rw; nvn_dirty_protect(tex, len); g_rw_stamp = nvn_dirty_now(); g_rw_addr = (const uint8_t *)w; g_rw_len = 1; g_rw_seen = -1; g_rw_n = 0;
+        nvn_dirty_mp_hook = check_rw;
+        w[1] = 2;                          // 真缺页 → 解保护
+        nvn_dirty_mp_hook = NULL; g_rw_addr = NULL;
+        CK(g_rw_n == 1 && g_rw_seen == 1, "解保护那一刻：调 mprotect(可写) %d 次（期望 1）、查询判写过 %d（期望 1）", g_rw_n, g_rw_seen);
+        CK(nvn_dirty_since((const void *)w, 1, g_rw_stamp) == 1 && w[1] == 2, "解保护之后：判写过、写入落地");
+    }
     if (fails) { printf("✗ t_dirty_pages：%d 处不符\n", fails); return 1; }   // 原先有不符也照打 ✓、退出 0
-    printf("✓ t_dirty_pages：7 组用例全符（真写保护缺页；同页别的数据写过也标脏；远端池不登记不加保护）\n");
+    printf("✓ t_dirty_pages：8 组用例全符（真写保护缺页；同页别的数据写过也标脏；远端池不登记不加保护；解保护前已推写代号）\n");
     return 0;
 }

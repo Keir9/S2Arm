@@ -13,7 +13,7 @@ mk = open('runtime/tests/mk/nvn_replay.mk', encoding='utf-8').read()
 core = re.search(r'^NVN_REPLAY_CORE := (.*?)\n(?=[^ \t])', mk, re.M | re.S)[1].replace('\\\n', ' ').replace('$(NVN_REPLAY_DIR)', 'graphics/nvn/replay').split()
 weak = subprocess.check_output([sys.executable, 'tools/weak_link_decl.py', 'flags', 'replay'], text=True).split() if sys.platform == 'darwin' else []
 INC = ['-I.', '-Igraphics/nvn/gfx/nvn', '-Igraphics/nvn/gfx/nvn/include', '-Igraphics/nvn/gfx/tex', '-Igraphics/nvn/replay']
-F = ['-O1', '-g', '-DS2A_TEST_TS_ALLOC', '-DS2A_GPU_LAND_TEST', '-DS2A_TEST_TREG_SCRUB', '-std=c11', '-D_DEFAULT_SOURCE', *INC]   # 宏同 nvn_replay.mk
+F = ['-O1', '-g', '-DS2A_TEST_TS_ALLOC', '-DS2A_GPU_LAND_TEST', '-DS2A_TEST_TREG_SCRUB', '-DS2A_TEST_SEL_MEMO', '-std=c11', '-D_DEFAULT_SOURCE', *INC]   # 宏同 nvn_replay.mk
 srcs = ['graphics/nvn/tests/t_nvn_replay.c', 'graphics/nvn/tests/nvn_clear_view_unused.c', *core]
 def objs(tag, extra=(), werr=True):   # 每个源各编一份 .o（负对照只重编被改的那份）
     out = []

@@ -1,23 +1,23 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Build the Linux prebuilt tools that a packaged launcher uses.
-
-  python3 launchers/linux/bundle_prepare_linux.py <目标>
-
-Creates ``<目标>/Binaries/Prepare/`` with the same relative names that
-``pack/orch/oneclick_win.py`` looks up for Windows (without ``.exe``):
-
-  nx_unpack/nx_unpack, gamedec/gamedec, romfs/romfs_index,
-  dsh_batch/dsh_batch, dsx/libdsx.so, spvc/..., rewriter/s2a-rewrite
-
-The build needs .NET 10 SDK, clang/clang++, cmake/ninja (rewriter), and make.
-It is a packaging-machine step; players only receive the result.
+"""Linux 启动器发版预编件（同 launchers/windows/bundle_prepare_win.py 的口径与目录名，去掉 .exe）。Linux 只出安卓包：
+只收安卓出包（pack/targets/android/adapter.py → pack/orch/oneclick_win.py --target android）实际调用的工具，iOS / Apple TV 专用件不带。
+在 x86_64 Linux 出包机上（要 clang / clang++ / make / cmake / ninja，.NET SDK 由 android/cs/build.sh --prepare-sdk 按钉版引导，
+改写器另要 S2A_REWRITER_DEPS 或本树 build/rewriter-deps）：
+  python3 launchers/linux/bundle_prepare_linux.py <目标>     → <目标>/Binaries/Prepare/（不许已存在：不混旧件）
+出包作业设 S2A_PREBUILT_TOOLS=<目标>/Binaries/Prepare 后各使用方直接用预编件、不现编：
+  romfs/romfs_index                     RomFS 索引（pack/orch/stages.py、services/romfs_index.sh）
+  dsh_vklib/dsh_vklib + .src_digest + .vkfpv  安卓直连库的 Vulkan 库工具（graphics/tools/direct/vklib/dsh_vklib.py）
+  nx_unpack/nx_unpack + .src_digest     解包（oneclick_win.nx_unpack，身份 = nx_unpack_id）
+  gamedec/gamedec + .src_digest         游戏自带解码器工具模式（oneclick_win.gamedec，身份 = gamedec_id）
+  dsx/libdsx.so                         直连翻译库（dsh_vklib --dsx；graphics/dsx/Makefile 的 linux/libdsx.so）
+  codecs/yaz0enc-<哈希>、libyaz0dec_<摘要>、libcrilayla_<摘要>  Yaz0 编 / 解、CRI 解压小库（名字即源码身份，同现编缓存名）
+  rewriter/s2a-rewrite + .source        C 改写器（pack/rewriter.py prebuilt_path，.source = 源码指纹）
+  prepare.json                          逐文件大小 + sha256（同 Windows / Mac 格式）
+不带（安卓路径用不到）：dsh_batch（Metal 出库）、spvc（Metal 出库的 spirv-cross）、astc（Apple TV）、glslang / glsl_es（OpenGL 款苹果离线库；
+  安卓 GL 款运行时由系统驱动编，direct_lib.py 安卓分流不出库）、devpush / selfsign / rcodesign（iPhone 推包与签名）。
+C# 件是 NativeAOT linux-x64 单文件：玩家机直接执行，不带 .NET 运行时。日志在 <仓库>/build/linux/prepare-logs/。
 """
-from __future__ import annotations
-
-import argparse
-import hashlib
-import json
 import os
 from pathlib import Path
 import shutil
@@ -26,176 +26,114 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "launchers/windows"))
 sys.path.insert(0, str(ROOT / "translator"))
-sys.path.insert(0, str(ROOT / "pack/orch"))
 sys.path.insert(0, str(ROOT / "tools"))
-import pool_workers
+import bundle_prepare_win as win   # noqa: E402  身份戳 / Vulkan 指纹核对 / 清单写法与 Windows 同一份
+from pack.orch import oneclick_win   # noqa: E402
+from pool_workers import env_jobs   # noqa: E402  并行路数唯一取法（J / S2A_JOBS，缺省本机核数）
+from pack import rewriter   # noqa: E402
+
+LOGS = ROOT / "build/linux/prepare-logs"
 
 
-def say(message: str) -> None:
-    print(message, flush=True)
+def run(args, log, env=None):
+    LOGS.mkdir(parents=True, exist_ok=True)
+    with open(LOGS / log, "w", encoding="utf-8") as f:
+        p = subprocess.run([str(a) for a in args], stdout=f, stderr=subprocess.STDOUT, cwd=ROOT, env=env)
+    if p.returncode:
+        tail = (LOGS / log).read_text(encoding="utf-8", errors="replace").strip().splitlines()[-5:]
+        raise SystemExit(f"【红】{log}：rc={p.returncode}\n" + "\n".join(tail))
 
 
-def run(args, log: Path) -> None:
-    log.parent.mkdir(parents=True, exist_ok=True)
-    with log.open("w", encoding="utf-8") as stream:
-        result = subprocess.run([str(a) for a in args], stdout=stream, stderr=subprocess.STDOUT, cwd=ROOT)
-    if result.returncode:
-        tail = log.read_text(encoding="utf-8", errors="replace").strip().splitlines()[-8:]
-        raise SystemExit(f"error: {' '.join(str(a) for a in args)} exited {result.returncode}\n" + "\n".join(tail))
+def dotnet():
+    """钉版 .NET SDK（android/cs/build.sh 与安卓构建同一份：S2A_ANDROID_DOTNET，或按 SHA-512 引导到构建缓存）"""
+    p = subprocess.run(["bash", ROOT / "android/cs/build.sh", "--print-dotnet"], capture_output=True, text=True)
+    out = p.stdout.strip().splitlines()
+    if p.returncode or not out or not os.access(out[-1], os.X_OK):
+        raise SystemExit("【红】取不到 .NET SDK（android/cs/build.sh --print-dotnet）：" + (p.stdout + p.stderr).strip()[-400:])
+    return out[-1]
 
 
-def dotnet() -> str:
-    value = os.environ.get("DOTNET") or shutil.which("dotnet") or str(Path.home() / ".dotnet/dotnet")
-    if not Path(value).is_file() and not shutil.which(value):
-        raise SystemExit("error: .NET 10 SDK not found (DOTNET=...)")
-    return value
+def dotnet_publish(dn, project, out, log, aot=True):
+    # NativeAOT 单文件（-r linux-x64）。romfs_index 的 PublishAot 写在工程里、不传 -p（同 Windows / Mac：服务层闭包含 netstandard2.0 生成器，全局属性会波及）
+    run([dn, "publish", ROOT / project, "-c", "Release", "-nologo", "-r", "linux-x64", "-p:UseSharedCompilation=false",
+         *(["-p:PublishAot=true"] if aot else []), "-o", out], log)
 
 
-def publish(project: str, out: Path, log: Path, aot: bool | None = True) -> None:
-    # NativeAOT 单文件（-r linux-x64）。romfs_index 的 PublishAot 写在工程里、不传 -p：服务层闭包含 netstandard2.0 生成器，
-    # 全局属性会波及（同 launchers/windows/bundle_prepare_win.py / launchers/macos/bundle_engine.py）。
-    args = [dotnet(), "publish", str(ROOT / project), "-c", "Release", "-r", "linux-x64", "-o", str(out), "-v", "q"]
-    if aot:
-        args += ["-p:PublishAot=true"]
-    run(args, log)
-
-
-def copy_exe(stage: Path, dst: Path, name: str) -> None:
-    """AOT 发布目录里只收这一个可执行文件（同 Windows 预编件）：NuGet 顺带放进来的原生库没人加载。"""
-    dst.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(stage / name, dst / name)
-    (dst / name).chmod(0o755)
-
-
-def stamp(directory: Path, ident: str) -> None:
-    (directory / ".src_digest").write_text(ident + "\n", encoding="utf-8")
-
-
-def bundle(target: Path) -> None:
-    tools = target / "Binaries/Prepare"
+def bundle(target):
+    tools = Path(target).resolve() / "Binaries/Prepare"
     if tools.exists():
-        raise SystemExit(f"error: {tools} already exists; use a fresh target")
-    tools.mkdir(parents=True)
-    logs = ROOT / "build/linux/prepare-logs"
-
-    # C# tools: NativeAOT single files, same names as the Windows prebuilt tools.
-    stage = ROOT / "build/linux/prepare-stage"
+        raise SystemExit(f"【红】{tools} 已存在：换个空目标，不混旧件")
+    for k in ("S2A_PREBUILT_TOOLS", "S2A_REWRITER_C", "S2A_REWRITER_BUNDLED", "NXFMT_YAZ0LIB", "NXFMT_YAZ0"):
+        os.environ.pop(k, None)   # 编的是本仓库源码的现编件，不许被覆盖变量换成别的
+    os.environ["PathMap"] = "%s=/_/" % ROOT   # 发布进包的 .NET 程序集不带出包机路径（同 Windows / Mac）
+    dn = dotnet()
+    # dsh_vklib 指纹（dsh_vklib.py fp_source）、translator/dmsh_chain.py 都按 DOTNET / PATH 找 SDK：钉成同一份
+    os.environ.update(DOTNET=dn, PATH=os.pathsep.join([str(Path(dn).parent), os.environ.get("PATH", "")]),
+                      DOTNET_CLI_TELEMETRY_OPTOUT="1", DOTNET_NOLOGO="1")
+    stage = ROOT / "build/linux/prepare"
     shutil.rmtree(stage, ignore_errors=True)
     stage.mkdir(parents=True)
-    for project, folder, name, aot in (
-        ("pack/nx_unpack/nx_unpack.csproj", "nx_unpack", "nx_unpack", True),
-        ("pack/gamedec/gamedec.csproj", "gamedec", "gamedec", True),
-        ("services/romfs_index/romfs_index.csproj", "romfs", "romfs_index", None),
-    ):
-        say(f"[Prepare] {name}")
-        out = stage / name
-        publish(project, out, logs / (name + ".log"), aot=aot)
-        exe = out / name
-        if not exe.is_file():
-            raise SystemExit(f"error: {name}: publish produced no native {name} (need NativeAOT)")
-        copy_exe(out, tools / folder, name)
+    tools.mkdir(parents=True)
 
-    import oneclick_win
-    stamp(tools / "nx_unpack", oneclick_win.nx_unpack_id())
-    stamp(tools / "gamedec", oneclick_win.gamedec_id())
+    dotnet_publish(dn, "services/romfs_index/romfs_index.csproj", stage / "romfs", "romfs.log", aot=False)
+    win.copy_exe(stage / "romfs", tools / "romfs", "romfs_index")
 
-    say("[Prepare] dsh_batch")
-    publish("graphics/tools/direct/dsh/batch/dsh_batch.csproj", stage / "dsh_batch", logs / "dsh_batch.log")
-    dsh = tools / "dsh_batch/dsh_batch"
-    copy_exe(stage / "dsh_batch", tools / "dsh_batch", "dsh_batch")
-    if not dsh.is_file():
-        raise SystemExit("error: dsh_batch: publish produced no executable")
-    import dsh_batch
-    stamp(tools / "dsh_batch", dsh_batch.src_digest(str(ROOT / "graphics/tools/direct/dsh/batch/dsh_batch.csproj")))
-    xfp = subprocess.run([str(tools / "dsh_batch/dsh_batch"), "--xfp"], capture_output=True, text=True, check=True).stdout.strip()
+    # Vulkan 库工具：摘要与 VkFp.V 按本仓库源码写下，自报全指纹与源码合算的对不上当场停（同 Windows vklib_stamp）
     import dmsh_chain
-    want_xfp = dmsh_chain.xlate_fp()
-    if xfp != want_xfp:
-        raise SystemExit(f"error: prebuilt dsh_batch reports {xfp}, this tree computes {want_xfp}")
-    (tools / "dsh_batch/.xfp").write_text(xfp + "\n", encoding="utf-8")
+    dotnet_publish(dn, "graphics/tools/direct/vklib/S2A.DshVkLib.csproj", stage / "dsh_vklib", "dsh_vklib.log")
+    win.copy_exe(stage / "dsh_vklib", tools / "dsh_vklib", "dsh_vklib")
+    win.vklib_stamp(tools / "dsh_vklib", tools / "dsh_vklib/dsh_vklib", dmsh_chain.xlate_fp())
 
-    say("[Prepare] dsx")
-    dsx = tools / "dsx/libdsx.so"
-    dsx.parent.mkdir()
+    dotnet_publish(dn, "pack/nx_unpack/nx_unpack.csproj", stage / "nx_unpack", "nx_unpack.log")
+    win.copy_exe(stage / "nx_unpack", tools / "nx_unpack", "nx_unpack")
+    win.stamp(tools / "nx_unpack", oneclick_win.nx_unpack_id())
+
+    dotnet_publish(dn, "pack/gamedec/gamedec.csproj", stage / "gamedec", "gamedec.log")
+    win.copy_exe(stage / "gamedec", tools / "gamedec", "gamedec")
+    win.stamp(tools / "gamedec", oneclick_win.gamedec_id())
+
+    (tools / "dsx").mkdir()
     built = ROOT / "build/dsx/linux/libdsx.so"
-    run(["make", "-s", "-j", str(pool_workers.env_jobs("J", "S2A_JOBS")), "-C", str(ROOT / "graphics/dsx"), f"ROOT={ROOT}", str(built)], logs / "dsx.log")
-    shutil.copy2(built, dsx)
+    run(["make", "-s", "-j", str(env_jobs("J", "S2A_JOBS")), "-C", ROOT / "graphics/dsx", f"ROOT={ROOT}", built], "dsx.log")
+    shutil.copy2(built, tools / "dsx/libdsx.so")
 
-    say("[Prepare] spvc")
-    import spvc_inproc
-    spvc = tools / "spvc"
-    (spvc / "cli/bin").mkdir(parents=True)
-    shutil.copy2(spvc_inproc.lib_path(), spvc / spvc_inproc.LIB)
-    cli = Path(spvc_inproc.cli_path())
-    shutil.copy2(cli, spvc / "cli/bin" / spvc_inproc.CLI)
-    shutil.copy2(cli.parent.parent / "versions.json", spvc / "cli/versions.json")
-    stamp(spvc, spvc_inproc.prebuilt_id())
-
-    say("[Prepare] rewriter")
-    from pack import rewriter
-    rw = tools / "rewriter"
-    rw.mkdir()
-    source = Path(rewriter.c_path())
-    shutil.copy2(source, rw / "s2a-rewrite")
-    (rw / "s2a-rewrite.source").write_text(rewriter.source_digest() + "\n", encoding="utf-8")
-
-    say("[Prepare] devpush")
-    # 装到 iPhone：签名装机用随包 plumesign（ThirdParty/Impactor），把资源包推进 App 容器用 s2a-devpush（house_arrest + AFC）。
-    #   与 Windows 的 Binaries/Prepare/devpush/s2a-devpush.exe 同一个名字（tools/push_pack.py devpush_path 按平台取）
-    devpush = tools / "devpush/s2a-devpush"
-    devpush.parent.mkdir()
-    run(["cargo", "build", "--release", "--locked", "--manifest-path", str(ROOT / "pack/devpush/Cargo.toml")], logs / "devpush.log")
-    built_devpush = ROOT / "pack/devpush/target/release/s2a-devpush"
-    if not built_devpush.is_file():
-        raise SystemExit("error: devpush: cargo build produced no pack/devpush/target/release/s2a-devpush")
-    shutil.copy2(built_devpush, devpush)
-    devpush.chmod(0o755)
-
-    say("[Prepare] codecs")
-    sys.path.insert(0, str(ROOT / "graphics/widen/scan"))
-    sys.path.insert(0, str(ROOT / "graphics/tools"))
-    sys.path.insert(0, str(ROOT / "graphics/tools/shbake"))
-    import ui_lyt, nxfmt, nxsh_extract
+    # Yaz0 编 / 解、CRI：调使用方自己的现编函数（同一命令行、同一名字），编不出就红（使用方那边是悄悄退回纯 Python / 只写字面量）
     (tools / "codecs").mkdir()
+    sys.path.insert(0, str(ROOT / "graphics/widen/scan")); sys.path.insert(0, str(ROOT / "graphics/tools")); sys.path.insert(0, str(ROOT / "graphics/tools/shbake"))
+    import ui_lyt, nxfmt, nxsh_extract
     ui_lyt.yaz0_pack(b"prepare encoder" * 8, b"Yaz0" + bytes(12))
     if not ui_lyt._ENC or not os.path.isfile(ui_lyt._ENC):
-        raise SystemExit("error: Yaz0 encoder did not build (graphics/widen/scan/yaz0enc.c)")
+        raise SystemExit("【红】Yaz0 编码器编不出（graphics/widen/scan/yaz0enc.c，要 clang 或 CC）")
     shutil.copy2(ui_lyt._ENC, tools / "codecs" / ui_lyt.yaz0enc_name())
     lib = nxfmt._compile_lib()
     if not lib:
-        raise SystemExit("error: Yaz0 decoder did not build (graphics/tools/yaz0dec.c)")
+        raise SystemExit("【红】Yaz0 解码库编不出（graphics/tools/yaz0dec.c，要 cc / clang）")
     shutil.copy2(lib, tools / "codecs" / os.path.basename(lib))
-    cri = nxsh_extract.cri_compile()
-    shutil.copy2(cri, tools / "codecs" / os.path.basename(cri))
+    lib = nxsh_extract.cri_compile()   # 编不出 CalledProcessError / FileNotFoundError 当场红
+    shutil.copy2(lib, tools / "codecs" / os.path.basename(lib))
 
-    say("[Prepare] astc / glsl-es")
-    from pack import astc_pack
-    import gl_shaders
-    (tools / "astc").mkdir()
-    shutil.copy2(astc_pack.build_tool(str(stage / "astc")), tools / "astc" / astc_pack.lib_name())
-    shutil.copy2(gl_shaders.es_tool(), tools / "codecs" / gl_shaders.es_name())
+    exe = rewriter.c_path()   # 要 S2A_REWRITER_DEPS（Capstone / LZ4 固定依赖）与 cmake
+    (tools / "rewriter").mkdir()
+    shutil.copy2(exe, tools / "rewriter/s2a-rewrite")
+    (tools / "rewriter/s2a-rewrite.source").write_text(rewriter.source_digest() + "\n", encoding="utf-8")
 
-    say("[Prepare] glslang")
-    glslang = shutil.which("glslangValidator")
-    if glslang:
-        (tools / "glslang").mkdir()
-        shutil.copy2(glslang, tools / "glslang/glslangValidator")
-        (tools / "glslang/glslangValidator").chmod(0o755)
-
-    files = {p.relative_to(tools).as_posix(): [p.stat().st_size, hashlib.sha256(p.read_bytes()).hexdigest()]
-             for p in sorted(tools.rglob("*")) if p.is_file() and p.name != "prepare.json"}
-    (tools / "prepare.json").write_text(json.dumps({"schema": 1, "source": "linux", "files": files}, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    say(f"[Prepare] 🟢 {len(files)} 个文件 → {tools}")
+    files = win.write_manifest(tools)
+    shutil.rmtree(stage, ignore_errors=True)
+    return tools, files
 
 
-def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("target", type=Path)
-    args = parser.parse_args(argv)
-    bundle(args.target.resolve())
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if len(argv) != 1 or argv[0].startswith("-"):
+        raise SystemExit(__doc__)
+    tools, files = bundle(argv[0])
+    for rel, (size, sha) in files.items():
+        print(f"{size}\t{sha}\t{rel}")
+    print(f"🟢 预编件 {len(files)} 个文件 → {tools}（清单 prepare.json）")
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    sys.exit(main())

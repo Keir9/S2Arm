@@ -20,12 +20,16 @@ public static class LibraryJobClient
         {
             ["schema"] = 1, ["jobId"] = jobId, ["operation"] = operation,
             ["privateRoot"] = privateRoot, ["library"] = Path.GetFullPath(library),
-            ["engineDir"] = Path.GetFullPath(paths.Engine), ["libraryId"] = libraryId
+            ["engineDir"] = Path.GetFullPath(paths.Engine), ["libraryId"] = libraryId,
+            // 随包资源（启动器目录）：所有作业一律带，同 PackJobClient / Mac JobClient。作业环境（pack/jobs/core.py env）按它找随包 Runtime，
+            //   配上预编改写器等（S2A_PREBUILT_TOOLS）；原先只有 patchMatch 带，空间统计等要用改写器的作业在 Windows 上找不到它（D-FZJN）
+            ["resources"] = Path.GetFullPath(AppContext.BaseDirectory)
         };
         if (selectedPaths is not null) payload["paths"] = selectedPaths;
         // diagnosticsUpload（pack/jobs/diag_upload.py）：gameId / operations / summary / extra 原样进请求
         //   import：「重新添加原件…」带 expectGameId（#1961，只认这一款，选错了作业层拒、不记进库）
-        if (operation is "diagnosticsUpload" or "import") foreach (var (key, value) in fields ?? new Dictionary<string, object?>()) payload[key] = value;
+        //   androidDevices：games: true 每台再列装了哪些游戏（总控台；不认这个开关的旧作业层照旧只回手机）
+        if (operation is "diagnosticsUpload" or "import" or "androidDevices") foreach (var (key, value) in fields ?? new Dictionary<string, object?>()) payload[key] = value;
         JobLanguage.Stamp(payload);
         if (moveFrom is not null) payload["moveFrom"] = Path.GetFullPath(moveFrom);
         // 库路径规则只在作业层 setup（剃刀 W19）：带上启动器安装目录（库不能放在它里面或包含它），
@@ -47,7 +51,7 @@ public static class LibraryJobClient
         if (operation == "patchMatch")
         {
             if (string.IsNullOrEmpty(gameId)) throw new ArgumentException("patchMatch needs a game.");
-            payload["gameId"] = gameId; payload["resources"] = Path.GetFullPath(AppContext.BaseDirectory);
+            payload["gameId"] = gameId;
         }
         if (operation is "keys" or "diagnostics")
         {
@@ -56,7 +60,8 @@ public static class LibraryJobClient
         }
         using var request = PrivateJobRequest.Create(privateRoot, JsonOut.Serialize(payload));
         var info = EnvironmentProbe.StartInfo(paths, request.FilePath);
-        info.Arguments = "/d /v:off /s /c \"\"%S2A_UI_RUNTIME%\\s2arm_env.cmd\" && cd /d \"%S2A_UI_ENGINE%\" && python -X utf8 pack/jobs/main.py run --request \"%S2A_UI_REQUEST%\"\"";
+        info.Arguments = EnvironmentProbe.Arguments("python -X utf8 pack/jobs/main.py run --request \"%S2A_UI_REQUEST%\"",
+            "python3 -X utf8 pack/jobs/main.py run --request \"$S2A_UI_REQUEST\"");
         using var forcedStop = new CancellationTokenSource();
         var running = EnvironmentProbe.RunProcessAsync(info, forcedStop.Token, 8 * 1024 * 1024);
         var interrupted = Task.Delay(Timeout.Infinite, cancellationToken);

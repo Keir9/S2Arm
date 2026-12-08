@@ -10,12 +10,14 @@
   知道的那一刻改标并重发计划（同一组步、界面不清已用时间）；复用步只按本机复用时的记录估，没有就按 0 秒计，不拿冷记录顶。
   成功时历史这一行带 reused（复用了哪几步），冷步、复用步各自只用各自的记录。老记录没有 reused，一律当冷记录。
 - 直连库阶段：refresh.sh 的直连临时版本（<款>@dl-*.tmp）出现即进「直连着色器库」（DirectWatcher）。
+- 一键出包（打 iPhone 包 / 出安卓包同一套）：逐行认输出切段（OneclickLines），只有最后一段的 id 不同（iPhone = ipa，安卓 = android）。
 """
 from __future__ import annotations
 from core import make_dirs
 import json
 import os
 from pathlib import Path
+import re
 import statistics
 import threading
 import time
@@ -30,24 +32,38 @@ MILESTONES = [
     ("host", "准备游戏程序", "准备在 Mac 上运行这款游戏的主程序。", False),
     ("install", "安装并校验", "把准备好的文件装进游戏库，并逐个校验。", True),
     ("ipa", "编 App 与签名", "编出 iPhone / iPad 版程序、签名，并打好要拷进手机的资源包。", False),
+    ("android", "打安卓包", "把改写好的游戏程序和资源打成两个文件（.s2arm 和 .img），手机上的 S2Arm 导入就能玩。", False),
+    ("push", "推到手机", "把这两个文件传进连着的安卓手机，并打开 S2Arm 导入。", True),
 ]
 # 这次出包是为了导出自签包时（请求带 mode = export：游戏库「导出自签包」点在没出过包的款上，出完接着导出）：最后一步不叫「编 App 与签名」——
 #   这一路不签名、不连手机，出完接着导出成未签名 S2Arm.ipa + 每款 .img（install.export_phone）。作用说明照实写
 EXPORT_LABELS = {"ipa": ("整理 iPhone 版程序与资源包", "编出 iPhone / iPad 版程序、打好资源包；出完接着导出成未签名的 S2Arm.ipa 和这款的 .img，你用自签工具安装。")}
 
 
+# 出安卓包时这两步的作用说明（原句写的是苹果设备 / 苹果显卡）
+ANDROID_LABELS = {"refresh": ("准备资源", "整理 DLC 和宽屏界面布局，同时在后台把游戏代码改写成安卓手机能直接运行的形式。"),
+                  "direct": ("编译着色器库", "把着色器预先编成安卓手机显卡能用的格式，进游戏时不用现编，减少卡顿。")}
+
+
 def label_of(c, mid):
-    """这一步给玩家看的（名称, 作用）：这次出包是为了导出自签包时换成自签路实际在做的"""
+    """这一步给玩家看的（名称, 作用）：这次出包是为了导出自签包时换成自签路实际在做的；出安卓包时换成安卓的说法"""
     row = next((l, p) for m, l, p, _ in MILESTONES if m == mid)
+    if str(getattr(c, "milestone_kind", "")).startswith("android"):
+        return ANDROID_LABELS.get(mid, row)
     return EXPORT_LABELS.get(mid, row) if getattr(c, "r", {}).get("mode") == "export" else row
 
 
 # 各种任务的里程碑（与现行流程逐段对上）：
 # - build_dual：Mac 打包（pack/refresh.sh S2A_PACK_PLAT=macos，同一键出包 --target mac）
 # - ipa_dual：打 iPhone 包（pack/oneclick/oneclick.sh）
+# - android_dual / android_push：出安卓两件套（同一个一键出包 --target android，pack/jobs/android_export.py）；连着手机要推的末尾多「推到手机」
+# - android_repush：上次出的两件套还能用，只推到手机
 PLANS = {"ipa_dual": ["unpack", "refresh", "analyze", "direct", "ipa"],
          "ipa_downstream": ["unpack", "ipa"],   # 下游深度方案出 iPhone 包：共用解包 → 下游做包工具（pack/jobs/downstream.py）
-         "build_dual": ["unpack", "refresh", "analyze", "direct", "host", "install"]}
+         "build_dual": ["unpack", "refresh", "analyze", "direct", "host", "install"],
+         "android_dual": ["unpack", "refresh", "analyze", "direct", "android"],
+         "android_push": ["unpack", "refresh", "analyze", "direct", "android", "push"],
+         "android_repush": ["push"]}
 
 
 def history_path(c):
@@ -124,6 +140,8 @@ def enter(c, mid):
     label = label_of(c, mid)[0]
     with c.guard:
         now = time.monotonic()
+        if getattr(c, "milestone_t", None) is None:   # 没发过计划（安卓出包调共用解包 build.ensure_extract）：同下面 ids 的退路，按全表计步
+            c.milestone_t = {}
         for m, t in list(c.milestone_t.items()):
             if isinstance(t, float):
                 c.milestone_t[m] = (t, now)
@@ -162,9 +180,11 @@ class DirectWatcher:
         self.t.join(timeout=3)
 
     def assets_done(self):
-        """追加内容 ‖ 界面布局 都收尾了（pack/refresh.sh 的 <产物根目录>/.refresh/<款>.<进程号>/*.rc）= 关键链进入配置推导 · 抽取"""
+        """追加内容 ‖ 界面布局 都收尾了（pack/refresh.sh 的 <产物根目录>/.refresh/<款>.<进程号>/*.rc）= 关键链进入配置推导 · 抽取。
+        安卓刷新没有界面布局一段：按阶段清单逐组跑，配置推导那组开工就写下它的 direct_profile.out，同样是关键链进入配置推导"""
         try:
-            return any((d / "aoc.rc").is_file() and (d / "uilayout.rc").is_file() for d in self.roots.glob(".refresh/" + self.game_id + ".*"))
+            return any(((d / "aoc.rc").is_file() and (d / "uilayout.rc").is_file()) or (d / "direct_profile.out").is_file()
+                       for d in self.roots.glob(".refresh/" + self.game_id + ".*"))
         except OSError:
             return False
 
@@ -191,3 +211,56 @@ class DirectWatcher:
                 reuse(self.c, "direct", False)   # 直连临时版本出现 = 这一步真在重出（键变了），不是复用：当场改回冷步、重发计划
                 enter(self.c, "direct")
             return
+
+
+# Windows 一键出包（pack/orch/oneclick_win.py）的步名 → 所属的段，按最后一段（iPhone = ipa，安卓 = android）分表。
+#   收尾行「[时刻] 步名：N 秒」：这步成功收尾 = 进下一段；开头行「[时刻] 开始：步名」：一开始就切过去
+#   （社区贡献者补丁 #8：原先只认上一步收尾行，解包读完到播种结束前一直停在「解包 100%」）
+#   安卓：轻阶段与配置推导（安卓 direct_profile）在 Mac 上都算「④ 刷新」那一段；抽取 + 直连库 → 编译着色器库；组工作根起 → 打安卓包
+WIN_MILESTONES = {"ipa": (("播种", "refresh"), ("八个轻阶段", "direct"), ("抽取 + 直连库", "ipa")),  # 非玩家句
+                  "android": (("播种", "refresh"), ("安卓轻阶段", "refresh"), ("安卓 direct_profile", "direct"), ("抽取 + 直连库", "android"))}  # 非玩家句
+WIN_START_MILESTONES = {"ipa": (("播种", "refresh"), ("八个轻阶段", "refresh"), ("抽取 + 直连库", "direct"), ("组工作根", "ipa"), ("ipa 收尾", "ipa")),  # 非玩家句
+                        "android": (("播种", "refresh"), ("安卓轻阶段", "refresh"), ("安卓 direct_profile", "refresh"), ("抽取 + 直连库", "direct"),  # 非玩家句
+                                    ("组工作根", "android"), ("安卓出包", "android"))}  # 非玩家句
+# Mac 一键出包（pack/oneclick/oneclick.sh）最后一段的开头标志行
+MAC_FINAL_MARKS = {"ipa": "④ 出包", "android": "④ 安卓出包"}  # 非玩家句
+
+
+def win_milestone(text, final="ipa"):
+    """Windows 一键出包（oneclick_win）每步收尾打「[时刻] 步名：N 秒」，成功收尾 = 进下一段 → 下一段名；不是收尾行 / 这步失败（收尾行带「（rc=非 0）」）→ None。
+    失败的步也打收尾行：原先照样进下一段，#244 / #269 的直连库失败被摘要报成「编 App 与签名」，把排查带偏。final：最后一段的 id（ipa / android）"""
+    if re.search(r"（rc=(?!0）)\d+）", text):
+        return None
+    started = re.search(r"] 开始：(.+)$", text)  # 非玩家句
+    if started:
+        return next((stage for step, stage in WIN_START_MILESTONES[final] if started.group(1).startswith(step)), None)
+    return next((stage for step, stage in WIN_MILESTONES[final] if f"] {step}：" in text), None)
+
+
+class OneclickLines:
+    """一键出包逐行输出 → 里程碑（打 iPhone 包、出安卓包共用；作 c.run 的 on_line）：
+    Mac「① 认出 …款 <款>」记下款名；「④ 刷新」进准备资源，并起 DirectWatcher 看 <roots> 进分析画面 / 编译着色器库；最后一段的标志行（MAC_FINAL_MARKS）收观察者、进最后一段。
+    Windows 按 win_milestone 切段（同一段不重复进，免得计时清零）。用完调 close() 收观察者"""
+    def __init__(self, c, roots: Path, final="ipa"):
+        self.c, self.roots, self.final = c, roots, final
+        self.kuan = None
+        self.watcher = None
+
+    def __call__(self, text):
+        m = re.search(r"款 ([^）\s，,]+)", text)  # 非玩家句
+        if m and self.kuan is None:
+            self.kuan = m.group(1)
+        if "④ 刷新" in text and self.watcher is None:  # 非玩家句
+            enter(self.c, "refresh")
+            self.watcher = DirectWatcher(self.c, self.roots, self.kuan or "")
+            self.watcher.__enter__()
+        if MAC_FINAL_MARKS[self.final] in text:
+            self.close()
+            enter(self.c, self.final)
+        stage = win_milestone(text, self.final)
+        if stage and stage != getattr(self.c, "milestone", None):
+            enter(self.c, stage)
+
+    def close(self):
+        if self.watcher:
+            self.watcher.__exit__(None, None, None)

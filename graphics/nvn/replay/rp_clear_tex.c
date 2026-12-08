@@ -4,11 +4,16 @@
 #include "rp_res.h"
 // 弱链接[replay]：rp_tex_ensure_view_format
 #pragma weak rp_tex_ensure_view_format
+#include "rp_rscale.h"
+// 内部分辨率（rp_rscale.h）：这些入口在 rp_res.c / rp_pass.c 里；只编回放核一部分的宿主单测不链它们（地址为空），开关关着时也走不到调用
+// 弱链接[replay]：rp_rs_scale_of
+#pragma weak rp_rs_scale_of
 #include "rp_state.h"
 #include "nvn_unimpl.h"
-#include "nvn_fmt_info.h"
 #include "nvn_plat.h"
+#include "nvn_fmt_info.h"
 #include <math.h>
+#include <stdio.h>
 #include <string.h>
 
 // 弱链接[replay]：rp_pass_park_tex_clear
@@ -63,6 +68,10 @@ void rp_op_clear_tex(nvn_gpu_cmd c, const p_clear_tex *o, const void *rec) {
     const int volume = d.target == NVN_TEXTURE_TARGET_3D;
     if (!volume && d.target != NVN_TEXTURE_TARGET_2D && d.target != NVN_TEXTURE_TARGET_2D_ARRAY &&
         d.target != NVN_TEXTURE_TARGET_CUBEMAP && d.target != NVN_TEXTURE_TARGET_CUBEMAP_ARRAY) {
+        { static unsigned said; if (said < 6) { said++; char dd[200];
+            snprintf(dd, sizeof dd, "清贴图没接的目标：target=%d fmt=%#x %ux%ux%u levels=%u；矩形 %d,%d,%d %dx%dx%d mask=%#x", (int)t->d.target, (unsigned)t->d.format, (unsigned)t->d.width, (unsigned)t->d.height, (unsigned)t->d.depth, (unsigned)t->d.levels,
+                     o->r.xoffset, o->r.yoffset, o->r.zoffset, o->r.width, o->r.height, o->r.depth, (unsigned)o->mask);
+            nvn_plat_log(NVN_PLAT_LOG_INFO, "tex", dd); } }
         nvn_unimpl("tex", "clear_target", rec); return;
     }
     if (t->d.samples > 1 || o->value_type > CLEAR_TEX_INT) { nvn_unimpl("tex", "clear_samples_or_value", rec); return; }
@@ -103,6 +112,17 @@ void rp_op_clear_tex(nvn_gpu_cmd c, const p_clear_tex *o, const void *rec) {
     if (!transfer && !(nvn_gpu_format_caps(fmt) & NVN_GPU_FMT_RENDER)) { nvn_unimpl("tex", "clear_not_renderable", rec); return; }
     nvn_gpu_clear cl = {0}; cl.color = 0; cl.color_mask = (uint8_t)mask; cl.stencil_mask = 0xff;
     cl.x = o->r.xoffset; cl.y = o->r.yoffset; cl.w = (uint32_t)o->r.width; cl.h = (uint32_t)o->r.height;
+    {   // 内部分辨率（rp_rscale.h）：缩放存储上走附件通道的清除，矩形与通道尺寸换成存储坐标（传输清图不看尺寸）。关着时比例恒为 1
+        const float rs = transfer || !rp_rs_on() ? 1.0f : rp_rs_scale_of(t);
+        if (rs != 1.0f) {
+            w = rp_rs_up(w, rs); h = rp_rs_up(h, rs);
+            rp_rs_rect(rs, &cl.x, &cl.y, &cl.w, &cl.h);
+            if ((uint32_t)cl.x >= w || (uint32_t)cl.y >= h) return;
+            if ((uint32_t)cl.x + cl.w > w) cl.w = w - (uint32_t)cl.x;
+            if ((uint32_t)cl.y + cl.h > h) cl.h = h - (uint32_t)cl.y;
+            if (!cl.w || !cl.h) return;
+        }
+    }
     clear_value(o, fi.kind, &cl);
     int is_int = fi.kind == NVN_FMT_UINT || fi.kind == NVN_FMT_SINT;
     enum rp_tex_fold_result result = RP_TF_N;

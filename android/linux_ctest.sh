@@ -25,15 +25,15 @@ colima_up() {   # 虚拟机在跑就返回；有实例 default 就拿锁起它�
   colima list 2> /dev/null | awk 'NR > 1 && $1 == "default" { f = 1 } END { exit !f }' ||
     nr "本机没有 colima 实例 default；建一次要下载约 400 MB 系统镜像，门禁不建。在有代理的终端里一条命令备好：bash tools/colima_setup.sh"
   local L=${COLIMA_HOME:-$HOME/.colima}/s2a-start.lock w=0 p rc
-  until mkdir "$L" 2> /dev/null; do
-    p=$(cat "$L/pid" 2> /dev/null); if [ -n "$p" ] && ! kill -0 "$p" 2> /dev/null; then rm -f "$L/pid"; rmdir "$L" 2> /dev/null; continue; fi   # 持锁进程已死：清掉再抢
+  source "$root/tools/plock.sh"   # 内核文件锁（tools/plock.sh）：持锁者退出（含 kill -9）内核即放锁；原 mkdir 锁在「建了锁目录、还没写 pid」时被杀会让后来者永远干等
+  until plock_take "$L.flock" 0; do p=$(plock_holder "$L.flock")
     colima status > /dev/null 2>&1 && return 0
     [ $w -ge "${S2A_COLIMA_WAIT_S:-300}" ] && nr "别的进程（pid ${p:-?}）在起 colima，等了 $w 秒还没起好"
     sleep 5; w=$((w + 5))
   done
-  echo $$ > "$L/pid"
+  local lp=$PLOCK_PID
   if colima status > /dev/null 2>&1; then rc=0; else echo "colima 没起，起它（aarch64）"; colima start --arch aarch64 --cpu 4 --memory 6 > /dev/null 2>&1; rc=$?; fi
-  rm -f "$L/pid"; rmdir "$L" 2> /dev/null
+  plock_release "$lp"
   [ $rc = 0 ] || { echo "安卓 Linux CTest：期望 编译 + 链接 + 全过 → 真结果 colima 起不来（rc=${rc}）→ 红"; exit 1; }
 }
 case "$(uname -s)" in

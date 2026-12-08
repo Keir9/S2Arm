@@ -29,3 +29,23 @@ HOST_SRCS += tests/autoplay/autoplay.c
 HOST_LIBS += $(AP_LIBS)
 IOS_LIBS  += $(AP_LIBS)
 endif
+
+.PHONY: android-texture-fact-lookup-test
+android-texture-fact-lookup-test:
+	bash tests/android_texture_fact_lookup_test.sh
+TEST_TARGETS += android-texture-fact-lookup-test
+
+.PHONY: android-fill-facts-test
+android-fill-facts-test:
+	python3 android/tests/nvk_shader_pool_test.py --fill-facts
+TEST_TARGETS += android-fill-facts-test
+
+.PHONY: android-libpack-shard-map-test
+android-libpack-shard-map-test:
+	python3 android/tests/libpack_shard_map_test.py
+TEST_TARGETS += android-libpack-shard-map-test
+
+.PHONY: android-spirv-binding-index-test
+android-spirv-binding-index-test:
+	python3 android/tests/nvk_shader_pool_test.py --binding-index
+TEST_TARGETS += android-spirv-binding-index-test

@@ -11,16 +11,25 @@ from pathlib import Path
 import sys
 import time
 
-from .roots import ROMFS_IMAGE, Conflict, Roots, UnsafeRoot, cleanup_after, copy_file, directory_link, is_link, plain_entries, remove_owned, remove_patterns, rename_dir, text
+from .roots import ROMFS_IMAGE, SHARED_TREES, Conflict, Roots, UnsafeRoot, cleanup_after, copy_file, directory_link, is_link, plain_entries, remove_owned, remove_patterns, rename_dir, text
 from .stages import ENTRY, LIGHT_ORDER, REWRITE_OUTPUTS, StageError, Stages
 
 
-def _ticker(stage, total):
+def _ticker(stage, total, done=0):
     """tools/progress.py 的 Ticker（同一份进度协议写端）；按文件路径载入，不改 sys.path"""
     import importlib.util
     spec = importlib.util.spec_from_file_location('_s2a_progress', Path(__file__).resolve().parents[2] / 'tools' / 'progress.py')
     mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
-    return mod.Ticker(stage, total)
+    return mod.Ticker(stage, total, done=done)
+
+
+def step_ticker(spec):
+    """--step-progress 名字,已做完,共几段 → 本次调用每做完一段（播种算一段、每个阶段一段）往下记一段的 Ticker；没给 → None。
+    出包编排（pack/orch/oneclick_win.py）把同一个里程碑里的几次调用串成一个计数：名字用里程碑标签，作业层整单进度按它推这一步（pack/jobs/overall.py ④）"""
+    if not spec:
+        return None
+    name, done, total = spec.rsplit(',', 2)
+    return _ticker(name, int(total), done=int(done))
 
 
 def seed(roots, game, source, *, move_romfs=False):
@@ -53,6 +62,8 @@ def seed(roots, game, source, *, move_romfs=False):
         for name in names:
             if (source / name).is_dir():
                 remove_owned(w / name)
+                if name in SHARED_TREES:   # aoc/：整目录换成这次解包的（同 aoc 阶段），显式声明，提交时不按「原地改」核（12-05 D-CHH9：
+                    tx.replaced(name)      #   带追加内容的款第二次起每次播种都撞「原地改了共用数据 aoc/…」，整单红）
                 src = source / name
                 # move_romfs（只给一键出包自己的解包目录，下次解包整目录重建）：同卷就把 RomFS 整目录改名搬进来（一次操作），不逐文件克隆
                 #   （11-06 维护者实测：0100F2C0115B6000 30.5 万个文件，Windows 出包机播种 1253 秒，逐文件克隆约 1 毫秒一个）
@@ -62,7 +73,7 @@ def seed(roots, game, source, *, move_romfs=False):
                     tick.step(sum(1 for e in plain_entries(w / 'romfs') if not e.is_dir()))
                 else:
                     # RomFS 不可变：Windows NTFS 同卷建硬链接代替逐文件实拷（#291，copy_file link_ok）；别的目录（exefs 等产物要可写）照旧
-                    roots._copy_tree(src.resolve(), w / name, tick=tick.step, link_ok=name == 'romfs')
+                    roots._copy_tree(src.resolve(), w / name, tick=tick.step, link_ok=name == 'romfs', hardlink=name in SHARED_TREES)
         if image is not None:
             remove_owned(w / 'romfs'); remove_owned(w / ROMFS_IMAGE)
             copy_file(image, w / ROMFS_IMAGE, link_ok=True); tick.step()
@@ -107,6 +118,7 @@ def main(argv=None):
     parser.add_argument('--roots', type=Path)
     parser.add_argument('--from-extract', type=Path)
     parser.add_argument('--move-romfs', action='store_true', help='解包目录是本单自己的（下次解包整目录重建）：同卷时 RomFS 整目录搬进产物根，原处留联接')
+    parser.add_argument('--step-progress', metavar='名字,已做完,共几段', help='本次的播种与各阶段各记一段，接着这个计数往下报（出包进度协议，见 step_ticker）')
     args = parser.parse_args(argv)
     names = [s for s in args.stages.split(',') if s]
     if names == ['all-light']:
@@ -117,13 +129,16 @@ def main(argv=None):
         parser.error('阶段顺序必须为 ' + ' → '.join(LIGHT_ORDER))
     try:
         roots = Roots(args.roots)
+        tick = step_ticker(args.step_progress)
         if args.from_extract:
             current = seed(roots, args.game, args.from_extract, move_romfs=args.move_romfs)
             print(f'🟢 {args.game} 播种，现行 → {current.name}')
+            if tick: tick.step()
         engine = Stages(roots)
         for stage in names:
             result = engine.execute(args.game, stage)
             print(f'🟢 {stage} {result["seconds"]:.6f}秒；现行 → {result["version"]}；键={result["key"]}；跳过={result["skipped"]}')
+            if tick: tick.step()
         return 0
     except StageError as error:
         print(('【黄】' if error.code in (3, 75) else '【红】') + str(error), file=sys.stderr)

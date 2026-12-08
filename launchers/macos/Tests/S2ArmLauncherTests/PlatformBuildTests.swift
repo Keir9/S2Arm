@@ -25,7 +25,7 @@ import Darwin
         store.platformChecks["android"] = [.init(name:"fixture",ok:true,message:"")]
         store.platformCheckRequests["android"] = NSDictionary(dictionary:store.platformRequest(.android))
         XCTAssertFalse(store.platformAvailable(.android))
-        XCTAssertEqual(store.platformUnavailableReason(.android),"即将上线，敬请期待")   // 11-02 维护者：安卓未开放，置灰
+        XCTAssertEqual(store.platformUnavailableReason(.android),"计划中")   // 11-02 维护者：安卓未开放，置灰
         store.selectBuildPlatform(.android)
         XCTAssertEqual(store.buildPlatform,.mac)
         store.buildPlatform = .android // persisted selection from an older engine
@@ -38,9 +38,9 @@ import Darwin
         XCTAssertFalse(store.platformAvailable(.android)) // marker alone is insufficient
         try Data().write(to:activity)
         XCTAssertTrue(store.platformAvailable(.android))   // 引擎能力探测照常
-        // 11-02 维护者：引擎有了安卓支持也不对玩家开放——选项卡选不中、页面不显示它，原因写「即将上线，敬请期待」；执行层仍按引擎探测
+        // 11-02 维护者：引擎有了安卓支持也不对玩家开放——选项卡选不中、页面不显示它，原因写「计划中」；执行层仍按引擎探测
         XCTAssertFalse(store.platformSelectable(.android))
-        XCTAssertEqual(store.platformUnavailableReason(.android),"即将上线，敬请期待")
+        XCTAssertEqual(store.platformUnavailableReason(.android),"计划中")
         store.selectBuildPlatform(.android)
         XCTAssertEqual(store.displayedBuildPlatform,.mac)
         XCTAssertTrue(store.canBuildPlatform(.android))
@@ -176,10 +176,10 @@ import Darwin
         XCTAssertTrue(store.platformAvailable(.ios)); XCTAssertTrue(store.platformAvailable(.mac))
         XCTAssertNil(store.platformUnavailableReason(.ios)); XCTAssertNil(store.platformUnavailableReason(.mac))
         XCTAssertFalse(store.platformAvailable(.ohos)); XCTAssertNotNil(store.platformUnavailableReason(.ohos))
-        // 11-02 维护者：iPhone / iPad、Mac 开放；安卓、鸿蒙置灰，写「即将上线，敬请期待」
+        // 11-02 维护者：iPhone / iPad、Mac 开放；安卓、鸿蒙置灰，写「计划中」
         XCTAssertEqual(BuildPlatform.allCases.filter(\.released),[.ios,.mac])
         XCTAssertEqual(BuildPlatform.ios.name,L("iPhone / iPad"))
-        for p in [BuildPlatform.android,.ohos] { XCTAssertFalse(store.platformSelectable(p)); XCTAssertEqual(store.platformUnavailableReason(p),L("即将上线，敬请期待")) }
+        for p in [BuildPlatform.android,.ohos] { XCTAssertFalse(store.platformSelectable(p)); XCTAssertEqual(store.platformUnavailableReason(p),L("计划中")) }
         store.setPlatformConfiguration(.init(enabled:true),for:.mac)
         store.games = [.init(id:"game",name:"Game",display:"Game",packages:[],hidden:false,compatibility:"experimental")]
         store.selectedGame = "game"

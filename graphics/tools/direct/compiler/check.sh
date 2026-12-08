@@ -55,7 +55,8 @@ python3 "$repo/graphics/tools/direct/compiler/closure.py" --audit --root "$repo"
     --cover "$repo/graphics/tools/direct/compiler" \
     --cover "$repo/graphics/vulkan/cache" \
     --cover "$repo/graphics/widen/shader/SpirvCbufUse.cs" \
-    --cover "$repo/graphics/nvn/advblend/S2AAdvancedBlend.cs"
+    --cover "$repo/graphics/nvn/advblend/S2AAdvancedBlend.cs" \
+    --cover "$repo/graphics/tools/direct/nvn2"
 
 echo "== enabled profile composition (device caps -> profile) =="
 (cd "$tests" && dotnet run -c Release -- --emit-caps "$out/caps")

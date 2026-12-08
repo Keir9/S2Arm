@@ -255,6 +255,11 @@
 "vpad.menu.stickTuning.note" = "デッドゾーン / 外周サチュレーション / レスポンス指数";
 "vpad.menu.sticks" = "スティック";
 "vpad.menu.title" = "ゲーム設定";
+"vpad.warm.progress" = "シェーダー準備中 %1$@/%2$@";
+"vpad.warm.title" = "シェーダー準備中";
+"vpad.warm.etaSeconds" = "、あと約 %ld 秒";
+"vpad.warm.etaMinutes" = "、あと約 %ld 分";
+"vpad.warm.first" = " + 初回使用 %ld";
 "vpad.rumble" = "ゲーム振動";
 "vpad.rumble.level.0" = "最弱";
 "vpad.rumble.level.1" = "弱";

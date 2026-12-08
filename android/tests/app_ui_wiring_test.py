@@ -101,7 +101,8 @@ def problems(src):
         need(f'appSection.addView({item});' in lib and f'gameSection.addView({item});' not in lib, 'sections: %s is an App setting' % item)
     for item in GAME_ITEMS:
         need(f'gameSection.addView({item});' in lib and f'appSection.addView({item});' not in lib, 'sections: %s is a Game setting' % item)
-    need(re.findall(r'more\.addView\((\w+)\)', lib) == ['appSection', 'gameSection'], 'sections: the panel holds only the two sections')
+    # 12-05：面板顶上第一行是看得见的「✕ 关闭」（closePanel，返回键 / 遮罩同一入口），其下只有两节
+    need(re.findall(r'more\.addView\((\w+)\)', lib) == ['closePanel', 'appSection', 'gameSection'], 'sections: the panel holds the close button, then only the two sections')
     need('setText(R.string.settings_app_section)' in lib and 'setText(R.string.settings_game_section)' in lib, 'sections: both have a heading')
     toggle = body(lib, 'private void togglePanel(int section)')
     need('appSection.setVisibility(section == PANEL_APP ?' in toggle and 'gameSection.setVisibility(section == PANEL_GAME ?' in toggle,

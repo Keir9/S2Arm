@@ -45,6 +45,9 @@ static pthread_cond_t  g_q_cv = PTHREAD_COND_INITIALIZER;
 static pthread_mutex_t g_life_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_stop_mu = PTHREAD_MUTEX_INITIALIZER;
 static int q[DEM_MAX], qh, qn;
+// 首遇在编（s2a_warm_progress 的 pending_first）：已入队（qn）＋ worker 手里正在建的那一条。入队 +1、建完 −1、
+//   停局丢弃队列时减去丢掉的条数；改 qn 的地方都在 g_q_mu 下同步改它，读的一侧只读这个原子量（任何线程、不取锁）
+static _Atomic long g_pend;
 static struct dem_job g_jobs[DEM_MAX];
 static struct nvn_pipe_demand_stats g_st;   // 原子累加
 static _Atomic uint64_t g_start_lock_denials;
@@ -138,6 +141,7 @@ static void *dem_main(void *arg) {
         int h = q[qh]; qh = (qh + 1) % DEM_MAX; qn--;
         pthread_mutex_unlock(&g_q_mu);
         dem_build(h);
+        atomic_fetch_sub_explicit(&g_pend, 1, memory_order_relaxed);
     }
     atomic_store_explicit(&g_worker_done, 1, memory_order_release);
 #if defined(S2A_NVN_PIPE_DEMAND_TEST)
@@ -180,7 +184,10 @@ void nvn_vk_pipe_demand_start(void) {
     if (s2a_fu_rt_reset) s2a_fu_rt_reset();   // 跨会话：清 fresh/seen 历史，别依赖帧号单调
     memset(&g_st, 0, sizeof g_st);
     memset(g_jobs, 0, sizeof g_jobs);
+    pthread_mutex_lock(&g_q_mu);
+    atomic_fetch_sub_explicit(&g_pend, qn, memory_order_relaxed);
     qh = qn = 0;
+    pthread_mutex_unlock(&g_q_mu);
     atomic_store_explicit(&g_stop, 0, memory_order_release);
     atomic_store_explicit(&g_accepting, 0, memory_order_release);
     atomic_store_explicit(&g_worker_done, 0, memory_order_release);
@@ -210,6 +217,7 @@ void nvn_vk_pipe_demand_stop(void) {
     atomic_store_explicit(&g_stop, 1, memory_order_release);
     atomic_fetch_add_explicit(&g_gen, 1, memory_order_acq_rel);
     pthread_mutex_lock(&g_q_mu);
+    atomic_fetch_sub_explicit(&g_pend, qn, memory_order_relaxed);
     qn = 0;   // 丢弃未开工的队列：只等当前一条建完（有界）
     pthread_cond_broadcast(&g_q_cv);
     pthread_mutex_unlock(&g_q_mu);
@@ -367,6 +375,7 @@ static int dem_kick(const nvn_gpu_pipe_desc *d, const uint8_t prog_identity[32],
     }
     q[(qh + qn) % DEM_MAX] = h;
     qn++;
+    atomic_fetch_add_explicit(&g_pend, 1, memory_order_relaxed);
     pthread_cond_signal(&g_q_cv);
     pthread_mutex_unlock(&g_q_mu);
     __atomic_fetch_add(&g_st.kicked, 1, __ATOMIC_RELAXED);
@@ -424,6 +433,8 @@ int nvn_vk_pipe_demand_marks(const nvn_gpu_pipe_desc *d, const uint8_t prog_iden
     struct dem_key key; dem_key(d, prog_identity, &key);
     return nvk_pp_marks(&g_pp, &key, dem_eq, late, stuck);
 }
+
+long nvn_vk_pipe_demand_pending(void) { return atomic_load_explicit(&g_pend, memory_order_relaxed); }
 
 void nvn_vk_pipe_demand_stats(struct nvn_pipe_demand_stats *out) {
     if (!out) return;

@@ -40,8 +40,15 @@ int nvn_vk_bcdec_decode(struct nvn_vk_bcdec *bc, struct s2a_vk_device *d,
 // 调用方要录的：in 从 UNDEFINED 转 TRANSFER_DST → 源（16 字节对齐的紧凑块）CopyBufferToImage 到 in（bw×bh）→ in 转 GENERAL
 // → dst 子资源 UNDEFINED 转 GENERAL → 绑 pipe / ds（布局 pl）→ 推 {w, h} 8 字节 → Dispatch((w+7)/8, (h+7)/8, 1)。
 // 资源要等段执行完才能 nvn_vk_bcdec_rec_free；返回非 0 时 rec 已清空。
+// 输入块图的显存：设了子分配钩子（nvn_vk_bcdec_set_suballoc）就从调用方的大块里切（in_off / in_len / in_blk，释放走 in_free），否则独占一次分配（in_off = 0）。
+typedef int (*nvn_vk_bc_suballoc_fn)(uint32_t type, const VkMemoryRequirements *mr, VkDeviceMemory *mem, VkDeviceSize *off, void **blk);
+typedef void (*nvn_vk_bc_subfree_fn)(VkDeviceMemory mem, VkDeviceSize off, VkDeviceSize len, void *blk);
 struct nvn_vk_bcdec_rec { VkImage in; VkDeviceMemory in_mem; VkImageView in_view, out_view; VkDescriptorPool pool;
-                          VkDescriptorSet ds; VkPipeline pipe; VkPipelineLayout pl; uint32_t bw, bh; };
+                          VkDescriptorSet ds; VkPipeline pipe; VkPipelineLayout pl; uint32_t bw, bh;
+                          VkDeviceSize in_off, in_len; void *in_blk; nvn_vk_bc_subfree_fn in_free; };
+void nvn_vk_bcdec_set_suballoc(struct nvn_vk_bcdec *bc, nvn_vk_bc_suballoc_fn alloc, nvn_vk_bc_subfree_fn release);
 int nvn_vk_bcdec_prepare(struct nvn_vk_bcdec *bc, struct s2a_vk_device *d, VkImage dst, uint32_t nvn_format,
                          uint32_t w, uint32_t h, uint32_t mip, uint32_t layer, struct nvn_vk_bcdec_rec *rec, char *why, size_t why_size);
 void nvn_vk_bcdec_rec_free(struct s2a_vk_device *d, struct nvn_vk_bcdec_rec *rec);
+// 后端（backend_vulkan.c）：销毁 BC 段内解码临时资源复用池里闲着的项（池里的项不被任何段引用）。单测核「段放弃 / 失败 / 完成后没有悬空资源」前先清池。
+void nvn_vk_bc_pool_trim(void);

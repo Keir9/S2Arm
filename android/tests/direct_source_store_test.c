@@ -662,6 +662,35 @@ int main(void) {
               "key v2: a control differing only in the volatile spans is the same source (not ambiguous)");
     }
 
+    // Switch 2（NVN2）控制段（#2538）：0xe0 字节、代码长 +0x44、c1 常量段 [+0x40, +0x44)，短 key 按 nvn2_key 规则（控制段前 0x48 字节，+0x20..+0x27、+0x30..+0x33 置零 ‖ 代码区）。
+    //   期望值由 Python hashlib 按规则手算：ctl[i] = (i*11+1) & 0xff，+0 = 0x98761234、+4 = 0xc9、+0x40 = 0x30、+0x44 = 0x40；code[i] = (i*13+5) & 0xff，0x40 字节
+    //   键 = 2d697bf5441e5969（sha256 2d697bf5…c612aa20），按 Switch 1 规则（整 0xe0 字节控制段 ‖ 代码）= 69121281db8d9011；c1 = code[0x30, 0x40)
+    //   反证：source_store.c 按 Switch 1 读（下限 0x760、+0x700 / +0x704）→ 下面全红
+    {
+        static uint8_t n2_ctl[0xe0], n2_ctl2[0xe0], n2_code[0x40];
+        for (unsigned i = 0; i < sizeof n2_ctl; i++) n2_ctl[i] = (uint8_t)(i * 11 + 1);
+        for (unsigned i = 0; i < sizeof n2_code; i++) n2_code[i] = (uint8_t)(i * 13 + 5);
+        uint32_t magic = 0x98761234u, ver = 0xc9, c1a = 0x30, ncode = 0x40;
+        memcpy(n2_ctl, &magic, 4); memcpy(n2_ctl + 4, &ver, 4); memcpy(n2_ctl + 0x40, &c1a, 4); memcpy(n2_ctl + 0x44, &ncode, 4);
+        memcpy(n2_ctl2, n2_ctl, sizeof n2_ctl); n2_ctl2[0x22] ^= 0x5a; n2_ctl2[0x31] ^= 0xa5;   // 只差键里置零的两段
+        static const uint8_t k2[8] = {0x2d, 0x69, 0x7b, 0xf5, 0x44, 0x1e, 0x59, 0x69}, k1rule[8] = {0x69, 0x12, 0x12, 0x81, 0xdb, 0x8d, 0x90, 0x11};
+        static const uint8_t sha_k2[32] = {0x2d, 0x69, 0x7b, 0xf5, 0x44, 0x1e, 0x59, 0x69, 0xb8, 0xaf, 0xa8, 0xd5, 0x9a, 0x90, 0x0d, 0x33,
+                                           0xae, 0x7a, 0xcd, 0x5b, 0xbe, 0xec, 0xf7, 0x8a, 0xa0, 0xb1, 0x6a, 0xb9, 0xc6, 0x12, 0xaa, 0x20};
+        CHECK(s2a_source_hold_pending(9191, 0, n2_ctl, sizeof n2_ctl) == 0, "nvn2: hold_pending takes a 0xe0-byte NVN2 control");
+        uint8_t pbuf[0x880]; uint32_t pn = 0;
+        CHECK(s2a_source_pending_control_copy(9191, 0, pbuf, sizeof pbuf, &pn) && pn == 0xe0 && !memcmp(pbuf, n2_ctl, 0xe0), "nvn2: held control copied back whole (0xe0)");
+        CHECK(s2a_source_hold_pending(9191, 1, n2_ctl, 0xd7) != 0, "nvn2: a section shorter than 0xd8 is not taken");
+        s2a_source_drop_pending(9191);
+        CHECK(s2a_source_keep(k1rule, 0, n2_code, sizeof n2_code, n2_ctl, sizeof n2_ctl) != 0, "nvn2: key by the Switch 1 rule rejected");
+        CHECK(s2a_source_keep(k2, 0, n2_code, sizeof n2_code, n2_ctl, sizeof n2_ctl) == 0, "nvn2: key by the nvn2_key rule kept");
+        uint8_t sha[32]; uint32_t cb = 0, ctlb = 0;
+        CHECK(s2a_source_identity(k2, sha, &cb, &ctlb) == 0 && !memcmp(sha, sha_k2, 32) && cb == 0x40 && ctlb == 0xe0, "nvn2: content digest = hand-computed nvn2_key digest");
+        struct s2a_source_entry_view v; memset(&v, 0, sizeof v);
+        CHECK(s2a_source_get_key(k2, &v) && v.c1 && v.c1_bytes == 0x10 && !memcmp(v.c1, n2_code + 0x30, 0x10), "nvn2: c1 = code[+0x40, +0x44)");
+        CHECK(s2a_source_keep(k2, 0, n2_code, sizeof n2_code, n2_ctl2, sizeof n2_ctl2) == 0 && s2a_source_identity_ok_for_test(k2),
+              "nvn2: a control differing only in the zeroed spans is the same source (not ambiguous)");
+    }
+
     if (fails) { printf("direct source store test: %d FAILED\n", fails); return 1; }
     printf("direct source store test: ok\n");
     return 0;

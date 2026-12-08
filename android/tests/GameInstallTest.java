@@ -959,6 +959,70 @@ public final class GameInstallTest {
         }
     }
 
+    /**
+     * 删游戏（游戏库长按「删除游戏」）。期望按规则手写：私有根 P，P/games 装一款 0100000000ABCDEF，版本目录里 game.img 是指向共享存储
+     * M/games/<程序号>/game.img 的链接（同两件套导入），旁边还有 game.img.prev 和玩家自己放的 notes.txt；存档在 P/user/0/saves/<程序号>/。
+     *   ① 这款的锁被别人拿着（在玩 / 在导入）→ 抛 GameStorage.Busy，包、game.img、存档一样不少
+     *   ② 删：P/games/<程序号> 没了、扫描（非点开头目录）看不到它；game.img / .prev 没了，notes.txt 还在；存档逐字节还在；
+     *      同一状态目录下的着色器缓存 direct-cache 没了；返回值 = 删前手算的字节数（含缓存 700 字节）
+     *   ③ 同一个包重新导入：存档路径只按程序号定，原存档照样在、读得到；版本目录又出现
+     *   ④ 删到一半被杀（剩 .<程序号>.deleting）：sweep 收掉
+     */
+    private static void uninstallKeepsSaves() throws Exception {
+        File priv = Files.createTempDirectory("s2a-uninstall").toFile(), media = Files.createTempDirectory("s2a-uninstall-media").toFile();
+        File games = new File(priv, "games"), mediaGames = new File(media, "games");
+        String id = "0100000000ABCDEF";
+        File pack = pack("uninstall\n");
+        GameInstall.install(games, GameInstall.directory(pack), null);
+        File game = new File(games, id), imgDir = new File(mediaGames, id);
+        imgDir.mkdirs();
+        Files.write(new File(imgDir, "game.img").toPath(), new byte[3000]);
+        Files.write(new File(imgDir, "game.img.prev").toPath(), new byte[500]);
+        Files.write(new File(imgDir, "notes.txt").toPath(), "mine".getBytes(StandardCharsets.UTF_8));
+        File revision = new File(game, "revisions/" + current(game));
+        Files.createSymbolicLink(new File(revision, "game.img").toPath(), new File(imgDir, "game.img").toPath());
+        File save = new File(priv, "user/0/saves/" + id + "/ryujinx-android/bis/user/save/0000000000000001/0/progress.bin");
+        save.getParentFile().mkdirs();
+        byte[] progress = "level 7".getBytes(StandardCharsets.UTF_8);
+        Files.write(save.toPath(), progress);
+        File cacheDir = new File(priv, "user/0/saves/" + id + "/ryujinx-android/direct-cache");
+        new File(cacheDir, "nvn-vk").mkdirs();
+        Files.write(new File(cacheDir, "nvn-vk/programs.bin").toPath(), new byte[700]);
+        long expected = 3000 + 500 + 700;
+        try (java.util.stream.Stream<Path> walk = Files.walk(game.toPath())) {
+            for (Path f : (Iterable<Path>) walk::iterator) if (Files.isRegularFile(f, java.nio.file.LinkOption.NOFOLLOW_LINKS)) expected += Files.size(f);
+        }
+
+        try (GameStorage held = GameStorage.acquireIn(games, id)) {
+            boolean busy = false;
+            try { GameInstall.uninstall(games, mediaGames, cacheDir, id); } catch (GameStorage.Busy b) { busy = true; }
+            check(busy, "uninstall while the game is locked: Busy");
+        }
+        check(game.isDirectory() && new File(imgDir, "game.img").isFile() && save.isFile(), "uninstall refused: nothing removed");
+
+        check(GameInstall.footprint(games, mediaGames, cacheDir, id) == expected, "footprint before delete = " + expected);
+        long freed = GameInstall.uninstall(games, mediaGames, cacheDir, id);
+        check(!cacheDir.exists(), "uninstall: shader cache under the state directory removed");
+        check(!game.exists(), "uninstall: private game directory removed");
+        File[] listed = games.listFiles(f -> f.isDirectory() && !f.getName().startsWith("."));
+        check(listed != null && listed.length == 0, "uninstall: library scan no longer finds the game");
+        check(!new File(imgDir, "game.img").exists() && !new File(imgDir, "game.img.prev").exists(), "uninstall: shared game.img and .prev removed");
+        check(new File(imgDir, "notes.txt").isFile(), "uninstall: other files in the shared folder untouched");
+        check(save.isFile() && Arrays.equals(Files.readAllBytes(save.toPath()), progress), "uninstall: save kept byte for byte");
+        check(freed == expected, "uninstall: freed bytes " + freed + " = " + expected);
+
+        GameInstall.install(games, GameInstall.directory(pack), null);
+        check(game.isDirectory() && current(game) != null, "reinstall after uninstall: game is back");
+        check(Arrays.equals(Files.readAllBytes(new File(priv, "user/0/saves/" + id + "/ryujinx-android/bis/user/save/0000000000000001/0/progress.bin").toPath()), progress),
+              "reinstall after uninstall: the old save is found at the same path");
+
+        File leftover = new File(games, "." + id + ".deleting");
+        new File(leftover, "revisions").mkdirs();
+        GameInstall.sweep(games);
+        check(!leftover.exists(), "sweep: half-deleted game directory removed");
+        check(game.isDirectory(), "sweep: the installed game untouched");
+    }
+
     public static void main(String[] args) throws Exception {
         if (args.length == 4 && "--install-warm-seeds".equals(args[0])) {
             installWarmSeeds(Path.of(args[1]), Path.of(args[2]), Path.of(args[3]));
@@ -1026,6 +1090,7 @@ public final class GameInstallTest {
         }
         lockedImports();
         importInboxes();
+        uninstallKeepsSaves();
         File games = Files.createTempDirectory("s2a-games").toFile();
         File gameRoot = new File(games, "0100000000ABCDEF");
         File v1 = pack("one\n"), v2 = pack("two\n"), v3 = pack("three\n");

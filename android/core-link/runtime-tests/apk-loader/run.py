@@ -93,7 +93,7 @@ def main():
     run([args.cc, *objects, *rw_libs, "-Wl,-dead_strip", "-pthread", "-o", binary], "link")
     nro = out / "synth.nro"
     run([sys.executable, ROOT / "android/tests/synth_nro.py", nro], "synth-nro")
-    passing = ("widen", "widen-policy", "cpatch", "valid", "missing", "weak", "empty-gates", "zero-bias", "nro")
+    passing = ("widen", "widen-policy", "cpatch", "wsp", "wsp-off", "valid", "missing", "weak", "empty-gates", "zero-bias", "nro")
     rejected = ("cpatch-rejected", "cpatch-nul", "widen-overlap", "widen-malformed", "widen-rejected", "nonzero-bias", "apple", "wrong", "missing-abi", "bad-abi", "duplicate-abi", "bad-gates",
                 "outside-gate", "trailing-gate", "missing-sidecar", "hash-rejected", "nul-fixups",
                 "long-fixups", "duplicate-name", "load-twice", "duplicate-gate")
@@ -103,6 +103,9 @@ def main():
             assert "PASS actual Android NRO map + rebind + reset" in log
         elif name in passing:
             assert "PASS actual memory-only loader" in log
+            if name == "wsp":
+                assert "wsp: slot=0x8 present_aspect=2.3333 screen_w=1920 needs_docked=1 S2A_DOCKED=1 expected 0x8/2.3333/1920/1/1" in log, log
+                assert "运行模式：开着社区宽屏补丁，按主机模式跑（补丁只改主机档渲染宽高；原 S2A_DOCKED=未设）" in log, log
         else:
             assert "FATAL" in log, (name, "must reject at actual production admission")
     # 运行时现场改写三例（同一缓存根依次跑：新做 → 新进程命中缓存 → 缓存坏了删掉重做）；缓存根在 --out 里、每次重建
@@ -126,18 +129,27 @@ def main():
     assert "命中缓存，改写 0 ms" in cached and "缓存未命中" not in cached, "nro-rt-cached：只命中缓存、不改写"
     corrupt = (out / "nro-rt-corrupt.log").read_text()
     assert "整份删掉重做" in corrupt and "缓存未命中，改写" in corrupt, "nro-rt-corrupt：先报坏了删掉，再现场改写"
-    # 负对照（期望值按语义手写）：NRO 路径改回修前的三种样子，nro 用例必须红（assert 中止 = -6）
+    # 负对照（期望值按语义手写）：NRO 路径改回修前的三种样子，nro 用例必须红（assert 中止 = -6）；
+    #   社区满屏补丁在读面上的四处接线（装载喂真屏画幅、装模块前交补丁表、装模块前跟补丁切主机档、宽屏门读面判补丁优先）各撤一处，wsp 用例必须红
     print("【负对照开始】", flush=True)
     mutants = [
         ("nro-no-reset", ROOT / "android/native/module.c",
-         "if (lo < copy_hi) memcpy(base + lo, raw + lo, (size_t)(copy_hi - lo));", "(void)copy_hi;"),
+         "if (lo < copy_hi) memcpy(base + lo, raw + lo, (size_t)(copy_hi - lo));", "(void)copy_hi;", "nro"),
         ("nro-empty-patch", ROOT / "android/native/module.c",
-         "(uint64_t)l->patch_off > size)", "(uint64_t)l->patch_off >= size)"),
+         "(uint64_t)l->patch_off > size)", "(uint64_t)l->patch_off >= size)", "nro"),
         ("nro-unsupported", ROOT / "runtime/src/loader.c",
          "#if defined(__OHOS__)\n    (void)sha; (void)size; (void)bss; (void)base;",
-         "#if defined(__OHOS__) || defined(__ANDROID__)\n    (void)sha; (void)size; (void)bss; (void)base;"),
+         "#if defined(__OHOS__) || defined(__ANDROID__)\n    (void)sha; (void)size; (void)bss; (void)base;", "nro"),
+        ("wsp-aspect-unwired", ROOT / "runtime/src/cpatch.c",
+         "        if (!(A > 0)) A = s2a_android_screen_aspect();\n", "\n", "wsp"),
+        ("wsp-source-unwired", ROOT / "runtime/src/loader.c",
+         "    s2a_cpatch_ws_source(cpatch_rc == ENOENT ? NULL : cpatch.bytes, cpatch_rc == ENOENT ? 0 : cpatch.length);\n", "\n", "wsp"),
+        ("wsp-docked-unwired", ROOT / "runtime/src/loader.c",
+         "s2a_cpatch_docked_follow(s2a_cpatch_ws_source_needs_docked()); }\n", "(void)s2a_cpatch_docked_follow; (void)s2a_cpatch_ws_source_needs_docked; }\n", "wsp"),
+        ("wsp-yield-unwired", ROOT / "runtime/src/widen.c",
+         "    if (g_android_source) { y = s2a_cpatch_ws_source_enabled(); if (y < 0) return 0; } else\n", "\n", "wsp"),
     ]
-    mutants = [(tag, path, old, new, "nro", None) for tag, path, old, new in mutants] + [
+    mutants = [(tag, path, old, new, case, None) for tag, path, old, new, case in mutants] + [
         # 去掉现场改写那一步：交来的字节不改写、照旧回 1 → 再映射仍是 1（LoadNro 回到失败）
         ("nro-rt-no-rewrite", ROOT / "runtime/src/loader.c",
          "return s2a_nro_rt_build(sha, data, size) ? 1 : 3;", "return 1;", "nro-rt", "fresh"),

@@ -137,6 +137,21 @@ class PickTests(unittest.TestCase):
             self.assertEqual(install.signing_project(c)["path"], path)
             self.assertTrue((Path(d) / "signing-helper/App.swift").is_file())
 
+    @unittest.skipUnless(sys.platform == "darwin", "引导项目只在 Mac 上生成、用 Xcode 打开")
+    def test_signing_project_really_compiles(self):
+        """生成的引导项目真编一遍（12-06 #2643：App.swift 第一行带着「# 非玩家句」潜伏 v0.4.1–v0.7.2，没有测试编译过这份模板）：
+        App.swift 按 Xcode 的方式（非 main.swift 文件 = -parse-as-library）对 iOS 16 类型检查；project.pbxproj 过 plutil -lint。
+        Mac 上缺 xcrun / iOS SDK 照红（不跳过），只有非 Mac 跳过"""
+        import types
+        with tempfile.TemporaryDirectory() as d:
+            install.signing_project(types.SimpleNamespace(private=Path(d)))
+            root = Path(d) / "signing-helper"
+            swift = subprocess.run(["xcrun", "--sdk", "iphoneos", "swiftc", "-parse-as-library", "-typecheck",
+                                    "-target", "arm64-apple-ios16.0", str(root / "App.swift")], capture_output=True, text=True, timeout=300)
+            self.assertEqual(swift.returncode, 0, swift.stderr[-2000:])
+            lint = subprocess.run(["plutil", "-lint", str(root / "S2ArmSigning.xcodeproj/project.pbxproj")], capture_output=True, text=True, timeout=60)
+            self.assertEqual(lint.returncode, 0, lint.stdout + lint.stderr)
+
     def test_prefs_with_control_characters_still_show_account(self):
         body = plistlib.dumps(dict(DVTDeveloperAccountManagerAppleIDLists=dict(a=[dict(identifier="x")]))).replace(b"<dict>", b"<dict><key>ext\x1bkey</key><string>v</string>", 1)
         with um.patch.object(install.subprocess, "run", return_value=um.Mock(returncode=0, stdout=body)):

@@ -32,7 +32,7 @@ def main():
         inc = [out, *(ROOT / p for p in ('graphics/nvn/gfx/nvn', 'graphics/nvn/gfx/nvn/include',
                'graphics/nvn/gfx/tex', 'graphics/nvn/replay', 'android/native', 'android/native/nvn', 'android/native/direct', 'android/native/gfx_plat', 'runtime/include'))]
         sources = ('android/tests/vk/t_compute_image_query.c', 'android/native/nvn/backend_vulkan.c',
-                   'graphics/nvn/replay/rp_res.c', 'graphics/nvn/replay/nvn_unimpl.c',
+                   'graphics/nvn/replay/rp_res.c', 'graphics/nvn/replay/nvn_unimpl.c', 'graphics/nvn/gfx/tex/nvn_deswizzle.c', 'graphics/nvn/gfx/nvn/nvn_tex.c',
                    'android/native/direct/vk_device.c', 'android/native/direct/gs_path.c',
                    'android/native/capprobe/capprobe_host.c', 'android/native/nvn/nvn_vk_format.c',
                    'graphics/nvn/gfx/nvn/nvn_fmt_expand.c', 'android/native/nvn/nvn_vk_bcdec.c',

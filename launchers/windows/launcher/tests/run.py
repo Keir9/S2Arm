@@ -132,6 +132,18 @@ def main():
                        "--confirm-probe", str(Path(temporary) / "out"), "--data-root=" + str(Path(temporary) / "data")], env)
             if "✓ 推游戏遇到旧 App 的确认页" not in out.stdout:
                 raise RuntimeError("confirm probe did not report success")
+        # 欢迎页缺 Metal 不堵门：第 1 步打勾、Metal 只提示，放密钥 / 下一步照出（UI.Snapshots/WelcomeMetalProbe.cs）
+        with tempfile.TemporaryDirectory(prefix="s2arm-welcome-metal-probe-") as temporary:
+            out = run([dotnet, "run", "--project", str(probe), "--no-build", "--configuration", "Release", "--",
+                       "--welcome-metal-probe", str(Path(temporary) / "out"), "--data-root=" + str(Path(temporary) / "data")], env)
+            if "✓ 欢迎页缺 Metal 不堵门" not in out.stdout:
+                raise RuntimeError("welcome metal probe did not report success")
+        # 安卓入口：游戏库「导出…」/ 欢迎页「下一步」进出包页、批量出包安卓一栏与结果行（UI.Snapshots/AndroidEntryProbe.cs）
+        with tempfile.TemporaryDirectory(prefix="s2arm-android-entry-probe-") as temporary:
+            out = run([dotnet, "run", "--project", str(probe), "--no-build", "--configuration", "Release", "--",
+                       "--android-entry-probe", str(Path(temporary) / "out"), "--data-root=" + str(Path(temporary) / "data")], env)
+            if "✓ 安卓入口" not in out.stdout:
+                raise RuntimeError("android entry probe did not report success")
         if args.negative_controls:
             with tempfile.TemporaryDirectory(prefix="s2arm-ui-negative-") as temporary:
                 target = Path(temporary).resolve()

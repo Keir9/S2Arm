@@ -617,15 +617,18 @@ async fn run(a: &[String]) -> Result<(), String> {
             tokio::fs::write(local, &data).await.map_err(|e| e.to_string())?;
             println!("get {} 字节 ← {remote}", data.len());
         }
-        "get-tree" => {   // 整目录拉回本机（存档备份）：目录不在 = 0 个文件、退 0
+        "get-tree" => {   // 整目录拉回本机（存档备份）：目录不在 = 0 个文件、退 0。
+            //   12-06 空目录也在本机建出来（存档槽 0 / 1 这类空目录要原样导回）：调用方不用再逐个目录起一次本工具去列（实机存档 388 个目录时逐个列 108 分钟）
             let (root, local) = (a[4].trim_start_matches('/').to_string(), a[5].clone());
-            let (mut stack, mut n) = (vec![root.clone()], 0u64);
+            let (mut stack, mut n, mut nd) = (vec![root.clone()], 0u64, 0u64);
             while let Some(dir) = stack.pop() {
                 let names = match afc.list_dir(dir.clone()).await {
                     Ok(v) => v,
                     Err(_) if dir == root && afc.get_file_info(root.clone()).await.is_err() => break,
                     Err(e) => return Err(format!("列 {dir} 失败：{e}")),
                 };
+                let here = if dir == root { std::path::PathBuf::from(&local) } else { std::path::Path::new(&local).join(&dir[root.len() + 1..]) };
+                tokio::fs::create_dir_all(&here).await.map_err(|e| e.to_string())?; nd += 1;
                 for name in names.into_iter().filter(|x| x != "." && x != "..") {
                     let path = format!("{dir}/{name}");
                     if afc.get_file_info(path.clone()).await.map_err(|e| format!("读 {path} 失败：{e}"))?.st_ifmt == "S_IFDIR" { stack.push(path); continue; }
@@ -638,7 +641,7 @@ async fn run(a: &[String]) -> Result<(), String> {
                     n += 1; ALIVE.store(now_ms(), Ordering::Relaxed);   // 存档多：每拉完一个文件算一次进展
                 }
             }
-            println!("get-tree {n} 个文件 ← {root}");
+            println!("get-tree {n} 个文件 {nd} 个目录 ← {root}");
         }
         "du" => {   // 量占用（0.6.0 总控台「手机上每款占多少」）：du <目录> [<目录> …] 每个目录一行「du <字节> <文件数> <目录>」，目录不在 → 字节 -1；只读文件信息、不读内容
             for root in a[4..].iter().map(|r| r.trim_start_matches('/').to_string()) {
@@ -658,21 +661,23 @@ async fn run(a: &[String]) -> Result<(), String> {
         }
         "mkdir" => {   // 以 App 身份逐级建目录并核实末级可写（a48655：devicectl 代建的父目录在 iOS 26.x 上归 root，App / AFC 都写不进）。
             //   建不了某一级、或末级建不出探针子目录 → 打「S2A_DIR_UNWRITABLE <写不进的那一级>」、退 1（调用方据此把那一级改名挪开再建）
-            let remote = a[4].trim_start_matches('/').trim_end_matches('/').to_string();
-            let mut cur = String::new();
-            for p in remote.split('/') {
-                if p.is_empty() { continue; }
-                let parent = cur.clone();
-                cur = if cur.is_empty() { p.to_string() } else { format!("{cur}/{p}") };
-                if afc.get_file_info(cur.clone()).await.is_ok() { continue; }
-                if let Err(e) = afc.mk_dir(cur.clone()).await { println!("S2A_DIR_UNWRITABLE {parent}"); return Err(format!("建不了 {cur}：{e}")); }
+            //   12-06 可一次给多个目录（存档导回几百个目录，原先每个起一次本工具）：按给的次序逐个建，遇第一个建不了的就停
+            for remote in a[4..].iter().map(|r| r.trim_start_matches('/').trim_end_matches('/').to_string()) {
+                let mut cur = String::new();
+                for p in remote.split('/') {
+                    if p.is_empty() { continue; }
+                    let parent = cur.clone();
+                    cur = if cur.is_empty() { p.to_string() } else { format!("{cur}/{p}") };
+                    if afc.get_file_info(cur.clone()).await.is_ok() { continue; }
+                    if let Err(e) = afc.mk_dir(cur.clone()).await { println!("S2A_DIR_UNWRITABLE {parent}"); return Err(format!("建不了 {cur}：{e}")); }
+                }
+                let probe = format!("{remote}/.s2a_wprobe");
+                match afc.mk_dir(probe.clone()).await {
+                    Ok(_) => { let _ = afc.remove(probe).await; }
+                    Err(e) => { println!("S2A_DIR_UNWRITABLE {remote}"); return Err(format!("{remote} 写不进：{e}")); }
+                }
+                println!("mkdir {remote}");
             }
-            let probe = format!("{remote}/.s2a_wprobe");
-            match afc.mk_dir(probe.clone()).await {
-                Ok(_) => { let _ = afc.remove(probe).await; }
-                Err(e) => { println!("S2A_DIR_UNWRITABLE {remote}"); return Err(format!("{remote} 写不进：{e}")); }
-            }
-            println!("mkdir {remote}");
         }
         "rm" => {   // 删一个文件或整目录（多款容器删一款）：已不在算成功
             let remote = a[4].trim_start_matches('/').to_string();
@@ -686,6 +691,49 @@ async fn run(a: &[String]) -> Result<(), String> {
         }
         "free" => {   // 手机可写字节（推包前核空间）；调用约定与其它操作同，第 5 个参数占位
             let i = afc.get_device_info().await.map_err(|e| e.to_string())?; println!("{}", i.free_bytes);
+        }
+        "ls-tree" => {   // 整棵列（存档导回 / 核对一次拿全）：ls-tree <目录>…，每个目录一行「D<TAB>路径」（含根）、每个文件「F<TAB>字节<TAB>路径」，根不在「M<TAB>根」
+            for root in a[4..].iter().map(|r| r.trim_start_matches('/').trim_end_matches('/').to_string()) {
+                match afc.get_file_info(root.clone()).await {
+                    Err(_) => { println!("M\t{root}"); continue; }
+                    Ok(i) if i.st_ifmt != "S_IFDIR" => { println!("F\t{}\t{root}", i.size); continue; }
+                    Ok(_) => {}
+                }
+                let mut stack = vec![root.clone()];
+                while let Some(dir) = stack.pop() {
+                    println!("D\t{dir}");
+                    let names = afc.list_dir(dir.clone()).await.map_err(|e| format!("列 {dir} 失败：{e}"))?;
+                    for name in names.into_iter().filter(|x| x != "." && x != "..") {
+                        let path = format!("{dir}/{name}");
+                        let info = afc.get_file_info(path.clone()).await.map_err(|e| format!("读 {path} 失败：{e}"))?;
+                        if info.st_ifmt == "S_IFDIR" { stack.push(path); } else { println!("F\t{}\t{path}", info.size); }
+                    }
+                    ALIVE.store(now_ms(), Ordering::Relaxed);
+                }
+            }
+        }
+        "put-list" => {   // 一次推一批文件（存档导回，12-06：原先每个文件起一次本工具）：put-list <清单>，清单每行「本地<TAB>远端」；
+            //   缺的父目录逐级建；单个推不进打「FAIL<TAB>远端<TAB>原因」接着推下一个，有失败退 1；最后一行「put-list 成 N 败 M」
+            let list = tokio::fs::read_to_string(&a[4]).await.map_err(|e| format!("读不了清单 {}：{e}", a[4]))?;
+            let (mut ok, mut bad) = (0u64, 0u64);
+            let mut made: std::collections::HashSet<String> = std::collections::HashSet::new();
+            for line in list.lines().filter(|l| !l.is_empty()) {
+                let Some((local, remote)) = line.split_once('\t') else { return Err(format!("清单行不是「本地<TAB>远端」：{line}")); };
+                let remote = remote.trim_start_matches('/').to_string();
+                let mut parts: Vec<&str> = remote.split('/').collect(); parts.pop();
+                let mut cur = String::new();
+                for p in parts { if p.is_empty() { continue; } cur = if cur.is_empty() { p.to_string() } else { format!("{cur}/{p}") }; if made.insert(cur.clone()) { let _ = afc.mk_dir(cur.clone()).await; } }
+                let r: Result<u64, String> = async {
+                    let mut src = tokio::fs::File::open(local).await.map_err(|e| format!("读不了 {local}：{e}"))?;
+                    let f = afc.open(remote.clone(), AfcFopenMode::WrOnly).await.map_err(|e| format!("打不开：{e}"))?;
+                    let mut f = Box::pin(f);
+                    write_file(&mut src, &mut f, &mut progress()).await.map_err(|e| e.to_string())
+                }.await;
+                match r { Ok(_) => ok += 1, Err(e) => { bad += 1; println!("FAIL\t{remote}\t{e}"); } }
+                ALIVE.store(now_ms(), Ordering::Relaxed);
+            }
+            println!("put-list 成 {ok} 败 {bad}");
+            if bad > 0 { return Err(format!("put-list 有 {bad} 个推不进")); }
         }
         "ls" => {
             // 列不出时带 AFC 结构化错误码「S2A_AFC_ERR <码>」（8 = 目录不存在），调用方按码判「App 在、目录还没建」与「锁屏 / 断连」，
@@ -706,6 +754,6 @@ async fn main() {
     let a: Vec<String> = std::env::args().collect();
     // launch 可以不带环境变量（多款容器推完拉起到游戏库，tools/push_pack.py Devpush.launch({})）：原先一律要 ≥ 5 个参数，这种调用只打用法、退 2，
     //   Windows 上「分开的文件」资源包推完永远拉不起 App（11-11 Windows 实机实测）
-    if a.len() < 5 && !(a.len() == 4 && (a[3] == "launch" || a[3] == "devices" || a[3] == "apps" || a[3] == "pair")) { eprintln!("用法：s2a-devpush <udid> <包名> put <本地> <远端> | put-at <本地> <远端> <偏移> | head <远端> <字节数> <本地> | get <远端> <本地> | ls <目录> | du <目录>… | mv <远端> <远端> | mkdir <远端目录> ；s2a-devpush <udid> - apps | devices | launch | pair [电脑名]"); std::process::exit(2); }
+    if a.len() < 5 && !(a.len() == 4 && (a[3] == "launch" || a[3] == "devices" || a[3] == "apps" || a[3] == "pair")) { eprintln!("用法：s2a-devpush <udid> <包名> put <本地> <远端> | put-at <本地> <远端> <偏移> | head <远端> <字节数> <本地> | get <远端> <本地> | ls <目录> | ls-tree <目录>… | get-tree <远端目录> <本地目录> | put-list <清单> | du <目录>… | mv <远端> <远端> | mkdir <远端目录>… ；s2a-devpush <udid> - apps | devices | launch | pair [电脑名]"); std::process::exit(2); }
     if let Err(e) = run(&a).await { eprintln!("{e}"); std::process::exit(1); }
 }

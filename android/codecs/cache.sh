@@ -6,7 +6,8 @@ init_codec_toolchain() {
 }
 
 # Shared offline source/cache operations. No build path performs a download.
-codec_source_path() { printf '%s/codecs/sources/%s.tar.gz\n' "$cache_root" "$1"; }
+# codec_source_path <sha> [后缀]：缓存名按源码包自身的压缩格式（缺省 tar.gz；dav1d 上游只发 tar.xz）
+codec_source_path() { printf '%s/codecs/sources/%s.%s\n' "$cache_root" "$1" "${2:-tar.gz}"; }
 
 codec_source() {
     local sha=$1 path=${2:-}
@@ -19,9 +20,10 @@ codec_source() {
 # Explicit preparation only. A local directory never falls back to the network.
 codec_prepare() (
     set -euo pipefail
-    local name=$1 url=$2 sha=$3 from=${4:-} path work src
-    path=$(codec_source_path "$sha")
-    if [ -e "$path" ]; then codec_source "$sha" > /dev/null; return; fi
+    local name=$1 url=$2 sha=$3 from=${4:-} path work src suffix=tar.gz
+    case $name in *.tar.xz) suffix=tar.xz ;; esac
+    path=$(codec_source_path "$sha" "$suffix")
+    if [ -e "$path" ]; then codec_source "$sha" "$path" > /dev/null; return; fi
     mkdir -p "$(dirname "$path")"
     work=$(mktemp "${path}.prepare.XXXXXX")
     trap 'rm -f "$work"' EXIT
@@ -42,7 +44,7 @@ codec_unpack() {
     archive=$(codec_source "$1" "${4:-}") || return 1
     mkdir "$2/src"
     if [ "$3" = gitiles ]; then tar -xzf "$archive" -C "$2/src"
-    else tar -xzf "$archive" -C "$2/src" --strip-components 1; fi
+    else tar -xf "$archive" -C "$2/src" --strip-components 1; fi   # 压缩格式按内容自判（gz / xz）
 }
 
 # codec_recipe_key <name> <source sha> <recipe file>...：配方文件按给出顺序进键（vpx 另带 S2Arm 补丁）

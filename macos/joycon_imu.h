@@ -36,5 +36,7 @@ int s2a_joycon_pad_read_id(const char *id, uint32_t *buttons, int32_t sticks[4],
 int s2a_joycon_pad_raw_id(const char *id, uint8_t raw[S2A_JC1_RAW]);
 int s2a_joycon_imu_read_id(const char *id, s2a_pad_motion *out);   // 这一只的六轴（体感开着时）
 int s2a_joycon_rumble_id(const char *id, const s2a_pad_vibration pair[2]);   // 这一只的 HID 震动；没这只回 0
+// #2697：这个注册表条目的设备是按设备信息认出的 Joy-Con 半只（报 0x2009 的分体手柄）——兜底 HID 据此不把它当一只 Pro 占位
+int s2a_joycon_half_entry(uint64_t registry_id);
 
 #endif

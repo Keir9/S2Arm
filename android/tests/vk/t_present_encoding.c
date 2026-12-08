@@ -195,11 +195,13 @@ int main(void) {
         g_upscale_flag = -1; probe_bars=0; probe_alpha255=0;
         nvn_gpu_view_release(v); nvn_gpu_tex_release(t);
     }
-    // EASU 走二遍编码，所用中间图在重建时释放。
-    CHECK(encoded_image && encoded_created == 1 && encoded_destroyed == 0,
-          "encoding target after EASU: %u/%u", encoded_created, encoded_destroyed);
+    // EASU 与单遍合成均在着色器内完成 sRGB 编码并直写交换链，不再额外分配 s->encoded；
+    // 仅在 force_two_pass=1（强制二遍）时由 blit 路径创建并在重建/收尾释放中间图。
+    CHECK(!!encoded_image == (force_two_pass != 0) && encoded_created == before_easu && encoded_destroyed == 0,
+          "encoding target after EASU: expected %u/0, got %u/%u", before_easu, encoded_created, encoded_destroyed);
     CHECK(OK(nvn_gpu_surface_rebuild(sf,&e)),"rebuild encoding target %s",e.why);
-    CHECK(!encoded_image && encoded_destroyed==1,"rebuild releases encoding target once");
+    CHECK(!encoded_image && encoded_destroyed == before_easu,
+          "rebuild releases encoding target: expected %u, got %u", before_easu, encoded_destroyed);
     nvn_gpu_tex t=make_tex(64,36,NVN_FORMAT_RGBA8_SRGB,NVN_GPU_TEX_SAMPLED|NVN_GPU_TEX_CPU_UPLOAD);
     nvn_gpu_view v=make_view(t); uint8_t px[64*36*4];memset(px,128,sizeof px);
     nvn_gpu_cmd c=begin_cmd();nvn_gpu_tex_upload(c,t,0,0,NULL,px,64*4,sizeof px);
@@ -207,9 +209,9 @@ int main(void) {
     nvn_gpu_drawable dr={0};CHECK(OK(nvn_gpu_drawable_acquire(sf,1000000000ull,NULL,&dr,&e)),"post rebuild acquire");
     nvn_gpu_present_desc pd={0};pd.src=v;probe_bars=0;probe_value=128;probe_active=1;
     CHECK(OK(nvn_gpu_present(sf,&dr,&pd,ticket,on_shown,NULL,&e)),"post rebuild present");probe_active=0;
-    const unsigned total_encoded = 1 + before_easu;
-    CHECK(encoded_created == total_encoded && encoded_destroyed == 1 && !!encoded_image == force_two_pass,
-          "encoding target after rebuild: expected %u/1, got %u/%u", total_encoded, encoded_created, encoded_destroyed);
+    const unsigned total_encoded = force_two_pass ? 2u : 0u;
+    CHECK(encoded_created == total_encoded && encoded_destroyed == before_easu && !!encoded_image == (force_two_pass != 0),
+          "encoding target after rebuild: expected %u/%u, got %u/%u", total_encoded, before_easu, encoded_created, encoded_destroyed);
     nvn_gpu_view_release(v);nvn_gpu_tex_release(t);
     // 不 detach：close 持 g_mu，仍须收掉带中间图的面，不能递归拿锁。
     CHECK(OK(nvn_gpu_close(5000000000ull,&e)),"close grayscale session");

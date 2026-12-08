@@ -29,7 +29,7 @@ fi
 [ -n "${DOTNET_ROOT:-}" ] && [ -x "$DOTNET_ROOT/dotnet" ] && ! command -v dotnet > /dev/null 2>&1 && export PATH="$DOTNET_ROOT:$PATH"
 nxu_path() {
   [ -n "${S2A_NX_UNPACK:-}" ] && { echo "$S2A_NX_UNPACK"; return; }
-  local h b; h=$(cat "$_srcs_h"/nx_unpack/*.cs "$_srcs_h"/nx_unpack/*.csproj | "${S2A_PY:-python3}" -c 'import hashlib,sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest()[:12])'); b=${S2A_RUN_ROOT:-$HOME/.s2arm/run}/s2arm/bin/nx_unpack_$h   # 摘要不用 shasum（Windows Git Bash 没有）
+  local h b; h=$(cat "$_srcs_h"/nx_unpack/*.cs "$_srcs_h"/nx_unpack/*.csproj "$_srcs_h"/../Directory.Build.props | "${S2A_PY:-python3}" -c 'import hashlib,sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest()[:12])'); b=${S2A_RUN_ROOT:-$HOME/.s2arm/run}/s2arm/bin/nx_unpack_$h   # 摘要不用 shasum（Windows Git Bash 没有）
   if [ ! -x "$b/nx_unpack" ]; then
     mkdir -p "$(dirname "$b")"   # 新机器上 run/s2arm/bin 还不存在：不建的话编译日志写不进、编译一行都没跑（10-23 Spare-host 全新机器实测）
     rm -rf "$b.tmp.$$"; dotnet build -c Release "$_srcs_h/nx_unpack" -o "$b.tmp.$$" > "$b.build.log" 2>&1 && mv "$b.tmp.$$" "$b" 2>/dev/null || rm -rf "$b.tmp.$$"

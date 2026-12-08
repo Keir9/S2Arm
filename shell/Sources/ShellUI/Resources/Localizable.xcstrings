@@ -25519,42 +25519,122 @@
         }
       }
     },
-    "Shader build failed—expect stutter. On your computer: “Update this game” → “Export…” here.": {
+    "No prebuilt shaders—new scenes stutter the first time. If your computer offers “Update this game”, update, then “Export…” here.": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Shader build failed—expect stutter. On your computer: “Update this game” → “Export…” here."
+            "value": "No prebuilt shaders—new scenes stutter the first time. If your computer offers “Update this game”, update, then “Export…” here."
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "Sombreadores fallidos: irá a tirones. PC: «Actualizar este juego» → «Exportar…» aquí."
+            "value": "Sin sombreadores precompilados: tirones la primera vez en cada escena. Si el PC ofrece «Actualizar este juego», actualiza y «Exportar…» aquí."
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Shaders non générés : ça saccade. PC : « Mettre à jour ce jeu » → « Exporter… » ici."
+            "value": "Pas de shaders précompilés : saccades à la première visite de chaque scène. Si le PC propose « Mettre à jour ce jeu », mettez à jour puis « Exporter… » ici."
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "シェーダー作成失敗で重くなります。PCで「このゲームを更新」→「書き出し…」でこの端末へ"
+            "value": "事前作成のシェーダーがなく、新しい場面は初回だけ重くなります。PCに「このゲームを更新」が出たら更新→「書き出し…」でこの端末へ"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "着色器库没出成功，会卡：回电脑点「更新这款」，再「导出…」到这台"
+            "value": "这款没有离线着色器库，新场景第一次会卡一下；电脑上这款出现「更新这款」时，更新后再「导出…」到这台"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "著色器庫沒出成功，會卡：回電腦點「更新這款」，再「匯出…」到這臺"
+            "value": "這款沒有離線著色器庫，新場景第一次會卡一下；電腦上這款出現「更新這款」時，更新後再「匯出…」到這臺"
+          }
+        }
+      }
+    },
+    "Signing rejected: app ID mismatch": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Signing rejected: app ID mismatch"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Firma rechazada: el App ID no coincide"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Signature refusée : App ID différent"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "署名が拒否されました：App ID が一致しません"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "签名被拒：包名与 App ID 不符"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "簽名被拒：包名與 App ID 不符"
+          }
+        }
+      }
+    },
+    "This iPhone signed this game again here and still rejected it. This app's bundle ID doesn't match the App ID in its provisioning profile (an explicit App ID profile, with each app keeping its own bundle ID), so signing on this iPhone doesn't pass. Push this game again from S2Arm on your computer, or ask whoever issued the certificate for a wildcard (*) profile.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This iPhone signed this game again here and still rejected it. This app's bundle ID doesn't match the App ID in its provisioning profile (an explicit App ID profile, with each app keeping its own bundle ID), so signing on this iPhone doesn't pass. Push this game again from S2Arm on your computer, or ask whoever issued the certificate for a wildcard (*) profile."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Este iPhone volvió a firmar este juego aquí y aun así lo rechazó. El bundle ID de esta app no coincide con el App ID de su perfil de aprovisionamiento (un perfil con App ID explícito, en el que cada app conserva su propio bundle ID), así que la firma en este iPhone no pasa. Vuelve a enviar este juego desde S2Arm en tu ordenador, o pide a quien te dio el certificado un perfil comodín (*)."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cet iPhone a signé à nouveau ce jeu ici, mais l'a quand même refusé. L'identifiant de bundle de cette app ne correspond pas à l'App ID de son profil de provisionnement (un profil à App ID explicite, où chaque app garde son propre identifiant de bundle) : la signature sur cet iPhone ne passe donc pas. Renvoyez ce jeu depuis S2Arm sur votre ordinateur, ou demandez à la personne qui vous a fourni le certificat un profil générique (*)."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "この iPhone でこのゲームを再署名しましたが、それでも拒否されました。この App のバンドル ID がプロビジョニングプロファイルの App ID と一致しないため（明示的な App ID のプロファイルで、各 App が元のバンドル ID を保ったまま）、この iPhone での署名は通りません。コンピュータの S2Arm からこのゲームをもう一度転送するか、証明書の発行元にワイルドカード（*）のプロファイルを依頼してください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这台 iPhone 在本机重签了这款游戏，系统仍然拒绝。这个 App 的包名和它描述文件里的 App ID 对不上（显式 App ID 的描述文件、每款保留了自己的包名），所以在 iPhone 上签不过。请在电脑上的 S2Arm 里把这款重新推一次，或者让证书发放人给通配（*）的描述文件。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "這台 iPhone 在本機重簽了這款遊戲，系統仍然拒絕。這個 App 的包名和它描述檔裡的 App ID 對不上（明確 App ID 的描述檔、每款保留了自己的包名），所以在 iPhone 上簽不過。請在電腦上的 S2Arm 裡把這款重新推一次，或者讓憑證發放人給萬用（*）的描述檔。"
           }
         }
       }

@@ -54,12 +54,12 @@ static int pool_reserve_locked(void) {   // caller holds g_mu：保证还能再�
 static volatile uint64_t g_pool_epoch = 1;
 // 上次命中的池（无锁读）：用奇偶序号做 seqlock，读侧看到序号变化就放弃快路——
 // 只靠「代际 + 两个字段」会被撕裂读（新起点配旧长度）误判成命中，进而把地址解析到错的池上。
-static volatile uint64_t g_pool_lh_seq;
+static _Atomic uint64_t g_pool_lh_seq;
 // [lo, lim): the interval this entry truly answers for. lim = the next pool start (UINT64_MAX for the last pool);
 // lo = the greatest end among the pools the binary search passed over after the hit (none of them can cover an
 // address at or past its end). Without them the fast path would answer addresses past a nested pool with the
 // outer pool, or fall back to the locked search on every nested lookup.
-static struct { uint64_t a, n, lo, lim, epoch; } g_pool_lh;
+static struct { _Atomic uint64_t a, n, lo, lim, epoch; } g_pool_lh;
 // 线程内备忘（#974 问 3，维护者答「做」）：上面「上次命中的池」全局只有一格，而一笔绘制要在顶点池 / 常量缓冲池 / 索引池之间来回，
 // 那一格几乎总被别的池占着，多数查找仍然抢全局锁 + 二分（真机取样：rp_pool_find 占回放线程 2.6%，每帧约 4500 段）。
 // 每个线程多记 16 个池，命中时不抢锁、不碰任何共享的缓存行。
@@ -78,8 +78,11 @@ typedef struct {
     uint64_t fast_hits;
 } pool_tls;
 static _Thread_local pool_tls g_pool_tls;
+static pool_tls g_pool_own;   // nvk_hot_cheap：回放主线程用的这一份，不经 TLS（见 rp_exec.c rp_hot_own）
+int rp_hot_own(void);
+static pool_tls *pool_tls_cur(void) { return rp_hot_own() ? &g_pool_own : &g_pool_tls; }
 static int g_pool_memo_on = -1;   // nvn_plat_flag("nvk_pool_memo", 1)：缺省开；每 4096 次查找重读一次（release 包里直接是缺省）
-void rp_pool_memo_stats(uint64_t *hits, uint64_t *lookups) { const pool_tls *t = &g_pool_tls; *hits = t->hits; *lookups = t->lookups; }   // 调用线程自己的累计
+void rp_pool_memo_stats(uint64_t *hits, uint64_t *lookups) { const pool_tls *t = pool_tls_cur(); *hits = t->hits; *lookups = t->lookups; }   // 调用线程自己的累计
 static int pool_find_memo(pool_tls *const t, uint64_t addr, uint64_t len, const uint8_t **mem, uint64_t *size) {
     int on = __atomic_load_n(&g_pool_memo_on, __ATOMIC_RELAXED);
     if (on < 0 || !(++t->tick & 4095)) { on = nvn_plat_flag("nvk_pool_memo", 1) != 0; __atomic_store_n(&g_pool_memo_on, on, __ATOMIC_RELAXED); }
@@ -129,21 +132,32 @@ static int pool_find_locked(uint64_t addr, uint64_t len, const uint8_t **mem, ui
     if (mem) *mem = g_pool[ci].mem;
     if (size) *size = sz;
     const uint64_t ep = __atomic_load_n(&g_pool_epoch, __ATOMIC_RELAXED);
-    __atomic_add_fetch(&g_pool_lh_seq, 1, __ATOMIC_RELEASE);   // 奇数：正在写
-    g_pool_lh.a = b; g_pool_lh.n = sz; g_pool_lh.lo = alo; g_pool_lh.lim = lim; g_pool_lh.epoch = ep;
-    __atomic_add_fetch(&g_pool_lh_seq, 1, __ATOMIC_RELEASE);   // 偶数：写完
+    atomic_fetch_add_explicit(&g_pool_lh_seq, 1, memory_order_relaxed);   // 奇数：正在写
+    atomic_thread_fence(memory_order_release);
+    atomic_store_explicit(&g_pool_lh.a, b, memory_order_relaxed);
+    atomic_store_explicit(&g_pool_lh.n, sz, memory_order_relaxed);
+    atomic_store_explicit(&g_pool_lh.lo, alo, memory_order_relaxed);
+    atomic_store_explicit(&g_pool_lh.lim, lim, memory_order_relaxed);
+    atomic_store_explicit(&g_pool_lh.epoch, ep, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_pool_lh_seq, 1, memory_order_release);   // 偶数：发布完整快照
     if (__atomic_load_n(&g_pool_memo_on, __ATOMIC_RELAXED) > 0) {   // 备忘开着才记（关着时行为与改动前完全一致）
-        pool_tls *const t = &g_pool_tls;
+        pool_tls *const t = pool_tls_cur();
         t->memo[t->put++ & (POOL_MEMO_N - 1)] = (pool_memo){b, sz, alo, lim, ep};
     }
     return 1;
 }
 static int pool_find_fast(pool_tls *const t, uint64_t addr, uint64_t len, const uint8_t **mem, uint64_t *size) {   // 快路：不抢锁；代际一致才认
     const uint64_t ep = __atomic_load_n(&g_pool_epoch, __ATOMIC_ACQUIRE);
-    const uint64_t s1 = __atomic_load_n(&g_pool_lh_seq, __ATOMIC_ACQUIRE);
+    const uint64_t s1 = atomic_load_explicit(&g_pool_lh_seq, memory_order_acquire);
     if (s1 & 1) return 0;                                   // 正在写：这一笔走锁内二分
-    uint64_t a = g_pool_lh.a, n = g_pool_lh.n, lo = g_pool_lh.lo, lim = g_pool_lh.lim, cep = g_pool_lh.epoch;
-    const uint64_t s2 = __atomic_load_n(&g_pool_lh_seq, __ATOMIC_ACQUIRE);
+    const uint64_t a = atomic_load_explicit(&g_pool_lh.a, memory_order_relaxed);
+    const uint64_t n = atomic_load_explicit(&g_pool_lh.n, memory_order_relaxed);
+    const uint64_t lo = atomic_load_explicit(&g_pool_lh.lo, memory_order_relaxed);
+    const uint64_t lim = atomic_load_explicit(&g_pool_lh.lim, memory_order_relaxed);
+    const uint64_t cep = atomic_load_explicit(&g_pool_lh.epoch, memory_order_relaxed);
+    // 任一字段若读到新一轮写入，两端栅栏使末次序号检查必能拒绝旧偶数。
+    atomic_thread_fence(memory_order_acquire);
+    const uint64_t s2 = atomic_load_explicit(&g_pool_lh_seq, memory_order_relaxed);
     if (s1 != s2 || cep != ep) return 0;
     if (!a) return 0;
     if (addr < lo || addr >= lim) return 0;   // outside the answer interval: the locked search decides
@@ -194,7 +208,7 @@ void nvn_be_pool_del(const void *mem) {
 }
 int nvn_be_addr(uint64_t addr, uint64_t len, void **buf, uint64_t *off) {
     const uint8_t *mem = NULL; uint64_t size = 0;
-    pool_tls *const t = &g_pool_tls;
+    pool_tls *const t = pool_tls_cur();
     int hit = pool_find_memo(t, addr, len, &mem, &size) || pool_find_fast(t, addr, len, &mem, &size);
     if (!hit) {
         pthread_mutex_lock(&g_mu);
@@ -205,15 +219,33 @@ int nvn_be_addr(uint64_t addr, uint64_t len, void **buf, uint64_t *off) {
     return hit;
 }
 int rp_pool_find(uint64_t addr, uint64_t len, const uint8_t **mem, uint64_t *size) {
-    pool_tls *const t = &g_pool_tls;
+    pool_tls *const t = pool_tls_cur();
     if (pool_find_memo(t, addr, len, mem, size) || pool_find_fast(t, addr, len, mem, size)) return 1;
     pthread_mutex_lock(&g_mu);
     int hit = pool_find_locked(addr, len, mem, size);
     pthread_mutex_unlock(&g_mu);
     return hit;
 }
+// NULL 取池表代际；非空要求整份镜像的后备恰由一个池登记覆盖，含嵌套、同起点池在内的别名都不作证明。
+uint64_t rp_pool_mirror_epoch(const uint8_t *mem, uint64_t size) {
+    if (!mem) return __atomic_load_n(&g_pool_epoch, __ATOMIC_ACQUIRE);
+    const uint64_t base = (uintptr_t)mem;
+    if (size > UINT64_MAX - base || pthread_mutex_trylock(&g_mu)) return 0;
+    int lo = 0, hi = g_npool;
+    while (lo < hi) {
+        const int mid = lo + (hi - lo) / 2;
+        if ((uintptr_t)g_pool[mid].mem < base) lo = mid + 1;
+        else hi = mid;
+    }
+    const int unique = lo < g_npool && g_pool[lo].mem == mem && g_pool[lo].size == size &&
+                       (lo == 0 || g_pool_maxend[lo - 1] <= base) &&
+                       (lo + 1 == g_npool || (uintptr_t)g_pool[lo + 1].mem >= base + size);
+    const uint64_t epoch = unique ? __atomic_load_n(&g_pool_epoch, __ATOMIC_RELAXED) : 0;
+    pthread_mutex_unlock(&g_mu);
+    return epoch;
+}
 int rp_pool_count(void) { pthread_mutex_lock(&g_mu); int n = g_npool; pthread_mutex_unlock(&g_mu); return n; }
-uint64_t rp_pool_fast_hits(void) { return g_pool_tls.fast_hits; }
+uint64_t rp_pool_fast_hits(void) { return pool_tls_cur()->fast_hits; }
 void nvn_be_pool_addressed(const void *mem, uint64_t size) { (void)mem; (void)size; }   // 原始全局内存表：翻译器的裸地址访问接上时用
 
 // ---------- 贴图：初始化只登记序号，建图在首次使用（nvn_mtl.m:2597 / :4113）----------
@@ -257,12 +289,18 @@ static int tex_content_in_guest_memory(const tex_t *t) {
 // 弱链接[replay]：nvn_hle_submit_lock
 // 弱链接[replay]：nvn_hle_submit_unlock
 #include "rp_read_texels.inc"   // ② 内容归 GPU 的读回（rt_gpu）
+static _Thread_local int g_rt_linear_gpu;   // nvn_be_read_texels_linear_gpu：本线程的诊断读回允许线性 GPU 拷出
+void nvn_be_read_texels_linear_gpu(int on) { g_rt_linear_gpu = on != 0; }
 void nvn_be_read_texels(const tex_t *t, unsigned level, unsigned layer0, const NVNcopyRegion *r, uint8_t *dst, size_t row, size_t img) {
     if (!t || !r || !dst) { nvn_unimpl("be", "read_texels_bad_args", __builtin_return_address(0)); return; }
     int bw = 1, bh = 1, bpb = nvn_fmt_bpb(t->d.format, &bw, &bh);
     if (!bpb) { nvn_unimpl("fmt", "read_texels_unknown_format", t); return; }
-    // 存储不是块线性的（线性 / 稀疏 / 多重采样 / 缓冲贴图）：反交织管不了，等读回路径
-    if ((t->d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET | NVN_TEXTURE_FLAGS_SPARSE)) || t->d.samples > 1 || t->d.target == NVN_TEXTURE_TARGET_BUFFER) { UN("read_texels"); return; }
+    // 存储不是块线性的（线性 / 稀疏 / 多重采样 / 缓冲贴图）：反交织管不了，等读回路径。
+    //   线性存储、内容只在 GPU 上的例外：下面走 GPU 拷出（rt_gpu），拷出来就是按行排的，不经反交织（帧录里 1x1 线性渲染目标——曝光一类——因此读不回）。
+    //   只在本线程开了 nvn_be_read_texels_linear_gpu 时（诊断读回）；游戏线程照旧拒
+    const int lin_gpu = g_rt_linear_gpu && (t->d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET)) && !(t->d.flags & NVN_TEXTURE_FLAGS_SPARSE) &&
+                        nvn_be_tex_gpu_owned(t->serial);   // 归 GPU 即「游戏内存里那份是旧的」（同 tex_content_in_guest_memory 第一条），不碰 nvn_ft_written
+    if (((t->d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET | NVN_TEXTURE_FLAGS_SPARSE)) && !lin_gpu) || t->d.samples > 1 || t->d.target == NVN_TEXTURE_TARGET_BUFFER) { UN("read_texels"); return; }
     // 区域按块折算（x / y 按块宽高除，宽高向上取整到块）。级、层、片、区域、行距、片距任一不成立都拒绝：不读存储之外的字节，
     // 也不写互相覆盖的输出（iOS 不查）。这些检查都是纯的，排在可能改归属的 nvn_ft_written 之前
     uint32_t levels = t->d.levels ? t->d.levels : 1, layers = t->L.layers ? t->L.layers : 1;
@@ -355,6 +393,12 @@ void nvn_be_create_stats(uint64_t *lib, uint64_t *pso) {
     if (lib) *lib = rp_shader_compiled_programs();
     if (pso) *pso = rp_sync_pipelines_created();
 }
+// 同一批现编各自花的墙钟（纳秒，进程累计）：程序现编算在 lib，管线建造算在 pso；口径与上面两个计数相同（预热 / 后台建不算）。
+void nvn_be_create_ns(uint64_t *lib_ns, uint64_t *pso_ns) {
+    if (lib_ns) *lib_ns = rp_shader_compile_ns();
+    if (pso_ns) *pso_ns = rp_sync_pipelines_ns();
+}
+// 贴图上传字节 / 耗时（nvn_be_upload_bytes / nvn_be_upload_ns_take）在 rp_res.c，与上传账本放一起
 
 // 逐帧 GPU 时间（#48 P8）：后端每段首尾时间戳给的时长按帧累计（rp_exec.c / rp_gpu_time.h）。没有读数（这一帧的段没做完、设备不支持时间戳、
 //   段失败、没交段）报 -1，不报 0：前端只把 -1 当没有读数，0 会被档位梯子当成「GPU 忙 0%」
@@ -369,14 +413,11 @@ uint64_t nvn_be_ds_omit(void) { return 0; }
 uint64_t nvn_be_drawable_ns_take(void) { return 0; }
 void nvn_be_bw(uint64_t *load, uint64_t *store, uint64_t *full) { if (load) *load = 0; if (store) *store = 0; if (full) *full = 0; }
 uint64_t nvn_be_udc_saved_bytes(void) { return 0; }
-uint64_t nvn_be_upload_ns_take(void) { return 0; }
 uint64_t nvn_be_upload_gpu_ns_take(void) { return 0; }
 void nvn_be_vbuf_stats(uint64_t *resolve, uint64_t *reuse, uint64_t *set, uint64_t *skip) { if (resolve) *resolve = 0; if (reuse) *reuse = 0; if (set) *set = 0; if (skip) *skip = 0; }
 void mtl_res_counts(uint32_t tick, const char *why) { (void)tick; (void)why; }
 void mtl_res_snapshot(mtl_res_count *out) { if (out) memset(out, 0, sizeof *out); }
 void bf_want_note(const char *key) { (void)key; }
-uint64_t nvn_be_upload_bytes(void) { return 0; }
-void nvn_be_create_ns(uint64_t *lib_ns, uint64_t *pso_ns) { if (lib_ns) *lib_ns = 0; if (pso_ns) *pso_ns = 0; }
 // 前端每 300 帧交来一次常驻内存读数（hle_nvn.c dump_frame；宿主构建里编进这一段的才会调到）：打一行，别的不做
 void nvn_be_mem_stat(unsigned long long frame, unsigned long long rss_mb) {
     char b[96]; snprintf(b, sizeof b, "第 %llu 帧：常驻内存 %llu MB", frame, rss_mb); nvn_plat_log(NVN_PLAT_LOG_INFO, "mem", b);
@@ -385,7 +426,29 @@ void nvn_be_mem_stat(unsigned long long frame, unsigned long long rss_mb) {
 // ---------- 帧率目标、帧录放 ----------
 int dm_fps_setting(void) __attribute__((weak));   // 宿主：玩家的帧率设置；宿主没给这个入口时按 60
 int nvn_be_fps_target(void) { return dm_fps_setting && dm_fps_setting() == 30 ? 30 : 60; }
-// 帧录放（把一帧的命令流存盘再回放）只在 Metal 后端有（nvn_frame_rec.inc）：这里恒关
-int nvn_frec_on(void) { return 0; }
-void nvn_frec_submit(const uint64_t *h, int n) { (void)h; (void)n; }
-void nvn_frec_present(const tex_t *t, double period, const int crop[4]) { (void)t; (void)period; (void)crop; }
+// 帧录（nvn_frec_on / nvn_frec_submit / nvn_frec_present）：本文件末尾的 rp_frec.inc
+
+// 帧录对前端 / 运行时的引用都是弱的（只编回放核一部分的宿主单测不链它们，录时缺了报红、不录那一份）：
+// 弱链接[replay]：s2a_window_get
+// 弱链接[replay]：s2a_hle_cmdshadow_list
+// 弱链接[replay]：nvn_gva_snapshot
+// 弱链接[replay]：s2a_source_pin_key   // rp_frec.inc 载回源快照逐条 pin（#331）；宿主单测不链接 hle 时为空
+// 弱链接[replay]：hle_snap_save
+// 弱链接[replay]：s2a_hle_pk_save
+// 弱链接[replay]：hle_snap_restore
+// 弱链接[replay]：s2a_hle_pk_load
+// 弱链接[replay]：nvn_gva_restore
+// 弱链接[replay]：s2a_source_keep
+// 弱链接[replay]：nvn_dirty_add_range
+// 弱链接[replay]：rp_res_frec_save
+// 弱链接[replay]：s2a_source_export
+// 弱链接[replay]：s2a_source_pin_key（帧回放载回源快照逐条 pin，rp_frec.inc）
+// 弱链接[replay]：s2a_direct_provider_compile_context
+// 弱链接[replay]：s2a_cmd_arena_has
+// 弱链接[replay]：s2a_vp_arena_has
+// 弱链接[replay]：s2a_hle_vpool_save
+// 弱链接[replay]：s2a_hle_vpool_load
+// 弱链接[replay]：s2a_hle_vpool_alias_replay
+// 弱链接[replay]：nvn_gpu_ts_total_ns
+// 弱链接[replay]：s2a_maps_overlap
+#include "rp_frec.inc"   // 帧录：要读本文件的池表与全局开关

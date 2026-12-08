@@ -5,11 +5,13 @@
 #undef main
 #include "rp_exec.h"
 #include "rp_res.h"
+#include "replay_pre_cmd_fixture.h"
 #include "nvn_tex.h"
 #include "nvn_dirty.h"
 #include "host/dm.h"
 #include <sys/mman.h>
 #include <unistd.h>
+void rp_draw_stats(uint64_t *draws, uint64_t *skips) { if (draws) *draws = 0; if (skips) *skips = 0; }   // rp_res.c 的写时间戳读它（rp_exec.c 不进本夹具）
 
 static void (*prepare_write)(void *, size_t);
 void dm_fault_hook_register(int (*fn)(void *, int, void *)) { CHECK(fn != NULL, "dirty fault hook"); }

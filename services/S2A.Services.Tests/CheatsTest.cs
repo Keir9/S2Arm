@@ -153,6 +153,9 @@ namespace S2A.Services.Tests
             check("FPSLocker 配置读取：条数 / 第二条地址级数 / 值是列表", (2, 3, System.Text.Json.JsonValueKind.Array), (fl.Count, fl[1].Address.Count, fl[1].Value.ValueKind));
             // 审计 P1-184：每条写入记下所属那份补丁（只写选中那份），目标帧率按选中档（120 档按 120 求值，帧时间 8.33 ms），刚取消选中写回 30
             check("FPSLocker 每条写入带所属补丁编号", ("fps:a", "fps:a"), (fl[0].Unit, fl[1].Unit));
+            // #2580：present_cap（上游 refresh_rate 条件锁帧，pack/fpslocker.py 转出）读出类型、条件地址两级、比较类型与帧率；它不写内存（Run 跳过）
+            var fc = FpsLocker.Load("{\"units\":[{\"id\":\"fps:b\",\"all_fps\":[{\"type\":\"present_cap\",\"compare_address\":[\"MAIN\",31032344],\"compare_type\":\"==\",\"compare_value\":0,\"compare_value_type\":\"uint8\",\"fps\":30}]}]}");
+            check("FPSLocker 条件锁帧条目：类型 / 条件地址级数 / 比较 / 值类型 / 帧率", ("present_cap", 2, "==", "uint8", 30.0), (fc[0].Type, fc[0].CompareAddress.Count, fc[0].CompareType, fc[0].CompareValueType, fc[0].Fps));
             check("FPSLocker 目标帧率：选 120 / 选 60 / 取消选中", (120.0, 60.0, 30.0), (FpsLocker.Target(120), FpsLocker.Target(60), FpsLocker.Target(0)));
             check("FPSLocker 120 档帧时间：FRAMETIME_TARGET @120", "8.33", FpsLocker.Eval("FRAMETIME_TARGET", FpsLocker.Target(120)).ToString("0.00", System.Globalization.CultureInfo.InvariantCulture));
             // 审计 P1-185：收局停金手指线程。起一条真实的 Run 线程（空目录，原生层不在 → 重载失败也照常循环），Stop 后线程 3 秒内退出、_thread 清空（下一局 Start 能重起、重新交原生层）

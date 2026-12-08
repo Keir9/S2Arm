@@ -8,13 +8,25 @@
 > [!NOTE]
 > **[s2arm.com](https://s2arm.com), S2Arm'ın resmi web sitesidir.** S2Arm ücretsiz ve açık kaynaklıdır, kesinlikle bağış kabul etmez; S2Arm'ı yalnızca [s2arm.com](https://s2arm.com) adresinden veya bu GitHub deposundan edinin.
 
-**Kendi Switch oyunlarınız iPhone, iPad ve Mac'te yerel olarak çalışır.** Oyun kodu yerel ARM64'e yeniden yazılır ve doğrudan cihazın işlemcisinde çalışır; grafikler ise doğrudan Metal'e aktarılır. 0.6.0 sürümünden itibaren telefonunuzda tek bir S2Arm uygulaması bulunur ve tüm oyunlar bu uygulamanın kütüphanesinde yer alır: Mac veya Windows başlatıcısından oyunları iPhone'unuza tek tek gönderip oynayabilirsiniz.
+**Kendi Switch oyunlarınız iPhone, iPad, Mac ve Android'de (Beta) yerel olarak çalışır.** Oyun kodu yerel ARM64'e yeniden yazılır ve doğrudan cihazın işlemcisinde çalışır; grafikler Apple cihazlarında doğrudan Metal'e, Android'de ise Vulkan'a aktarılır. 0.6.0 sürümünden itibaren telefonunuzda tek bir S2Arm uygulaması bulunur ve tüm oyunlar bu uygulamanın kütüphanesinde yer alır: Mac veya Windows başlatıcısından oyunları iPhone'unuza tek tek gönderip oynayabilirsiniz.
 
-Platformlar: iPhone / iPad (iOS / iPadOS 18 ve üzeri) · Mac (Apple Silicon, macOS 15 ve üzeri) · Mac veya Windows başlatıcısı · Lisans: Apache-2.0 · **Kendi oyunlarınızı getirin**
+Platformlar: iPhone / iPad (iOS / iPadOS 18 ve üzeri) · Mac (Apple Silicon, macOS 15 ve üzeri) · Android (Beta: Snapdragon 8+ Gen 1 / Dimensity 9000 ve üzeri, Android 14 ve üzeri) · Mac veya Windows başlatıcısı · Lisans: Apache-2.0 · **Kendi oyunlarınızı getirin**
 
 [Başlatıcıyı indir](https://s2arm.com) · [Tüm sürümler](https://github.com/jhaizhou-ops/S2Arm/releases) · [Doğrulama verileri](docs/validation/EVIDENCE.md)
 
 <p align="center"><img src="docs/images/v060/poster-01.en.png" width="420" alt="Tüm oyunlarınız için tek uygulama"></p>
+
+## 0.7.0 sürümündeki yenilikler
+
+### Android (Beta)
+
+Android ilk kez açılıyor, Beta olarak; geliştiricileri bizimle birlikte test etmeye ve geliştirmeye davet ediyoruz. Model iPhone ile aynı: evrensel S2Arm Android uygulamasını telefona bir kez kurun (sürüm sayfasındaki `S2Arm-Android.apk`); her oyun için Mac veya Windows başlatıcısında dışa aktarırken Android'i seçin, aynı paketlemeden bir `.s2arm` ve bir `.img` dosyası elde edersiniz. Bunları uygulamanın içe aktarma klasörüne koyup oynayın; telefon kabloyla bağlıysa başlatıcı dosyaları sizin için gönderir.
+
+Desteklenen cihazlar: Snapdragon 8+ Gen 1 ve üzeri, Dimensity 9000 ve üzeri, Android 14 ve üzeri. Kurulum ayrıntıları ve şimdiye kadar test edilen oyunlar [0.7.0 sürüm notlarında](https://github.com/jhaizhou-ops/S2Arm/releases/tag/v0.7.0).
+
+### 0.7.0'daki diğer iyileştirmeler
+
+Anlık görüntüden geri yükleme daha güvenilir (0.6.13'teki iki bilinen sorun düzeltildi); açılışta kapanan bazı Switch 2 oyunları artık başlıyor; 0.6.11'den beri programlanabilir karıştırmanın bazı geçişlerde GPU süresini birkaç kat artırdığı sorun kökünden düzeltildi; belleği kısıtlı cihazların sistem tarafından kapatılma olasılığı azaldı; ve Mac'e oyun içi hile paneli eklendi. Tam liste sürüm notlarında.
 
 ## 0.6.0 sürümündeki yenilikler
 
@@ -78,6 +90,12 @@ Bilgisayarda Apple ID ile oturum açmadan ve yeni sertifika oluşturmadan oyunla
 
 Not: Her Apple ID'yi yalnızca tek bir bilgisayardaki AltServer üzerinden yönetin. İki bilgisayar kullanmak sertifikaların birbirini iptal etmesine yol açar ve AltStore "Multiple AltServers" uyarısı gösterir. 7 günlük süre dolmadan önce AltStore'da "Refresh All" seçeneğine dokunmanız yeterlidir; S2Arm içinde başka bir işlem yapmanız gerekmez.
 
+### Android (Beta)
+
+1. `S2Arm-Android.apk` dosyasını [sürüm sayfasından](https://github.com/jhaizhou-ops/S2Arm/releases/tag/v0.7.0) indirip telefonunuza kurun. Telefonunuz (örneğin vivo) uygulamanın denetlenmediğini söyleyen bir sayfa gösterirse alttaki kutuyu işaretleyip Kurmaya devam et'e dokunun. Daha önce kendi imzaladığınız bir S2Arm Android uygulaması veya oyun başına bir uygulama olan eski paketleri kurduysanız önce onları kaldırın.
+2. Mac veya Windows başlatıcısında bir oyun seçin ve dışa aktarırken Android'i seçin.
+3. Telefon kabloyla bağlıysa başlatıcı iki dosyayı gönderir ve uygulamayı açar. Bağlı değilse `.s2arm` ve `.img` dosyalarını telefondaki `Android/media/org.s2arm.android/放这里导入/` klasörüne kopyalayın (bu klasör her telefonda bu Çince adı taşır) ve uygulamayı açın; dosyalar otomatik olarak içe aktarılır. İki dosya aynı paketlemeden gelmelidir.
+
 ### 0.5 sürümünden yükseltme
 
 Telefonunuzda halihazırda bulunan oyunlar, kayıt dosyaları ve oyun verileri olduğu gibi kalır. Yeniden dışa aktarma veya oyun verilerini tekrar gönderme gerekmez.
@@ -135,8 +153,9 @@ Bir Switch 2 oyunu, iPhone 17 Pro Max üzerinde ölçüldü: telefon serinken **
 | Platform | Destek |
 |---|---|
 | iPhone / iPad | iOS / iPadOS 18 ve üzeri; tüm oyunlar tek bir S2Arm uygulamasında |
-| Mac | Apple Silicon, macOS 15 ve üzeri; başlatıcı uygulamayı kurar, oyunları gönderir ve Mac'te de oynamanızı sağlar |
-| Windows | Grafik başlatıcı: uygulamayı kurar, oyunları gönderir, `.s2arm` dışa aktarır |
+| Mac | Apple Silicon, macOS 15 ve üzeri; başlatıcı uygulamayı kurar, oyunları gönderir ve Mac'te de oynamanızı sağlar; Android için de paketler |
+| Windows | Grafik başlatıcı: uygulamayı kurar, oyunları gönderir, `.s2arm` dışa aktarır; Android için de paketler |
+| Android (Beta) | Android 14 ve üzeri, Snapdragon 8+ Gen 1 / Dimensity 9000 ve üzeri; tek bir evrensel S2Arm uygulaması, oyun başına iki dosya |
 
 [Doğrulama verileri](docs/validation/EVIDENCE.md#platforms)
 

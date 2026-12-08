@@ -36,6 +36,9 @@ import filelock  # noqa: E402
 PLATFORMS = ("mac", "iphone", "appletv", "android")   # 安卓排最后（开关后，android_export.enabled；不清 / 不复用苹果平台的解包）   # Apple TV 排在 iPhone 后：iPhone 带 followUp 不清解包，接着出 tvOS 版（export_plan）
 STATES = ("pending", "running", "completed", "failed", "cancelled")
 PAUSE_CODES = ("disk_full",)   # 失败了就暂停整批的错误码（pack/jobs/errors.py）
+# 包已出好、只是推到手机没成（android_export.push_to_phone）：结果仍记 failed（「重试」重新排队，作业层判两件套没变只推不重出），
+#   但汇总按「出包成功」算、另记一笔「没推上」，不当出包失败（12-05 维护者）
+PUSH_CODES = ("android_install_failed",)
 
 
 def path(private_root):
@@ -179,14 +182,23 @@ def retry(batch, gid=None):
     return batch
 
 
+def pushed_failed(result):
+    """包出好了、只是没推上手机（PUSH_CODES）"""
+    return result.get("state") == "failed" and result.get("code") in PUSH_CODES
+
+
 def summary(batch):
     """按款数：还有平台没出 / 正在出 = 还没出完（哪怕别的平台已失败，审计 P1-168）；其余所有平台都出好 = 已出好；有平台失败 = 失败；
-    有平台取消（且没失败）= 已取消。done = 没有还没出完的、也没暂停"""
-    counts = {"total": len(batch["items"]), "completed": 0, "failed": 0, "cancelled": 0, "pending": 0}
+    有平台取消（且没失败）= 已取消。done = 没有还没出完的、也没暂停。
+    出包和推送分开算：只是没推上手机的平台（pushed_failed）按出好算，unsent = 这些款里有平台没推上的款数（已含在 completed 里）"""
+    counts = {"total": len(batch["items"]), "completed": 0, "failed": 0, "cancelled": 0, "pending": 0, "unsent": 0}
     for item in batch["items"]:
-        states = [item["results"][p]["state"] for p in item["platforms"]]
+        results = [item["results"][p] for p in item["platforms"]]
+        states = ["completed" if pushed_failed(r) else r["state"] for r in results]
         if any(s in ("pending", "running") for s in states): counts["pending"] += 1
-        elif all(s == "completed" for s in states): counts["completed"] += 1
+        elif all(s == "completed" for s in states):
+            counts["completed"] += 1
+            if any(pushed_failed(r) for r in results): counts["unsent"] += 1
         elif "failed" in states: counts["failed"] += 1
         else: counts["cancelled"] += 1
     counts["done"] = counts["pending"] == 0 and not batch.get("paused")

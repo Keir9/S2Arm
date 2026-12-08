@@ -16,6 +16,7 @@ ALGORITHM_VERSION = 2   # 11-03 识别面扩大不升号：表头进改写阶段
 GIB = 1 << 30
 ALIAS_MAX_GB = 63      # Switch 39-bit address spaces give the alias region at most 64 GiB
 APP_POOL_MB = 3284     # Switch application pool (3285 MiB), 2 MiB aligned: SetHeapSize can never legally exceed it (native.h S2A_HEAP_DEFAULT)
+OUNCE_POOL_MB = 9216   # Switch 2（Ounce）应用池 9 GiB（runtime/src/svc_mem.c s2a_ounce_pool 缺省 0x240000000）：Switch 2 款堆上限按它，不按 Switch 1 的 3284
 SDK_META = 0x3FE00000  # VammManager metadata at the start of the alias region; regions >= 1 GiB are GiB aligned after it
 ADDRESS_REGION = "_ZN2nn2os21AllocateAddressRegionEPmm"
 # 开局在别名区占大块地址的入口：AllocateAddressRegion，和 VAMM 开着时地址传空的 nn::mem::StandardAllocator 初始化（sdk 里
@@ -409,6 +410,16 @@ def alias_unbounded(main, depth=6, code=None):
     return reasons
 
 
+def npdm_ounce(path):
+    """Switch 2（Ounce）进程：ACID 用 RSA-3072 签名，魔数在 ACID +0x300（Switch 1 在 +0x200）；与 runtime/src/svc_mem.c npdm_read 同一判法（META +0x78 = ACID 偏移）。
+    D-3XCK：表里普通堆恒写 Switch 1 的池 3284 MB，安卓按它开堆区，Switch 2 款开局要 7.9 GB 堆 → 0xD001 起局即崩"""
+    data = Path(path).read_bytes()
+    if len(data) < 0x80 or data[:4] != b"META":
+        raise ValueError(f"{path} 不是 NPDM（缺 META 头）")
+    acid = int.from_bytes(data[0x78:0x7c], "little")
+    return data[acid + 0x300:acid + 0x304] == b"ACID"
+
+
 def npdm_system_resource(path):
     """SystemResourceSize from exefs/main.npdm (META +0x14, same field runtime/src/svc_mem.c npdm_read reads). 0 = the
     process has no system resource, so nn::os virtual address memory (VAMM) is off: AllocateAddressRegion and the
@@ -420,9 +431,9 @@ def npdm_system_resource(path):
     return int.from_bytes(data[0x14:0x18], "little")
 
 
-def collect(program, build, main=None, vamm=True):
+def collect(program, build, main=None, vamm=True, heap_mb=APP_POOL_MB):
     """The table of one identity: alias = the static claim of main (0 without main or claim, or with VAMM off),
-    heap = APP_POOL_MB. With a claim, address requests whose size has no static bound add 别名区上限 = 不定 and the
+    heap = the application pool (APP_POOL_MB; OUNCE_POOL_MB for a Switch 2 NPDM). With a claim, address requests whose size has no static bound add 别名区上限 = 不定 and the
     reasons (call site, source kind): the host then keeps the 64 GiB promise instead of fitting the alias region into
     its window (runtime/src/layout.c). Tables without such requests are byte-identical to before."""
     program, build = identity(program, build)
@@ -434,7 +445,7 @@ def collect(program, build, main=None, vamm=True):
     if alias:
         print(f"地址需求静态来源：{main} 开局在别名区申请大块地址区，别名预算 {alias} GB（别名优先，堆在宿主按窗口预算让位）", file=sys.stderr)
     table = (f"# 地址需求采集算法 {ALGORITHM_VERSION}\n版本\t2\n程序号\t{program}\n构建号\t{build}\n"
-             f"别名区GB\t{alias}\n普通堆MB\t{APP_POOL_MB}\n")
+             f"别名区GB\t{alias}\n普通堆MB\t{heap_mb}\n")
     if alias and via_alloc:
         # 大区经分配器初始化申请：宿主闸门放不下时压小、不弹「地址不够」页（svc_mem.c）。只有这类款的表多这一行，其余逐字节同前
         table += "大区来源\t分配器初始化\n"
@@ -466,7 +477,8 @@ def main():
     args = parser.parse_args()
     try:
         table = collect(args.program_id or npdm_program(args.npdm), args.build, args.main,
-                        vamm=npdm_system_resource(args.npdm) > 0 if args.npdm else True)
+                        vamm=npdm_system_resource(args.npdm) > 0 if args.npdm else True,
+                        heap_mb=OUNCE_POOL_MB if args.npdm and npdm_ounce(args.npdm) else APP_POOL_MB)
     except (OSError, ValueError, struct.error) as error:
         parser.exit(1, "【红】地址需求采集失败：" + str(error) + "\n")
     args.output.parent.mkdir(parents=True, exist_ok=True)

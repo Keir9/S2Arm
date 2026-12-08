@@ -33,7 +33,7 @@ final class SystemControllers: ObservableObject {
         guard observe else { return }
         observing = true
         let watcher = Gen1HIDWatcher()
-        watcher.observe { [weak self] devices in Task { @MainActor in self?.realGen1 = devices; self?.mergeSimulated() } }
+        watcher.observe { [weak self] devices in Task { @MainActor in self?.realGen1 = devices; self?.mergeSimulated(); self?.refreshHIDNames() } }
         watcher.observeColors { [weak self] colors in Task { @MainActor in self?.realGen1Colors = colors; self?.mergeSimulated() } }
         if ControllerColorSimulator.allowed {   // 模拟手柄（本地 / 自测构建的 App 菜单）：并进下面三张表，走真的分配逻辑
             let sim = ControllerColorSimulator.shared
@@ -42,7 +42,7 @@ final class SystemControllers: ObservableObject {
         }
         gen1Watcher = watcher
         let hid = HIDFallbackPads()
-        hid.observe { [weak self] names in Task { @MainActor in self?.hidNames = names } }
+        hid.observe { [weak self] devices in Task { @MainActor in self?.hidDevices = devices; self?.refreshHIDNames() } }
         hidWatcher = hid
         let center = NotificationCenter.default
         for name in [Notification.Name.GCControllerDidConnect, .GCControllerDidDisconnect, NSApplication.didBecomeActiveNotification] {
@@ -84,6 +84,12 @@ final class SystemControllers: ObservableObject {
     // 真的手柄（GameController / HID 看到的）；pads / gen1 / gen1Colors = 真的 + 模拟的
     private var realPads: [Pad] = []
     private var realGen1: [PlayerAssignment.Gen1Device] = []
+    private var hidDevices: [HIDFallbackPads.Device] = []
+    /// 兜底手柄名去掉已按一代 Joy-Con 半只认的（#2697）；名字不变就不重发
+    private func refreshHIDNames() {
+        let next = HIDFallbackPads.names(hidDevices, gen1: Set(realGen1.map(\.id)))
+        if next != hidNames { hidNames = next }
+    }
     private var realGen1Colors: [String: ControllerTint] = [:]
     private func mergeSimulated() {
         let sim = observing && ControllerColorSimulator.allowed ? ControllerColorSimulator.shared : nil

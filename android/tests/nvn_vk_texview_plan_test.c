@@ -161,6 +161,28 @@ int main(void) {
         }
     }
 
+    // NVN 的末级裁到图像末尾（与 Metal tex_by_id 和 Tegra 描述符写法一致）。
+    // 起点仍必须存在，层范围不能借此放宽，附件仍只能选一级。
+    {
+        const unsigned ranges[][3] = {{1, 7, 6}, {6, 7, 1}, {0, 255, 7}, {2, 2, 2}};
+        for (size_t i = 0; i < sizeof ranges / sizeof ranges[0]; ++i) {
+            view_t v = view_levels_layers(ranges[i][0], ranges[i][1], 0, 1);
+            struct nvn_vk_texview_plan p = plan(NVN_TEXTURE_TARGET_CUBEMAP, 6, 6, 7, &v, 0, 1);
+            CHECK(p.ok && p.base_level == ranges[i][0] && p.nlevels == ranges[i][2],
+                  "mip clipped range %zu: expected %u+%u actual %u+%u ok=%d: %s", i,
+                  ranges[i][0], ranges[i][2], p.base_level, p.nlevels, p.ok, p.why);
+        }
+        view_t bad = view_levels_layers(7, 7, 0, 1);
+        struct nvn_vk_texview_plan p = plan(NVN_TEXTURE_TARGET_CUBEMAP, 6, 6, 7, &bad, 0, 1);
+        CHECK(!p.ok, "mip start past image must remain rejected");
+        bad = view_levels_layers(1, 7, 6, 1);
+        p = plan(NVN_TEXTURE_TARGET_CUBEMAP, 6, 6, 7, &bad, 0, 1);
+        CHECK(!p.ok, "mip clipping must not hide invalid layer range");
+        bad = view_levels_layers(1, 7, 0, 1);
+        p = plan(NVN_TEXTURE_TARGET_CUBEMAP, 6, 6, 7, &bad, 1, 1);
+        CHECK(!p.ok, "mip clipping must not allow multi-mip attachments");
+    }
+
     // ---- 单 mip / 单层约束、默认附件范围 ----
     {
         struct nvn_vk_texview_plan p = plan(NVN_TEXTURE_TARGET_2D, 1, 1, 3, NULL, 1, 1);

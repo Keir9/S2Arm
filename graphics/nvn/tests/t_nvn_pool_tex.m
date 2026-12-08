@@ -657,6 +657,7 @@ int main(void) { @autoreleasepool {
             g_seen_ep = g_pkg_epoch;
             g_seen_sub = g_sub_serial;
             g_seen_ser = g_ser_gen;
+            g_seen_new = g_ser_new_gen;
             pool_dset_clear(&g_pdirty[0]); pool_dset_clear(&g_pdirty[1]);
             atomic_store_explicit(&g_pin_has_new, 0, memory_order_relaxed);
             pool_dset_clear(&g_pleft);
@@ -740,6 +741,159 @@ int main(void) { @autoreleasepool {
             VERIFY(e395_1 != hdum && m395_1 && !l395_1 && e396_1 == hdum && !m396_1 && l396_1 && e395_2 == hdum && !m395_2,
                    "㉕ 重登记热槽保留直建优先级：热395(非哑=%d/已建=%d/不在队=%d) 冷396(哑=%d/未建=%d/在队=%d)；未再读二次重登记回落哑=%d/未建=%d",
                    e395_1 != hdum, m395_1, !l395_1, e396_1 == hdum, !m396_1, l396_1, e395_2 == hdum, !m395_2);
+        }
+        // ㉖ pool_tab.slots 与 g_seen_ptr 随新建/扩容/COW 同步、g_ptab_max 追踪最高活跃槽、以及 ≤64（栈）/ >64（堆）脏批正确入表
+        {
+            atomic_fetch_add(&g_cur_frame, 1); pool_walk_frame(); g_walk_spent = 0; g_live_spent = 0; g_walk_req = 0;
+            texture_ex(395, 16, 16, 0, 504.5f);
+            REQUIRE(table_entry(395, 0, NULL) != g_ptab[0].dummy);
+            os_unfair_lock_lock(&g_rmu);
+            pool_tab *t0 = &g_ptab[0];
+            REQUIRE(t0->used && t0->buf != nil && t0->n > 395);
+            int slots_init_ok = (t0->slots == (uint64_t *)((uint8_t *)t0->buf.contents + DMSH_POOL_HEAD));
+            int seen_ok = (g_seen_buf != nil && g_seen_ptr == (uint32_t *)g_seen_buf.contents);
+            // 强制扩容超过当前 buffer 长度，校验 t->slots 切换到新 buffer
+            id<MTLBuffer> old_buf = t0->buf;
+            uint32_t grow_n = (uint32_t)((old_buf.length - DMSH_POOL_HEAD) / 8) + 64;
+            pool_tab_put_n(t0, grow_n);
+            int slots_grow_ok = (t0->buf != old_buf && t0->slots == (uint64_t *)((uint8_t *)t0->buf.contents + DMSH_POOL_HEAD));
+            // 强制触发 COW，校验 t->slots 随新快照切换
+            void *oa = t0->obj[393], *ob = t0->obj[395];
+            REQUIRE(oa != NULL && ob != NULL && oa != ob);
+            uint64_t rida = ((__bridge id<MTLTexture>)oa).gpuResourceID._impl;
+            uint64_t ridb = ((__bridge id<MTLTexture>)ob).gpuResourceID._impl;
+            id<MTLBuffer> cow_old = t0->buf;
+            t0->bound_fence = pin_done() + 1;
+            pool_ent_put(0, 393, ob, ridb);
+            int slots_cow_ok = (t0->buf != cow_old && t0->slots == (uint64_t *)((uint8_t *)t0->buf.contents + DMSH_POOL_HEAD) && t0->slots[393] == ridb);
+            t0->bound_fence = 0;
+            pool_ent_put(0, 393, oa, rida);
+            // 校验 g_ptab_max 随 pool_tab_new / pool_tab_drop 升降精确对齐最高活跃下标 + 1
+            int high_before = 0;
+            for (int k = 0; k < POOL_TABS; k++) if (g_ptab[k].used) high_before = k + 1;
+            int max_before_ok = (g_ptab_max == high_before);
+            int extra = pool_tab_new(0, (int)MTLTextureType2D, (int)NVN_DPF_FLOAT, 0, 290);
+            REQUIRE(extra >= 0);
+            int high_mid = 0;
+            for (int k = 0; k < POOL_TABS; k++) if (g_ptab[k].used) high_mid = k + 1;
+            int max_new_ok = (g_ptab_max == high_mid && g_ptab[extra].slots == (uint64_t *)((uint8_t *)g_ptab[extra].buf.contents + DMSH_POOL_HEAD));
+            pool_tab_drop(extra);
+            int max_drop_ok = (g_ptab_max == high_before);
+            os_unfair_lock_unlock(&g_rmu);
+            // 栈上快路径（5 个脏 ID ≤ 64）与堆回退路径（80 个脏 ID > 64）均正确写表
+            atomic_fetch_add(&g_cur_frame, 1); pool_walk_frame(); g_walk_spent = 0; g_live_spent = 0; g_walk_req = 0;
+            for (int id = 500; id < 505; id++) nvn_be_reg_tex(id, &texs[395], NULL);
+            uint64_t es500 = table_entry(500, 0, NULL), es504 = table_entry(504, 0, NULL);
+            int stk_ok = (es500 == ridb && es504 == ridb);
+            for (int id = 510; id < 590; id++) nvn_be_reg_tex(id, &texs[395], NULL);
+            uint64_t eh510 = table_entry(510, 0, NULL), eh589 = table_entry(589, 0, NULL);
+            int heap_ok = (eh510 == ridb && eh589 == ridb);
+            nvn_be_unreg_tex_range(500, 95);
+            empty_sub();
+            VERIFY(slots_init_ok && seen_ok && slots_grow_ok && slots_cow_ok && max_before_ok && max_new_ok && max_drop_ok && stk_ok && heap_ok,
+                   "㉖ 池表热路径缓存：slots(初=%d/扩=%d/COW=%d) seen=%d ptmax(前=%d/增=%d/删=%d) 脏批(栈=%d/堆=%d)",
+                   slots_init_ok, slots_grow_ok, slots_cow_ok, seen_ok, max_before_ok, max_new_ok, max_drop_ok, stk_ok, heap_ok);
+        }
+        // ㉗ 单提交高并发改表触发 >32 次 COW 时，PCOW_SLOTS=128 可全量接住并在栅栏推进后全部复用，不重新 newBuffer
+        {
+            g_walk_spent = 0; g_live_spent = 0; g_walk_req = 0;
+            texture_ex(395, 16, 16, 0, 504.5f);
+            REQUIRE(table_entry(395, 0, NULL) != g_ptab[0].dummy);
+            os_unfair_lock_lock(&g_rmu);
+            REQUIRE(g_ptab[0].used && g_ptab[0].n > 395 && g_ptab[0].buf != nil);
+            void *oa = g_ptab[0].obj[393], *ob = g_ptab[0].obj[395];
+            REQUIRE(oa != NULL && ob != NULL && oa != ob);
+            uint64_t rida = ((__bridge id<MTLTexture>)oa).gpuResourceID._impl;
+            uint64_t ridb = ((__bridge id<MTLTexture>)ob).gpuResourceID._impl;
+            pool_ent_put(0, 393, oa, rida);
+            uintptr_t seen[192]; int nseen = 0, reused = 0, fresh = 0;
+            seen[nseen++] = (uintptr_t)(__bridge void *)g_ptab[0].buf;
+            for (int k = 0; k < PCOW_SLOTS; k++) if (g_pcow[k].buf && nseen < 192) seen[nseen++] = (uintptr_t)(__bridge void *)g_pcow[k].buf;
+            uint64_t d0 = pin_done();
+            for (int r = 0; r < 48; r++) {
+                g_ptab[0].bound_fence = d0 + 1;
+                pool_ent_put(0, 393, (r & 1) ? oa : ob, (r & 1) ? rida : ridb);
+                uintptr_t p = (uintptr_t)(__bridge void *)g_ptab[0].buf;
+                int dup = 0; for (int k = 0; k < nseen; k++) if (seen[k] == p) { dup = 1; break; }
+                if (!dup && nseen < 192) seen[nseen++] = p;
+            }
+            os_unfair_lock_unlock(&g_rmu);
+            nvn_be_sub_begin(); uint64_t f1 = nvn_be_sub_commit(); REQUIRE(nvn_be_wait(f1, 10000000000ull));
+            os_unfair_lock_lock(&g_rmu);
+            uint64_t d1 = pin_done();
+            REQUIRE(d1 > d0);
+            for (int r = 0; r < 48; r++) {
+                g_ptab[0].bound_fence = d1 + 1;
+                pool_ent_put(0, 393, (r & 1) ? oa : ob, (r & 1) ? rida : ridb);
+                uintptr_t p = (uintptr_t)(__bridge void *)g_ptab[0].buf;
+                int hit = 0; for (int k = 0; k < nseen; k++) if (seen[k] == p) { hit = 1; break; }
+                if (hit) reused++; else fresh++;
+            }
+            g_ptab[0].bound_fence = 0;
+            os_unfair_lock_unlock(&g_rmu);
+            nvn_be_sub_begin(); uint64_t f2 = nvn_be_sub_commit(); REQUIRE(nvn_be_wait(f2, 10000000000ull));
+            VERIFY(reused == 48 && fresh == 0,
+                   "㉗ PCOW_SLOTS=128 复用 48 张写时拷贝表缓冲：复用 %d/48、新配 %d（期望 48/0）",
+                   reused, fresh);
+        }
+        // ㉘ 新建序号 / 释放无引用序号不抬 g_ser_gen，不重查已有视图；未建槽位经 g_ser_new_gen 唤醒，替换已有序号照常抬 g_ser_gen
+        if (cs) {
+            atomic_fetch_add(&g_cur_frame, 1); pool_walk_frame(); g_walk_spent = 0; g_live_spent = 0; g_walk_req = 0;
+            texture_ex(397, 4, 4, 0, 397.5f);
+            texture_ex(398, 4, 4, NVN_TEXTURE_FLAGS_COMPRESSIBLE, 398.5f);
+            read4(cs, 397u | 1u << 20, 398u | 1u << 20, 3u | 1u << 20, 3u | 1u << 20);
+            read4(cs, 397u | 1u << 20, 398u | 1u << 20, 3u | 1u << 20, 3u | 1u << 20);
+            REQUIRE(cur_rid(397) != 0 && g_treg[397].view != NULL && g_treg[398].view == NULL);
+            uint64_t hdum = g_ptab[0].dummy;
+            REQUIRE(table_entry(398, 0, NULL) == hdum);
+            // 1) 为无关新序号 399（不入 g_treg）新建并 tex_put，以及释放无引用序号 → g_ser_gen 不变、已同步视图不触发重查
+            tex_t t399 = texs[397]; t399.serial = nvn_new_serial(); t399.mem = NULL; t399.pool = NULL;
+            nvn_be_tex_init(&t399);
+            id<MTLTexture> mt399 = [g_dev newTextureWithDescriptor:tex_desc(&t399, 1)]; REQUIRE(mt399 != nil);
+            nvn_be_sub_begin();
+            os_unfair_lock_lock(&g_rmu);
+            pool_seen_scan();
+            uint64_t sg0 = g_ser_gen, sng0 = g_ser_new_gen, u0 = g_pool_upd_seen;
+            tex_put(t399.serial, mt399);
+            uint64_t sg1 = g_ser_gen, sng1 = g_ser_new_gen;
+            int settled_pre_new = pool_gpu_settled();
+            pool_seen_scan();
+            int settled_post_new = pool_gpu_settled();
+            uint64_t upd_after_new = g_pool_upd_seen - u0;
+            os_unfair_lock_unlock(&g_rmu);
+            nvn_be_tex_release(&t399);
+            os_unfair_lock_lock(&g_rmu);
+            uint64_t sg2 = g_ser_gen;
+            // 2) 为未建图渲染目标 398 放入全新贴图 → 先由直连 tex_by_id_ptr(398) 填出 r->view!=NULL（池表仍为 dummy），
+            //    随后 pool_seen_scan 必须看出 !pool_tabs_match 并立即更新池表 398 为 mt398（防闪黑）
+            id<MTLTexture> mt398 = [g_dev newTextureWithDescriptor:tex_desc(&texs[398], 1)]; REQUIRE(mt398 != nil);
+            res_add(mt398);
+            tex_put(texs[398].serial, mt398);
+            uint64_t sg3 = g_ser_gen, sng3 = g_ser_new_gen;
+            int settled_398 = pool_gpu_settled();
+            void *rv398 = tex_by_id_ptr(398);
+            uint64_t tab398_before = ((uint64_t *)((uint8_t *)g_ptab[0].buf.contents + DMSH_POOL_HEAD))[398];
+            pool_seen_scan();
+            // 3) 替换已有序号 397 的底层贴图 → g_ser_gen 必须递增，重查池内已有视图（upd_after_rep > upd_after_new），并更新池表第 397 项
+            uint64_t u3 = g_pool_upd_seen;
+            id<MTLTexture> mt397b = [g_dev newTextureWithDescriptor:tex_desc(&texs[397], 1)]; REQUIRE(mt397b != nil);
+            res_add(mt397b);
+            tex_put(texs[397].serial, mt397b);
+            uint64_t sg4 = g_ser_gen;
+            pool_seen_scan();
+            uint64_t upd_after_rep = g_pool_upd_seen - u3;
+            os_unfair_lock_unlock(&g_rmu);
+            uint64_t f = nvn_be_sub_commit(); REQUIRE(nvn_be_wait(f, 10000000000ull));
+            uint64_t e398 = table_entry(398, 0, NULL), e397 = table_entry(397, 0, NULL);
+            VERIFY(sg1 == sg0 && sng1 == sng0 + 1 && !settled_pre_new && settled_post_new &&
+                   upd_after_new < upd_after_rep && sg2 == sg0 &&
+                   sg3 == sg0 && sng3 == sng1 + 1 && !settled_398 &&
+                   rv398 == (__bridge void *)mt398 && tab398_before == hdum && e398 == mt398.gpuResourceID._impl &&
+                   sg4 == sg0 + 1 && e397 == mt397b.gpuResourceID._impl,
+                   "㉘ 新建与无引用释放不抬 g_ser_gen（%llu==%llu, rel=%llu）；新序号增 sng=%llu/%llu 且跳过已同步视图(upd %llu < 替换 %llu)；直连先填充398后池表由哑同步=%d；替换397抬gen=%llu且表更新=%d",
+                   (unsigned long long)sg1, (unsigned long long)sg0, (unsigned long long)sg2,
+                   (unsigned long long)(sng1 - sng0), (unsigned long long)(sng3 - sng1), (unsigned long long)upd_after_new, (unsigned long long)upd_after_rep,
+                   tab398_before == hdum && e398 == mt398.gpuResourceID._impl, (unsigned long long)(sg4 - sg0), e397 == mt397b.gpuResourceID._impl);
         }
     printf("%s t_nvn_pool_tex：%u 项，%u 项失败（追不到槽的句柄按编号读池：池表 + 已读位图 + 未写渲染目标不建 + 小贴图预建 + 表复用）\n", fails ? "✗" : "✓", checks, fails);
     return fails != 0;

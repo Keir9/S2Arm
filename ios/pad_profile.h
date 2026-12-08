@@ -20,6 +20,28 @@ static inline int s2a_pad_single_joycon(NSString *category, BOOL extended) {
     return 0;
 }
 
+// 游戏收下单只样式的那一格（服务层 InputPump 经 s2a_vpad_set_slot_style 告诉宿主：JoyconLeft 8 / JoyconRight 16，同 s2a_pad_single_joycon 的值）：
+//   真机上 HID 报这只的物理键、游戏按 NpadJoyHoldType 自己转；系统给的是横握视角（上面 s2a_pad_profile_sample 的结果），这里换回物理键位。
+//   换法 = 服务层 InputPump.RotateSideways（横握视角 → 物理）与 runtime/ns2pro/NS2JoyCon.c ns2_joycon_sideways（物理 → 横握）的逆，三处同一张表：
+//   左只：A → ↓、B → ←、X → →、Y → ↑；摇杆按下照旧；L / R（横握的 SL / SR）→ SL 24 / SR 25（左只那一对）；+（横握的开始键 = 物理 −）→ −；摇杆 (x, y) → 物理左摇杆 (y, −x)
+//   右只：A → X、B → A、X → Y、Y → B；左摇杆按下 → 右摇杆按下；L / R → SL 26 / SR 27（右只那一对）；+ 照旧；摇杆 (x, y) → 物理右摇杆 (−y, x)
+//   Home 扩展位 16 照旧（宿主菜单用）；style 不是 8 / 16 不动（游戏不收单只样式、退回 Pro 时照横握视角给，同改前）
+static inline void s2a_pad_single_physical(int style, uint32_t *buttons, int32_t axes[4]) {
+    if (style != 1 << 3 && style != 1 << 4) return;
+    const uint32_t in = *buttons; uint32_t out = in & 1u << 16;
+#define S2A_SP(n) ((in >> (n)) & 1u)
+    const int32_t x = axes[0], y = axes[1];
+    if (style == 1 << 3) {
+        out |= S2A_SP(0) << 15 | S2A_SP(1) << 12 | S2A_SP(2) << 14 | S2A_SP(3) << 13 | S2A_SP(4) << 4 | S2A_SP(6) << 24 | S2A_SP(7) << 25 | S2A_SP(10) << 11;
+        axes[0] = y; axes[1] = -x; axes[2] = 0; axes[3] = 0;
+    } else {
+        out |= S2A_SP(0) << 2 | S2A_SP(1) << 0 | S2A_SP(2) << 3 | S2A_SP(3) << 1 | S2A_SP(4) << 5 | S2A_SP(6) << 26 | S2A_SP(7) << 27 | S2A_SP(10) << 10;
+        axes[0] = 0; axes[1] = 0; axes[2] = -y; axes[3] = x;
+    }
+#undef S2A_SP
+    *buttons = out;
+}
+
 static inline void s2a_pad_profile_sample(GCPhysicalInputProfile *p, NSString *category, uint32_t *out_buttons, int32_t axes[4]) {
     GCControllerButtonInput *face[4] = {p.buttons[GCInputButtonA], p.buttons[GCInputButtonB], p.buttons[GCInputButtonX], p.buttons[GCInputButtonY]};
     int order[4]; s2a_pad_abxy_order(s2a_pad_kind(category.UTF8String, 0, 0), s2a_pad_layout(), order);

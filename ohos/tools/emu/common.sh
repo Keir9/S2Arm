@@ -39,7 +39,7 @@ fetch() {
     fi
     mkdir -p "$(dirname "${out}")"
     log "Downloading ${url}"
-    curl -fL --retry 3 -o "${out}.partial" "${url}" || die "Download failed; retry setup.sh (${url})."
+    curl -fL --connect-timeout 30 --speed-limit 1 --speed-time 60 --retry 3 --retry-all-errors -o "${out}.partial" "${url}" || die "Download failed; retry setup.sh (${url})."
     [[ "$(sha256_of "${out}.partial")" == "${sha}" ]] || die "Checksum mismatch for ${out}.partial; remove it and retry setup.sh."
     mv "${out}.partial" "${out}"
 }

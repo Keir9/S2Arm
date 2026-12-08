@@ -31,6 +31,7 @@ void *s2a_thread_tlr(void) { return NULL; }
 void s2a_widen_gate(int idx, uint64_t *regs, uint64_t orig) { (void)idx; (void)regs; (void)orig; }
 void s2a_spin_wait(uint64_t site) { (void)site; }
 void s2a_tick_wait(uint64_t key) { (void)key; }
+void s2a_gate_stop(uint64_t *regs, uint64_t orig) { (void)regs; (void)orig; }
 uint64_t s2a_event_create(uint32_t *r, uint32_t *w) { (void)r; (void)w; return 0; } void s2a_event_signal(uint64_t e) { (void)e; } void s2a_event_release(uint64_t e) { (void)e; }
 int svc_thread(int num, uint64_t *regs) { (void)num; (void)regs; return 0; }
 int svc_mem(int num, uint64_t *regs, uint64_t orig) { (void)num; (void)regs; (void)orig; return 0; }

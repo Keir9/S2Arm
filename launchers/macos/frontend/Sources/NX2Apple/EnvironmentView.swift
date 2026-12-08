@@ -165,6 +165,17 @@ struct EnvironmentView: View {
                 }
             }
             CardDivider()
+            // 安卓两件套的交付文件夹 <游戏库>/Android/（pack/jobs/android_export.py：每款一个 <程序号> 子文件夹）
+            let android = (library as NSString).appendingPathComponent("Android")
+            let androidReady = !library.isEmpty && FileManager.default.fileExists(atPath: android)
+            CardRow(s("settings.locations.android"), detail: androidReady ? "" : s("settings.locations.android_none"), detail2: androidReady ? android : "") {
+                if androidReady {
+                    Button(s("settings.open")) { model.revealAndroidFiles(android) }
+                        .controllerButtonStyle(LauncherSecondaryButtonStyle())
+                        .controllerID("settings.android.open")
+                }
+            }
+            CardDivider()
             CardRow(s("settings.locations.space")) {
                 Button(s("storage.open")) {
                     onOpenSpace?()

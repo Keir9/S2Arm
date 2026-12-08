@@ -28,6 +28,9 @@ public sealed partial class EnvironmentWindow
     // PcReady = 可以往下走（真准备好，或检查本身没做成也不拦）；绿勾和「检查全部通过」只给真准备好的（剃刀 W5：没查成也打绿勾、写全部通过，文案对不上）
     private bool PcReady => report is { Ready: true } || EnvironmentUnknown;
     private bool PcChecked => report is { Ready: true };
+    /// <summary>Metal 编译器没就绪但不挡（作业层 winenv IPA_ONLY：只有 iPhone / iPad 包才用，缺了也照出）：欢迎页第一步照常打勾往下走，
+    ///   这一项留在第一步下面当提示（只出安卓包可以先跳过）；玩家装好切回窗口照样自动重查（EnvironmentWindow Activated）</summary>
+    private EnvironmentCheck? MetalHint => report?.Checks.FirstOrDefault(c => c.Id == "metal" && !c.Blocking && c.Status != "ok");
     private bool GamesChosen => pendingImportPaths.Length > 0 || welcomeGameId != null;
     private bool KeysSettled => welcomeGameId != null ||
         (catalog?.KeysReady == true && !keysRejected) ||
@@ -59,12 +62,12 @@ public sealed partial class EnvironmentWindow
         });
         void JourneyBar() => journey.Children.Add(new Border
         { Width = 40, Height = 1, Background = Accent, Opacity = 0.35, VerticalAlignment = VerticalAlignment.Center });
-        JourneyNode("Switch"); JourneyBar(); JourneyNode(T("welcome.win.journey.pc")); JourneyBar(); JourneyNode("iPhone");
+        JourneyNode("Switch"); JourneyBar(); JourneyNode(T("welcome.win.journey.pc")); JourneyBar(); JourneyNode(T("welcome.win.journey.phone"));
         intro.Children.Add(journey);
         intro.Children.Add(Spacer(34));
         intro.Children.Add(BigTitle(T("welcome.win.title")));
         intro.Children.Add(Spacer(20));
-        intro.Children.Add(Lead(T("welcome.win.lead.export")));
+        intro.Children.Add(Lead(KeepTogether(T("welcome.win.lead.export"))));
         intro.Children.Add(Spacer(14));
         intro.Children.Add(new TextBlock { Text = T("welcome.soon"), FontSize = 14, FontWeight = FontWeight.SemiBold,
             Foreground = Accent, Opacity = 0.75, TextWrapping = TextWrapping.Wrap });
@@ -280,15 +283,18 @@ public sealed partial class EnvironmentWindow
         catch (UnauthorizedAccessException error)   // 写不进去：不甩英文原文，说清是哪个文件夹、怎么办（原文进诊断）
         { librarySummary = "library.failed"; libraryDiagnostics += "\n" + error.Message; importError = libraryFailure = LibraryFailed(folder, NoWrite(error, folder)); }
         catch (Exception error)   // 玩家输入驱动的连接 / 创建：任何异常都报出来、不逃出去（玩家反馈：点「连接或创建游戏库」闪退）
-        { librarySummary = "library.failed"; libraryDiagnostics += "\n" + error.Message; importError = libraryFailure = LibraryFailed(folder, error.Message); }
+        { librarySummary = "library.failed"; libraryDiagnostics += "\n" + error.Message;
+          importError = libraryFailure = error is BundleIncompleteException ? ErrorText(error) : LibraryFailed(folder, error.Message); }   // 没解压完整不是游戏库的事（#2591）
         finally { EndJob(front); Render(); }
     }
 
-    // 欢迎页三步做完后的下一步：打开这款的导出确认页（0.6.4 改版；原先「一键出包」进出包页的平台卡，新手不知道接着点什么）
+    // 欢迎页三步做完后的下一步：进这款的出包页（平台卡：iPhone / iPad、Apple TV、安卓 Beta…），同 Mac oneClickExport。
+    //   0.6.4 起曾进导出确认页，那页只有 iPhone 设备，只出安卓包的玩家走不下去（0.7.0 开放安卓）
     public void StartOneClick(LibraryGame game)
     {
         welcomeGameId = null;
-        OpenExport(game);
+        selectedGame = game.Id;
+        OpenBuild();
     }
 
     // 两栏的下限：右栏 580 + 左栏放得下「大标题一行至少一个完整词」约 380 + 左右边距
@@ -301,6 +307,22 @@ public sealed partial class EnvironmentWindow
         Text = text, FontSize = 40, FontWeight = FontWeight.Bold, Foreground = Ink,
         TextWrapping = TextWrapping.Wrap, LineHeight = 48
     };
+
+    /// <summary>长介绍句里的设备名窄窗时不拆到两行（同 Mac WelcomeView.keepTogether，两端同一张词表）：词里的空格换成不断行空格，
+    /// 相邻两个非 ASCII 字之间插 U+2060（WORD JOINER，零宽、不画）——中日文本来逐字可断，「安卓手机」会断成「安卓 / 手机」</summary>
+    public static readonly string[] DeviceTerms = ["iPhone / iPad", "安卓手机", "安卓手機", "Android スマホ", "Android phones", "Android phone",
+        "téléphones Android", "téléphone Android", "teléfonos Android", "teléfono Android"];
+    public static string KeepTogether(string text) => DeviceTerms.Aggregate(text, (output, term) =>
+    {
+        var glued = new System.Text.StringBuilder();
+        foreach (var c in term)
+        {
+            if (c == ' ') { glued.Append('\u00A0'); continue; }
+            if (glued.Length > 0 && glued[^1] is var last && last != '\u00A0' && last > 0x7F && c > 0x7F) glued.Append('\u2060');
+            glued.Append(c);
+        }
+        return output.Replace(term, glued.ToString(), StringComparison.Ordinal);
+    });
 
     private static TextBlock Lead(string text) => new()
     {
@@ -352,7 +374,13 @@ public sealed partial class EnvironmentWindow
             panel.Children.Add(new ProgressBar { IsIndeterminate = true, Height = 4, MaxWidth = 200 });
             return panel;
         }
-        if (PcChecked) { panel.Children.Add(Muted(T("welcome.win.step.pc.doneDetail"))); return panel; }
+        if (PcChecked)
+        {
+            // 只差 Metal（提示、不挡）时不写「检查全部通过」，直接列 Metal 那一项（说明句首就是「只在出 iPhone / iPad 包时需要」）
+            if (MetalHint is { } hint) panel.Children.Add(CheckRow(hint));
+            else panel.Children.Add(Muted(T("welcome.win.step.pc.doneDetail")));
+            return panel;
+        }
         if (EnvironmentUnknown)
         {
             // 没查成：说实话，可以先继续（真缺东西时出包会报具体原因），给重查 / 复制错误摘要
@@ -373,35 +401,39 @@ public sealed partial class EnvironmentWindow
         panel.Children.Add(Muted(T("welcome.win.step.pc.what")));
         // 随包项先列；Metal 编译器要玩家自己装，放最后（OrderBy 稳定，其余顺序不变）
         // 只列还差的（标题写「只差下面几样」；走查：原先把「Windows 64位 就绪」「Impactor 2.7.3 + plumesign」也列进来）
-        foreach (var item in report.Checks.Where(c => c.Blocking && c.Status != "ok").OrderBy(c => c.Id == "metal" ? 1 : 0))
-        {
-            var row = new StackPanel { Spacing = 4, Margin = new Thickness(0, 8, 0, 0) };
-            row.Children.Add(new TextBlock { Text = item.Name, FontSize = 14.5, FontWeight = FontWeight.SemiBold,
-                Foreground = Ink, TextWrapping = TextWrapping.Wrap });
-            // 有玩家句的检查项（welcome.win.check.<id>）写玩家句，作业层原文（查过哪些端口 / 服务）放悬停里、「故障报修」照带（走查：Apple 驱动那行直接露出 usbmux 端口号）
-            var plain = item.Id == "metal" && item.Status == "missing" ? T("welcome.win.metal.detail")
-                : text.Has("welcome.win.check." + item.Id) ? T("welcome.win.check." + item.Id) : item.Message;
-            var detail = new TextBlock { Text = plain, FontSize = 13, Foreground = Brush.Parse("#A8A6A1"), TextWrapping = TextWrapping.Wrap };
-            if (plain != item.Message) ToolTip.SetTip(detail, item.Message);
-            row.Children.Add(detail);
-            var btns = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-            if (item.OfficialUrl is { } url)
-            {
-                var official = Action("action.open_official", async () => await OpenOfficialAsync(url), !busy);
-                btns.Children.Add(official);
-            }
-            if (item.Id == "metal") btns.Children.Add(Action("welcome.win.metal.pick", () => _ = PickMetalFolderAsync(), !busy));
-            if (btns.Children.Count > 0) row.Children.Add(btns);
-            if (item.Id == "metal" && metalPickError is { } pickError)
-                row.Children.Add(new TextBlock { Text = pickError, FontSize = 13, Foreground = Brush.Parse("#E0A458"), TextWrapping = TextWrapping.Wrap });
-            panel.Children.Add(row);
-        }
+        foreach (var item in report.Checks.Where(c => (c.Blocking || c == MetalHint) && c.Status != "ok").OrderBy(c => c.Id == "metal" ? 1 : 0))
+            panel.Children.Add(CheckRow(item));
         var pcButtons = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Margin = new Thickness(0, 8, 0, 0) };
         pcButtons.Children.Add(Action("action.recheck", () => _ = CheckAsync(), !busy));
         pcButtons.Children.Add(CopyReportButton(null, null, EnvironmentSummary));
         panel.Children.Add(pcButtons);
         panel.Children.Add(ReportHintText());
         return panel;
+    }
+
+    /// <summary>第一步下面的一项检查：名字、玩家句（原文放悬停）、官方页面 / 手动指定文件夹按钮</summary>
+    private Control CheckRow(EnvironmentCheck item)
+    {
+        var row = new StackPanel { Spacing = 4, Margin = new Thickness(0, 8, 0, 0) };
+        row.Children.Add(new TextBlock { Text = B(item.Name), FontSize = 14.5, FontWeight = FontWeight.SemiBold,
+            Foreground = Ink, TextWrapping = TextWrapping.Wrap });
+        // 有玩家句的检查项（welcome.win.check.<id>）写玩家句，作业层原文（查过哪些端口 / 服务）放悬停里、「故障报修」照带（走查：Apple 驱动那行直接露出 usbmux 端口号）
+        var plain = item.Id == "metal" && item.Status == "missing" ? T("welcome.win.metal.detail")
+            : text.Has("welcome.win.check." + item.Id) ? T("welcome.win.check." + item.Id) : item.Message;
+        var detail = new TextBlock { Text = plain, FontSize = 13, Foreground = Brush.Parse("#A8A6A1"), TextWrapping = TextWrapping.Wrap };
+        if (plain != item.Message) ToolTip.SetTip(detail, item.Message);
+        row.Children.Add(detail);
+        var btns = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        if (item.OfficialUrl is { } url)
+        {
+            var official = Action("action.open_official", async () => await OpenOfficialAsync(url), !busy);
+            btns.Children.Add(official);
+        }
+        if (item.Id == "metal") btns.Children.Add(Action("welcome.win.metal.pick", () => _ = PickMetalFolderAsync(), !busy));
+        if (btns.Children.Count > 0) row.Children.Add(btns);
+        if (item.Id == "metal" && metalPickError is { } pickError)
+            row.Children.Add(new TextBlock { Text = pickError, FontSize = 13, Foreground = Brush.Parse("#E0A458"), TextWrapping = TextWrapping.Wrap });
+        return row;
     }
 
     /// <summary>「写不进去」的平实说明：异常原文里带被拒的路径就点名它所在的文件夹，取不到用给定的位置（11-16：原先直接显示

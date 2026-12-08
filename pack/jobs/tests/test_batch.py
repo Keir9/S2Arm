@@ -39,7 +39,7 @@ class BatchRules(unittest.TestCase):
             self.assertIsNone(batch.next_step(b))   # 正在出一个时不给下一个
             batch.mark(b, n["gameId"], n["platform"], "completed")
         self.assertEqual(steps, [(A, "mac"), (A, "iphone"), (B, "iphone")])
-        self.assertEqual(batch.summary(b), {"total": 2, "completed": 2, "failed": 0, "cancelled": 0, "pending": 0, "done": True})
+        self.assertEqual(batch.summary(b), {"total": 2, "completed": 2, "failed": 0, "cancelled": 0, "pending": 0, "unsent": 0, "done": True})
 
     def test_failure_does_not_stop_the_rest(self):
         b = self.make()
@@ -76,11 +76,23 @@ class BatchRules(unittest.TestCase):
         b = self.make()
         batch.mark(b, A, "mac", "failed", "签名失败", "signing_failed")
         self.assertEqual(batch.next_step(b), {"gameId": A, "platform": "iphone"})
-        self.assertEqual(batch.summary(b), {"total": 2, "completed": 0, "failed": 0, "cancelled": 0, "pending": 2, "done": False})
+        self.assertEqual(batch.summary(b), {"total": 2, "completed": 0, "failed": 0, "cancelled": 0, "pending": 2, "unsent": 0, "done": False})
         batch.mark(b, A, "iphone", "running")
         self.assertEqual(batch.summary(b)["pending"], 2)   # 正在出的也算没出完
         batch.mark(b, A, "iphone", "completed"); batch.mark(b, B, "iphone", "completed")
-        self.assertEqual(batch.summary(b), {"total": 2, "completed": 1, "failed": 1, "cancelled": 0, "pending": 0, "done": True})
+        self.assertEqual(batch.summary(b), {"total": 2, "completed": 1, "failed": 1, "cancelled": 0, "pending": 0, "unsent": 0, "done": True})
+
+    def test_push_failure_counts_as_built_and_unsent(self):
+        # 安卓包出好、只是没推上手机（android_install_failed）：汇总按出好算、另记「没推上」；真出包失败照旧算失败；「重试」把它重新排队（作业层只推不重出）
+        b = batch.create([{"gameId": A, "platforms": ["iphone", "android"]}, {"gameId": B, "platforms": ["android"]},
+                          {"gameId": "0100CCCC00000000", "platforms": ["android"]}])
+        batch.mark(b, A, "iphone", "completed"); batch.mark(b, A, "android", "failed", "安卓包已出好，装到手机没成功。", "android_install_failed")
+        batch.mark(b, B, "android", "completed")
+        batch.mark(b, "0100CCCC00000000", "android", "failed", "出包失败", "job_failed")
+        self.assertEqual(batch.summary(b), {"total": 3, "completed": 2, "failed": 1, "cancelled": 0, "pending": 0, "unsent": 1, "done": True})
+        self.assertIsNone(b["paused"])
+        batch.retry(b, A)
+        self.assertEqual(batch.next_step(b), {"gameId": A, "platform": "android"})
 
     def test_cancel_keeps_finished_and_resume_continues(self):
         b = self.make()

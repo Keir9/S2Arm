@@ -9,7 +9,9 @@
 #      反证：全 ✓ 的日志不出「判红行」段
 #   ⑥ runtime/gate.sh 红组摘录：前面 80 行【红】环境噪声（> 4 KB）、后面一行「FAIL ⑦ …」→ 摘录里有这行 FAIL，且排第一（11-23 nvn_hybrid 三次红都被截掉）；
 #      反证：没有 FAIL 的输出摘录照旧有【红】行和末尾行
+#   ⑦⑧ 见用例处注释（12-06 红在长输出中段、门禁守护整份留全文）
 set -uo pipefail
+unset GATE_RED_FULL GATE_RED_FULL_MAX   # 门禁守护（gate2 step.sh）给每步设 GATE_RED_FULL=1：本测各用例自己点名设，不继承（12-06 main 红）
 H=$(cd "$(dirname "$0")/.." && pwd); T=$(mktemp -d "${TMPDIR:-/tmp}/t_red_sum.XXXXXX"); trap 'rm -rf "$T"' EXIT; bad=0
 ok() { echo "通 $1"; }; no() { echo "不通 $1"; bad=1; }
 eval "$(sed -n '/^# >>> show/,/^# <<< show/p' "$H/tools/gate.sh")"
@@ -66,4 +68,24 @@ o=$(red_excerpt < "$T/rt.out")
 { echo "[x] 【红】 环境"; for i in $(seq 1 25); do echo "尾 $i"; done; } > "$T/rt2.out"
 o=$(red_excerpt < "$T/rt2.out")
 { grep -q "【红】 环境" <<< "$o" && grep -q "尾 25" <<< "$o"; } && ok "⑥ 反证：没有判据行时照旧留【红】行与末尾" || no "⑥ 反证实得：$o"
+# ⑦ 红在长输出中段（12-06 android_vk_test 退回只见「[gpu] 【红】GPU 解排不可用」×5，看不到红的是哪条）：开头 5 条产品日志夹带的【红】告警、
+#    1500 行 TRACE、正中一条测试脚本的结论「【红】mid_case_vk …」、再 1500 行 PASS → 结论行与明细都点名 mid_case_vk，明细里告警只列一次；
+#    GATE_RED_FULL=1 时整份原文跟在后面（行数 = 原文 + 首尾两行），不设时一行全文都不打；超上限时只留上下文，判红行仍在
+{ for i in 1 2 3 4 5; do echo "[gpu] 【红】GPU 解排不可用，本局采用 CPU 解排"; done
+  for i in $(seq 1 1500); do echo "TRACE draw cb=0x$i count=1"; done
+  echo "【红】mid_case_vk 隔离回放用例失败或有 Vulkan 校验错误（rc=1）"
+  for i in $(seq 1 1500); do echo "STORAGE_SPAN case_$i: PASS"; done; } > "$T/vk.log"
+o=$(sum "$T/vk.log" "1 651")
+[[ "$(head -1 <<< "$o")" == *"mid_case_vk"* ]] && ok "⑦ 结论行点名中段的红用例 mid_case_vk" || no "⑦ 结论行：$(head -1 <<< "$o" | cut -c1-160)"
+[ "$(grep -c 'GPU 解排不可用' <<< "$o")" = 1 ] && ok "⑦ 明细里告警只列一次" || no "⑦ 告警列了 $(grep -c 'GPU 解排不可用' <<< "$o") 次"
+grep -q '‖' <<< "$o" && no "⑦ 没设 GATE_RED_FULL 不该打全文" || ok "⑦ 没设 GATE_RED_FULL 不打全文"
+o=$(GATE_RED_FULL=1 sum "$T/vk.log" "1 651")
+n=$(grep -c '^    ‖ ' <<< "$o")
+{ [ "$n" = 3008 ] && grep -q '^    ‖ STORAGE_SPAN case_1500: PASS$' <<< "$o" && grep -q '^    ‖ 【红步全文结束】$' <<< "$o"; } && ok "⑦ GATE_RED_FULL=1 整份原文 3006 行跟在后面" || no "⑦ 全文行数 ${n}（期望 3008）"
+{ for i in $(seq 1 4000); do echo "TRACE draw cb=0x$i"; done; echo "【红】mid_case_big 失败"; for i in $(seq 1 4000); do echo "case_$i: PASS"; done; } > "$T/big.log"
+o=$(GATE_RED_FULL=1 GATE_RED_FULL_MAX=1000 sum "$T/big.log" "1 651")
+{ grep -q '^    ‖ [0-9]*:【红】mid_case_big' <<< "$o" && grep -q '只留开头 500 行' <<< "$o" && [ "$(grep -c '^    ‖ ' <<< "$o")" -lt 4000 ]; } && ok "⑦ 超上限只留上下文，判红行仍在" || no "⑦ 超上限截法不对"
+# ⑧ 反证：用例级失败行仍排在行首【红】前面（判据行优先级不倒挂）
+printf '%s\n' '【红】整套有 1 项失败' 'FAIL: test_x (m.C.test_x)' > "$T/p.log"
+[[ "$(sum "$T/p.log" "1 1" | head -1)" == *"FAIL: test_x"* ]] && ok "⑧ FAIL 用例行排在行首【红】前" || no "⑧ 优先级倒挂"
 [ $bad = 0 ] && echo "red_summary 单测全过" || echo "red_summary 单测有不通"; exit $bad

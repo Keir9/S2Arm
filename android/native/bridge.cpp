@@ -64,6 +64,7 @@ extern "C" int s2a_android_services_request_applet_exit(uint64_t session);
 extern "C" int s2a_gfx_mode(void);
 #endif
 #include "tsd.h"
+#include "../../graphics/nvn/gfx/nvn/s2a_warm.h"   // s2a_warm_progress（native/nvn/nvn_warm.c 实现，结构与 iOS 同一份；诊断 / 游戏两种构建都要）
 #include "direct/s2a_direct.h"
 #include "direct/selection.h"
 
@@ -691,9 +692,12 @@ static void release_game_asset(void *context, s2a_loader_blob *blob) {
     if (blob) *blob = {};
 }
 
+extern "C" int s2a_android_set_thread_nice(int nice_value) __attribute__((weak));
+
 static void *run_game(void *context) {
     auto *host = static_cast<AndroidHost *>(context);
     pthread_setname_np(pthread_self(), "s2arm-start");
+    if (s2a_android_set_thread_nice) s2a_android_set_thread_nice(0);
     int rc = s2a_android_runtime_run_v2(&host->request);
     host->run_returned.store(true);
     __android_log_print(ANDROID_LOG_ERROR, "S2Arm", "Game runtime returned: %d; ending this process", rc);
@@ -705,6 +709,7 @@ static void *run_game(void *context) {
 static void *stop_game(void *context) {
     auto *host = static_cast<AndroidHost *>(context);
     pthread_setname_np(pthread_self(), "s2arm-stop");
+    if (s2a_android_set_thread_nice) s2a_android_set_thread_nice(0);
     if (host->cooperative_exit.load()) {
         // 正式 Applet Exit 已送达：等客体自己收尾到 nnMain 返回。启动 worker 在客体停稳后
         // 接管 s2a_host_shutdown，这是唯一「客体已停、驱动可以安全清场」的路径。
@@ -1028,6 +1033,14 @@ Java_org_s2arm_android_NativeBridge_configureCheats(JNIEnv *env, jclass, jstring
     (void)env; (void)dir;
     return ENOSYS;
 #endif
+}
+
+// 游戏音量（同 iOS 齿轮菜单「声音」）：局中改，当场生效。共用 runtime/src/game_volume.c 两种包都链（android/core-link/LinkSources.cmake），
+//   安卓输出层 android/cs/audio/AAudioHardwareDeviceSession.cs 每次写环前取 s2a_audio_volume()
+extern "C" void S2A_AudioSetVolume(int percent);   // runtime/src/game_volume.c
+extern "C" JNIEXPORT void JNICALL
+Java_org_s2arm_android_NativeBridge_setGameVolume(JNIEnv *, jclass, jint percent) {
+    S2A_AudioSetVolume(static_cast<int>(percent));
 }
 
 // 金手指面板页脚与版本对照：本局主程序构建号（装载前、诊断包是空串）
@@ -1400,10 +1413,16 @@ extern "C" JNIEXPORT void JNICALL
 Java_org_s2arm_android_NativeBridge_setAudioOutputAllowed(JNIEnv *, jclass, jboolean allowed) {
     s2a_aaudio_set_output_allowed(allowed != JNI_FALSE);
 }
+#if defined(S2A_ANDROID_GAME_RUNTIME) && defined(S2A_ANDROID_DEBUG_ENV) && defined(S2A_ANDROID_VK_BACKEND_NVN_VK)
+extern "C" void nvn_vk_stage_foreground(int visible);
+#endif
 extern "C" JNIEXPORT void JNICALL
 Java_org_s2arm_android_NativeBridge_setForeground(JNIEnv *, jclass, jlong handle, jboolean foreground) {
     if (!handle) return;
     AndroidHost *host = get(handle);
+#if defined(S2A_ANDROID_GAME_RUNTIME) && defined(S2A_ANDROID_DEBUG_ENV) && defined(S2A_ANDROID_VK_BACKEND_NVN_VK)
+    nvn_vk_stage_foreground(foreground != JNI_FALSE);
+#endif
     s2a_aaudio_set_foreground(foreground != JNI_FALSE);
     s2a_capacity_foreground(foreground != JNI_FALSE);
     s2a_adpf_set_foreground(foreground != JNI_FALSE);
@@ -1453,6 +1472,19 @@ Java_org_s2arm_android_NativeBridge_guestBackingBytes(JNIEnv *, jclass) {
 #else
     return -1;
 #endif
+}
+// 后台着色器预热进度（局内菜单「后台预热 a/b，约 N 秒 + 首遇 n」）：s2a_warm_progress 的字段按结构顺序摊成 long[7]：
+//   [phase, why, total, done, rate×1000（每秒完成行数的千分之一）, elapsed 毫秒, pending_first]。任何线程、O(1)，不碰出图线程
+extern "C" JNIEXPORT jlongArray JNICALL
+Java_org_s2arm_android_NativeBridge_warmProgress(JNIEnv *env, jclass) {
+    s2a_warm_state w{};
+    s2a_warm_progress(&w);
+    const jlong v[7] = {w.phase, w.why, static_cast<jlong>(w.total), static_cast<jlong>(w.done),
+                        static_cast<jlong>(w.rate * 1000.0 + 0.5), static_cast<jlong>(w.elapsed * 1000.0 + 0.5),
+                        static_cast<jlong>(w.pending_first)};
+    jlongArray out = env->NewLongArray(7);
+    if (out) env->SetLongArrayRegion(out, 0, 7, v);
+    return out;
 }
 // #48 P8：PowerStateSampler 每秒推一次（变化时），共用层经 dm_thermal_now / dm_low_power_now 读
 extern "C" JNIEXPORT void JNICALL

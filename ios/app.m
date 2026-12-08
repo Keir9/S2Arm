@@ -1208,7 +1208,7 @@ int s2a_shell_game_sign_state(const char *gid) {
     if (mt >= 0 && !s2a_program_games_root(root, sizeof root, getenv("HOME")) && snprintf(p, sizeof p, "%s/%s/program/catalogue.json", root, gid) < (int)sizeof p)
         st = s2a_sign_state_at(getenv("HOME"), p, rj != nil);
     else st = rj ? 5 : 0;
-    if (!c || c[3].intValue != st) LOG("游戏库：%s 签名状态 %d（0 可玩 / 1 没证书 / 2 证书团队不符 / 3 证书已换 / 4 签名格式老 / 5 只能电脑重装）", gid, st);
+    if (!c || c[3].intValue != st) LOG("游戏库：%s 签名状态 %d（0 可玩 / 1 没证书 / 2 证书团队不符 / 3 证书已换 / 4 签名格式老 / 5 只能电脑重装 / 6 证书不是装 App 的那张 / 7 包名与描述文件 App ID 不符、重签被拒）", gid, st);
     g_sign_cache[@(gid)] = @[@(mt), @(g_cert_gen), @(rj != nil), @(st)];
     return st;
 }

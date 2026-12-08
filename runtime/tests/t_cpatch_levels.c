@@ -12,6 +12,7 @@
 #include "../src/native.h"
 void s2a_cpatch_load(module_t *m, const char *dir);
 int s2a_cpatch_itv_cap(void);
+void s2a_cpatch_fps_cond_clear(void); int s2a_cpatch_fps_cond_add(uint64_t off, int size, int sgn, int op, int64_t val, int fps); int s2a_cpatch_itv_cond(void);
 void s2a_cpatch_fps_follow(int on); void s2a_cpatch_fps_pick(int target); int s2a_cpatch_fps_levels(int *out, int n, int *cur); int s2a_cpatch_stall_rescue(void); int s2a_cpatch_fps_unit(const char *id);
 void s2a_cpatch_snap_hold(void); void s2a_cpatch_snap_reapply(void); int s2a_cpatch_fps_engaged(void);
 static int fails;
@@ -236,6 +237,34 @@ static void run_tier(const char *dir, int pick120, char *out, size_t n) {
     }
     close(pp[1]); ssize_t r = read(pp[0], out, n - 1); out[r > 0 ? r : 0] = 0; close(pp[0]); waitpid(c, NULL, 0);
 }
+// ⑮ #2580 FPSLocker 条件锁帧（01007EF00011E000 1.9.0：cutscene_state == 0 时锁 30）：登记一条「字节 == 0 → 30 帧」，期望手写（60 Hz 节拍下 60 / 30 = 2）：
+//   FPSLocker 配置开着（目标 60）字节 0 → 2、字节 1 → 0；局中关（FPSLocker 保持按 30 跑）字节 0 → 0；段名不是 FPSLocker 的帧率补丁开着字节 0 → 0；
+//   帧率 60 / 4 字节没对齐 / 越出主程序的登记 → -1（三条合 -3）。条件字节在主程序偏移 0x101（字 0x100 的第 1 字节，核取字节的移位）
+static void run_cond(const char *name, char *out, size_t n) {
+    char dir[] = "/tmp/t_cpatch_cond.XXXXXX"; if (!mkdtemp(dir)) { out[0] = 0; return; }
+    char p[256]; snprintf(p, sizeof p, "%s/cpatch.tsv", dir); FILE *f = fopen(p, "w");
+    fprintf(f, "编号\t模块\t位\t类别\t段名\t许可\t来源\t数据写入\t缺省开\t目标帧率\t画幅\t模式\n");
+    fprintf(f, "fps:C\tmain\t5\t60fps\t%s\t\tc.yaml\t\t1\t60\t\t\n", name);
+    fclose(f);
+    int pp[2]; pipe(pp); pid_t c = fork();
+    if (c == 0) {
+        close(pp[0]); unsetenv("DM_PRESENT_LINK"); unsetenv("DM_PRESENT_HZ"); unsetenv("S2A_CPATCH_ON"); unsetenv("S2A_FPS_PICK"); unsetenv("DM_PRESENT_FI");
+        module_t m; memset(&m, 0, sizeof m); snprintf(m.name, sizeof m.name, "main");
+        m.size = 0x8000; m.base = mmap(NULL, m.size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0); m.key_page_off = 0x4000; m.key_page_size = 0x4000;
+        s2a_cpatch_load(&m, dir);
+        uint8_t *flag = m.base + 0x101;
+        int bad = s2a_cpatch_fps_cond_add(0x101, 1, 0, 0, 0, 60) + s2a_cpatch_fps_cond_add(0x102, 4, 0, 0, 0, 30) + s2a_cpatch_fps_cond_add(0x7fff, 4, 0, 0, 0, 30);
+        int ok = s2a_cpatch_fps_cond_add(0x101, 1, 0, 0, 0, 30);
+        char b[96]; int k = 0;
+        s2a_cpatch_fps_follow(1);
+        *flag = 0; m.base[0x100] = 0xff; m.base[0x103] = 0xff; int a = s2a_cpatch_itv_cond();   // 同字里别的字节非 0 不影响
+        *flag = 1; int b1 = s2a_cpatch_itv_cond();
+        s2a_cpatch_fps_follow(0); *flag = 0; int z = s2a_cpatch_itv_cond();
+        k += snprintf(b + k, sizeof b - (size_t)k, "登记 %d 坏 %d 开0 %d 开1 %d 关0 %d", ok, bad, a, b1, z);
+        write(pp[1], b, (size_t)k); _exit(0);
+    }
+    close(pp[1]); ssize_t r = read(pp[0], out, n - 1); out[r > 0 ? r : 0] = 0; close(pp[0]); waitpid(c, NULL, 0); unlink(p); rmdir(dir);
+}
 int main(void) {
     char dir[] = "/tmp/t_cpatch_levels.XXXXXX"; if (!mkdtemp(dir)) return 1;
     char p[256]; snprintf(p, sizeof p, "%s/cpatch.tsv", dir); FILE *f = fopen(p, "w");
@@ -278,6 +307,10 @@ int main(void) {
     CHECK(!strcmp(got, "起关 0 00 0 开 10 66 1 局中关 10 66 2 份0 再开 10 66 1"), "⑫ FPSLocker 局中关保持补丁、30 帧档：期望 起关 0 00 0 开 10 66 1 局中关 10 66 2 份0 再开 10 66 1，实得 %s", got);
     run_fl_snap(got, sizeof got);
     CHECK(!strcmp(got, "开存关恢复 10 66 2"), "⑬ 快照存时 FPSLocker 开着、当前关：期望 开存关恢复 10 66 2，实得 %s", got);
+    run_cond("FPSLocker", got, sizeof got);
+    CHECK(!strcmp(got, "登记 0 坏 -3 开0 2 开1 0 关0 0"), "⑮ FPSLocker 条件锁帧：期望 登记 0 坏 -3 开0 2 开1 0 关0 0，实得 %s", got);
+    run_cond("60 帧", got, sizeof got);
+    CHECK(!strcmp(got, "登记 -1 坏 -3 开0 0 开1 0 关0 0"), "⑮ 不是 FPSLocker 配置：登记不收、条件不起作用，期望 登记 -1 坏 -3 开0 0 开1 0 关0 0，实得 %s", got);
     run_cap("FPSLocker", 4, "48:00:66", "30", got, sizeof got);
     CHECK(!strcmp(got, "10 66 封2 份0 抬1"), "⑭ 上限 30 + FPSLocker：期望 10 66 封2 份0 抬1，实得 %s", got);
     run_cap("60 帧", 6, "40:00:55", "30", got, sizeof got);

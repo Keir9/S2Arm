@@ -35,8 +35,7 @@ r=
 [ -s "$OUT/result" ] && r=$(cat "$OUT/result")
 if [ -z "$r" ]; then
   # 几棵树同时探测排队（同 services/dav1d/build.sh）
-  until mkdir "$C/.lock" 2> /dev/null; do p=$(cat "$C/.lock/pid" 2> /dev/null || true); [ -n "$p" ] && ! kill -0 "$p" 2> /dev/null && rm -rf "$C/.lock"; sleep 0.5; done
-  echo $$ > "$C/.lock/pid"; trap 'rm -rf "$C/.lock"' EXIT
+  source "$ROOT/tools/plock.sh"; plock_take "$C/.lock.flock" - || { echo "🔴 tools/av1hw.sh：取不到探测锁" >&2; exit 1; }   # 内核文件锁（tools/plock.sh）：持锁者退出（含 kill -9）内核即放锁；原 mkdir 锁在「建了锁目录、还没写 pid」时被杀会让后来者永远干等
   [ -s "$OUT/result" ] && r=$(cat "$OUT/result")   # 排到队时别的树刚探完
   if [ -z "$r" ]; then
     r=0; probed=

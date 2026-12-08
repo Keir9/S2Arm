@@ -43,6 +43,9 @@ INPUTS = ["runtime", "ios", "graphics", "translator", "services", "compat", "pac
           # 根 .gitignore（11-02 beta.3 走查）：出包会在快照副本里编出 bin/ obj/，没有忽略规则时 pack/ipa.sh「构建相关目录有未提交改动」
           #   把这些编译产物当成改动、拒绝出包——玩家导出 iPhone 版必死在最后一步
           ".gitignore",
+          # 全仓 .NET 工程共用的编译属性（Windows NativeAOT 不用系统线程池，dotnet/runtime#137737）：读取器源码身份把它算进去
+          #   （pack/orch/oneclick_win.py nx_unpack_id），快照里没有它，玩家机现算的身份对不上预编件 .src_digest，出包找不到读取器
+          "Directory.Build.props",
           # 启动器公告的随包兜底（pack/jobs/updater.py inbox：官方下载页上的同一份取不到时用它）
           "docs/site/notice.json",
           # 新功能大窗的随包内容（updater.py feature_spotlight：文字在 feature.json，图在 feature/）

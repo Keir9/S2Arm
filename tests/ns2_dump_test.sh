@@ -10,8 +10,8 @@ H=$(cd "$(dirname "$0")/.." && pwd); T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 # 真 ZBIC 用例要真 nx_unpack（--nso-normalize）与真 ZBIC 样本；构建产物放 <仓库根>/build/ns2_dump_test
 OUT=$H/build/ns2_dump_test; mkdir -p "$OUT"
 export DOTNET_ROOT=${DOTNET_ROOT:-$HOME/.dotnet}; export PATH=$DOTNET_ROOT:$PATH
-timeout 500 dotnet build "$H/pack/nx_unpack/nx_unpack.csproj" -c Release --artifacts-path "$OUT/art" -v quiet -nologo > "$OUT/build.log" 2>&1 || { tail -20 "$OUT/build.log"; echo "不通 nx_unpack 编译（期望编过）"; exit 1; }
-timeout 500 dotnet build "$H/tests/nx_unpack_zbic/ZbicTest.csproj" -c Release --artifacts-path "$OUT/artz" -v quiet -nologo >> "$OUT/build.log" 2>&1 || { tail -20 "$OUT/build.log"; echo "不通 ZbicTest 编译（期望编过）"; exit 1; }
+env S2A_DOTNET_TIMEOUT_S=500 dotnet build "$H/pack/nx_unpack/nx_unpack.csproj" -c Release --artifacts-path "$OUT/art" -v quiet -nologo > "$OUT/build.log" 2>&1 || { tail -20 "$OUT/build.log"; echo "不通 nx_unpack 编译（期望编过）"; exit 1; }
+env S2A_DOTNET_TIMEOUT_S=500 dotnet build "$H/tests/nx_unpack_zbic/ZbicTest.csproj" -c Release --artifacts-path "$OUT/artz" -v quiet -nologo >> "$OUT/build.log" 2>&1 || { tail -20 "$OUT/build.log"; echo "不通 ZbicTest 编译（期望编过）"; exit 1; }
 NXD=$(find "$OUT/art/bin" -name nx_unpack.dll | head -1); ZB=$(find "$OUT/artz/bin" -name ZbicTest.dll | head -1); [ -n "$NXD" ] && [ -n "$ZB" ] || { echo "不通 没找到构建产物"; exit 1; }
 # ⑩ 的参照只用 romfs_index 的产物，不需要每个用例都经 services/romfs_index.sh 重新 build 一次（脚本每次 build 同一个工程，门禁并行时会互等构建锁）。
 # 这里构建一次到本测试自己的 artifacts，再给 wrapper；构建覆盖仍由 services/ 自己的门禁负责。

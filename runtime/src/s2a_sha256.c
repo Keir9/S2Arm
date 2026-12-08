@@ -1,7 +1,24 @@
 // SHA-256 实现（FIPS 180-4），见 s2a_sha256.h。
+// Darwin 的 sysctl.h 需要 BSD 类型名，宿主也会以严格 POSIX 参数编译本文件。
+#if defined(__APPLE__) && defined(__aarch64__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE 1
+#endif
 #include "s2a_sha256.h"
 
 #include <string.h>
+
+#if defined(__aarch64__) && !defined(__AARCH64EB__) && (defined(__linux__) || defined(__APPLE__))
+#define S2A_SHA256_ARM 1
+#include <arm_neon.h>
+#include <stdatomic.h>
+#ifdef __APPLE__
+#include <sys/types.h>
+#include <sys/sysctl.h>
+#else
+#include <sys/auxv.h>
+#include <asm/hwcap.h>
+#endif
+#endif
 
 static const uint32_t K[64] = {
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -42,6 +59,67 @@ static void compress_block(s2a_sha256 *ctx, const uint8_t block[64]) {
     ctx->h[4] += e; ctx->h[5] += f; ctx->h[6] += g; ctx->h[7] += h;
 }
 
+#if defined(S2A_SHA256_ARM)
+static int cpu_has_sha2(void) {
+    static _Atomic int cached = -1;
+    int enabled = atomic_load_explicit(&cached, memory_order_relaxed);
+    if (enabled >= 0) return enabled;
+#ifdef __APPLE__
+    int feature = 0;
+    size_t size = sizeof feature;
+    enabled = sysctlbyname("hw.optional.arm.FEAT_SHA256", &feature, &size, NULL, 0) == 0 &&
+              size == sizeof feature && feature != 0;
+#else
+    enabled = (getauxval(AT_HWCAP) & HWCAP_SHA2) != 0;
+#endif
+    atomic_store_explicit(&cached, enabled, memory_order_relaxed);
+    return enabled;
+}
+
+// Only this function may use SHA2 instructions on a baseline AArch64 build.
+#if defined(__clang__)
+__attribute__((target("sha2")))
+#else
+__attribute__((target("+crypto")))
+#endif
+static void compress_sha2(s2a_sha256 *ctx, const uint8_t *p, size_t blocks) {
+    uint32x4_t abcd = vld1q_u32(ctx->h), efgh = vld1q_u32(ctx->h + 4);
+    while (blocks--) {
+        uint32x4_t initial_abcd = abcd, initial_efgh = efgh;
+        uint32x4_t w[4];
+        for (unsigned i = 0; i < 4; i++)
+            w[i] = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(p + 16*i)));
+        for (unsigned group = 0; group < 16; group++) {
+            unsigned i = group & 3;
+            uint32x4_t wk = vaddq_u32(w[i], vld1q_u32(K + 4*group));
+            uint32x4_t old_abcd = abcd;
+            abcd = vsha256hq_u32(abcd, efgh, wk);
+            efgh = vsha256h2q_u32(efgh, old_abcd, wk);
+            if (group < 12)
+                w[i] = vsha256su1q_u32(vsha256su0q_u32(w[i], w[(i+1)&3]), w[(i+2)&3], w[(i+3)&3]);
+        }
+        abcd = vaddq_u32(abcd, initial_abcd);
+        efgh = vaddq_u32(efgh, initial_efgh);
+        p += 64;
+    }
+    vst1q_u32(ctx->h, abcd);
+    vst1q_u32(ctx->h + 4, efgh);
+}
+#endif
+
+static void compress_blocks(s2a_sha256 *ctx, const uint8_t *data, size_t blocks) {
+#if defined(S2A_SHA256_ARM)
+    if (cpu_has_sha2()) {
+        compress_sha2(ctx, data, blocks);
+        return;
+    }
+#endif
+    while (blocks--) {
+        compress_block(ctx, data);
+        data += 64;
+    }
+}
+
 void s2a_sha256_init(s2a_sha256 *ctx) {
     ctx->h[0] = 0x6a09e667; ctx->h[1] = 0xbb67ae85; ctx->h[2] = 0x3c6ef372; ctx->h[3] = 0xa54ff53a;
     ctx->h[4] = 0x510e527f; ctx->h[5] = 0x9b05688c; ctx->h[6] = 0x1f83d9ab; ctx->h[7] = 0x5be0cd19;
@@ -54,8 +132,9 @@ void s2a_sha256_update(s2a_sha256 *ctx, const void *data, size_t bytes) {
     ctx->bytes += bytes;
     while (bytes) {
         if (ctx->used == 0 && bytes >= 64) {
-            compress_block(ctx, p);
-            p += 64; bytes -= 64;
+            size_t blocks = bytes / 64;
+            compress_blocks(ctx, p, blocks);
+            p += blocks * 64; bytes -= blocks * 64;
             continue;
         }
         size_t take = 64 - ctx->used;
@@ -63,7 +142,7 @@ void s2a_sha256_update(s2a_sha256 *ctx, const void *data, size_t bytes) {
         memcpy(ctx->block + ctx->used, p, take);
         ctx->used += (uint32_t)take;
         p += take; bytes -= take;
-        if (ctx->used == 64) { compress_block(ctx, ctx->block); ctx->used = 0; }
+        if (ctx->used == 64) { compress_blocks(ctx, ctx->block, 1); ctx->used = 0; }
     }
 }
 
@@ -77,7 +156,7 @@ void s2a_sha256_final(s2a_sha256 *ctx, uint8_t out[32]) {
     for (int i = 0; i < 8; i++) length[i] = (uint8_t)(bits >> (56 - i * 8));
     // 直接写长度，避免把长度也计入 bytes 后再次触发分块计数。
     memcpy(ctx->block + 56, length, 8);
-    compress_block(ctx, ctx->block);
+    compress_blocks(ctx, ctx->block, 1);
     for (int i = 0; i < 8; i++) {
         out[i * 4] = (uint8_t)(ctx->h[i] >> 24);
         out[i * 4 + 1] = (uint8_t)(ctx->h[i] >> 16);

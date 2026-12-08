@@ -5,6 +5,7 @@
     <string name="preview_description">安卓宿主除錯建置，尚未接入遊戲執行。</string>
     <string name="native_unavailable">原生宿主無法啟動，詳情見 S2Arm 日誌。</string>
     <string name="import_game">匯入遊戲包…</string>
+    <string name="panel_close">關閉</string>
     <string name="import_save">匯入存檔備份…</string>
     <string name="import_save_select_game">請先選擇要匯入存檔的遊戲。</string>
     <string name="import_save_reading">正在檢查存檔備份…</string>
@@ -139,6 +140,11 @@
     <string name="console_mode_switched">執行模式已切換。</string>
     <string name="console_mode_saved">執行模式已儲存，下次啟動遊戲時生效。</string>
     <string name="touch_menu_title">觸控按鍵</string>
+    <string name="warm_progress">背景預熱 %1$s/%2$s</string>
+    <string name="warm_title">背景預熱</string>
+    <string name="warm_eta_seconds">，約 %d 秒</string>
+    <string name="warm_eta_minutes">，約 %d 分鐘</string>
+    <string name="warm_first">\u0020+ 首遇 %d</string>
     <string name="touch_menu_edit_positions">編輯按鍵位置</string>
     <string name="touch_menu_restore_default">回復預設配置</string>
     <string name="touch_menu_show_pad">顯示虛擬按鍵</string>
@@ -184,6 +190,14 @@
     <string name="library_switch_waiting">正在結束「%1$s」…</string>
     <string name="library_switch_timeout">正在執行的遊戲 20 秒內沒有結束。請稍等片刻再點一次。</string>
     <string name="library_switch_cancel">取消</string>
+    <string name="library_delete">刪除遊戲</string>
+    <string name="library_delete_cancel">取消</string>
+    <string name="library_delete_title">刪除「%1$s」？</string>
+    <string name="library_delete_message">會刪掉這款遊戲的包，騰出約 %1$s。\n\n存檔會保留：以後重新匯入同一款遊戲，可以接著玩。\n\n刪除後無法復原。</string>
+    <string name="library_delete_busy_playing">這款遊戲正在執行，先結束遊戲再刪除。</string>
+    <string name="library_delete_busy_import">正在匯入遊戲，匯入完成後再刪除。</string>
+    <string name="library_deleted">已刪除「%1$s」，騰出 %2$s，存檔已保留。</string>
+    <string name="library_delete_failed">沒刪成「%1$s」。重新打開 S2Arm 再試一次；還是不行請在設定裡回報問題。</string>
     <string name="library_your_games">你的遊戲</string>
     <string name="library_position">第 %1$d 個，共 %2$d</string>
     <string name="library_empty">還沒有遊戲</string>
@@ -269,6 +283,11 @@
     <string name="game_language_restart">下次開啟這款遊戲時生效。</string>
     <string name="game_language_fallback">這款不支援%1$s，啟動時用%2$s。</string>
     <string name="game_language_got_it">我知道了</string>
+    <!-- 游戏音量（GameVolumeSettings，文案同 iOS vpad.menu.volume / vpad.volume.mute） -->
+    <string name="game_volume">聲音</string>
+    <string name="game_volume_item">聲音：%1$s</string>
+    <string name="game_volume_mute">靜音</string>
+    <string name="game_volume_save_failed">這款的聲音設定沒存下來。</string>
     <string name="cheats_title">金手指</string>
     <string name="cheats_import">匯入 txt</string>
     <string name="cheats_footer">逐條開啟，約 1 秒生效，不需重新啟動。金手指可能影響存檔，建議先備份。</string>
@@ -332,6 +351,9 @@
     <string name="import_version_mismatch">%1$s：.s2arm 和 .img 是這款遊戲不同版本匯出的（本體或更新不同），請用同一版本匯出的一對。</string>
     <string name="library_image_missing_title">需要遊戲資料</string>
     <string name="library_image_missing_text">%1$s 的遊戲資料（.img）不見了，可能被移走或刪掉了。把電腦上匯出的 %1$s.s2arm 和 %1$s.img 一起放回「%2$s」資料夾，回到這裡會重新匯入。</string>
+    <string name="library_unusable_title">這款遊戲無法啟動</string>
+    <string name="library_unusable_app_text">%1$s 是給別的 App 版本匯出的包，和目前的 App 不相符，無法啟動。請在電腦上用新版啟動器重新匯出，再傳到手機上一次。</string>
+    <string name="library_unusable_broken_text">%1$s 的包讀不了，可能沒傳完或已損壞。請在電腦上重新傳到手機上一次。</string>
     <string name="ingame_settings">設定</string>
     <!-- 首次进入游戏库的引导（FirstRunGuide，同 iOS S2ArmGuideView 三页） -->
     <string name="guide_kicker_settings">設定</string>
@@ -353,4 +375,33 @@
     <string name="guide_next">下一步</string>
     <string name="guide_start">開始玩</string>
     <string name="guide_art_code_hint">把這個碼貼到群裡或 GitHub 帖子</string>
+    <string name="odpack_entry">在手機上出包（Beta）</string>
+    <string name="odpack_beta_note">Beta：建議開發者先試，歡迎回饋一起完善</string>
+    <string name="odpack_how">選你手機上放遊戲原件（NSP / XCI：本體、更新、DLC）和 prod.keys 的資料夾。原件原地讀取，不用搬移。出包要幾十分鐘，期間螢幕保持常亮；有的手機（如 vivo）切到背景會被系統暫停，回到這頁接著跑，想切背景照常跑就在系統設定裡允許 S2Arm 背景執行。出好後自動匯入遊戲庫。</string>
+    <string name="odpack_bg_settings">允許背景執行（去系統設定）</string>
+    <string name="odpack_folder">遊戲資料夾：%1$s</string>
+    <string name="odpack_folder_none">還沒選遊戲資料夾</string>
+    <string name="odpack_pick_folder">選擇遊戲資料夾</string>
+    <string name="odpack_change_folder">換資料夾</string>
+    <string name="odpack_pick_keys_note">這個資料夾裡沒有 prod.keys，請選一下你的 prod.keys 檔案。</string>
+    <string name="odpack_scanning">正在讀取遊戲資料夾…</string>
+    <string name="odpack_no_games">%1$s 裡沒有 .nsp / .xci / .nsz / .xcz 檔案</string>
+    <string name="odpack_space">原檔共 %1$s。出包過程中還需要約 %2$s 可用空間（手機目前剩 %3$s）；空間不足會在中途報錯停止。</string>
+    <string name="odpack_no_folder">請先選放遊戲原件的資料夾。</string>
+    <string name="odpack_start">開始出包</string>
+    <string name="odpack_cancel">取消</string>
+    <string name="odpack_back">返回</string>
+    <string name="odpack_step_download">下載出包環境</string>
+    <string name="odpack_step_prepare">準備出包環境</string>
+    <string name="odpack_step_pack">出包中：解包、改寫、系統資料、著色器</string>
+    <string name="odpack_step_assemble">打包兩個檔案</string>
+    <string name="odpack_step_deliver">放進匯入資料夾</string>
+    <string name="odpack_done">完成：%1$s 正在匯入遊戲庫</string>
+    <string name="odpack_failed">出包失敗：%1$s</string>
+    <string name="odpack_cancelled">已取消</string>
+    <string name="odpack_no_payload">這版 App 不能在手機上出包。請到發佈頁下載正式版 S2Arm Android App 後再試。</string>
+    <string name="odpack_notification">正在出包</string>
+    <string name="odpack_channel">出包</string>
+    <string name="game_session_channel">遊戲工作階段</string>
+    <string name="game_session_active">遊戲執行中，切到背景保持執行</string>
 </resources>

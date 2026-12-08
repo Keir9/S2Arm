@@ -66,4 +66,8 @@ with tempfile.TemporaryDirectory(prefix='s2a-avc-managed-') as temporary:
         (out/'vectors.log').write_text(vectors.stdout+vectors.stderr)
         assert vectors.returncode==0, vectors.stdout+vectors.stderr
         print(vectors.stdout,end='')
+        refs=subprocess.run(['dotnet',str(binary),'refs',str(here/'vectors/refs')],env=env,capture_output=True,text=True)
+        (out/'refs.log').write_text(refs.stdout+refs.stderr)
+        assert refs.returncode==0 and 'PASS failure recovery' in refs.stdout and 'PASS reference underestimate' in refs.stdout, refs.stdout+refs.stderr
+        print(refs.stdout,end='')
     print('PASS managed production sources: backend routes, no-backend/loader red+false, sentinel, guest untouched, parser')

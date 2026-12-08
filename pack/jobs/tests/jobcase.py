@@ -16,6 +16,8 @@ os.environ.setdefault("S2A_BANNER_FETCH", "0")   # 作业层测试一律不连�
 os.environ.setdefault("S2A_PATCH_BASE", "file:" + os.path.join(tempfile.gettempdir(), "s2a-jobtests-no-patch-site"))
 # 每局结束注销 S2ArmGame 系统登记（host_update.forget_registrations，#1126）：单测起局不碰门禁机 / 本机真的应用登记库，指向不存在的工具 = 不做
 os.environ.setdefault("S2A_LSREGISTER", os.path.join(tempfile.gettempdir(), "s2a-jobtests-no-lsregister"))
+# 诊断包的手机 App 版本（library.phone_apps）同理：不现查门禁机 / 本机真的 adb 和连着的手机（12-05 门禁机现查拖过上传时限单测）；要测的用例（test_phone_apps）自己设 1
+os.environ.setdefault("S2A_DIAG_PHONES", "0")
 
 JOBS = Path(__file__).resolve().parents[1]
 ROOT = JOBS.parents[1]
@@ -137,9 +139,9 @@ def fake_context(root, **override):
         lock=lock, idle=idle, lock_holder=lambda: dict(taskId="t"),
         emit=lambda kind="progress", message="", *a, **k: c.events.append((kind, message)),
         begin=lambda stage, number=1, count=1, key=None, keychain=False: c.stages.append(stage),
-        progress=lambda done, total: None, redact=lambda value, **k: value,
+        progress=lambda done, total: None, stage_progress=lambda path, pos, final=False: pos, redact=lambda value, **k: value,
         diagnostic=diagnostic, describe_failure=lambda error, *a, **k: dict(message=str(error)), report_failure=lambda error: None,
-        fonts_dir=lambda: None, env=lambda: dict(os.environ),
+        fonts_dir=lambda: None, env=lambda: dict(os.environ), tool_root=lambda gid=None: Path(c.work_root),   # 替身只有一个工具缓存根（真上下文按这款所在库取，#2660）
         run=loud("run"), catalog=loud("catalog"), game=loud("game"), finish=loud("finish"), stop=loud("stop"),
     )
     c.__dict__.update(override)
