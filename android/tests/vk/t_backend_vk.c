@@ -484,6 +484,7 @@ extern int dq_test_alloc(size_t n);
 extern void dq_test_drain(void);
 extern int nvn_gpu_vk_test_pass_reopen(nvn_gpu_cmd ch);
 extern void nvn_gpu_vk_test_reopen_fail(int on);
+static int open_backend(void);
 static void dq_real_abort(void);
 static void dq_real_commit_fail(void);
 static void dq_real_reopen_fail(void);
@@ -506,9 +507,10 @@ static void t_dq_pass_batch(void) {
     dq_test_end(); CHECK(dq_test_depth() == 0 && dq_test_len() == 0, "DQ pass batch: drain 后收口");
     dq_test_drop(0);
     dq_real_abort();          // 真实 pass 开着直接 abort
-    dq_real_commit_fail();    // 开 pass 提交失败，等完成线程退休后 drain
     dq_real_reopen_fail();    // 缩区重开失败早退
-    dq_real_close_from_thread();   // 异线程 close 终止静止生产者的 TLS（放在最后：会关会话）
+    dq_real_close_from_thread();   // 异线程 close 终止静止生产者的 TLS（会关会话）
+    CHECK(open_backend(), "DQ real commit: 异线程 close 后重开会话失败");
+    dq_real_commit_fail();    // 开 pass 提交失败会把时间线打进终态，放在最后
 }
 // DQ 收批的落环：整批一次预留、尾 wrap、16B 对齐、跨 wrap 保序。纯函数，不碰真实环与录制线程。
 static void t_dq_ring_place(void) {
@@ -971,6 +973,14 @@ static void dq_pass_done(void *u, const nvn_gpu_done *d) {
     (void)u; (void)d;
     atomic_store(&g_dq_pass_done, 1);
 }
+static void dq_test_clear(nvn_gpu_cmd c) {   // 通道内录一条 clear：外批里要真的有记录
+    nvn_gpu_clear cl;
+    memset(&cl, 0, sizeof cl);
+    cl.color = 0; cl.color_mask = 0xf;
+    cl.value.f[0] = 1.0f; cl.value.f[3] = 1.0f;
+    cl.x = 0; cl.y = 0; cl.w = 16; cl.h = 16;
+    nvn_gpu_clear_rect(c, &cl);
+}
 static nvn_gpu_pass_desc dq_test_pass(nvn_gpu_view v, uint32_t w, uint32_t h) {
     nvn_gpu_pass_desc p;
     memset(&p, 0, sizeof p);
@@ -986,6 +996,7 @@ static void dq_real_abort(void) {
     if (!t || !v || !c) { if (v) nvn_gpu_view_release(v); if (t) nvn_gpu_tex_release(t); return; }
     nvn_gpu_pass_desc p = dq_test_pass(v, 16, 16);
     nvn_gpu_pass_begin(c, &p);
+    dq_test_clear(c);
     CHECK(dq_test_depth() == 1, "DQ real abort: pass 外层 depth 期望 1 → %d", dq_test_depth());
     CHECK(dq_test_len() > 0, "DQ real abort: pass_begin 应暂存记录，len=%zu", dq_test_len());
     nvn_gpu_cmd_abort(c);
@@ -1000,6 +1011,7 @@ static void dq_real_commit_fail(void) {
     if (!t || !v || !c) { if (v) nvn_gpu_view_release(v); if (t) nvn_gpu_tex_release(t); return; }
     nvn_gpu_pass_desc p = dq_test_pass(v, 16, 16);
     nvn_gpu_pass_begin(c, &p);
+    dq_test_clear(c);
     CHECK(dq_test_depth() == 1 && dq_test_len() > 0, "DQ real commit: 提交前 pass 外批开着（depth=%d len=%zu）", dq_test_depth(), dq_test_len());
     atomic_store(&g_dq_pass_done, 0);
     nvn_gpu_err e = {0};
@@ -1018,6 +1030,7 @@ static void dq_real_reopen_fail(void) {
     if (!t || !v || !c) { if (v) nvn_gpu_view_release(v); if (t) nvn_gpu_tex_release(t); return; }
     nvn_gpu_pass_desc p = dq_test_pass(v, 16, 16);
     nvn_gpu_pass_begin(c, &p);
+    dq_test_clear(c);
     nvn_gpu_vk_test_reopen_fail(1);
     const int ok = nvn_gpu_vk_test_pass_reopen(c);   // 强制走重开失败早退（in_pass 已清）
     nvn_gpu_vk_test_reopen_fail(0);
@@ -1041,6 +1054,7 @@ static void dq_real_close_from_thread(void) {
     if (!t || !v || !c) { if (v) nvn_gpu_view_release(v); if (t) nvn_gpu_tex_release(t); return; }
     nvn_gpu_pass_desc p = dq_test_pass(v, 16, 16);
     nvn_gpu_pass_begin(c, &p);
+    dq_test_clear(c);
     CHECK(dq_test_depth() == 1 && dq_test_len() > 0, "DQ real close: 关会话前生产者 TLS 有未发布记录（depth=%d len=%zu）", dq_test_depth(), dq_test_len());
     struct dq_close_arg a = {0};
     pthread_t th;
