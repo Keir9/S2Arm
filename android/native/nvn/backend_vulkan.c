@@ -7786,6 +7786,7 @@ static void pass_begin_held(struct nvn_gpu_cmd_s *c, const nvn_gpu_pass_desc *d,
     PBP_STEP(4);
     if (pbp_on) pass_prof_finish();
     if (!pass_rec_add(c, g_pc_use ? VK_NULL_HANDLE : pass, fb_cached ? VK_NULL_HANDLE : fb)) { set_sticky(c, NVN_GPU_E_OOM, "通道列表分配失败"); return; }
+    if (c->in_pass) dq_batch_begin();   // 外层有界 batch：pass 里的 draw/bind/dispatch 只嵌套，pass_end / 16 KB 水位才发布
 #undef PBP_STEP
 }
 void nvn_gpu_pass_begin(nvn_gpu_cmd ch, const nvn_gpu_pass_desc *d) { pass_begin_held(ch, d, 0); }
@@ -7814,6 +7815,7 @@ void nvn_gpu_pass_end(nvn_gpu_cmd ch) {
     pass_read_sync(c);
     c->feedback_read_mask = 0;
     if (c->tsq && c->ntsp < TS_PASS_MAX) { vkCmdWriteTimestamp(c->cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, c->tsq, 3 + 2 * c->ntsp); c->ntsp++; }
+    dq_batch_end();   // pass 外层 batch 收口：EndRenderPass / 屏障 / 时间戳也一起发布
     // render pass / framebuffer 被已录制的命令引用，等 cmd 真正完成后再销毁（finish_cmd）。
 }
 
