@@ -21,13 +21,14 @@ for f in android/native/nvn/backend_vulkan.c android/native/nvn/nvn_pipe_flight.
     src+=("$repo/$f")
 done
 wrap=()
-for fn in vkCreateDescriptorPool vkDestroyDescriptorPool vkAllocateDescriptorSets vkFreeDescriptorSets vkResetDescriptorPool vkGetDeviceProcAddr; do
+for fn in vkCreateDescriptorPool vkDestroyDescriptorPool vkAllocateDescriptorSets vkFreeDescriptorSets vkResetDescriptorPool vkGetDeviceProcAddr vkDestroyImageView; do
     wrap+=(-Wl,--wrap="$fn")
 done
 bc_src="$repo/android/native/nvn/nvn_vk_bcdec.c"
 build() {
     cc -D_POSIX_C_SOURCE=200809L -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter \
         -ffunction-sections -fdata-sections -DS2A_ANDROID_VK_BACKEND_NVN_VK=1 -DS2A_BCDEC_HOST_TEST \
+        -DS2A_BCDEC_HOST_BUILD_DIAG \
         "${inc[@]}" "${src[@]}" "$1" "${wrap[@]}" -Wl,--gc-sections -lvulkan -lpthread -lm -o "$2"
 }
 build "$bc_src" "$out/test"
@@ -58,6 +59,7 @@ for mode in fragmented out-of-pool fresh-failure destroy-borrowed; do
         echo '【负对照结束】'
     fi
     sed '/^【红】bcdec: descriptor pool destroyed with 2 borrowed sets$/d' "$log"
+    if [ "$mode" != destroy-borrowed ] && grep -q 'descriptor pool destroyed with' "$log"; then rc=1; fi
     printf 'bc-desc-pool mode=%s rc=%s VVL+SyncVal=%s\n' "$mode" "$rc" "$errors"
     [ "$rc" = 0 ] && [ "$errors" = 0 ] || failed=1
 done
@@ -65,12 +67,17 @@ done
 
 failed=0
 for dq in 0 1; do
-    unset S2A_TEST_NVK_DQ
-    if [ "$dq" = 1 ]; then export S2A_TEST_NVK_DQ=1; fi
+    unset S2A_TEST_NVK_DQ S2A_TEST_BC_DETAIL
+    if [ "$dq" = 1 ]; then export S2A_TEST_NVK_DQ=1 S2A_TEST_BC_DETAIL=1; fi
     log="$out/dq$dq.log"
     rc=0
     timeout 180 "$out/test" > "$log" 2>&1 || rc=$?
     cat "$log"
+    if grep -q 'descriptor pool destroyed with' "$log"; then rc=1; fi
+    if [ "$dq" = 1 ]; then
+        grep -qE 'bc_build_detail n=64 input_bind_ms=.* views_ms=.* set_lock_alloc_ms=.* update_ms=' "$log" || rc=1
+    elif grep -q 'bc_build_detail' "$log"; then rc=1
+    fi
     errors=$(grep -cE 'Validation (Error|Warning)|VUID-|SYNC-HAZARD-' "$log" || true)
     printf 'bc-desc-pool dq=%s rc=%s VVL+SyncVal=%s\n' "$dq" "$rc" "$errors"
     if [ "$rc" != 0 ] || [ "$errors" != 0 ] || ! grep -q '^device: llvmpipe' "$log"; then
@@ -87,9 +94,9 @@ import sys
 src = Path(sys.argv[1]).read_text()
 out = Path(sys.argv[2])
 for name, anchor, replacement in [
-    ("one-set", "BC_REC_SETS_PER_POOL = 256", "BC_REC_SETS_PER_POOL = 1"),
-    ("no-free", "if (!block) return;", "if (!block || rec->ds) return;"),
-    ("no-retry", "block->alloc_failed = 1;", "goto done;"),
+    ("one-set", "BC_REC_BATCH = 32", "BC_REC_BATCH = 1"),
+    ("no-return", "if (!block) return;", "if (!block || rec->ds) return;"),
+    ("no-retry", "block->alloc_failed = 1;", "pthread_mutex_unlock(&bc_rec_pool_mu); return -1;"),
     ("no-decrement", "if (--block->used == 0) block->alloc_failed = 0;",
      "if (block->used == 0) block->alloc_failed = 0;"),
     ("no-destroy-log", "if (block->used)\n            fprintf", "if (0)\n            fprintf"),
@@ -99,16 +106,17 @@ for name, anchor, replacement in [
     (out / f"{name}.c").write_text(src.replace(anchor, replacement))
 PY
 
-for mut in one-set no-free no-retry no-decrement no-destroy-log; do
+unset S2A_TEST_BC_DETAIL
+for mut in one-set no-return no-retry no-decrement no-destroy-log; do
     build "$out/$mut.c" "$out/$mut"
     log="$out/$mut.log"
     rc=0
     args=()
     case "$mut" in
-        one-set) expected='BC cold chunk count' ;;
-        no-free) expected='BC retirement must individually free evicted sets' ;;
+        one-set) expected='BC cold set batching' ;;
+        no-return) expected='BC refill must reuse retired sets' ;;
         no-retry) args=(fragmented); expected='BC exhausted existing block must fall back' ;;
-        no-decrement) args=(out-of-pool); expected='BC drained failed block is available again' ;;
+        no-decrement) args=(out-of-pool); expected='descriptor pool destroyed with' ;;
         no-destroy-log) args=(destroy-borrowed); expected='【红】bcdec: descriptor pool destroyed with 2 borrowed sets' ;;
     esac
     timeout 180 "$out/$mut" "${args[@]}" > "$log" 2>&1 || rc=$?
@@ -121,14 +129,16 @@ for mut in one-set no-free no-retry no-decrement no-destroy-log; do
         echo '【负对照开始】'
         echo 'BC borrowed destroy must report exactly two sets'
     else
-        if [ "$rc" != 1 ] || ! grep -Fq "$expected" "$log"; then
+        expected_rc=1
+        if [ "$mut" = no-decrement ]; then expected_rc=0; fi
+        if [ "$rc" != "$expected_rc" ] || ! grep -Fq "$expected" "$log"; then
             cat "$log"
             echo "【红】BC descriptor pool mutation $mut missed its expected assertion" >&2
             exit 1
         fi
         echo '【负对照开始】'
         grep -F "$expected" "$log"
-        grep -E '^bc-desc-pool (cold sets|retired frees|fault=)' "$log"
+        grep -E '^bc-desc-pool (cold alloc_calls|retired views|fault=)' "$log" || true
     fi
     echo '【负对照结束】'
     printf 'bc-desc-pool mutation %s caught\n' "$mut"

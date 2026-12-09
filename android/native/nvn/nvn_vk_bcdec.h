@@ -42,7 +42,7 @@ int nvn_vk_bcdec_decode(struct nvn_vk_bcdec *bc, struct s2a_vk_device *d,
 // 调用方要录的：in 从 UNDEFINED 转 TRANSFER_DST → 源（16 字节对齐的紧凑块）CopyBufferToImage 到 in（bw×bh）→ in 转 GENERAL
 // → dst 子资源 UNDEFINED 转 GENERAL → 绑 pipe / ds（布局 pl）→ 推 {w, h} 8 字节 → Dispatch((w+7)/8, (h+7)/8, 1)。
 // 资源随套件持有，跨段复用不换 set。段完成或放弃且录制队列排空后，才可 nvn_vk_bcdec_rec_free；
-// prepare 返回非 0 时 rec 已清空。
+// rec_free 归还的 set 可由下一套件完整重写两个绑定。prepare 返回非 0 时 rec 已清空。
 // 输入块图的显存：设了子分配钩子（nvn_vk_bcdec_set_suballoc）就从调用方的大块里切（in_off / in_len / in_blk，释放走 in_free），否则独占一次分配（in_off = 0）。
 typedef int (*nvn_vk_bc_suballoc_fn)(uint32_t type, const VkMemoryRequirements *mr, VkDeviceMemory *mem, VkDeviceSize *off, void **blk);
 typedef void (*nvn_vk_bc_subfree_fn)(VkDeviceMemory mem, VkDeviceSize off, VkDeviceSize len, void *blk);

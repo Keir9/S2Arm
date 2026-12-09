@@ -1,24 +1,33 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 S2Arm contributors
 #include <inttypes.h>
+#include "nvn_diag.h"
 
 #define main backend_fixture_main
+#define nvn_plat_flag backend_fixture_flag
 #define __wrap_vkAllocateDescriptorSets backend_fixture_allocate_sets
 #include "t_backend_vk.c"
 #undef __wrap_vkAllocateDescriptorSets
 #undef main
+#undef nvn_plat_flag
 
-enum { BURST = 640, CHUNK = 256, KIT_CACHE = 512 };
+int nvn_plat_flag(const char *name, int dflt) {
+    if (!strcmp(name, "nvk_diag") && getenv("S2A_TEST_BC_DETAIL")) return NVN_DIAG_LONGFRAME;
+    return backend_fixture_flag(name, dflt);
+}
+
+enum { BURST = 640, CHUNK = 256, KIT_CACHE = 512, BATCH = 32 };
 static pthread_mutex_t pool_mu = PTHREAD_MUTEX_INITIALIZER;
 static struct {
     VkDescriptorPool handle;
     unsigned live;
 } pools[BURST + 4];
-static unsigned creates, destroys, allocs, frees, resets, nonempty, layout_bad;
+static unsigned creates, destroys, allocs, alloc_calls, frees, resets, destroyed_sets, layout_bad;
 static int fault_index = -1;
 static VkResult fault_result;
 static unsigned injected;
-static int fault_all;
+static int fault_all, fault_large;
+static atomic_uint retired_views;
 static atomic_uint dispatched;
 static PFN_vkCmdDispatch real_dispatch;
 
@@ -42,6 +51,11 @@ VkResult __real_vkCreateDescriptorPool(VkDevice, const VkDescriptorPoolCreateInf
 VkResult __real_vkFreeDescriptorSets(VkDevice, VkDescriptorPool, uint32_t, const VkDescriptorSet *);
 VkResult __real_vkResetDescriptorPool(VkDevice, VkDescriptorPool, VkDescriptorPoolResetFlags);
 void __real_vkDestroyDescriptorPool(VkDevice, VkDescriptorPool, const VkAllocationCallbacks *);
+void __real_vkDestroyImageView(VkDevice, VkImageView, const VkAllocationCallbacks *);
+void __wrap_vkDestroyImageView(VkDevice d, VkImageView view, const VkAllocationCallbacks *cb) {
+    __real_vkDestroyImageView(d, view, cb);
+    atomic_fetch_add(&retired_views, 1);
+}
 
 static unsigned pool_index(VkDescriptorPool pool) {
     for (unsigned i = 0; i < creates; ++i)
@@ -62,7 +76,7 @@ VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkCreateDescriptorPool(
         pools[creates++].handle = *out;
         if (info->maxSets != CHUNK || info->pPoolSizes[0].descriptorCount != CHUNK ||
             info->pPoolSizes[1].descriptorCount != CHUNK ||
-            !(info->flags & VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT))
+            (info->flags & VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT))
             ++layout_bad;
         pthread_mutex_unlock(&pool_mu);
     }
@@ -73,7 +87,7 @@ VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkAllocateDescriptorSets(
     VkDevice dev, const VkDescriptorSetAllocateInfo *info, VkDescriptorSet *sets) {
     pthread_mutex_lock(&pool_mu);
     const unsigned index = pool_index(info->descriptorPool);
-    if (index < creates && (fault_all || fault_index == (int)index)) {
+    if (index < creates && (fault_all || fault_index == (int)index || (fault_large && info->descriptorSetCount > 1))) {
         ++injected;
         for (unsigned j = 0; j < info->descriptorSetCount; j++) sets[j] = VK_NULL_HANDLE;
         pthread_mutex_unlock(&pool_mu);
@@ -86,6 +100,7 @@ VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkAllocateDescriptorSets(
     if (r == VK_SUCCESS && i < creates) {
         pools[i].live += info->descriptorSetCount;
         allocs += info->descriptorSetCount;
+        alloc_calls++;
     }
     pthread_mutex_unlock(&pool_mu);
     return r;
@@ -118,7 +133,7 @@ VKAPI_ATTR void VKAPI_CALL __wrap_vkDestroyDescriptorPool(
     pthread_mutex_lock(&pool_mu);
     unsigned i = pool_index(pool);
     if (i < creates) {
-        nonempty += pools[i].live;
+        destroyed_sets += pools[i].live;
         pools[i].handle = VK_NULL_HANDLE;
         ++destroys;
     }
@@ -126,18 +141,15 @@ VKAPI_ATTR void VKAPI_CALL __wrap_vkDestroyDescriptorPool(
     __real_vkDestroyDescriptorPool(dev, pool, cb);
 }
 
-static unsigned freed_sets(void) {
-    pthread_mutex_lock(&pool_mu);
-    unsigned count = frees;
-    pthread_mutex_unlock(&pool_mu);
-    return count;
-}
+void nvn_vk_bc_pool_trim(void);
 
-static unsigned wait_for_retirement(unsigned expected) {
-    // fence_wait publishes GPU completion before the worker finishes returning the kits.
-    for (int i = 0; i < 2000 && freed_sets() < expected; ++i)
+static unsigned wait_for_retirement(unsigned expected, int trim) {
+    // The fence can be published before the completion worker finishes dropping kit views.
+    for (int i = 0; i < 2000 && atomic_load(&retired_views) < expected; ++i) {
+        if (trim) nvn_vk_bc_pool_trim();
         nanosleep(&(struct timespec){ .tv_nsec = 1000000 }, NULL);
-    return freed_sets();
+    }
+    return atomic_load(&retired_views);
 }
 
 static int submit_wait(nvn_gpu_cmd cmd, uint64_t signal) {
@@ -173,70 +185,70 @@ static int prepare_set(struct nvn_vk_bcdec *bc, VkImage image, struct nvn_vk_bcd
 }
 
 static void check_pool_fault(struct nvn_vk_bcdec *bc, VkImage image, VkResult result) {
-    struct nvn_vk_bcdec_rec original[2] = {0}, fallback = {0}, newer = {0}, reused = {0};
-    int ok = prepare_set(bc, image, &original[0]) && prepare_set(bc, image, &original[1]);
-    CHECK(ok && creates == 1 && pools[0].live == 2, "BC fault arm starts with two borrowed sets");
-    if (!ok) goto done;
+    struct nvn_vk_bcdec_rec original[BATCH] = {0}, fallback[BATCH] = {0}, reused = {0};
+    for (unsigned i = 0; i < BATCH; i++) {
+        if (!prepare_set(bc, image, &original[i])) {
+            CHECK(0, "BC initial batch fills"); goto done;
+        }
+    }
+    CHECK(creates == 1 && alloc_calls == 1 && pools[0].live == BATCH, "BC initial batch fills");
 
     fault_result = result;
     fault_index = 0;
-    ok = prepare_set(bc, image, &fallback);
-    CHECK(ok && injected == 1 && creates == 2 && pools[0].live == 2 && pools[1].live == 1,
+    const int ok = prepare_set(bc, image, &fallback[0]);
+    CHECK(ok && injected == 1 && creates == 2 && pools[0].live == BATCH && pools[1].live == BATCH,
           "BC exhausted existing block must fall back");
     if (!ok || creates != 2) goto done;
 
+    VkDescriptorSet returned = original[0].ds;
     nvn_vk_bcdec_rec_free(&g_dev, &original[0]);
-    fault_index = 1;
-    ok = prepare_set(bc, image, &newer);
-    CHECK(ok && injected == 2 && creates == 3 && pools[0].live == 1 && pools[2].live == 1,
-          "BC failed block stays excluded until last set returns");
-    if (!ok || creates != 3) goto done;
-
-    nvn_vk_bcdec_rec_free(&g_dev, &original[1]);
-    fault_index = 2;
-    ok = prepare_set(bc, image, &reused);
-    CHECK(ok && injected == 3 && creates == 3 && pools[0].live == 1,
-          "BC drained failed block is available again");
+    for (unsigned i = 1; i < BATCH; ++i) {
+        if (!prepare_set(bc, image, &fallback[i])) {
+            CHECK(0, "BC fallback spare remains available"); goto done;
+        }
+    }
+    CHECK(prepare_set(bc, image, &reused) && reused.ds == returned && alloc_calls == 2 && injected == 1,
+          "BC retired set remains reusable without a driver call after failed expansion");
 done:
     fault_index = -1;
     nvn_vk_bcdec_rec_free(&g_dev, &reused);
-    nvn_vk_bcdec_rec_free(&g_dev, &newer);
-    nvn_vk_bcdec_rec_free(&g_dev, &fallback);
-    for (unsigned i = 0; i < 2; i++) nvn_vk_bcdec_rec_free(&g_dev, &original[i]);
-    CHECK(allocs == frees, "BC fallback returns all borrowed sets");
-    printf("bc-desc-pool fault=%d injected=%u creates=%u allocs=%u frees=%u\n",
-           result, injected, creates, allocs, frees);
+    for (unsigned i = 0; i < BATCH; i++) {
+        nvn_vk_bcdec_rec_free(&g_dev, &original[i]);
+        nvn_vk_bcdec_rec_free(&g_dev, &fallback[i]);
+    }
+    printf("bc-desc-pool fault=%d injected=%u creates=%u alloc_calls=%u frees=%u\n",
+           result, injected, creates, alloc_calls, frees);
 }
 
 static void check_new_block_failure(struct nvn_vk_bcdec *bc, VkImage image) {
     struct nvn_vk_bcdec_rec rec = {0};
-    fault_result = VK_ERROR_OUT_OF_POOL_MEMORY;
+    fault_result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
     fault_all = 1;
     int ok = prepare_set(bc, image, &rec);
-    CHECK(!ok && !rec.ds && !rec.pool_block && creates == 1 && destroys == 1 && injected == 1,
+    CHECK(!ok && !rec.ds && !rec.pool_block && creates == 1 && destroys == 1 && injected == 2,
           "BC fresh block failure cleans up and stops retrying");
     fault_all = 0;
     nvn_vk_bcdec_rec_free(&g_dev, &rec);
 
+    fault_large = 1;
     ok = prepare_set(bc, image, &rec);
-    CHECK(ok && creates == 2 && pools[1].live == 1, "BC can allocate after fresh failure");
-    if (!ok || creates != 2) { nvn_vk_bcdec_rec_free(&g_dev, &rec); return; }
+    CHECK(ok && creates == 2 && pools[1].live == 1 && injected == 3 && alloc_calls == 1,
+          "BC fresh batch OOM retries with one set");
+    const VkDescriptorSet returned = rec.ds;
     nvn_vk_bcdec_rec_free(&g_dev, &rec);
-    fault_index = 1;
     ok = prepare_set(bc, image, &rec);
-    CHECK(ok && creates == 3 && destroys == 2 && !pools[1].handle && injected == 2,
-          "BC failed empty block is retired before replacement");
-    fault_index = -1;
+    CHECK(ok && rec.ds == returned && alloc_calls == 1, "BC single-set fallback also reuses");
+    fault_large = 0;
     nvn_vk_bcdec_rec_free(&g_dev, &rec);
-    printf("bc-desc-pool empty failure injected=%u creates=%u destroys=%u\n", injected, creates, destroys);
+    printf("bc-desc-pool fresh failure injected=%u creates=%u destroys=%u\n", injected, creates, destroys);
 }
 
 static void check_borrowed_destroy(struct nvn_vk_bcdec *bc, VkImage image) {
     struct nvn_vk_bcdec_rec rec[2] = {0};
     const int ok = prepare_set(bc, image, &rec[0]) && prepare_set(bc, image, &rec[1]);
-    CHECK(ok && creates == 1 && pools[0].live == 2, "BC destroy arm starts with two borrowed sets");
+    CHECK(ok && creates == 1 && pools[0].live == BATCH, "BC destroy arm starts with two borrowed sets");
     nvn_vk_bcdec_destroy(&g_dev, bc);
-    CHECK(creates == 1 && destroys == 1 && nonempty == 2, "BC destroy arm observed two borrowed sets");
+    CHECK(creates == 1 && destroys == 1 && destroyed_sets == BATCH, "BC destroy releases the whole allocation batch");
     // They were never recorded or submitted. The pool has retired the sets;
     // release the test fixture's remaining image resources without returning the sets again.
     for (unsigned i = 0; i < 2; i++) {
@@ -280,7 +292,7 @@ static int pool_fault_cases(const char *mode) {
         else check_pool_fault(bc, image, !strcmp(mode, "fragmented") ? VK_ERROR_FRAGMENTED_POOL : VK_ERROR_OUT_OF_POOL_MEMORY);
         nvn_vk_bcdec_destroy(&g_dev, bc);
         bc = NULL;
-        CHECK(destroys == creates && !nonempty && !resets, "BC fallback destroys empty blocks only");
+        CHECK(destroys == creates && destroyed_sets == allocs && !resets && !frees, "BC fallback releases every set with its pool");
     }
 done:
     if (bc) nvn_vk_bcdec_destroy(&g_dev, bc);
@@ -326,6 +338,8 @@ int main(int argc, char **argv) {
         nvn_gpu_tex_upload(burst, burst_tex, 0, 0, NULL, red, 8, 8);
     printf("bc-desc-pool cold sets=%u creates=%u expected=%u layout-bad=%u\n",
            allocs, creates, (BURST + CHUNK - 1) / CHUNK, layout_bad);
+    printf("bc-desc-pool cold alloc_calls=%u expected=%u\n", alloc_calls, BURST / BATCH);
+    CHECK(alloc_calls == BURST / BATCH, "BC cold set batching");
     CHECK(allocs == BURST && creates == (BURST + CHUNK - 1) / CHUNK && !layout_bad,
           "BC cold chunk count");
     if (g_fail) {
@@ -340,30 +354,28 @@ int main(int argc, char **argv) {
 
     nvn_gpu_cmd keep = begin_cmd();
     nvn_gpu_tex_upload(keep, keep_tex, 0, 0, NULL, blue, 8, 8);
-    CHECK(allocs == BURST + 1 && creates == 3 && !freed_sets(), "BC simultaneous segments share chunks");
+    CHECK(allocs == BURST + BATCH && alloc_calls == BURST / BATCH + 1 && creates == 3 && !frees, "BC simultaneous segments share chunks");
     if (!submit_wait(burst, 1)) return 1;
     check_pixels(rb, 16, want_red);
-    unsigned retired = wait_for_retirement(BURST - KIT_CACHE);
-    printf("bc-desc-pool retired frees=%u expected=%u\n", retired, BURST - KIT_CACHE);
-    CHECK(retired == BURST - KIT_CACHE, "BC retirement must individually free evicted sets");
+    const unsigned retired = wait_for_retirement(2 * (BURST - KIT_CACHE), 0);
+    printf("bc-desc-pool retired views=%u expected=%u\n", retired, 2 * (BURST - KIT_CACHE));
+    CHECK(retired >= 2 * (BURST - KIT_CACHE), "BC retires excess kits after GPU completion");
 
     nvn_gpu_cmd abandoned = begin_cmd();
     unsigned dispatch_before = atomic_load_explicit(&dispatched, memory_order_relaxed);
     nvn_gpu_tex_upload(abandoned, abort_tex, 0, 0, NULL, blue, 16, 16);
-    CHECK(allocs == BURST + 2 && creates == 3, "BC abort arm must use a cold set in an existing chunk");
+    CHECK(alloc_calls == BURST / BATCH + 1 && creates == 3, "BC abort arm uses a spare set");
     nvn_gpu_cmd_abort(abandoned);
     unsigned abort_recorded = atomic_load_explicit(&dispatched, memory_order_relaxed) - dispatch_before;
     CHECK(abort_recorded == 1, "BC abort must complete DQ recording before returning");
-    CHECK(freed_sets() == BURST - KIT_CACHE + 1, "BC abort must evict one set from a full cache");
-    // Evict the entire cache, while the recorded blue kit remains live in its chunk.
     nvn_vk_bc_pool_trim();
-    printf("bc-desc-pool abort recorded=%u abort+trim frees=%u expected=%u\n",
-           abort_recorded, freed_sets(), BURST + 1);
-    CHECK(freed_sets() == BURST + 1 && !resets && !destroys, "BC abort/trim must preserve the other segment");
+    CHECK(wait_for_retirement(2 * (BURST + 1), 1) >= 2 * (BURST + 1) && !resets && !destroys,
+          "BC abort/trim must preserve the other segment");
 
     nvn_gpu_cmd refill = begin_cmd();
-    nvn_gpu_tex_upload(refill, refill_tex, 0, 0, NULL, blue, 16, 16);
-    CHECK(allocs == BURST + 3 && creates == 3, "BC refill must use an existing chunk");
+    for (unsigned i = 0; i < 2 * BATCH; ++i)
+        nvn_gpu_tex_upload(refill, refill_tex, 0, 0, NULL, blue, 16, 16);
+    CHECK(alloc_calls == BURST / BATCH + 1 && creates == 3, "BC refill must reuse retired sets");
     decoded_readback(keep, keep_tex, rgba, rb, 16);
     if (!submit_wait(keep, 2)) return 1;
     check_pixels(rb, 16, want_blue);
@@ -380,9 +392,9 @@ int main(int argc, char **argv) {
         return 1;
     }
     s2a_vk_device_destroy(&g_dev, 1);
-    printf("bc-desc-pool close creates=%u destroys=%u allocs=%u frees=%u resets=%u nonempty=%u dq=%d records=%" PRIu64 "\n",
-           creates, destroys, allocs, frees, resets, nonempty, dq, dq_records);
-    CHECK(creates == 3 && destroys == creates && allocs == BURST + 3 && frees == allocs &&
-          !nonempty && !resets, "BC close must destroy only empty chunks and leave nothing live");
+    printf("bc-desc-pool close creates=%u destroys=%u allocs=%u frees=%u resets=%u destroyed_sets=%u dq=%d records=%" PRIu64 "\n",
+           creates, destroys, allocs, frees, resets, destroyed_sets, dq, dq_records);
+    CHECK(creates == 3 && destroys == creates && allocs == BURST + BATCH && !frees &&
+          destroyed_sets == allocs && !resets, "BC close releases all allocated sets");
     return g_fail ? 1 : 0;
 }
