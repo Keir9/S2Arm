@@ -107,10 +107,10 @@ class DirectPackTest(unittest.TestCase):
         path.write_text('fixture addr need\n')
         return str(path)
 
-    def entries(self):
+    def entries(self, *, direct_vulkan=False):
         with patch.object(pack, 'rewrite', self.rewrite), \
              patch.object(pack, 'stage_address_requirements', self.address_requirements):
-            return pack.entries_from_root(str(self.root), str(self.staging), '')
+            return pack.entries_from_root(str(self.root), str(self.staging), '', direct_vulkan=direct_vulkan)
 
     def write_descriptor(self, doc=None, raw=None):
         path = self.base / 'graphics.v1.json'
@@ -152,6 +152,45 @@ class DirectPackTest(unittest.TestCase):
         # 包本身仍然自洽：contentRoot 是 index 的哈希
         self.assertEqual(artifact['contentRoot'],
                          'sha256-' + hashlib.sha256((self.out / 'index.tsv').read_bytes()).hexdigest())
+
+    def test_vulkan_pack_includes_optional_pair_tables(self):
+        direct = self.root / 'shaders/direct'
+        libraries = {
+            'b-fixture-vk/lib.idx': b'Vulkan fixture',
+            'b-fixture-metal/lib.idx': b'Metal fixture',
+            'warm-vk/seed/fixture.bin': b'old warm seed',
+        }
+        for name, data in libraries.items():
+            path = direct / name
+            path.parent.mkdir(parents=True)
+            path.write_bytes(data)
+
+        tables = {
+            'shader_pairs.tsv': b'0000000000000001\t0000000000000002\n',
+            'pso_manifest.tsv': b'S\t0000000000000001_b\t0\n',
+        }
+        # This fixture has a synthetic non-NSO main; module selection has its own test.
+        with patch.dict(os.environ, {'S2A_ANDROID_SKIP_APPLE_ARTIFACTS': '1'}), \
+             patch('vulkan_modules.replaced_modules', return_value=[]):
+            for with_tables in (False, True):
+                with self.subTest(with_tables=with_tables):
+                    expected = {'b-fixture-vk/lib.idx': libraries['b-fixture-vk/lib.idx']}
+                    if with_tables:
+                        for name, data in tables.items():
+                            (direct / name).write_bytes(data)
+                        expected.update(tables)
+
+                    self.staging = self.base / f'stage-{with_tables}/modules'
+                    self.out = self.base / f'pack-{with_tables}'
+                    pack.write_pack(str(self.out), self.entries(direct_vulkan=True))
+
+                    self.assertEqual(self.tree(self.out / 'shaders/direct'), expected)
+                    index = (self.out / 'index.tsv').read_text().splitlines()
+                    self.assertCountEqual(
+                        [row for row in index if row.startswith('shaders/direct/')],
+                        [f'shaders/direct/{name}\t{len(data)}\t{hashlib.sha256(data).hexdigest()}'
+                         for name, data in expected.items()],
+                    )
 
     def test_descriptor_title_must_match_the_packaged_title(self):
         path = self.write_descriptor(descriptor(titleId='0100000000000001'))
